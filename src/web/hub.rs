@@ -111,6 +111,10 @@ fn group_event(id: &str, message: &GroupMessage) -> String {
 /// nothing, and is not kept.
 const GROUPS_CHANGED: &str = "event: groups\ndata: -\n\n";
 
+/// The event that says a dialog began or stopped waiting: it carries
+/// nothing, and is not kept.
+const DIALOGS_CHANGED: &str = "event: dialogs\ndata: -\n\n";
+
 /// A recorded transaction as an event: the twelve fields of its row.
 fn money_event(id: &str, transaction: &Transaction) -> String {
     let fields = transaction.fields();
@@ -192,6 +196,13 @@ impl Hub {
     /// is told, so that it asks for them again.
     pub fn groups_changed(&mut self) {
         let event: Arc<str> = GROUPS_CHANGED.into();
+        self.publish(&event);
+    }
+
+    /// A dialog began or stopped waiting: every page is told, so that it
+    /// asks for the dialogs again.
+    pub fn dialogs_changed(&mut self) {
+        let event: Arc<str> = DIALOGS_CHANGED.into();
         self.publish(&event);
     }
 
@@ -476,6 +487,19 @@ mod tests {
         let (sender, later) = self::page();
         hub.subscribe(None, sender, "s");
         assert!(!got(&later).contains("event: groups"));
+    }
+
+    #[test]
+    fn a_change_of_the_dialogs_is_sent_and_not_kept() {
+        let mut hub = Hub::new(START);
+        let (sender, page) = page();
+        hub.subscribe(None, sender, "s");
+        got(&page);
+        hub.dialogs_changed();
+        assert_eq!(got(&page), "event: dialogs\ndata: -\n\n");
+        let (sender, later) = self::page();
+        hub.subscribe(None, sender, "s");
+        assert!(!got(&later).contains("event: dialogs"));
     }
 
     #[test]

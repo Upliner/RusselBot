@@ -1243,6 +1243,17 @@ impl<'a> Limits<'a> {
         channels
     }
 
+    /// Whether a dialog a script showed on `channel` may be answered. An
+    /// answer on channel 0 is chat the avatar says, and is not sent while
+    /// chat is forbidden or redirected; one on another channel always is.
+    pub fn dialog_answer(&self, channel: i32) -> Result<(), Refusal> {
+        if channel != 0 {
+            return Ok(());
+        }
+        Limits::ok(self.in_force("sendchat"))?;
+        Limits::ok(self.redirections("redirchat").into_iter().next().map(|(_, refusal)| refusal))
+    }
+
     /// What becomes of `text`, to be said on `channel` at `volume`, after
     /// the chat bar has read it.
     pub fn chat(&self, channel: i32, volume: u8, text: &str) -> Result<Spoken, Refusal> {

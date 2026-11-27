@@ -61,6 +61,14 @@ fn main_loop(incoming: &Receiver<Event>) {
                         hub.groups_changed();
                         Response::Ok(None)
                     }
+                    Request::Dialog(crate::control::DialogRequest::List { all }) => {
+                        Response::Ok(Some(format!("dialog list all: {all} own: {own}")))
+                    }
+                    // A dialog was closed: the word that the dialogs changed.
+                    Request::Dialog(crate::control::DialogRequest::Ignore(_)) => {
+                        hub.dialogs_changed();
+                        Response::Ok(None)
+                    }
                     Request::Scan(args) => Response::Ok(Some(format!("scan {} own: {own}", args.join(" ")))),
                     Request::Quit => {
                         hub.close();
@@ -690,6 +698,8 @@ fn only_the_two_listings_are_taken_as_the_pages_own() {
     );
     assert_eq!(own("group\tlist"), "ok\tgroup list own: true\n");
     assert_eq!(own("group\tinvitations"), "ok\tgroup invitations own: true\n");
+    assert_eq!(own("dialog\tlist"), "ok\tdialog list all: false own: true\n");
+    assert_eq!(own("dialog\tlist\tall"), "ok\tdialog list all: true own: true\n");
     for line in [
         "say\thello",
         "scan\t20",
@@ -697,13 +707,18 @@ fn only_the_two_listings_are_taken_as_the_pages_own() {
         "quit",
         "group\tchat\tBuilders\thello",
         "group\tinfo\tBuilders",
+        "dialog\tanswer\tlast\tYes",
+        "dialog\tignore\tlast",
     ] {
         let answer = own(line);
         assert!(
             answer.starts_with("error\t") && answer.contains("the page's own"),
             "{line}: {answer}"
         );
-        assert!(answer.contains("`group list` and `group invitations`"), "{answer}");
+        assert!(
+            answer.contains("`group invitations`, `dialog list` and `dialog list all`"),
+            "{answer}"
+        );
     }
     assert_eq!(server.stream("/api/events", &[]).opening(), [] as [&str; 0]);
 }
@@ -772,6 +787,19 @@ fn group_messages_and_the_word_that_the_groups_changed_reach_the_page() {
     let mut later = server.stream("/api/events", &[]);
     assert_eq!(later.event(), "event: reset\ndata: -\n");
     assert!(later.event().starts_with("event: group\n"));
+    assert!(later.event().starts_with("event: status\n"));
+}
+
+#[test]
+fn the_word_that_the_dialogs_changed_reaches_the_page_and_is_not_kept() {
+    let server = serving(None);
+    let mut page = server.stream("/api/events", &[]);
+    assert_eq!(page.opening(), [] as [&str; 0]);
+    assert_eq!(body(&server.post("/api/command", &[], "dialog\tignore\tlast")), "ok\n");
+    assert_eq!(page.event(), "event: dialogs\ndata: -\n");
+    // A page that opens later does not get the word.
+    let mut later = server.stream("/api/events", &[]);
+    assert_eq!(later.event(), "event: reset\ndata: -\n");
     assert!(later.event().starts_with("event: status\n"));
 }
 

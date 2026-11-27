@@ -25,6 +25,7 @@
       <a href="#chat" data-tab="chat">Local chat<span class="mark" id="mark-chat" hidden title="New lines"></span></a>
       <a href="#im" data-tab="im">IM<span class="mark" id="mark-im" hidden title="New messages"></span></a>
       <a href="#groups" data-tab="groups">Groups<span class="mark" id="mark-groups" hidden title="New messages"></span></a>
+      <a href="#dialogs" data-tab="dialogs">Dialogs<span class="mark" id="mark-dialogs" hidden title="A dialog waits"></span></a>
       <a href="#inventory" data-tab="inventory">Inventory</a>
       <a href="#money" data-tab="money" id="tab-link-money" hidden>Money</a>
       <a href="#console" data-tab="console">Console</a>
@@ -163,6 +164,24 @@
             <input id="group-text" autocomplete="off" aria-label="Message to the group" placeholder="Message to the group">
             <button id="group-button" type="submit">Send</button>
           </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- Dialogs -->
+    <section id="tab-dialogs" class="tab" hidden>
+      <div class="panel dialogs">
+        <h2>Dialogs
+          <label class="switch"><input id="dialogs-history" type="checkbox"> Show answered</label>
+          <button id="dialogs-refresh" type="button" class="small">Refresh</button>
+        </h2>
+        <p id="dialogs-note" class="made" hidden></p>
+        <p id="dialogs-error" class="result error" role="alert" hidden></p>
+        <ul id="dialogs-list" class="dialog-rows" aria-label="Dialogs that wait"></ul>
+        <div id="dialogs-closed" class="dialogs-closed" hidden>
+          <h3>Answered and ignored</h3>
+          <p id="dialogs-closed-note" class="made" hidden></p>
+          <ul id="dialogs-closed-list" class="dialog-rows" aria-label="Dialogs that were answered or ignored"></ul>
         </div>
       </div>
     </section>

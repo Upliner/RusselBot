@@ -22,7 +22,7 @@
 })();
 
 (function () {
-  var TABS = ['world', 'chat', 'im', 'groups', 'inventory', 'money', 'console', 'settings'];
+  var TABS = ['world', 'chat', 'im', 'groups', 'dialogs', 'inventory', 'money', 'console', 'settings'];
   var NEARBY_EVERY = 15000;
   var FRIENDS_EVERY = 60000;
   var MAX_CHAT_LINES = 1000;
@@ -49,6 +49,7 @@
       friends: null,
       friendsBusy: false,
       groups: freshGroups(),  // the Groups tab
+      dialogs: freshDialogs(),  // the Dialogs tab
       inventory: { root: null, attachedOnly: false, attached: null, started: false },
       history: [],            // console lines sent
       historyAt: -1,
@@ -321,6 +322,10 @@
       // The groups or the invitations changed: not kept, not replayed.
       refreshGroups(true);
     });
+    source.addEventListener('dialogs', function () {
+      // A dialog began or stopped waiting: not kept, not replayed.
+      refreshDialogs(true);
+    });
     source.addEventListener('money', function (event) {
       if (event.lastEventId) { lastId = event.lastEventId; }
       addTransaction(transaction(fields(event)));
@@ -336,6 +341,7 @@
       // The bot is there now: what waits may have changed meanwhile. Once
       // found again, `refreshOwn` asks already.
       if (first && !wasLost && !groupsState().busy) { refreshGroups(true); }
+      if (first && !wasLost) { refreshDialogs(true); }
     });
     source.onerror = function () {
       // The browser would try again at a pace of its own, and without
@@ -373,6 +379,7 @@
     if (state.tab === 'im' || state.tab === 'money') { refreshFriends(true); }
     if (state.payeesAsked && canPay()) { refreshPayees(true); }
     refreshGroups(true);
+    refreshDialogs(true);
   }
 
   // ----------------------------------------------------------------- login
@@ -516,7 +523,7 @@
     state.status = status;
     renderStatus();
     if (canPay() !== could) { renderPayControls(); }
-    if (connected() !== wasConnected) { renderGroupList(); renderInvitations(); }
+    if (connected() !== wasConnected) { renderGroupList(); renderInvitations(); renderDialogs(); }
     renderDescription();
     // Another region has other avatars in it.
     if (status.region !== before && state.tab === 'chat') { refreshNearby(true); }
@@ -1880,6 +1887,301 @@
     });
   }
 
+  // --------------------------------------------------------------- dialogs
+
+  // The dialogs scripts have shown the avatar: the ones that wait, and with
+  // the checkbox the ones that were answered or ignored.
+
+  function freshDialogs() {
+    return {
+      list: null,             // the answer of `dialog list [all]`
+      all: false,             // that answer was of `dialog list all`
+      error: '',
+      busy: false,            // the list is being asked for
+      again: false,           // and is to be asked for once more after
+      history: false,         // the checkbox: closed dialogs are shown too
+      acting: {},             // commands of rows, by dialog number: {text, kind}
+      drafts: {}              // text typed into text boxes, by dialog number
+    };
+  }
+
+  function dialogsState() {
+    if (!state.dialogs) { state.dialogs = freshDialogs(); }
+    return state.dialogs;
+  }
+
+  // A dialog as a line of `dialog list` gives it: number, state, kind,
+  // object's UUID, channel, owner's UUID or `?`, `avatar` or `group`,
+  // owner's name, object's name, text, what was sent, then the buttons.
+  function dialogOf(f) {
+    return {
+      number: f[0] || '',
+      state: f[1] || '',
+      text: f[2] === 'text',
+      channel: f[4] || '',
+      group: f[6] === 'group',
+      owner: f[7] || '',
+      object: f[8] || '',
+      message: f[9] || '',
+      sent: f[10] || '',
+      buttons: f.slice(11)
+    };
+  }
+
+  function waitingDialogs() {
+    return (dialogsState().list || []).filter(function (dialog) { return dialog.state === 'waiting'; });
+  }
+
+  function loadDialogs(own) {
+    var dialogs = dialogsState();
+    dialogs.busy = true;
+    var args = ['dialog', 'list'];
+    var all = dialogs.history;
+    if (all) { args.push('all'); }
+    return run(args, own).then(function (result) {
+      if (state.dialogs !== dialogs) { return; }
+      dialogs.busy = false;
+      if (result.ok) {
+        dialogs.list = listing(result.text).map(dialogOf);
+        dialogs.all = all;
+        dialogs.error = '';
+        settleDialogs();
+      } else {
+        dialogs.error = result.text;
+      }
+      renderDialogs();
+      if (dialogs.again) {
+        dialogs.again = false;
+        refreshDialogs(true);
+      }
+    });
+  }
+
+  // Asks for the dialogs. While they are being asked for, another ask is
+  // made once they are answered.
+  function refreshDialogs(own) {
+    if (!$('login').hidden) { return; }
+    var dialogs = dialogsState();
+    if (dialogs.busy) { dialogs.again = true; return; }
+    loadDialogs(own);
+  }
+
+  // What the page keeps for a row goes with the row: an error of a dialog
+  // that no longer waits is shown where messages are, a draft is dropped.
+  function settleDialogs() {
+    var dialogs = dialogsState();
+    var waiting = {};
+    waitingDialogs().forEach(function (dialog) { waiting[dialog.number] = true; });
+    Object.keys(dialogs.acting).forEach(function (number) {
+      if (waiting[number]) { return; }
+      var act = dialogs.acting[number];
+      if (act.kind === 'error') { notify('dialog:' + number, 'Dialog ' + number, act.text, true); }
+      if (act.kind !== 'wait') { delete dialogs.acting[number]; }
+    });
+    Object.keys(dialogs.drafts).forEach(function (number) {
+      if (!waiting[number]) { delete dialogs.drafts[number]; }
+    });
+  }
+
+  function renderDialogs() {
+    var dialogs = dialogsState();
+    var all = dialogs.list || [];
+    var waiting = waitingDialogs();
+    // The box that is being typed into keeps the cursor across a refresh.
+    var active = document.activeElement;
+    var typing = active && active.getAttribute ? active.getAttribute('data-dialog') : null;
+    var caret = typing ? [active.selectionStart, active.selectionEnd] : null;
+
+    $('dialogs-history').checked = dialogs.history;
+    var error = $('dialogs-error');
+    error.textContent = dialogs.error;
+    show(error, dialogs.error !== '');
+    var note = $('dialogs-note');
+    var notes = [];
+    if (state.status && !connected()) { notes.push('The avatar is not connected.'); }
+    if (dialogs.list && waiting.length === 0) { notes.push('No dialog waits.'); }
+    note.textContent = notes.join(' ');
+    show(note, notes.length > 0);
+
+    var list = $('dialogs-list');
+    clear(list);
+    // The one read last on top.
+    waiting.slice().reverse().forEach(function (dialog) { list.appendChild(dialogNode(dialog)); });
+
+    var closed = all.filter(function (dialog) { return dialog.state !== 'waiting'; });
+    var closedList = $('dialogs-closed-list');
+    clear(closedList);
+    closed.slice().reverse().forEach(function (dialog) { closedList.appendChild(closedDialogNode(dialog)); });
+    var closedNote = $('dialogs-closed-note');
+    closedNote.textContent = closed.length === 0 ? 'No dialog was answered or ignored yet.' : '';
+    show(closedNote, closed.length === 0);
+    show($('dialogs-closed'), dialogs.history && dialogs.all);
+
+    show($('mark-dialogs'), waiting.length > 0);
+    if (typing) {
+      var box = list.querySelector('input[data-dialog="' + typing + '"]');
+      if (box) {
+        box.focus();
+        try { box.setSelectionRange(caret[0], caret[1]); } catch (e) { /* not a text field */ }
+      }
+    }
+  }
+
+  // The object, its owner and the channel, and the text.
+  function dialogHead(dialog, row) {
+    var head = el('div', 'head');
+    head.appendChild(el('span', 'title', dialog.object || '(no name)'));
+    var owner = dialog.group ? 'the group ' + dialog.owner : dialog.owner;
+    var more = ' · dialog ' + dialog.number + ' · owned by ' + (owner || 'someone unknown') + ' · channel ' + dialog.channel;
+    head.appendChild(el('span', 'more', more));
+    row.appendChild(head);
+    row.appendChild(el('p', 'text', dialog.message));
+  }
+
+  // The buttons three to a row and the rows from the bottom up, as a
+  // viewer shows them: the first three are the bottom row.
+  function dialogGrid(dialog, make) {
+    var grid = el('div', 'choices3');
+    var rows = [];
+    for (var i = 0; i < dialog.buttons.length; i += 3) { rows.push(i); }
+    rows.reverse().forEach(function (from) {
+      for (var place = from; place < from + 3; place++) {
+        // A row that is not full keeps its buttons at the left.
+        grid.appendChild(place < dialog.buttons.length ? make(dialog.buttons[place], place) : el('span', 'gap'));
+      }
+    });
+    return grid;
+  }
+
+  function dialogNode(dialog) {
+    var dialogs = dialogsState();
+    var row = el('li', 'dialog-row');
+    dialogHead(dialog, row);
+    var act = dialogs.acting[dialog.number];
+    var busy = !!act && act.kind === 'wait';
+    var controls = [];
+    if (dialog.text) {
+      var form = el('form', 'send');
+      form.setAttribute('novalidate', '');
+      var box = el('input');
+      box.setAttribute('autocomplete', 'off');
+      box.setAttribute('aria-label', 'Text for ' + (dialog.object || 'the object'));
+      box.setAttribute('placeholder', 'Text to send');
+      box.setAttribute('maxlength', '254');
+      box.setAttribute('data-dialog', dialog.number);
+      box.value = dialogs.drafts[dialog.number] || '';
+      box.addEventListener('input', function () { dialogs.drafts[dialog.number] = box.value; });
+      var send = el('button', null, 'Send');
+      send.type = 'submit';
+      form.appendChild(box);
+      form.appendChild(send);
+      form.addEventListener('submit', function (event) {
+        event.preventDefault();
+        dialogCommand(dialog, ['dialog', 'answer', dialog.number, box.value], 'Sending…');
+      });
+      controls.push(send);
+      row.appendChild(form);
+    } else {
+      row.appendChild(dialogGrid(dialog, function (label, place) {
+        var button = el('button', null, label);
+        button.type = 'button';
+        button.addEventListener('click', function () {
+          // By its place: the label is not compared, whatever it holds.
+          dialogCommand(dialog, ['dialog', 'answer', dialog.number, '', String(place)], 'Answering with ' + label + '…');
+        });
+        controls.push(button);
+        return button;
+      }));
+    }
+    var acts = el('div', 'acts');
+    var ignore = el('button', 'small', 'Ignore');
+    ignore.type = 'button';
+    ignore.addEventListener('click', function () {
+      dialogCommand(dialog, ['dialog', 'ignore', dialog.number], 'Ignoring…');
+    });
+    controls.push(ignore);
+    acts.appendChild(ignore);
+    row.appendChild(acts);
+    controls.forEach(function (control) { control.disabled = busy; });
+    if (act) {
+      var result = el('p', 'result ' + act.kind, act.text);
+      result.setAttribute('role', act.kind === 'error' ? 'alert' : 'status');
+      row.appendChild(result);
+    }
+    return row;
+  }
+
+  // A dialog that was answered or ignored: what a waiting one shows, what
+  // became of it, and nothing to press.
+  function closedDialogNode(dialog) {
+    var row = el('li', 'dialog-row closed');
+    dialogHead(dialog, row);
+    var answered = dialog.state === 'answered';
+    if (!dialog.text) {
+      var marked = false;
+      row.appendChild(dialogGrid(dialog, function (label) {
+        var sent = answered && !marked && label === dialog.sent;
+        if (sent) { marked = true; }
+        var node = el('span', 'label' + (sent ? ' sent' : ''), label);
+        if (sent) { node.title = 'This was sent'; }
+        return node;
+      }));
+    }
+    var outcome = el('p', 'more');
+    outcome.appendChild(el('span', 'state', answered ? 'Answered' : 'Ignored'));
+    if (answered) {
+      outcome.appendChild(document.createTextNode(dialog.sent === '' ? ' with an empty text.' : ' with:'));
+    } else {
+      outcome.appendChild(document.createTextNode(': nothing was sent.'));
+    }
+    row.appendChild(outcome);
+    if (answered && dialog.sent !== '') { row.appendChild(el('p', 'sent-text', dialog.sent)); }
+    return row;
+  }
+
+  // A command of a row: the row says that it is under way and sends no
+  // other meanwhile; then it shows the error, or the answer is shown
+  // where answers are; the dialogs are asked for again.
+  function dialogCommand(dialog, args, doing) {
+    var dialogs = dialogsState();
+    var now = dialogs.acting[dialog.number];
+    if (now && now.kind === 'wait') { return; }
+    dismiss('dialog:' + dialog.number);
+    dialogs.acting[dialog.number] = { text: doing, kind: 'wait' };
+    renderDialogs();
+    run(args, false).then(function (result) {
+      if (state.dialogs !== dialogs) { return; }
+      if (result.ok) {
+        delete dialogs.acting[dialog.number];
+        notify('dialog:' + dialog.number, 'Dialog ' + dialog.number, result.text || 'done', false);
+      } else {
+        dialogs.acting[dialog.number] = { text: result.text, kind: 'error' };
+      }
+      renderDialogs();
+      refreshDialogs(true);
+    });
+  }
+
+  function wireDialogs() {
+    $('dialogs-history').addEventListener('change', function () {
+      dialogsState().history = $('dialogs-history').checked;
+      renderDialogs();
+      refreshDialogs(true);
+    });
+    $('dialogs-refresh').addEventListener('click', function () {
+      var button = $('dialogs-refresh');
+      var dialogs = dialogsState();
+      if (button.disabled || dialogs.busy) { return; }
+      button.disabled = true;
+      button.classList.add('busy');
+      // The operator asked: an ordinary command.
+      loadDialogs(false).then(function () {
+        button.disabled = false;
+        button.classList.remove('busy');
+      });
+    });
+  }
+
   // ------------------------------------------------------------- inventory
 
   // UUID, type, attach or wear point, `attached` or `-`, path.
@@ -2610,6 +2912,7 @@
     renderGroupList();
     renderGroupView();
     renderInvitations();
+    renderDialogs();
     renderInventory();
     renderTransactions();
     renderPayees();
@@ -2634,6 +2937,7 @@
     wireChat();
     wireIm();
     wireGroups();
+    wireDialogs();
     wireInventory();
     wireMoney();
     wireConsole();

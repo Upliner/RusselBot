@@ -456,6 +456,39 @@ ul { list-style: none; margin: 0; padding: 0; }
 .invitations .result { flex: 1 1 100%; margin: 0; }
 .invitations .more.error { color: var(--error); }
 
+/* -------------------------------------------------------------- dialogs */
+
+.dialog-rows li {
+  padding: .6rem 0;
+  border-top: 1px solid var(--line);
+}
+.dialog-rows .title { font-weight: 600; }
+.dialog-rows .more { color: var(--muted); font-size: .85rem; }
+.dialog-rows .state { font-weight: 600; }
+.dialog-rows .text { margin: .4rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Three to a row, as a viewer lays a dialog's buttons out. */
+.dialog-rows .choices3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: .3rem;
+  max-width: 30rem;
+}
+.dialog-rows .choices3 button, .dialog-rows .choices3 .label {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: center;
+  padding: .35rem .3rem;
+  border-radius: 6px;
+}
+.dialog-rows .choices3 .label { border: 1px solid var(--line); color: var(--muted); }
+.dialog-rows .choices3 .label.sent { border-color: var(--accent); color: var(--text); background: var(--sent); font-weight: 600; }
+.dialog-rows .send { max-width: 30rem; }
+.dialog-rows .acts { margin-top: .4rem; }
+.dialog-rows .result { margin: .4rem 0 0; }
+.dialog-rows .sent-text { margin: .3rem 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dialogs-closed h3 { font-size: 1rem; margin: 1rem 0 .2rem; }
+.dialogs-closed .dialog-rows li { opacity: .85; }
+
 /* ------------------------------------------------------------ inventory */
 
 .tree ul { margin-left: 1.1rem; border-left: 1px solid var(--line); padding-left: .4rem; }

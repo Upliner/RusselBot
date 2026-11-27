@@ -8,6 +8,7 @@ mod caps;
 mod commands;
 mod config;
 mod control;
+mod dialogs;
 mod escape;
 mod friends;
 mod grouplog;
@@ -40,7 +41,7 @@ mod xmpp;
 use autoreply::Autoreply;
 use commands::{Commands, Grid, SentIm};
 use config::{Config, Persist, PersistOverride, Place, RlvPersist, Sit, Source};
-use control::{AutoreplyRequest, GroupRequest, PayTo, Request, Response, RlvRequest};
+use control::{AutoreplyRequest, DialogRequest, GroupRequest, PayTo, Request, Response, RlvRequest};
 use login::Outcome;
 use msglog::{Channel, Logs, Recorded, Recorder};
 use names::{Lookup, Search};
@@ -532,6 +533,9 @@ impl Grid for Live<'_> {
     fn grant_permissions(&mut self, object: Uuid, item: Uuid, permissions: i32, now: Instant) -> Result<(), String> {
         self.session.grant_permissions(object, item, permissions, now)
     }
+    fn answer_dialog(&mut self, object: Uuid, channel: i32, index: i32, label: &str, now: Instant) -> Result<(), String> {
+        self.session.answer_dialog(object, channel, index, label, now)
+    }
     fn accept_inventory(&mut self, to: Uuid, from_object: bool, transaction: Uuid, folder: Uuid, now: Instant) -> Result<(), String> {
         self.session.accept_inventory(to, from_object, transaction, folder, now)
     }
@@ -766,6 +770,7 @@ impl Bot {
                 self.session = Some(session);
                 self.balance_asked = false;
                 self.commands.groups_session_began();
+                self.commands.dialogs_session_began();
             }
             Outcome::NeedsOperator(failure) => {
                 info!("login needs the operator ({}): {}", failure.reason, failure.message);
@@ -1154,6 +1159,7 @@ impl Bot {
                 | Request::Prices(_)
                 | Request::Payees
                 | Request::Group(GroupRequest::List | GroupRequest::Info(_) | GroupRequest::Invitations)
+                | Request::Dialog(DialogRequest::List { .. })
         );
         let exempt = !never && !own && self.rlv.take_override(request.name());
         match request {
@@ -1794,6 +1800,11 @@ impl Bot {
                 hub.groups_changed();
             }
         }
+        if self.commands.take_dialogs_changed() {
+            if let Some(hub) = &mut self.web {
+                hub.dialogs_changed();
+            }
+        }
         if self.web.as_ref().is_some_and(web::hub::Hub::watched) {
             let status = self.status(Interface::Web);
             if let Some(hub) = &mut self.web {
@@ -1925,6 +1936,7 @@ impl Bot {
                 self.commands
                     .permission_request(object, item, &object_name, &owner_name, permissions, live.as_mut(), now);
             }
+            SessionEvent::Dialog(received) => self.commands.dialog_received(received),
             SessionEvent::ObjectOwner {
                 object,
                 owner,
@@ -4688,6 +4700,65 @@ mod tests {
         assert!(ok(&mut bot, "rlv\tstatus").contains("rlv: override"));
         send(&mut bot, "group\tactivate\tBuilders");
         assert!(ok(&mut bot, "rlv\tstatus").contains("rlv: on"));
+    }
+
+    fn yes_or_no(channel: i32) -> SessionEvent {
+        SessionEvent::Dialog(crate::dialogs::tests::menu(channel, &["Yes", "No"]))
+    }
+
+    #[test]
+    fn dialog_list_never_uses_up_an_override_and_an_answer_does() {
+        let mut bot = answering("rlv = true\n");
+        // The fake grid has restrictions of its own.
+        let kept = &mut bot.grid.as_mut().unwrap().kept;
+        kept.set(rlv::Who::Operator, "", "sendchat", None);
+        hear(&mut bot, yes_or_no(0));
+        hear(&mut bot, yes_or_no(1));
+        assert!(refused(&mut bot, "dialog\tanswer\t1\tYes").contains("refused by RLV: sendchat"));
+        ok(&mut bot, "rlv\tmode\toverride");
+        for line in ["dialog\tlist", "dialog\tlist\tall"] {
+            assert!(ok(&mut bot, line).starts_with("1\twaiting\t"), "{line}");
+            assert!(ok(&mut bot, "rlv\tstatus").contains("rlv: override"), "{line}");
+        }
+        // The answer is the exempt command, and RLV is on again with it.
+        assert!(ok(&mut bot, "dialog\tanswer\t1\tYes").contains("answered dialog 1"));
+        assert!(ok(&mut bot, "rlv\tstatus").contains("rlv: on"));
+        let calls = std::mem::take(&mut bot.grid.as_mut().unwrap().calls);
+        let vendor = crate::dialogs::tests::VENDOR;
+        assert_eq!(calls, [commands::tests::Call::AnswerDialog(vendor, 0, 0, "Yes".into())]);
+        // On another channel the restriction does not hold an answer back.
+        assert!(ok(&mut bot, "dialog\tanswer\t2\t\t1").contains("with \"No\""));
+    }
+
+    #[test]
+    fn the_pages_own_dialog_list_is_not_logged_and_leaves_an_override() {
+        let mut bot = answering("rlv = true\n");
+        hear(&mut bot, yes_or_no(5));
+        bot.commands.take_told();
+        commands::take_refusals();
+        ok(&mut bot, "rlv\tmode\toverride");
+        for line in ["dialog\tlist", "dialog\tlist\tall"] {
+            let (reply, answer) = mpsc::channel();
+            let request = Request::decode(line.as_bytes()).unwrap();
+            bot.control_as(request, reply, true, Interface::Web, Instant::now());
+            assert!(matches!(answer.try_recv(), Ok(Response::Ok(Some(text))) if text.starts_with("1\twaiting\t")));
+        }
+        assert_eq!(bot.commands.take_told(), [] as [String; 0]);
+        assert_eq!(commands::take_refusals(), [] as [String; 0]);
+        assert!(ok(&mut bot, "rlv\tstatus").contains("rlv: override"));
+    }
+
+    #[test]
+    fn dialogs_wait_until_the_session_ends_and_the_history_outlives_it() {
+        let mut bot = answering("");
+        hear(&mut bot, yes_or_no(5));
+        hear(&mut bot, yes_or_no(6));
+        ok(&mut bot, "dialog\tignore\t1");
+        assert!(bot.commands.take_dialogs_changed());
+        bot.drop_session();
+        assert!(bot.commands.take_dialogs_changed());
+        assert_eq!(command(&mut bot, "dialog\tlist"), Response::Ok(None));
+        assert!(ok(&mut bot, "dialog\tlist\tall").starts_with("1\tignored\t"));
     }
 
     #[test]

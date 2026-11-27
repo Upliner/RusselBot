@@ -49,6 +49,10 @@ profile came through the profile service (`AgentProfile`) as far as can be
 told: its about text was 516 bytes, more than the simulator connection
 carries, and the run was not logged verbosely. The RLV restrictions on the
 scans have not been tried on Second Life.
+Script dialogs, the `dialog` commands, the RLV rule for answers on channel
+0 and the Dialogs tab are verified there too (2026-11-27); nothing of them
+has been tried on Second Life, where it is not known what the grid does
+with the object's UUID an answer names.
 The movement, teleport-offer and touch commands have not been tried on
 Second Life yet, and neither has `persist` with the position tracking under
 it: whether Second Life answers the bot's question about a seat, and the
@@ -1696,10 +1700,10 @@ These restrictions have an effect:
 
 | Restriction | Effect |
 |---|---|
-| `sendchat` | `say`, `shout` and `whisper` on channel 0 are refused. An emote (`/me ...`) and other text starting with `/` still go out, cut off at the first `.` and to 30 and 15 characters, and are refused when they contain one of `()"-*=_^`. `emote` held by anyone leaves emotes whole |
+| `sendchat` | `say`, `shout` and `whisper` on channel 0 are refused. An emote (`/me ...`) and other text starting with `/` still go out, cut off at the first `.` and to 30 and 15 characters, and are refused when they contain one of `()"-*=_^`. `emote` held by anyone leaves emotes whole. `dialog answer` for a dialog on channel 0 is refused |
 | `chatshout`, `chatwhisper`, `chatnormal` | On channel 0 a shout, or a whisper, is said at normal volume; with `chatnormal` everything is whispered. The command succeeds and its answer says what was changed |
-| `redirchat:CHANNEL`, `rediremote:CHANNEL` | Text, or an emote, for channel 0 is said on that channel instead |
-| `sendchannel`, `sendchannel_sec`, `sendchannel_except:CHANNEL` | Chat on other channels than 0 is refused, except on a channel that `sendchannel:CHANNEL` names; or on the one channel named. The bot's own replies to RLV queries always go out |
+| `redirchat:CHANNEL`, `rediremote:CHANNEL` | Text, or an emote, for channel 0 is said on that channel instead. While a `redirchat` is held, `dialog answer` for a dialog on channel 0 is refused |
+| `sendchannel`, `sendchannel_sec`, `sendchannel_except:CHANNEL` | Chat on other channels than 0 is refused, except on a channel that `sendchannel:CHANNEL` names; or on the one channel named. The bot's own replies to RLV queries always go out, and so does an answer to a dialog on such a channel |
 | `sendim`, `sendim_sec`, `sendimto:UUID` | `im` is refused, for everyone but those `sendim:UUID` names, or for the one avatar. [`group chat`](#groups) is refused too, unless an exception names the group (`sendim:GROUP`, by its UUID or its name without `,` and `;`) or is `sendim:allgroups`; `sendimto:GROUP` and `sendimto:allgroups` refuse it for that group or all |
 | `startim`, `startimto:UUID` | `im` is refused to an avatar the bot has not exchanged an instant message with since the login |
 | `recvim`, `recvim_sec`, `recvimfrom:UUID` | An instant message from an avatar, from everyone but those `recvim:UUID` names or from the one avatar, is hidden: it is recorded, and passed to the XMPP owners, as `(blocked by RLV: recvim)`, and the sender gets the answer RLV viewers send, "The Resident you messaged is currently prevented from reading your instant messages at the moment, please try again later.", in place of any [autoreply](#autoreplies). A message stored while the avatar was offline is hidden too, but not answered. Messages from objects are not hidden. A line of group chat is hidden the same way, without an answer, unless an exception names the group or is `recvim:allgroups`, or names the speaker (and no `recvimfrom:UUID` does); `recvimfrom:GROUP` and `recvimfrom:allgroups` hide a group's lines. Group notices are never hidden |
@@ -2147,6 +2151,80 @@ mode`, they are not saved: a restarted bot starts from its config and the
 `perms` commands in its startup script. A
 change of the rules does not accept what waits already, and it does not
 take back what a script was granted.
+
+### Script dialogs
+
+A scripted object talks to an avatar through dialogs: a menu of buttons
+(`llDialog`) or a box to type into (`llTextBox`). The bot reads every one
+that is shown to its avatar and keeps it until you answer or ignore it. It
+answers none by itself.
+
+```sh
+rslbot ctl dialog list                    # the dialogs that wait
+rslbot ctl dialog list all                # and the last 100 that were answered or ignored
+rslbot ctl dialog answer 6 Green          # press the button "Green" of dialog 6
+rslbot ctl dialog answer 6 "" 2           # press its third button, whatever its label
+rslbot ctl dialog answer last "open sesame"   # the text of a text box
+rslbot ctl dialog ignore 6                # close it without an answer
+```
+
+A dialog carries no identifier of its own, so the bot numbers them: 1 for
+the first after it starts, and no number is used twice while the bot runs.
+The log names the number when a dialog arrives:
+
+```
+dialog 6 of Vendor <uuid>, owned by Jane Doe <uuid>, on channel -7700: waits; `rslbot ctl dialog list` shows it and `rslbot ctl dialog answer 6` answers it
+```
+
+`WHICH` is one argument, read as the first of these that fits:
+
+| `WHICH` | The dialog |
+|---|---|
+| `6` | the dialog with that number |
+| `last` | the waiting dialog that arrived last |
+| `OBJECT-UUID:CHANNEL` | the waiting dialog of that object on that chat channel; at most one |
+| a UUID | the last waiting dialog of that object, or of an object of that owner |
+| a name | the last waiting dialog of an object that avatar owns: `"Jane Doe"`, `jane.doe`, or one word for a Resident |
+
+An avatar whose name is all digits, or `last`, is written `12345.resident`.
+A group's name names nothing; use the UUID.
+
+`dialog list` prints one line per dialog, in the order of the numbers,
+with these fields separated by tabs: the number; `waiting`, `answered` or
+`ignored`; `buttons` or `text` (a text box); the object's UUID; the chat
+channel; the owner's UUID, or `?` when the simulator did not give it;
+`avatar` or `group`; the owner's name; the object's name; the dialog's
+text; what was sent, for an answered dialog; and then the buttons, one
+field each, in the dialog's order. A line end in the text is written `\n`,
+as in the other listings.
+
+`dialog answer` with a label presses the button that has exactly that
+label, letter case included; of two buttons with one label, the first.
+With an empty label and a number it presses the button at that place,
+counted from 0 in the order `dialog list` gives: that is the way to press
+a button whose label cannot be typed. (No button has an empty label, so
+`""` cannot be mistaken for one.) Given both, the label and the place
+have to name the same button. For a text box the label is the text to
+send, up to 254 bytes, and may be empty. An answer needs the avatar in a
+region; what was wrong with a refused one is said, and the dialog keeps
+waiting.
+
+What waits: the latest dialog of each object and channel, so a menu that
+is sent again replaces the one before, whose number then names nothing;
+at least the last 100; all of them until the session ends. A dialog of
+something the avatar wears can still be answered after a teleport. One of
+an object left behind can be answered too, and the command succeeds, but
+the object is not there to hear it. The 100 dialogs answered or ignored
+last are kept, for `dialog list all` and the page, until the bot stops;
+they cannot be answered again.
+
+While [RLV](#rlv) is on, an answer on channel 0 is refused while `sendchat`
+or a `redirchat` is held, as RLV viewers do, since it is chat the avatar
+says in public. Answers on other channels are held to nothing.
+
+Not there: answering by rule, telling the XMPP owners that a dialog
+arrived (the commands work there), and the other things a script can pop
+up (`llLoadURL`, `llMapDestination`).
 
 ### Autoreplies
 
@@ -2661,6 +2739,17 @@ names the group, with "Cancel" chosen. A group you have messages of and are no l
 list, set apart. The tab's label is marked while an invitation waits or a
 group has new messages.
 
+**Dialogs.** The [dialogs](#script-dialogs) scripts have shown the avatar
+and that wait, the newest on top: the object, its owner, the chat channel,
+the text, and the buttons laid out as a viewer lays them out, three to a
+row from the bottom up, or a box and "Send" for a text box. A button
+presses that button of that very dialog: if the object has sent its menu
+again meanwhile, the press is refused and the new menu is shown. "Ignore"
+closes a dialog without an answer. "Show answered" adds the last 100 that
+were answered or ignored, with what was sent and nothing to press; it is
+off again when the page is loaded anew. The tab's label is marked while a
+dialog waits.
+
 **Inventory.** My Inventory as a tree. A folder is read when you open it,
 so a large inventory costs nothing until you look into it. An object has
 "Attach", and once attached "Detach" and "Touch"; clothing has "Wear" and
@@ -2721,9 +2810,10 @@ of the bot the IM tab is empty. `log_chat` and `log_im` are the record
 that lasts (see [Chat and IM logs](#chat-and-im-logs)).
 
 The lists the page keeps up to date by itself, the avatars in chat range,
-the friends, and the groups and invitations of the Groups tab, are
-ordinary `scan avatars chat`, `friends`, `group list` and `group
-invitations` commands, with two differences: they get no line in the bot's log, and they never
+the friends, the groups and invitations of the Groups tab and the dialogs
+of the Dialogs tab, are
+ordinary `scan avatars chat`, `friends`, `group list`, `group
+invitations` and `dialog list` commands, with two differences: they get no line in the bot's log, and they never
 use up an RLV [override](#override), which stays for the next command you
 give yourself. Their "Refresh" buttons are commands of yours like any
 other.

@@ -52,6 +52,7 @@ pub const DETACH_ATTACHMENT_INTO_INV: MessageId = low(397);
 pub const MAP_NAME_REQUEST: MessageId = low(408);
 pub const MAP_BLOCK_REPLY: MessageId = low(409);
 pub const SCRIPT_ANSWER_YES: MessageId = low(132);
+pub const SCRIPT_DIALOG_REPLY: MessageId = low(191);
 pub const SCRIPT_QUESTION: MessageId = low(188);
 pub const REQUEST_OBJECT_PROPERTIES_FAMILY: MessageId = medium(5);
 pub const OBJECT_PROPERTIES_FAMILY: MessageId = medium(10);
@@ -116,6 +117,7 @@ pub fn name(id: MessageId) -> String {
         OBJECT_UPDATE => "ObjectUpdate",
         AVATAR_SIT_RESPONSE => "AvatarSitResponse",
         SCRIPT_ANSWER_YES => "ScriptAnswerYes",
+        SCRIPT_DIALOG_REPLY => "ScriptDialogReply",
         SCRIPT_QUESTION => "ScriptQuestion",
         REQUEST_OBJECT_PROPERTIES_FAMILY => "RequestObjectPropertiesFamily",
         OBJECT_PROPERTIES_FAMILY => "ObjectPropertiesFamily",
@@ -517,6 +519,19 @@ pub fn script_answer_yes(agent: &Agent, object: Uuid, item: Uuid, questions: i32
         .uuid(item)
         .i32(questions)
         .finish(SCRIPT_ANSWER_YES, false)
+}
+
+/// ScriptDialogReply, Low 191, Zerocoded: ObjectID, ChatChannel S32,
+/// ButtonIndex S32, ButtonLabel Variable 1. Presses the button at `index`
+/// of the dialog `object` sent on `channel`, or sends `label` as the text
+/// of its text box. `label` is at most 254 bytes long.
+pub fn script_dialog_reply(agent: &Agent, object: Uuid, channel: i32, index: i32, label: &str) -> Outgoing {
+    Writer::agent(agent)
+        .uuid(object)
+        .i32(channel)
+        .i32(index)
+        .text1(label)
+        .finish(SCRIPT_DIALOG_REPLY, true)
 }
 
 /// RequestObjectPropertiesFamily, Medium 5, Zerocoded: RequestFlags U32,
@@ -1088,6 +1103,21 @@ pub enum Incoming {
         /// Data whose meaning depends on `dialog`.
         bucket: Vec<u8>,
     },
+    /// A script shows the avatar a dialog: buttons, or a box for a text.
+    ScriptDialog {
+        object: Uuid,
+        /// The owner's first name; empty for a group's object.
+        first_name: String,
+        /// The owner's last name; the group's name for a group's object.
+        last_name: String,
+        object_name: String,
+        text: String,
+        channel: i32,
+        /// The labels, in the message's order.
+        buttons: Vec<String>,
+        /// The owner, from the block newer simulators add.
+        owner: Option<Uuid>,
+    },
     /// A script asks the avatar for permissions.
     ScriptQuestion {
         /// The object the script is in.
@@ -1417,6 +1447,39 @@ pub fn decode(id: MessageId, body: &[u8]) -> Decoded<Incoming> {
                 object_name,
                 owner_name,
                 questions: r.u32()? as i32,
+            }
+        }
+        // ScriptDialog, Low 190: ObjectID, FirstName Variable 1, LastName
+        // Variable 1, ObjectName Variable 1, Message Variable 2,
+        // ChatChannel S32, ImageID; then the Buttons blocks, each a
+        // ButtonLabel Variable 1, and the OwnerData blocks, each an
+        // OwnerID, which older simulators leave out.
+        SCRIPT_DIALOG => {
+            let object = r.uuid()?;
+            let (first_name, last_name) = (text(r.variable1()?), text(r.variable1()?));
+            let object_name = text(r.variable1()?);
+            let message = text(r.variable2()?);
+            let channel = r.u32()? as i32;
+            r.skip(16)?;
+            let mut buttons = Vec::new();
+            for _ in 0..r.u8()? {
+                buttons.push(text(r.variable1()?));
+            }
+            // Without the block there is not even its count.
+            let owners = r.u8().unwrap_or(0);
+            let owner = match owners {
+                0 => None,
+                _ => Some(r.uuid()?),
+            };
+            Incoming::ScriptDialog {
+                object,
+                first_name,
+                last_name,
+                object_name,
+                text: message,
+                channel,
+                buttons,
+                owner,
             }
         }
         // ObjectPropertiesFamily, Medium 10: RequestFlags U32, ObjectID,
@@ -2107,6 +2170,36 @@ pub mod testing {
         body.extend(questions.to_le_bytes());
         if experience {
             body.extend([0; 16]);
+        }
+        body
+    }
+
+    /// A ScriptDialog; `owner` is the OwnerData block newer simulators add.
+    #[allow(clippy::too_many_arguments)]
+    pub fn script_dialog(
+        object: Uuid,
+        first_name: &str,
+        last_name: &str,
+        object_name: &str,
+        message: &str,
+        channel: i32,
+        buttons: &[&str],
+        owner: Option<Uuid>,
+    ) -> Vec<u8> {
+        let mut body = object.as_bytes().to_vec();
+        body.extend(string1(first_name));
+        body.extend(string1(last_name));
+        body.extend(string1(object_name));
+        body.extend(string2(message));
+        body.extend(channel.to_le_bytes());
+        body.extend([0; 16]); // ImageID
+        body.push(buttons.len() as u8);
+        for button in buttons {
+            body.extend(string1(button));
+        }
+        if let Some(owner) = owner {
+            body.push(1);
+            body.extend(owner.as_bytes());
         }
         body
     }
@@ -3525,6 +3618,74 @@ mod tests {
         }
         let body = script_question(object, item, "Dance Ball", "Jane Doe", 0x10, false);
         assert_eq!(decode(low(188), &body[..body.len() - 1]), Err(DecodeError));
+    }
+
+    #[test]
+    fn decodes_script_dialog_with_and_without_the_owner_block() {
+        let (object, owner) = (Uuid::from_bytes([1; 16]), Uuid::from_bytes([2; 16]));
+        let labels = ["Red", "Green", "Blue"];
+        for given in [Some(owner), None] {
+            let body = script_dialog(object, "Jane", "Doe", "Vendor", "1. Sit\n2. Stand", -7700, &labels, given);
+            assert_eq!(
+                decode(low(190), &body),
+                Ok(Incoming::ScriptDialog {
+                    object,
+                    first_name: "Jane".into(),
+                    last_name: "Doe".into(),
+                    object_name: "Vendor".into(),
+                    text: "1. Sit\n2. Stand".into(),
+                    channel: -7700,
+                    buttons: labels.iter().map(|label| label.to_string()).collect(),
+                    owner: given,
+                })
+            );
+        }
+        // A group's object, a text box, and more buttons than a viewer shows.
+        let body = script_dialog(object, "", "Builders", "Door", "Code?", 5, &["!!llTextBox!!"], Some(owner));
+        let Ok(Incoming::ScriptDialog {
+            first_name,
+            last_name,
+            buttons,
+            ..
+        }) = decode(low(190), &body)
+        else {
+            panic!("not a dialog")
+        };
+        assert_eq!((first_name.as_str(), last_name.as_str()), ("", "Builders"));
+        assert_eq!(buttons, ["!!llTextBox!!"]);
+        let many: Vec<String> = (0..13).map(|n| n.to_string()).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        let body = script_dialog(object, "Jane", "Doe", "Vendor", "Pick", 1, &many, Some(owner));
+        let Ok(Incoming::ScriptDialog { buttons, owner: read, .. }) = decode(low(190), &body) else {
+            panic!("not a dialog")
+        };
+        assert_eq!((buttons.len(), read), (13, Some(owner)));
+        // Cut short: inside a button, and inside the owner's UUID.
+        let body = script_dialog(object, "Jane", "Doe", "Vendor", "Pick", 1, &labels, Some(owner));
+        assert_eq!(decode(low(190), &body[..body.len() - 20]), Err(DecodeError));
+        assert_eq!(decode(low(190), &body[..body.len() - 1]), Err(DecodeError));
+    }
+
+    #[test]
+    fn encodes_script_dialog_reply() {
+        let object = Uuid::from_bytes([0x0B; 16]);
+        let msg = script_dialog_reply(&agent(), object, -7700, 2, "Blue");
+        assert_eq!((msg.id, msg.zerocoded), (low(191), true));
+        assert_eq!(
+            msg.body,
+            [
+                agent_prefix(),
+                vec![0x0B; 16],
+                (-7700i32).to_le_bytes().to_vec(),
+                vec![2, 0, 0, 0],
+                vec![5],
+                b"Blue\0".to_vec()
+            ]
+            .concat()
+        );
+        // An empty text is its end byte alone.
+        let msg = script_dialog_reply(&agent(), object, 0, 0, "");
+        assert_eq!(msg.body[msg.body.len() - 2..], [1, 0]);
     }
 
     #[test]

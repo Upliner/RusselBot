@@ -58,6 +58,9 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl group info GROUP
        rslbot ctl group join UUID [--pay SUM]
        rslbot ctl group leave GROUP
+       rslbot ctl dialog list [all]
+       rslbot ctl dialog answer WHICH LABEL [INDEX]
+       rslbot ctl dialog ignore WHICH
        rslbot ctl inventory [-a] [-n] [FOLDER]
        rslbot ctl attach ITEM [BODY PART...]
        rslbot ctl wear ITEM
@@ -130,6 +133,18 @@ join` joins an open group by its UUID; one that costs L$ is joined only
 with `--pay` and a SUM not below the fee, and only as `pay` may pay. `group
 leave` leaves GROUP; joining it again may take an invitation or a fee.
 `group invitations` lists the invitations that wait.
+
+`dialog list` lists the dialogs scripts have shown the avatar and that
+wait: number, state, kind (`buttons` or `text`), the object's UUID, the
+chat channel, the owner's UUID, `avatar` or `group`, the owner's name, the
+object's name, the text, what was sent, and then the buttons; `dialog list
+all` lists the last 100 that were answered or ignored as well. `dialog
+answer` presses the button LABEL of the dialog WHICH, or sends LABEL as
+the text of a text box; with an empty LABEL and INDEX it presses the
+button at that place, counted from 0. `dialog ignore` closes a dialog
+without an answer. WHICH is one argument: the dialog's number, `last`,
+OBJECT-UUID:CHANNEL, the UUID of the object or of its owner, or the
+owner's name.
 
 `accept` accepts a request that waits because the bot did not accept it by
 itself. KIND is what was asked: `tp` (a teleport offer), `inventory` (an
@@ -258,6 +273,7 @@ pub enum Request {
         who: Option<String>,
     },
     Group(GroupRequest),
+    Dialog(DialogRequest),
     SendTp {
         to: String,
         message: String,
@@ -329,6 +345,7 @@ impl Request {
             Request::Accept { .. } => "accept",
             Request::Decline { .. } => "decline",
             Request::Group(group) => group.name(),
+            Request::Dialog(dialog) => dialog.name(),
             Request::Perms(_) => "perms",
             Request::Autoreply(_) => "autoreply",
             Request::SendTp { .. } => "sendtp",
@@ -393,6 +410,37 @@ impl GroupRequest {
         }
     }
 }
+
+/// The `dialog` commands, with `<which>` still to be read.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DialogRequest {
+    /// The dialogs that wait, and with `all` the closed ones too.
+    List {
+        all: bool,
+    },
+    Answer {
+        which: String,
+        /// A button's label or a text box's text; may be empty.
+        label: String,
+        /// A button's place, counted from 0, still to be read.
+        index: Option<String>,
+    },
+    Ignore(String),
+}
+
+impl DialogRequest {
+    pub fn name(&self) -> &'static str {
+        match self {
+            DialogRequest::List { .. } => "dialog list",
+            DialogRequest::Answer { .. } => "dialog answer",
+            DialogRequest::Ignore(_) => "dialog ignore",
+        }
+    }
+}
+
+/// The forms of `dialog`, for its errors.
+const DIALOG_FORMS: &str = "`dialog list [all]`, `dialog answer WHICH LABEL [INDEX]` (`dialog answer WHICH \"\" INDEX` \
+                            presses the button at a place, counted from 0) or `dialog ignore WHICH`";
 
 /// The forms of `group`, for its errors.
 const GROUP_FORMS: &str = "`group list`, `group activate GROUP|none`, `group invite GROUP AVATAR`, \
@@ -693,6 +741,28 @@ impl Request {
                         Ok(Request::Group(GroupRequest::Join { group, pay }))
                     }
                     _ => Err(format!("`group` takes {GROUP_FORMS}")),
+                }
+            }
+            "dialog" => {
+                let rest: Vec<String> = fields.iter().skip(1).cloned().collect();
+                let dialog = |request| Ok(Request::Dialog(request));
+                match (fields.first().map(String::as_str), &rest[..]) {
+                    (Some("list"), []) => dialog(DialogRequest::List { all: false }),
+                    (Some("list"), [all]) if all == "all" => dialog(DialogRequest::List { all: true }),
+                    (Some("answer"), [which, label]) => dialog(DialogRequest::Answer {
+                        which: which.clone(),
+                        label: label.clone(),
+                        index: None,
+                    }),
+                    (Some("answer"), [which, label, index]) => dialog(DialogRequest::Answer {
+                        which: which.clone(),
+                        label: label.clone(),
+                        index: Some(index.clone()),
+                    }),
+                    (Some("ignore"), [which]) => dialog(DialogRequest::Ignore(which.clone())),
+                    _ => Err(format!(
+                        "`dialog` takes {DIALOG_FORMS}; a label or a name with spaces has to be quoted"
+                    )),
                 }
             }
             // The older name of `accept tp`.
@@ -1784,6 +1854,73 @@ mod tests {
     }
 
     #[test]
+    fn dialog_commands_are_read() {
+        let read = |line: &str| Request::decode(line.as_bytes());
+        let dialog = |request| Ok(Request::Dialog(request));
+        let answer = |which: &str, label: &str, index: Option<&str>| {
+            Ok(Request::Dialog(DialogRequest::Answer {
+                which: which.into(),
+                label: label.into(),
+                index: index.map(str::to_string),
+            }))
+        };
+        assert_eq!(read("dialog\tlist"), dialog(DialogRequest::List { all: false }));
+        assert_eq!(read("dialog\tlist\tall"), dialog(DialogRequest::List { all: true }));
+        assert_eq!(read("dialog\tanswer\t6\tGreen"), answer("6", "Green", None));
+        assert_eq!(read("dialog\tanswer\tlast\tNot now"), answer("last", "Not now", None));
+        // An empty label is kept: it stands for the button at the index,
+        // and alone for the empty text of a text box.
+        assert_eq!(read("dialog\tanswer\t6\t\t2"), answer("6", "", Some("2")));
+        assert_eq!(read("dialog\tanswer\t8\t"), answer("8", "", None));
+        assert_eq!(read("dialog\tanswer\t6\tRed\t2"), answer("6", "Red", Some("2")));
+        // A text with a line end travels escaped.
+        assert_eq!(read("dialog\tanswer\t8\ta\\nb"), answer("8", "a\nb", None));
+        assert_eq!(read("dialog\tignore\tjane.doe"), dialog(DialogRequest::Ignore("jane.doe".into())));
+        assert_eq!(read("dialog\tlist").unwrap().name(), "dialog list");
+        assert_eq!(read("dialog\tanswer\t6\tx").unwrap().name(), "dialog answer");
+        assert_eq!(read("dialog\tignore\t6").unwrap().name(), "dialog ignore");
+    }
+
+    #[test]
+    fn malformed_dialog_commands_name_the_forms() {
+        let refused = |line: &str| Request::decode(line.as_bytes()).unwrap_err();
+        for line in [
+            "dialog",
+            "dialog\tshow",
+            "dialog\tlist\teverything",
+            "dialog\tlist\tall\tall",
+            "dialog\tanswer",
+            "dialog\tanswer\t6",
+            "dialog\tanswer\t6\tRed\t2\t3",
+            "dialog\tignore",
+            "dialog\tignore\t6\t7",
+        ] {
+            let reason = refused(line);
+            for form in [
+                "`dialog list [all]`",
+                "`dialog answer WHICH LABEL [INDEX]`",
+                "`dialog ignore WHICH`",
+            ] {
+                assert!(reason.contains(form), "{line}: {reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn ctl_passes_an_empty_label_on() {
+        let line = request_line(&strings(&["dialog", "answer", "6", "", "2"]));
+        assert_eq!(line, "dialog\tanswer\t6\t\t2\n");
+        assert_eq!(
+            Request::decode(line.as_bytes()),
+            Ok(Request::Dialog(DialogRequest::Answer {
+                which: "6".into(),
+                label: String::new(),
+                index: Some("2".into()),
+            }))
+        );
+    }
+
+    #[test]
     fn accept_group_and_decline_are_read() {
         let read = |line: &str| Request::decode(line.as_bytes());
         let accept = |who: Option<&str>, pay| {
@@ -2063,6 +2200,28 @@ mod tests {
             assert_eq!(
                 Request::decode(line.as_bytes()),
                 Ok(Request::Scan(words(&["20", "--name", "park bench", "-s"])))
+            );
+        }
+
+        #[test]
+        fn an_empty_label_in_quotes_is_an_argument() {
+            let line = request_line(&split("dialog answer 6 \"\" 2").unwrap());
+            assert_eq!(
+                Request::decode(line.as_bytes()),
+                Ok(Request::Dialog(DialogRequest::Answer {
+                    which: "6".into(),
+                    label: String::new(),
+                    index: Some("2".into()),
+                }))
+            );
+            let line = request_line(&split("dialog answer last \"Not now\"").unwrap());
+            assert_eq!(
+                Request::decode(line.as_bytes()),
+                Ok(Request::Dialog(DialogRequest::Answer {
+                    which: "last".into(),
+                    label: "Not now".into(),
+                    index: None,
+                }))
             );
         }
 

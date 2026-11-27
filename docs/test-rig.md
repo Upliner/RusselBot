@@ -648,11 +648,19 @@ test-rig/asker.py              # prints the two boxes' UUIDs
 rslbot ctl say /78 ask 16      # the first box asks the bot for permission to trigger animations
 rslbot ctl say /79 give        # the second box gives the bot a copy of its script
 test-rig/asker.py 14 give=4 nobox   # Rig Owner itself gives the bot the script, and prints the answer
+rslbot ctl say /78 dialog -7700 Red Green Blue   # the first box shows the bot a dialog with three buttons on channel -7700
+rslbot ctl say /79 textbox -7701   # the second box shows the bot a text box on channel -7701
 ```
 
 The number after `ask` is the permission bits: 16 trigger animations, 4
 take controls, 32 attach, 2 debit. A box says `granted: <bits>` on channel
-0 when the bot has answered, which the bot hears and logs. `Rig Owner`
+0 when the bot has answered, which the bot hears and logs. A dialog's text
+is `Pick one` and `of these` on two lines, and its buttons are the words
+after the channel; a text box asks `Type a text`. After either, the box
+listens on that channel as well and says `heard <channel>: <message> from
+<name>` on channel 0 for what is said there, which is how the bot's answer
+to a dialog shows; on channel 0 itself it does not listen, since an answer
+there is chat everyone hears. `Rig Owner`
 cannot be logged in twice, so `asker.py` and `listen.py` take turns. Boxes
 from an earlier run have to go first, or every request is made twice: on
 the OpenSim console `change region Target`, `delete object name "Asker
@@ -1353,3 +1361,44 @@ rock`, which costs L$1 or nothing to join as the officer set it.
 | 355 | The officer ejects the bot; `ctl group leave "Anna Slavic rock"` | Refused by the grid, the list asked for; succeeds | Pass: `Unable to leave group. Ejectee is not in the group`, `AgentDataUpdateRequest` in the same second, `groups: the avatar is no longer in ...`, `group leave ...: confirmed`, no group active; then a free `group join`, confirmed |
 | 356 | The officer ejects the bot again; `ctl group join <uuid>` | The grid asked first; joined | Pass: `asking the grid whether ...`, the list without the group (`no longer in`), `JoinGroupRequest`, `confirmed` within a second; a line said and one received after it (item 352) |
 
+
+## Script dialogs
+
+Run with the config of `test/groups-rig` (RLV off, the web interface on
+`127.0.0.1:8091`), the debug build with `--verbose`, the bot standing five
+metres from the two asker boxes of [Permission requests](#permission-requests),
+whose script now shows a dialog or a text box on command and says what it
+hears on the dialog's channel. The box's lines are read from the bot's own
+log of local chat; `listen.py` was not run. Dialog numbers are those of
+the run and start at 1 with each start of the bot.
+
+| # | Inject | Expected | Result (2026-11-27, rig) |
+|---|---|---|---|
+| 357 | `ctl say /78 dialog -7700 Red Green Blue`; `ctl dialog list` | With `--verbose`: `received ScriptDialog`; a log line with the number, the box, its owner and the channel; one line of the list | Pass: `dialog 1 of Asker box <uuid>, owned by Rig Owner <...aa>, on channel -7700: waits; ...dialog answer 1 answers it`; the line `1 waiting buttons <box> -7700 <...aa> avatar Rig Owner Asker box Pick one\nof these`, an empty field, `Red Green Blue`. OpenSim sends the owner's UUID |
+| 358 | `ctl dialog answer 1 Green`; again `ctl dialog answer 1 Red` | The box hears `Green`; the second is refused | Pass: `answered dialog 1 of Asker box <uuid> with "Green"`, the box says `heard -7700: Green from Sit Bot`; `dialog 1 was answered`, status 1 |
+| 359 | The menu again; `ctl dialog answer 2 "" 2` | The third button | Pass: `with "Blue"`, the box hears `Blue` |
+| 360 | The menu again; `ctl dialog answer <box>:-7700 Red` | The dialog of that object and channel | Pass: dialog 3 answered, the box hears `Red` |
+| 361 | The menu twice in a row (dialogs 4 and 5, the second with `A B`); `ctl dialog answer 4 Red` | The stale number refused, 5 waits | Pass: `no dialog 4 waits`; the list has 5 only |
+| 362 | `ctl dialog answer 5 a`; `... 5 A 1`; `... last "" 2` | Each refused with what is wrong | Pass: `dialog 5 has no button "a"; its buttons are "A", "B"`; `the button at place 1 of dialog 5 is "B", not "A"`; `"2" is not the place of a button: dialog 5 has 2 buttons, counted from 0` |
+| 363 | `ctl say /79 textbox -7701`; `ctl dialog answer 6 "" 0`; `ctl dialog answer 6 "open sesame"` | The index refused for a text box; the text heard | Pass: `dialog 6 is a text box and has no buttons`; the second box says `heard -7701: open sesame from Sit Bot` |
+| 364 | A text box again; `ctl dialog answer 7 ""` | An empty text is sent | Pass: `with ""`, and the box says `heard -7701:  from Sit Bot` |
+| 365 | `ctl dialog ignore 5`; `ctl dialog list`; `ctl dialog list all` | Nothing sent; the list empty; the history with states and what was sent | Pass: `ignored dialog 5 ...`; no text; six lines, 1 to 3 `answered` with `Green`, `Blue`, `Red`, 5 `ignored`, 6 and 7 `answered` as `text` with `open sesame` and nothing. Dialog 4, replaced, is not among them |
+| 366 | `ctl rlv mode on`; `ctl rlv cmd @sendchat=n` (the operator's own restriction; no object of the rig can hold one); a dialog on channel 0 and one on -7702; `ctl dialog answer 8 Yes`; `... 8 yes`; `... 9 Yes` | Channel 0 refused naming `sendchat`; the wrong label told first; the other channel answered | Pass: `refused by RLV: sendchat, held by the operator; ...rlv mode override... lets one command through`, status 1, dialog 8 still listed; `dialog 8 has no button "yes"`; dialog 9 answered and heard |
+| 367 | `ctl rlv mode override`; `ctl dialog list`; `ctl dialog answer 8 Yes` | The list leaves the override; the answer uses it | Pass: `rlv: override` after the list; the answer sent, then `rlv: on`. The avatar said `Yes` on channel 0 |
+| 368 | The page opened on World while three dialogs wait; then the Dialogs tab | The tab's label marked; three rows, the newest on top; the buttons three to a row from the bottom up | Pass: the tabs are World, Local chat, IM, Groups, Dialogs, Inventory, Money, Console, Settings; `Sit` and `Stand` above `<<`, `Back` and `>>`; a text box with its box and Send |
+| 369 | `open` typed into a text box; `ctl say /78 dialog -7703 Yes No`; ` sesame` typed on; Enter | The new row appears by itself; the box keeps its text and the cursor; the text is sent | Pass: the row of the new dialog within two seconds; `open sesame` sent, the row gone |
+| 370 | The `>>` button of a menu | `dialog answer` with the number, an empty label and the place | Pass: the answer `answered dialog 1 ... with ">>"` shown where answers are, the row gone, the Local chat tab marked by the box's line |
+| 371 | With the page's own requests held back for 12 s in the browser: the box sends the menu again, and "Yes" is pressed in the row of the older dialog | The bot's error; nothing answered; then the row of the new dialog | Pass: `no dialog 5 waits` in the row, then, once the list came, the row of dialog 6 and the error where messages are |
+| 372 | "Ignore" in a row; "Show answered" ticked | The row gone; the closed dialogs below, set apart, with nothing to press | Pass: `ignored dialog 3 ...`; three closed rows, `>>` marked among the buttons of dialog 1, `open sesame` under the text box, `Ignored: nothing was sent.`; no button, box or link in them |
+| 373 | `sendchat` held and a dialog on channel 0: its "Yes" in the page | The error in the row, the dialog still waiting | Pass: `refused by RLV: sendchat, held by the operator; ...` under the row |
+| 374 | Three presses at once in one row: two buttons and Ignore | One command | Pass: one `dialog answer 6 "" 1` |
+| 375 | The page loaded again, 360 px wide | The checkbox unticked, the label marked for a dialog that waited before; no sideways scroll | Pass |
+| 376 | In the browser, the answer of `dialog list all` replaced by one whose object name, owner, text and labels are markup, with twelve buttons, one of 24 characters, at 360 px | Shown as text; four rows of buttons | Pass: no element was made of any of it and no script ran; the long label wraps; the answered dialog's `<b onclick=x>` is marked as sent |
+| 377 | Text typed into a text box, the World tab, back | The text and the tick of "Show answered" are kept | Pass |
+| 378 | `ctl dialog ignore 7` and `ctl dialog answer 8 "from ctl"` while the tab is shown | The rows gone and the mark off within two seconds | Pass: `No dialog waits.` |
+
+Not run: the line the tab shows while the avatar is not connected, and
+anything on Second Life. Open there: what the grid does with the object's
+UUID in an answer (OpenSim ignores it and has the avatar say the label on
+the channel, heard in the whole region), and which index a viewer sends
+for a text box (the bot sends 0, which OpenSim does not read).

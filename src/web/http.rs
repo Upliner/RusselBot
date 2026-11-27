@@ -3,7 +3,7 @@
 //! limits on everything. No sockets here: a request is read from any
 //! `Read` and a response is a byte vector, so that all of it can be tested.
 
-use crate::control::{GroupRequest, Request as Command};
+use crate::control::{DialogRequest, GroupRequest, Request as Command};
 use std::io::{ErrorKind, Read};
 use std::time::Duration;
 
@@ -269,11 +269,13 @@ or as localhost, which keeps other web sites from reaching it under a name of th
 Open it by its IP address, or set `password` in the `[web]` table of the bot's config.\n";
 
 /// Whether a command may be marked as the page's own: those that keep a
-/// list up to date, `scan avatars`, `friends` and `payees`.
+/// list up to date, `scan avatars`, `friends`, `payees`, `group list`,
+/// `group invitations`, `dialog list` and `dialog list all`.
 pub fn may_be_own(command: &Command) -> bool {
     match command {
         Command::Friends | Command::Payees => true,
         Command::Group(GroupRequest::List | GroupRequest::Invitations) => true,
+        Command::Dialog(DialogRequest::List { .. }) => true,
         Command::Scan(args) => args.first().is_some_and(|first| first == "avatars"),
         _ => false,
     }
@@ -646,6 +648,14 @@ mod tests {
         assert!(!may_be_own(&Command::Quit));
         assert!(may_be_own(&Command::Group(GroupRequest::List)));
         assert!(may_be_own(&Command::Group(GroupRequest::Invitations)));
+        assert!(may_be_own(&Command::Dialog(DialogRequest::List { all: false })));
+        assert!(may_be_own(&Command::Dialog(DialogRequest::List { all: true })));
+        assert!(!may_be_own(&Command::Dialog(DialogRequest::Ignore("last".into()))));
+        assert!(!may_be_own(&Command::Dialog(DialogRequest::Answer {
+            which: "last".into(),
+            label: "Yes".into(),
+            index: None,
+        })));
         assert!(!may_be_own(&Command::Group(GroupRequest::Chat {
             group: "Builders".into(),
             text: "hello".into()

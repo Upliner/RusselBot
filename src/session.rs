@@ -164,6 +164,8 @@ pub enum SessionEvent {
     DetachFailed(Uuid),
     /// An avatar or an object offers the avatar an inventory item or folder.
     InventoryOffer(InventoryOffer),
+    /// A script shows the avatar a dialog.
+    Dialog(crate::dialogs::Received),
     /// A script asks the avatar for permissions.
     PermissionRequest {
         object: Uuid,
@@ -1040,6 +1042,15 @@ impl<N: Net> Session<N> {
         };
         let root_id = self.sim.local_ids.get(&root).copied().unwrap_or(object);
         Some((root_id, takes(local_id) || takes(root)))
+    }
+
+    /// Answers the dialog `object` showed on `channel`: presses the button
+    /// at `index`, whose label is `label`, or sends `label` as the text of
+    /// a text box. It goes to the simulator the avatar is in.
+    pub fn answer_dialog(&mut self, object: Uuid, channel: i32, index: i32, label: &str, now: Instant) -> Result<(), String> {
+        self.present()?;
+        self.send(messages::script_dialog_reply(&self.agent, object, channel, index, label), true, now);
+        Ok(())
     }
 
     /// Grants the script `item` in `object` the permissions it asked for
@@ -2200,6 +2211,25 @@ impl<N: Net> Session<N> {
             Incoming::AvatarPickerReply { query, avatars } => {
                 self.events.push(SessionEvent::AvatarsFound { query, avatars });
             }
+            Incoming::ScriptDialog {
+                object,
+                first_name,
+                last_name,
+                object_name,
+                text,
+                channel,
+                buttons,
+                owner,
+            } => self.events.push(SessionEvent::Dialog(crate::dialogs::Received {
+                object,
+                object_name,
+                first_name,
+                last_name,
+                owner_id: owner,
+                text,
+                channel,
+                buttons,
+            })),
             Incoming::ScriptQuestion {
                 object,
                 item,
@@ -4321,6 +4351,45 @@ mod tests {
                 messages::IMPROVED_INSTANT_MESSAGE
             ]
         );
+    }
+
+    #[test]
+    fn a_script_dialog_is_reported_and_answered_with_one_reply() {
+        let mut rig = Rig::entered();
+        rig.sent();
+        let (object, owner) = (Uuid::from_bytes([0x91; 16]), Uuid::from_bytes([0x93; 16]));
+        let body = wire::script_dialog(
+            object,
+            "Jane",
+            "Doe",
+            "Vendor",
+            "Pick a colour",
+            -7700,
+            &["Red", "Green"],
+            Some(owner),
+        );
+        rig.receive(messages::SCRIPT_DIALOG, &body);
+        assert_eq!(
+            rig.events(),
+            [SessionEvent::Dialog(crate::dialogs::Received {
+                object,
+                object_name: "Vendor".into(),
+                first_name: "Jane".into(),
+                last_name: "Doe".into(),
+                owner_id: Some(owner),
+                text: "Pick a colour".into(),
+                channel: -7700,
+                buttons: vec!["Red".into(), "Green".into()],
+            })]
+        );
+        // Nothing is sent on account of a dialog.
+        assert_eq!(rig.sent_ids(), []);
+        let now = rig.now;
+        assert_eq!(rig.session.answer_dialog(object, -7700, 1, "Green", now), Ok(()));
+        let sent = rig.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].id, messages::SCRIPT_DIALOG_REPLY);
+        assert!(sent[0].is_reliable());
     }
 
     #[test]

@@ -12,6 +12,18 @@ Each box does what anyone tells it on its channel (78 for the first box,
                                 bot has answered
   rslbot ctl say /78 give       the box gives the bot a copy of its script,
                                 which is an inventory offer from an object
+  rslbot ctl say /78 dialog -7700 Red Green Blue
+                                the box shows the bot a dialog (llDialog)
+                                with these buttons and a text of two lines,
+                                on that channel
+  rslbot ctl say /78 textbox -7700
+                                the box shows the bot a text box (llTextBox)
+                                on that channel
+
+After `dialog` and `textbox` the box listens on the named channel too and
+says `heard <channel>: <message> from <name>` on channel 0 for whatever is
+said there, which is how an answer to the dialog shows. It does not listen
+on channel 0, where an answer is chat everyone hears anyway.
 
 With `give=N` the helper itself, as the avatar `Rig Owner`, gives the bot
 the script from its inventory after N seconds: an inventory offer from an
@@ -39,6 +51,7 @@ BOXES = "nobox" not in ARGS
 BOT = uuid.UUID("7e570000-0000-4000-8000-0000000000b0")
 FOLDER = "Asker"
 SCRIPT = """integer channel = 78;
+list listening;
 default
 {
     state_entry()
@@ -52,10 +65,26 @@ default
     }
     listen(integer heard, string name, key id, string message)
     {
+        if (heard != channel)
+        {
+            llSay(0, "heard " + (string)heard + ": " + message + " from " + name);
+            return;
+        }
         list words = llParseString2List(message, [" "], []);
         string command = llList2String(words, 0);
         if (command == "ask") llRequestPermissions(id, (integer)llList2String(words, 1));
         else if (command == "give") llGiveInventory(id, llGetScriptName());
+        else if (command == "dialog" || command == "textbox")
+        {
+            integer to = (integer)llList2String(words, 1);
+            if (to != channel && to != 0 && llListFindList(listening, [to]) == -1)
+            {
+                llListen(to, "", NULL_KEY, "");
+                listening += [to];
+            }
+            if (command == "dialog") llDialog(id, "Pick one\\nof these", llList2List(words, 2, -1), to);
+            else llTextBox(id, "Type a text", to);
+        }
     }
     run_time_permissions(integer granted)
     {

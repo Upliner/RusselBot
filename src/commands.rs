@@ -23,6 +23,7 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+mod dialog;
 mod group;
 mod pay;
 
@@ -298,6 +299,9 @@ pub trait Grid {
     fn object_owner(&mut self, object: Uuid, now: Instant) -> Result<(), String>;
     /// Grants the script `item` in `object` the permissions it asked for.
     fn grant_permissions(&mut self, object: Uuid, item: Uuid, permissions: i32, now: Instant) -> Result<(), String>;
+    /// Answers the dialog `object` showed on `channel` with the button at
+    /// `index` and its `label`, or with `label` as a text box's text.
+    fn answer_dialog(&mut self, object: Uuid, channel: i32, index: i32, label: &str, now: Instant) -> Result<(), String>;
     /// Accepts the inventory offer `transaction` of `to`, an avatar or the
     /// owner of the giving object, and has the item filed in `folder`.
     fn accept_inventory(&mut self, to: Uuid, from_object: bool, transaction: Uuid, folder: Uuid, now: Instant) -> Result<(), String>;
@@ -733,6 +737,8 @@ pub struct Commands {
     money: pay::Money,
     /// The avatar's groups and what waits for the grid about them.
     group: group::GroupState,
+    /// The dialogs scripts have shown the avatar.
+    dialogs: crate::dialogs::Dialogs,
     /// The interface the command being carried out came through.
     via: crate::payments::Interface,
     /// The lines `tell` wrote.
@@ -826,6 +832,7 @@ impl Commands {
             gave_up: Vec::new(),
             money: pay::Money::default(),
             group: group::GroupState::default(),
+            dialogs: crate::dialogs::Dialogs::default(),
             via: crate::payments::Interface::Ctl,
             #[cfg(test)]
             told: Vec::new(),
@@ -917,6 +924,7 @@ impl Commands {
             Request::Accept { kind, who, .. } => self.accept_command(&kind, who.as_deref(), &reply, grid, now),
             Request::Decline { who } => self.decline_group(who.as_deref(), grid, now),
             Request::Group(request) => self.group_command(request, &reply, grid, now),
+            Request::Dialog(request) => self.dialog_command(request, grid, now),
             Request::Perms(request) => self.perms(request),
             Request::SendTp { to, message } => {
                 check_length(&message, MAX_OFFER_TEXT).and_then(|()| self.with_avatar(&to, After::SendTp(message), &reply, grid, now))
@@ -2424,6 +2432,7 @@ impl Commands {
     pub fn session_lost(&mut self) {
         self.money_lost();
         self.groups_lost();
+        self.dialogs.session_ended();
         for command in std::mem::take(&mut self.waiting) {
             refuse(CONTROL, command.then.command(), &command.reply, NOT_CONNECTED.to_string());
         }
@@ -3231,6 +3240,9 @@ pub(crate) mod tests {
         OwnerOf(Uuid),
         /// A grant of these permission bits to this object's script.
         Grant(Uuid, Uuid, i32),
+        /// An answer to the dialog of this object on this channel: the
+        /// button's place and its label.
+        AnswerDialog(Uuid, i32, i32, String),
         /// An accepted inventory offer: whom it is answered to, whether an
         /// object gave, the transaction and the folder.
         AcceptInventory(Uuid, bool, Uuid, Uuid),
@@ -3517,6 +3529,11 @@ pub(crate) mod tests {
         fn grant_permissions(&mut self, object: Uuid, item: Uuid, permissions: i32, _: Instant) -> Result<(), String> {
             self.check()?;
             self.calls.push(Call::Grant(object, item, permissions));
+            Ok(())
+        }
+        fn answer_dialog(&mut self, object: Uuid, channel: i32, index: i32, label: &str, _: Instant) -> Result<(), String> {
+            self.check()?;
+            self.calls.push(Call::AnswerDialog(object, channel, index, label.to_string()));
             Ok(())
         }
         fn accept_inventory(&mut self, to: Uuid, from_object: bool, transaction: Uuid, folder: Uuid, _: Instant) -> Result<(), String> {
