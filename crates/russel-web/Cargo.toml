@@ -1,0 +1,15 @@
+[package]
+name = "russel-web"
+version.workspace = true
+edition.workspace = true
+description = "The bot's web interface: a page the bot serves itself"
+
+[dependencies]
+russel-core.workspace = true
+russel-protocol.workspace = true
+getrandom.workspace = true
+sha1.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+russel-core = { workspace = true, features = ["testing"] }

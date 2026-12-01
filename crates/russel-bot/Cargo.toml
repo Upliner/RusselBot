@@ -1,0 +1,30 @@
+[package]
+name = "russel-bot"
+version.workspace = true
+edition.workspace = true
+description = "rslbot: keeps an avatar logged in to a Second Life or OpenSimulator grid, in place and within reach"
+
+[[bin]]
+name = "rslbot"
+path = "src/main.rs"
+
+[features]
+default = ["web", "xmpp"]
+# The web interface: the `[web]` table of the config.
+web = ["dep:russel-web"]
+# The XMPP gateway: the `[xmpp]` table of the config.
+xmpp = ["dep:russel-xmpp"]
+
+[dependencies]
+russel-core.workspace = true
+russel-protocol.workspace = true
+russel-web = { workspace = true, optional = true }
+russel-xmpp = { workspace = true, optional = true }
+ctrlc.workspace = true
+rpassword.workspace = true
+serde.workspace = true
+toml.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+russel-core = { workspace = true, features = ["testing"] }

@@ -410,19 +410,58 @@ dependencies = [
 ]
 
 [[package]]
-name = "russelbot"
+name = "russel-bot"
 version = "0.1.0"
 dependencies = [
  "ctrlc",
- "getrandom",
- "md-5",
- "quick-xml",
- "roxmltree",
  "rpassword",
+ "russel-core",
+ "russel-protocol",
+ "russel-web",
+ "russel-xmpp",
  "serde",
- "sha1",
  "toml",
+ "uuid",
+]
+
+[[package]]
+name = "russel-core"
+version = "0.1.0"
+dependencies = [
+ "russel-protocol",
  "ureq",
+ "uuid",
+]
+
+[[package]]
+name = "russel-protocol"
+version = "0.1.0"
+dependencies = [
+ "md-5",
+ "roxmltree",
+ "ureq",
+ "uuid",
+]
+
+[[package]]
+name = "russel-web"
+version = "0.1.0"
+dependencies = [
+ "getrandom",
+ "russel-core",
+ "russel-protocol",
+ "sha1",
+ "uuid",
+]
+
+[[package]]
+name = "russel-xmpp"
+version = "0.1.0"
+dependencies = [
+ "quick-xml",
+ "russel-core",
+ "russel-protocol",
+ "sha1",
  "uuid",
 ]
 

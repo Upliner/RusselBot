@@ -1,15 +1,16 @@
-[package]
-name = "russelbot"
+[workspace]
+members = ["crates/*"]
+resolver = "2"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
-
-[[bin]]
-name = "rslbot"
-path = "src/main.rs"
-
-[dependencies]
+[workspace.dependencies]
+russel-protocol = { path = "crates/russel-protocol" }
+russel-core = { path = "crates/russel-core" }
+russel-web = { path = "crates/russel-web" }
+russel-xmpp = { path = "crates/russel-xmpp" }
 ctrlc = { version = "3.5.2", features = ["termination"] }
 getrandom = "0.2.17"
 md-5 = "0.11.0"

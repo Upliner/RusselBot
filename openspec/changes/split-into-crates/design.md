@@ -51,12 +51,12 @@ The rule: **`russel-protocol` is what a session needs to exist and what talks to
 
 Modules that are divided, and what goes down to `russel-protocol`:
 
-- `avatars` → `Seen`. `scan` → `Sighting`. `dialogs` → `Received`. `groups` → `Membership`, `Profile` and the power constants. These are what the session and `udp::messages` hand out; trackers, argument parsing and listings stay.
+- `avatars` → `Seen`. `scan` → `Sighting`. `dialogs` → `Received`. `groups` → `Membership`, `Profile` and the power constants. `grouplog` → `notice`, which reads a notice's binary bucket. These are what the session and `udp::messages` hand out; trackers, argument parsing and listings stay.
 - `profile` → everything but `text`. `friends` → everything but `listing`, which becomes a function of `russel-core` over the tracker's public accessors.
-- `persist` → `Location` only. The `World` trait and `Sitting` stay in `russel-core`, and so does `impl World for Session<N>`, which uses only the session's public methods.
+- `persist` → `Location` and `Sitting`. The `World` trait stays in `russel-core`, and so does `impl World for Session<N>`, which only passes on to the session's own `here`, `sitting` and `region_of`, so that their tests stay with the session.
 - `reconciler` → `same_region`, which the session needs; the rest is the bot's.
 
-The types that go down land in `session` (or a small module beside it where a name clashes) and, for the group types, in `udp::messages`; the `russel-core` modules re-export them under their old paths, so call sites change little.
+The types that go down land in a small module beside the session, `surroundings`, and, for the group types and the notice, in `udp::messages`; the `russel-core` modules re-export them under their old paths, so call sites change little.
 
 `inventory` moves whole: its worker builds the escaped paths its outcomes carry, and dividing a module with 1,800 lines of tests buys nothing here. That is why `escape` (44 lines) goes down with it.
 
@@ -102,27 +102,40 @@ pub trait Module {
     fn message(&mut self, _: &Record, _now: Instant) {}
     fn transaction(&mut self, _: &Transaction) {}
     fn group_message(&mut self, _: &GroupMessage) {}
-    fn changed(&mut self, _: &Change, _: &dyn View) {}   // a dialog began or closed; the groups, dialogs or requests changed
-    fn turn(&mut self, _: &dyn View) {}                  // once per turn of the main loop: presence, status
+    fn changed(&mut self, _: &Change) {}              // a dialog began or closed; the groups, dialogs or requests changed
+    fn turn(&mut self, _: &dyn View) {}               // once per turn of the main loop: presence, status
     fn event(&mut self, event: Box<dyn Any + Send>, view: &dyn View) -> Option<Asked>;
-    fn answered(&mut self) {}                            // the request `event` returned has been handed to the bot
-    fn xmpp(&mut self, _: XmppRequest, _: &dyn View) -> Option<Result<String, String>> { None }
+    fn answered(&mut self) {}                         // the request `event` returned has been handed to the bot
+    fn xmpp(&mut self, _: &XmppRequest, _: &dyn View) -> Option<Result<String, String>> { None }
+    fn as_any(&mut self) -> &mut dyn Any;             // the module itself, for tests that know what it is
 }
 
-pub struct Asked { pub request: Request, pub reply: Sender<Response>, pub own: bool }
+pub struct Asked {
+    pub request: Request,
+    pub reply: Sender<Response>,
+    pub own: bool,        // the module asked by itself, not its operator
+    pub at_once: bool,    // pass what it changed on at once, not with the next turn
+}
+
+pub enum Change<'a> {
+    DialogBegan(&'a Dialog),
+    DialogClosed(&'a Dialog, &'a Closing),
+    Groups(&'a [(Uuid, String)]),
+    Dialogs,
+    Requests,
+}
 
 pub trait View {            // what a module may ask of the bot while it is called
     fn region(&self) -> Option<&str>;
     fn stopping(&self) -> bool;
     fn status(&self, via: Interface) -> String;       // put together only when asked for
     fn dialogs_waiting(&self) -> Vec<Dialog>;
-    fn groups(&self) -> Vec<(Uuid, String)>;
 }
 ```
 
 `Bot` holds `modules: Vec<Box<dyn Module>>`, given to `Bot::new`, and implements `View`. Each `if let Some(xmpp)` / `if let Some(hub)` of today becomes a loop over the modules, in the order of today (XMPP before web). For a call that takes a `View`, the modules are taken out of the bot (`mem::take`) and put back after it, so the module is borrowed mutably while the bot is read.
 
-A module sends its own events through a `Port` — the main loop's `Sender<Event>` and the module's `Interface` — which wraps them as `Event::Module`; the bot hands the event to the module with that interface, which downcasts it. An `Asked` that comes back is carried out with `control_as(request, reply, own, interface)`, as `xmpp_event` and `web_event` do today, followed by `answered()` and `pass_changes()`.
+A module sends its own events through a `Port` — the main loop's `Sender<Event>` and the module's `Interface` — which wraps them as `Event::Module`; the bot hands the event to the module with that interface, which downcasts it. An `Asked` that comes back is carried out with `control_as(request, reply, own, interface)`, as `xmpp_event` and `web_event` do today, followed by `answered()` and, when it says `at_once`, `pass_changes()`: the gateway reports what a request did to a dialog at once, the pages hear of it with the next turn, and the order of what each sends stays what it is today.
 
 `Request::Xmpp` is offered to the modules through `xmpp()`; when none answers, the bot refuses with today's text, "there is no XMPP gateway: the config has no `[xmpp]` table". That stays true in a build without the gateway, because such a build refuses a config that has the table.
 
@@ -140,8 +153,8 @@ The names `web` and `xmpp` remain known to `russel-core` as words — the `Inter
 
 - `russel-core::config` keeps the types the bot runs from (`Config` without its `xmpp` and `web` fields, `Place`, `Sit`, `Source`, `Persist`, `PersistOverride`, `RlvPersist`, `LogPath`, `LogPaths`, `AutoreplyConfig`, `Secret`, the default constants). No `toml`, no `serde`.
 - `russel-web` owns `WebConfig` and `russel-xmpp` owns `XmppConfig`, as plain structs.
-- `russel-bot::config` holds `Raw`, `Config::load`/`parse` (now functions returning a `Loaded { config, web, xmpp }`), every check and every error text, and the 1,570 lines of config tests. The two table parsers are compiled with their feature; all the wording of config errors stays in one file, and the module crates need no TOML.
-- Without a feature, the table's parser is replaced by a check for the key alone. The keys present without their module are collected and refused in one `ConfigError`, checked before any other part of the config so that the answer does not depend on what else is wrong:
+- `russel-bot::config` holds `Raw`, `Config::load`/`parse` (now functions returning a `Loaded { config, web, xmpp, deprecated }`, the notes on deprecated keys being the file's and not the bot's), every check and every error text, and the 1,570 lines of config tests. The two table parsers are compiled with their feature; all the wording of config errors stays in one file, and the module crates need no TOML.
+- Without a feature, the table's parser is replaced by a check for the key alone. The keys present without their module are collected and refused in one `ConfigError`, checked as soon as the file is read as TOML and before any other part of the config, so that the answer does not depend on what else is wrong:
 
   ```
   rslbot: russelbot.toml: the config has an `[xmpp]` table, but this rslbot is built without the `xmpp` module: remove the table, or use an rslbot built with `xmpp`
@@ -159,7 +172,7 @@ Two pieces of `main.rs` that read a module's settings move with it: the warning 
 
 ### 10. Tests
 
-- `russel-protocol` and `russel-core` each get a Cargo feature `testing`. Helpers that another crate's tests use change from `#[cfg(test)]` to `#[cfg(any(test, feature = "testing"))]` and become `pub`: `udp::messages::testing`; in `russel-core` the `FakeGrid` and `Call` of `commands`, the builders of `dialogs`, `groups` and `grouplog`, `Logs::none`, the `world` and `grid` seams of `Bot` and its test rig helpers (`bot`, `command`, `ok`, `refused`, ...). Helpers used within one crate stay `#[cfg(test)]`.
+- `russel-protocol` and `russel-core` each get a Cargo feature `testing`. What other crates' tests use is gathered in modules named `testing` (`bot::testing`, `commands::testing`, `config::testing`, and those of `dialogs`, `groups`, `grouplog` and the protocol's `profile`), compiled for tests and with the feature. Helpers that another crate's tests use change from `#[cfg(test)]` to `#[cfg(any(test, feature = "testing"))]` and become `pub`: `udp::messages::testing`; in `russel-core` the `FakeGrid` and `Call` of `commands`, the builders of `dialogs`, `groups` and `grouplog`, `Logs::none`, the `world` and `grid` seams of `Bot` and its test rig helpers (`bot`, `command`, `ok`, `refused`, ...). Helpers used within one crate stay `#[cfg(test)]`.
 - The crates above enable the feature in `[dev-dependencies]` only; `russel-core`'s `testing` turns on `russel-protocol`'s. With resolver 2 a plain `cargo build` does not compile them in.
 - `main.rs`'s `mod gateway` (21 tests) moves to `russel-xmpp` and `mod web_interface` (16 tests) to `russel-web`, each beside the fakes it uses (`conn::tests::Fake`, `web::tests`). They reach their module inside the bot through a `testing`-only accessor that downcasts it.
 - The bot's tests build their config from TOML through one helper, `full(more)`, at about 60 places with nine distinct texts. In `russel-core` it returns the `Config` struct directly and the variants set fields (`rlv`, `persist`, `rlv_persist`, `persist_override`). Tests that are about reading the file (`open_logs` errors by key, the placement the config describes) move to `russel-bot`.

@@ -1,0 +1,15 @@
+[package]
+name = "russel-protocol"
+version.workspace = true
+edition.workspace = true
+description = "Talks to a Second Life or OpenSimulator grid: login, the simulator circuit, capabilities and a session"
+
+[features]
+# Values that tests of other crates build theirs from.
+testing = []
+
+[dependencies]
+md-5.workspace = true
+roxmltree.workspace = true
+ureq.workspace = true
+uuid.workspace = true

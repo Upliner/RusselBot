@@ -1918,3 +1918,32 @@ Still not tried on Second Life: a quiet region for several minutes; what
 the bot's placement does when it holds a place and an experience
 teleports the avatar away.
 
+
+## The workspace of crates
+
+Run after the sources became a workspace of five crates (`split-into-crates`),
+to see that the program built from them is the bot it was. The debug build
+with its default features, the config of `test/dialogs-rig` with `sit` on a
+box of `rezprim.py`, `persist = "cfg"`, the `[xmpp]` table of
+[XMPP server (Prosody)](#xmpp-server-prosody) and the web interface on
+`127.0.0.1:8091`; the owner's client is `test-rig/xmpp.py`, the page was
+driven in a browser.
+
+| # | Inject | Expected | Result (2026-12-01, rig) |
+|---|---|---|---|
+| 509 | Start the bot | It listens for the page, connects the component, logs in and sits on the box | Pass: `web: listening on http://127.0.0.1:8091/`, `xmpp: component bot.rig.test connected`, `connected, in region "Target"`, `seated on <box>`, `placement: holding Target/128/128/25 <box>`; `ctl status` says `seat: target`, `mode: holding` |
+| 510 | `listen.py 22`; `ctl say hello from the bot`; `ctl im "Rig Owner" ping from the bot` | The owner hears the line and gets the IM; its answer is logged | Pass: `listen.py` prints `chat 1 Sit Bot: hello from the bot` and the IM; `im.tsv` has `im_out` and `im	Rig Owner	...	pong: ping from the bot` |
+| 511 | `ctl say /78 dialog -7700 Red Green Blue`; `ctl dialog list`; `ctl dialog answer 1 Green` | The dialog waits as number 1 and the box hears the answer | Pass: listed as `1	waiting	buttons`, `answered dialog 1 of Asker box <uuid> with "Green"`, and the box says `heard -7700: Green from Sit Bot`, which is in `chat.tsv` |
+| 512 | `ctl xmpp status` | The channels with their addresses | Pass: `connected: yes`, `control`, `local` and `dialogs` on with their `$` addresses, `objects: on local`, `groups: off` |
+| 513 | The owner logs in and sends `status` to `$control`, `hello through the gateway` to `$local` and `say /78 dialog -7700 One Two` to `$control` | What it missed arrives, the status is answered, the line is said and the box shows a second dialog | Pass: the stored chat, the IM and both reports of dialog 1 arrive with their delays; `$control` answers `connected: yes ...`; `chat.tsv` has `Sit Bot ... hello through the gateway`; dialog 2 waits |
+| 514 | Open the page; its Local chat tab; in the Console `say hello from the page` and `dialog list` | The status and the chat so far; `ok`, the line said, and dialog 2 | Pass: avatar, region, position, seat and mode shown; the three lines of chat so far; the console answers `ok` and lists `2	waiting	buttons ... One	Two`; `chat.tsv` and the bot's log have the line |
+| 515 | `kill -INT` the bot while the owner's client is connected | Logged out within seconds, the addresses offline, nothing left behind | Pass: `stop requested; logging out`, `logged out` in the same second; the owner's client gets `unavailable` from `$control`, `$local`, `$dialogs` and `$objects`; the socket file is gone and port 8091 is closed |
+
+A build without the modules, and the library by itself:
+
+| # | Inject | Expected | Result (2026-12-01) |
+|---|---|---|---|
+| 516 | `cargo build -p russel-bot --no-default-features`; start it with a config that has an `[xmpp]` table, and one that has `[web]` and `[xmpp]` | Refused with status 2, naming the tables and both ways out, before anything is contacted | Pass: `rslbot: xmpp.toml: the config has an `[xmpp]` table, but this rslbot is built without the `xmpp` module: remove the table, or use an rslbot built with `xmpp``, status 2; with both, `` `[web]` and `[xmpp]` tables ... the `web` and `xmpp` modules``, status 2. The login URL of both configs is one nothing listens on |
+| 517 | `rslbot ctl --help` of that build and of the default build | The same text | Pass: the 236 lines are identical |
+| 518 | `echo secret \| target/debug/examples/hear http://127.0.0.1:9000/ "Sit Bot" 45`, the example of `russel-protocol`, and `talk.py` meanwhile | It logs in, prints the local chat it hears and logs out | Pass: `* in Target`, `Rig Owner: hello from the rig`, `psst`, `HEY`, the line with a tab and a break, `Object: Script running`, `* logged out`, status 0 |
+| 519 | `cargo fmt --check`, `cargo clippy --workspace --all-targets`, `cargo test --workspace`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate split-into-crates --strict` | All clean | Pass: 1604 tests in the default build (1582 before the change), 105, 114 and 116 in `russel-bot` without the modules, with the web interface only and with the gateway only |

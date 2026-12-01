@@ -285,6 +285,42 @@ cargo build --release      # binary: target/release/rslbot
 cargo test
 ```
 
+The repository is one Cargo workspace; both commands, run at its root, build
+and test all of it. Its crates are in `crates/`:
+
+| Crate | What it is |
+|---|---|
+| `russel-protocol` | A library that talks to a Second Life or OpenSimulator grid: login, the simulator circuit and its messages, capabilities, a session, and the workers that ask the grid for names, profiles and inventory. It needs nothing of the bot, reads no config and writes no file. |
+| `russel-core` | The bot itself: its main loop, the control commands and their socket, placement, permission requests, autoreply, payments, RLV and the logs. |
+| `russel-xmpp` | The [XMPP gateway](#xmpp-gateway). |
+| `russel-web` | The [web interface](#web-interface). |
+| `russel-bot` | The `rslbot` program: the command line, the config file, and putting the bot together with its modules. |
+
+`russel-protocol` depends on none of the others and `russel-core` only on it;
+the XMPP gateway and the web interface depend on both and not on each other.
+
+### Building without a module
+
+The XMPP gateway and the web interface are optional modules of `rslbot`, the
+Cargo features `xmpp` and `web` of `russel-bot`. Both are on unless the build
+says otherwise:
+
+```sh
+cargo build --release -p russel-bot --no-default-features                  # neither
+cargo build --release -p russel-bot --no-default-features --features web   # the web interface only
+cargo build --release -p russel-bot --no-default-features --features xmpp  # the XMPP gateway only
+```
+
+A build without a module is the same bot in everything else: the control
+socket, its commands and `rslbot ctl --help` do not change, and an `xmpp`
+command is answered as it is when the config has no `[xmpp]` table. Such a
+build still knows the module's table. A config that has it is refused before
+the bot contacts any server, with exit status 2:
+
+```
+rslbot: russelbot.toml: the config has an `[xmpp]` table, but this rslbot is built without the `xmpp` module: remove the table, or use an rslbot built with `xmpp`
+```
+
 ## Run
 
 ```sh

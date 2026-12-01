@@ -1,0 +1,18 @@
+[package]
+name = "russel-core"
+version.workspace = true
+edition.workspace = true
+description = "The bot: its main loop, its commands and what it keeps of its avatar"
+
+[features]
+# The stand-ins and builders that the tests of the modules drive the bot
+# with.
+testing = ["russel-protocol/testing"]
+
+[dependencies]
+russel-protocol.workspace = true
+ureq.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+russel-protocol = { workspace = true, features = ["testing"] }
