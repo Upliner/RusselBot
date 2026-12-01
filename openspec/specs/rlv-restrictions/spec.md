@@ -13,8 +13,8 @@ Every restriction has a holder: the object that sent it, known by its UUID, or t
 
 The bot SHALL keep every restriction whose behaviour is in one of these two lists, whatever its option:
 
-- With an effect, as the requirements below say: `sendchat`, `emote`, `chatshout`, `chatnormal`, `chatwhisper`, `redirchat`, `rediremote`, `sendchannel`, `sendchannel_sec`, `sendchannel_except`, `sendim`, `sendim_sec`, `sendimto`, `startim`, `startimto`, `recvim`, `recvim_sec`, `recvimfrom`, `setgroup`, `unsit`, `sit`, `sittp`, `interact`, `tploc`, `tplocal`, `tplure`, `tplure_sec`, `tprequest`, `tprequest_sec`, `accepttp`, `accepttprequest`, `touchall`, `touchworld`, `touchthis`, `touchme`, `touchattach`, `touchattachself`, `touchattachother`, `touchhud`, `fartouch`, `touchfar`, `detach`, `addattach`, `remattach`, `addoutfit`, `remoutfit`, `acceptpermission`, `denypermission`, `showinv`, `shownames`, `shownames_sec`, `shownametags`, `shownearby`, `showminimap`, `camdrawmax`, `camdrawalphamax`, `permissive`.
-- Without an effect: `fly`, `temprun`, `alwaysrun`, `camzoommax`, `camzoommin`, `setcam_fovmin`, `setcam_fovmax`, `camdistmax`, `setcam_avdistmax`, `camdistmin`, `setcam_avdistmin`, `camdrawmin`, `camdrawalphamin`, `camdrawcolor`, `camunlock`, `setcam_unlock`, `camavdist`, `camtextures`, `setcam_textures`, `recvchat`, `recvchat_sec`, `recvchatfrom`, `recvemote`, `recvemote_sec`, `recvemotefrom`, `sendgesture`, `tplm`, `standtp`, `viewnote`, `viewscript`, `viewtexture`, `edit`, `editobj`, `editworld`, `editattach`, `rez`, `share`, `share_sec`, `defaultwear`, `unsharedwear`, `unsharedunwear`, `sharedwear`, `sharedunwear`, `detachthis`, `detachallthis`, `attachthis`, `attachallthis`, `detachthis_except`, `detachallthis_except`, `attachthis_except`, `attachallthis_except`, `showworldmap`, `showloc`, `showhovertextall`, `showhovertext`, `showhovertexthud`, `showhovertextworld`, `setdebug`, `setenv`, `allowidle`.
+- With an effect, as the requirements below say: `sendchat`, `emote`, `chatshout`, `chatnormal`, `chatwhisper`, `redirchat`, `rediremote`, `sendchannel`, `sendchannel_sec`, `sendchannel_except`, `sendim`, `sendim_sec`, `sendimto`, `startim`, `startimto`, `recvim`, `recvim_sec`, `recvimfrom`, `setgroup`, `unsit`, `sit`, `sittp`, `interact`, `tploc`, `tplocal`, `tplm`, `tplure`, `tplure_sec`, `tprequest`, `tprequest_sec`, `accepttp`, `accepttprequest`, `touchall`, `touchworld`, `touchthis`, `touchme`, `touchattach`, `touchattachself`, `touchattachother`, `touchhud`, `fartouch`, `touchfar`, `detach`, `addattach`, `remattach`, `addoutfit`, `remoutfit`, `acceptpermission`, `denypermission`, `showinv`, `shownames`, `shownames_sec`, `shownametags`, `shownearby`, `showminimap`, `camdrawmax`, `camdrawalphamax`, `permissive`.
+- Without an effect: `fly`, `temprun`, `alwaysrun`, `camzoommax`, `camzoommin`, `setcam_fovmin`, `setcam_fovmax`, `camdistmax`, `setcam_avdistmax`, `camdistmin`, `setcam_avdistmin`, `camdrawmin`, `camdrawalphamin`, `camdrawcolor`, `camunlock`, `setcam_unlock`, `camavdist`, `camtextures`, `setcam_textures`, `recvchat`, `recvchat_sec`, `recvchatfrom`, `recvemote`, `recvemote_sec`, `recvemotefrom`, `sendgesture`, `standtp`, `viewnote`, `viewscript`, `viewtexture`, `edit`, `editobj`, `editworld`, `editattach`, `rez`, `share`, `share_sec`, `defaultwear`, `unsharedwear`, `unsharedunwear`, `sharedwear`, `sharedunwear`, `detachthis`, `detachallthis`, `attachthis`, `attachallthis`, `detachthis_except`, `detachallthis_except`, `attachthis_except`, `attachallthis_except`, `showworldmap`, `showloc`, `showhovertextall`, `showhovertext`, `showhovertexthud`, `showhovertextworld`, `setdebug`, `setenv`, `allowidle`.
 
 A restriction of the second list SHALL be kept, lifted, cleared and reported like any other and SHALL change nothing else about the bot: in particular the message log and the `status` command SHALL show what they show without it. A restriction whose behaviour is in neither list, `notify` among them, is not supported (see `rlv-commands`, "Commands that are not supported") and SHALL NOT be kept. The bot SHALL keep at most 1024 restrictions in all; one that would be the 1025th SHALL NOT be kept, and the command SHALL count as refused.
 
@@ -335,7 +335,7 @@ An object that is described without a place the bot can read SHALL count as too 
 - **THEN** the command exits with status 1
 
 ### Requirement: Teleports and teleport offers
-While `tploc` is in force, `tp` SHALL be refused. While `tplocal` is in force, a `tp` to the region the avatar is in SHALL be refused, unless every holder's `tplocal` gives a distance and the destination is within the smallest of them from the avatar. While the avatar sits and `unsit` is in force, `tp` and `accept tp` (and `accepttp`) SHALL be refused.
+While `tploc` is in force, `tp` SHALL be refused. While `tplocal` is in force, a `tp` to the region the avatar is in SHALL be refused, unless every holder's `tplocal` gives a distance and the destination is within the smallest of them from the avatar. While `tplm` is in force, the `tplm` command (see `avatar-commands`, "Teleport to a landmark") SHALL be refused; `tplm` SHALL NOT refuse a `tp`, and neither `tploc` nor `tplocal` SHALL refuse a `tplm`. While the avatar sits and `unsit` is in force, `tp`, `tplm` and `accept tp` (and `accepttp`) SHALL be refused.
 
 While `tplure` is in force against an avatar, with `tplure:<uuid>` as its exceptions, a teleport offer from that avatar SHALL NOT be accepted, by command, by the auto-accept rules, after a `requesttp` or for `accepttp`: `accept tp` naming a remembered offer of that avatar SHALL be refused, and an offer that arrives SHALL be dropped: it SHALL NOT be kept for the operator, and the operator log SHALL say who offered and which restriction dropped it. The bot SHALL send the offering avatar nothing. `requesttp` and `sendtp` SHALL NOT be refused by any restriction.
 
@@ -356,6 +356,22 @@ While `tprequest` is in force against an avatar, with `tprequest:<uuid>` as its 
 #### Scenario: Seated and held
 - **WHEN** a chair holds `unsit`, the avatar sits on it, and `rslbot ctl tp 128 128 25 Home` is run
 - **THEN** the command is refused naming `unsit`
+
+#### Scenario: No teleport to a landmark
+- **WHEN** a collar holds `tplm` and `rslbot ctl tplm "Landmarks/Club entrance"` is run
+- **THEN** the avatar stays, no teleport is requested, and the command exits with status 1 naming `tplm`
+
+#### Scenario: Landmarks and coordinates are held apart
+- **WHEN** a collar holds `tploc` and `tplocal`, and `rslbot ctl tplm "Landmarks/Club entrance"` is run
+- **THEN** the avatar is teleported to the landmark; and while a collar holds `tplm` only, `rslbot ctl tp 128 128 25 Home` is carried out
+
+#### Scenario: Seated and held, by landmark
+- **WHEN** a chair holds `unsit`, the avatar sits on it, and `rslbot ctl tplm "Landmarks/Club entrance"` is run
+- **THEN** the command is refused naming `unsit`
+
+#### Scenario: Landmark that is not found
+- **WHEN** a collar holds `tplm` and `rslbot ctl tplm Landmarks/Nowhere` names no item
+- **THEN** the command exits with status 1 saying which part of the path was not found
 
 #### Scenario: Offer dropped
 - **WHEN** a collar holds `tplure` and Jane Doe offers the bot a teleport
@@ -696,7 +712,7 @@ An avatar other than the bot's own SHALL be hidden while `shownames`, `shownames
 - **THEN** every avatar is listed with its UUID and its names
 
 ### Requirement: Owners hidden from the object scan
-In the listing of `scan objects` (see `area-scan`) the UUID and the name of an owner that is a hidden avatar SHALL be written as `?`; an object's own UUID, name and description, an owner that is a group, and the bot's own avatar as owner SHALL be written as they are without the restriction. While `shownames`, `shownames_sec` or `shownametags` is in force, a `scan objects` with `-o` SHALL be refused, whoever `-o` names.
+In the listing of `scan objects` (see `area-scan`) the UUID and the name of an owner that is a hidden avatar SHALL be written as `?`; an object's own UUID, name and description, an owner that is a group, and the bot's own avatar as owner SHALL be written as they are without the restriction. While `shownames`, `shownames_sec` or `shownametags` is in force, a `scan objects` with `-o` SHALL be refused, whoever `-o` names. A `scan objects` with `--of` (see `area-scan`, "Prims of one object or avatar") SHALL be refused when `--of` names a hidden avatar, so that what an avatar wears does not tell where it is; with `--of` naming an object, the bot's own avatar or an avatar that is not hidden it SHALL be answered as without the restriction, apart from the owners.
 
 #### Scenario: Owner hidden
 - **WHEN** a collar holds `shownames`, Jane Doe's object `Bench` stands 3.24 metres from the avatar, and `rslbot ctl scan` is run
@@ -713,6 +729,18 @@ In the listing of `scan objects` (see `area-scan`) the UUID and the name of an o
 #### Scenario: Owner filter
 - **WHEN** a collar holds `shownames` and `shownames:<jane>`, and `rslbot ctl scan -o "Jane Doe"` is run
 - **THEN** the command exits with status 1 naming `shownames` and the collar, and the simulator is asked nothing
+
+#### Scenario: What a hidden avatar wears
+- **WHEN** a collar holds `shownames` and `shownames:<jane>`, and `rslbot ctl scan --of <uuid>` is run with John Roe's UUID while John Roe is in the region
+- **THEN** the command exits with status 1 naming `shownames` and the collar, and lists nothing
+
+#### Scenario: What an excepted avatar wears
+- **WHEN** a collar holds `shownames` and `shownames:<jane>`, and `rslbot ctl scan --of <uuid>` is run with Jane Doe's UUID
+- **THEN** what Jane Doe wears is listed, with her UUID and her name as its owner
+
+#### Scenario: Parts of an object and of what the bot wears
+- **WHEN** a collar holds `shownames`, and `rslbot ctl scan --of <uuid>` is run with the UUID of John Roe's vendor and then with the bot's own avatar's UUID
+- **THEN** the vendor's child prims are listed with `?` as their owner and the owner's name, and what the bot's avatar wears with the avatar's own UUID and name
 
 #### Scenario: Other filters
 - **WHEN** a collar holds `shownames` and `rslbot ctl scan 20 -n bench -t` is run

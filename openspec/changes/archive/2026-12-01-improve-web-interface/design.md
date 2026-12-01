@@ -116,4 +116,4 @@ Nothing to migrate: no config key, no file format and no event changes. A page l
 
 ## Open Questions
 
-- Whether Second Life answers a landmark teleport inside the current region with `TeleportLocal`. It decides nothing here: the session handles both answers. To be noted in `docs/test-rig.md` when it is seen.
+- Whether Second Life answers a landmark teleport inside the current region with `TeleportLocal`. It decided nothing here: the session handles both answers. Answered on 2026-12-01: it does, after a `TeleportStart` and one `TeleportProgress` (`docs/test-rig.md`, item 464).
