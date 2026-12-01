@@ -127,7 +127,7 @@ When the config names a group file, as `group` in its `[logs]` table (see `bot-c
 - **THEN** the rows written before are still there, new rows follow them, and no second header row is written
 
 ### Requirement: Group messages never disturb the bot
-Reading and recording group messages SHALL NOT change what the bot does to stay logged in, in its place and seated; a failure to look up a name or to write a row SHALL be reported on standard error and SHALL NOT end the session or the bot. The bot SHALL NOT answer a group message by itself: no autoreply (see `im-autoreply`) and no other message SHALL be sent for one, and it speaks in a group only on an operator's command. Group messages SHALL NOT be sent to the owners of the XMPP gateway. Group messages still waiting for names when the bot stops SHALL be recorded before it exits.
+Reading and recording group messages SHALL NOT change what the bot does to stay logged in, in its place and seated; a failure to look up a name or to write a row SHALL be reported on standard error and SHALL NOT end the session or the bot. The bot SHALL NOT answer a group message by itself: no autoreply (see `im-autoreply`) and no other message SHALL be sent for one, and it speaks in a group only on an operator's command, given through the control socket, from the page of the web interface, or as an owner's message through the XMPP gateway. Group messages SHALL be sent to the owners of the XMPP gateway only through its group channels and only while those are on (see `xmpp-gateway`, "Group messages are sent to the owners"). Group messages still waiting for names when the bot stops SHALL be recorded before it exits.
 
 #### Scenario: Line that looks like a command
 - **WHEN** someone says `say hello` in a group's chat
@@ -138,8 +138,16 @@ Reading and recording group messages SHALL NOT change what the bot does to stay 
 - **THEN** no autoreply is sent to Jane Doe or to the group, and her pause is as it was
 
 #### Scenario: XMPP gateway connected
-- **WHEN** the XMPP gateway is connected and a line of group chat and a notice arrive
+- **WHEN** the XMPP gateway is connected, its `groups` channel is off as it is when the bot starts, and a line of group chat and a notice arrive
 - **THEN** the owners receive neither
+
+#### Scenario: Group channels on
+- **WHEN** the XMPP gateway is connected, its `groups` channel is on, and a line of chat of `Builders` arrives
+- **THEN** the owners receive the line from the address of `Builders` and from no other contact
+
+#### Scenario: Line that looks like a command, with the group channels on
+- **WHEN** the `groups` channel is on and someone says `quit` in a group's chat
+- **THEN** the line is passed to the owners and the bot carries out nothing
 
 ### Requirement: Group chat appears in the operator log
 The bot SHALL write a line to its operator log for every `group chat` command: the group by name and UUID, and what became of it: refused and why, or sent. It SHALL write a line when it enters a group's session and when the grid refuses that, with the grid's reason.

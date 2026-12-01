@@ -105,7 +105,7 @@ The commands SHALL be carried out in the order the script has them, one at a tim
 - **THEN** no script command is carried out after that login
 
 ### Requirement: Setting commands run before the first login
-The setting commands are every `perms` command, every `autoreply` command, and every `rlv` command other than `rlv cmd`. The setting commands at the head of the script, those in front of its first command that is not a setting command, SHALL be carried out when the bot starts, before it contacts any server and so before the first login. One of them that is refused SHALL stop the bot as a config error (see `bot-config`).
+The setting commands are every `perms` command, every `autoreply` command, every `xmpp` command, and every `rlv` command other than `rlv cmd`. The setting commands at the head of the script, those in front of its first command that is not a setting command, SHALL be carried out when the bot starts, before it contacts any server and so before the first login. One of them that is refused SHALL stop the bot as a config error (see `bot-config`).
 
 #### Scenario: RLV on from the start
 - **WHEN** the script starts with `rlv mode on`, and an attachment says `@sendim=n` to its owner in the second the avatar arrives
@@ -119,6 +119,10 @@ The setting commands are every `perms` command, every `autoreply` command, and e
 - **WHEN** the script starts with `autoreply message Away` and `autoreply pause 2h`, and an avatar sends an instant message right after the login
 - **THEN** the bot answers `Away`
 
+#### Scenario: XMPP channels from the start
+- **WHEN** the config has an `[xmpp]` table and the script starts with `xmpp enable groups` and `xmpp disable local`, and a line of a group's chat arrives in the second the grid has told the avatar's groups
+- **THEN** the owners receive the line from the group's address, and `$local@<domain>` has shown as offline since the component connected
+
 #### Scenario: Setting command further down
 - **WHEN** the script has `say hello` followed by `rlv mode on`
 - **THEN** RLV is off during the login, and is switched on once `say hello` has been answered
@@ -126,6 +130,10 @@ The setting commands are every `perms` command, every `autoreply` command, and e
 #### Scenario: Refused at the head
 - **WHEN** the script starts with `perms autoaccept money all`
 - **THEN** the bot prints an error and exits with status 2 without contacting the login server
+
+#### Scenario: XMPP command without a gateway
+- **WHEN** the config has no `[xmpp]` table and the script starts with `xmpp enable groups`
+- **THEN** the bot prints an error naming the line and `[xmpp]` and exits with status 2 without contacting the login server
 
 ### Requirement: The rest waits for the config placement
 The rest of the script, from its first command that is not a setting command on, SHALL start the first time the config placement is reached (see `placement-persist`, "Config persist setting applied after startup"), right after the bot has applied the config's `persist` setting or switched to manual mode there. When the avatar has just been seated on an object for the config placement, the rest SHALL NOT start before the seated position is known or 10 seconds have passed.
