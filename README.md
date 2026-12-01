@@ -299,6 +299,15 @@ keeps it online: it logs in again after a kick, a region restart or a
 network outage, with growing delays between attempts. Everything it does is
 logged to standard error with UTC timestamps.
 
+One of the signs of a lost session is the simulator's event queue, which
+the bot asks over HTTP, failing for 60 seconds. A request that the
+simulator holds for a while and then ends without events is no failure,
+however it ends it: with HTTP 502, as OpenSimulator does, with 499, 500,
+503 or 504, or by closing the connection, as some of Second Life's
+simulators do after about 30 seconds in a quiet region. Viewers read it
+the same way. (Until 2026-12-01 the bot took the last two for failures and
+logged in anew every minute and a half in such a region.)
+
 The place is a placement: a location (a region and coordinates in it) and a
 sit state (an object, the ground, standing, or "leave it alone"). The
 config describes it like this:
@@ -762,7 +771,7 @@ target/release/rslbot ctl rlv cmd @versionnum=5     # an RLV command, by hand
 | `addfriend AVATAR [MESSAGE...]` | Offer an avatar friendship. See [Friends](#friends) |
 | `accepttp [AVATAR]` | The older name of `accept tp [AVATAR]`; deprecated |
 | `sendtp AVATAR [MESSAGE...]` | Offer the avatar a teleport to the bot |
-| `touch UUID` | Click that object once |
+| `touch UUID [--face N] [--at U,V]` | Click that object once, in the middle of its face 0, or on the face and the point given |
 | `scan [objects] [DISTANCE] [FILTER...]` | List the objects around the avatar with their UUID, distance, owner and name. `DISTANCE` is metres, or `shout` (100), `chat` (20) or `whisper` (10). See [Scanning for objects](#scanning-for-objects) |
 | `scan avatars [DISTANCE]` | List the other avatars in the region, or those within `DISTANCE`, with their UUID, distance, position and names. See [Scanning for avatars](#scanning-for-avatars) |
 | `friends` | List the avatar's friends with their UUID, whether they are online, and their names. See [Friends](#friends) |
@@ -1031,6 +1040,24 @@ the RLV restrictions that hold a touch of that attachment.
 rslbot ctl inventory -a             # what is attached, with the items' UUIDs
 rslbot ctl touch <item uuid>        # click that attachment
 ```
+
+A click says where it lands, as a viewer's does: which face of the prim,
+and the point on that face. Scripts can ask for both
+(`llDetectedTouchFace`, `llDetectedTouchST`), and one that picks what to
+do from them, such as a board of buttons drawn on one texture or a
+teleporter's directory, ignores a click that says neither. A plain
+`touch` clicks the middle of face 0. `--face N` names another face, 0 to
+8, and `--at U,V` another point: two numbers from 0 to 1, across the face
+from the left and up it from the bottom.
+
+```sh
+rslbot ctl touch <uuid> --face 2 --at 0.5,0.9   # face 2, in the middle, near the top
+```
+
+Which face is which, and where on it a row or a button is, the bot cannot
+tell you: it does not see textures. Try the faces in turn, or read them
+off in a viewer's edit window with "Select Face". (Until 2026-12-01 a
+touch said neither, which such scripts took for no click at all.)
 
 An object the bot has not learned of is an error naming the distance. On
 OpenSimulator the distance makes little difference: it describes objects
@@ -1306,6 +1333,14 @@ a viewer's do, so the bot reads the top level of the inventory first: on a
 simulator without an inventory service neither is sent, and an offer made
 to the avatar keeps waiting. The bot does not end a friendship or change
 what friends may do. No RLV restriction applies to any of this.
+
+An offer made while the bot was offline is another matter. OpenSimulator
+sends it again when the avatar logs in, and it then waits like any other.
+Second Life keeps it with the instant messages it stored, and the bot
+asks for those only with [`fetch_offline_im = true`](#chat-and-im-logs):
+without it such an offer is not seen at all, and the other avatar has to
+offer again while the bot is online. With it the offer arrives with the
+stored messages right after the login and is answered like any other.
 
 ### Profiles
 
@@ -2263,7 +2298,7 @@ is what a viewer sends when its user declines:
 | Request | What declining does |
 |---|---|
 | Teleport offer | the offering avatar is told that the offer was declined (OpenSimulator does not pass this on) |
-| Inventory offer of an avatar | the giver is told, and the answer names the Trash folder as the place for the item |
+| Inventory offer of an avatar | the giver is told, and the bot moves the item or the folder to the Trash |
 | Inventory offer of an object | the item is sent to the Trash, as a viewer's Discard does it |
 | Request to be teleported | nothing is sent: a viewer sends nothing either |
 | Friendship offer | the grid is told; the offering avatar hears nothing from the bot |
@@ -2271,11 +2306,16 @@ is what a viewer sends when its user declines:
 | Invitation to a group | see [above](#invitations-to-groups) |
 
 The grids put an offered item into the inventory when it is offered, so
-declining is about where it goes: OpenSimulator moves it to the Trash on
-the bot's answer. The bot itself moves and deletes nothing in the
-inventory, and it has to find the Trash folder first: on a simulator
-without an inventory service an inventory offer cannot be declined and
-keeps waiting. No RLV restriction keeps a request from being declined.
+declining is about where it goes. OpenSimulator moves an avatar's item to
+the Trash on the bot's answer; Second Life leaves it where it delivered it
+(an object in Objects, say), whatever the answer names. So after the
+answer the bot moves what the avatar offered to the Trash itself, as a
+viewer does. An object's offer does not say which item it is, so there
+the answer that sends it to the Trash has to do. The bot moves nothing
+else and deletes nothing, and it has to find the Trash folder first: on a
+simulator without an inventory service an inventory offer cannot be
+declined and keeps waiting. No RLV restriction keeps a request from being
+declined.
 
 #### Changing the rules while the bot runs
 

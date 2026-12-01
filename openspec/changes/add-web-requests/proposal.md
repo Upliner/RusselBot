@@ -22,6 +22,9 @@ Of everything an avatar or a script can ask the bot's avatar, the page shows two
   - The label of each of the three tabs is marked, on every tab, while one of its requests waits.
 - **Web server:** an event says that the waiting requests have changed, and `perms waiting` joins the commands accepted as the page's own.
 - The rig's helpers learn to offer the bot friendship and to answer the bot's offer.
+- **Two repairs the check on Second Life called for**, without which an experience's request never reaches the bot there:
+  - **A quiet region no longer costs the session.** Some simulators end an idle request to their event channel by closing the connection or with HTTP 500, which the bot took for the channel failing and, after 60 seconds, for the session being lost. Such an end now counts as "nothing to report", as a viewer takes it.
+  - **A touch says where it lands.** `touch` sent a click without the face and the point on it, which scripts that ask for them see as no valid click at all. A click now names face 0 and its middle, and `touch UUID --face N --at U,V` names another.
 
 Not in this change: a button that offers a teleport to an avatar who has not asked; ending a friendship and changing what a friend may do; blocking or forgetting an experience; taking the attachment of a group notice; passing waiting requests on to the owners of the XMPP gateway (the commands work there); recording requests in the message log or a log file, so that an answered teleport offer's line is gone when the page is loaded again; a history of answered requests; listing the inventory again after an offer was accepted; the new kinds in the deprecated `perms` table of the config.
 
@@ -35,7 +38,8 @@ None.
 
 - `permission-requests`: the kinds `tprequest`, `friend` and `experience`; whom an entry stands for with them; numbers of waiting requests and the `#<number>` form; `decline` for every kind; accepting a request to be teleported, a friendship offer and an experience's request; `perms waiting`; `perms status` with ten kinds.
 - `friend-list`: a friendship offer made to the avatar is kept and can be accepted or declined; the avatar becomes a friend when the bot accepts; the new `addfriend` command; `friends` alone still only reads.
-- `avatar-commands`: a remembered teleport offer is also forgotten when it is declined, and can be named by its number; a request to be teleported to the bot's avatar waits.
+- `avatar-commands`: a remembered teleport offer is also forgotten when it is declined, and can be named by its number; a request to be teleported to the bot's avatar waits. `touch` says which face it clicks and where, with `--face` and `--at`.
+- `grid-session`: a request to the event channel that ends with nothing to report, in any of the ways simulators end one, does not count towards losing the session.
 - `web-server`: `perms waiting` among the page's own commands; the event for changes of the waiting requests.
 - `web-ui`: the requests in a conversation and the order of the conversations; the two buttons of a conversation; the offers on the Inventory tab; the permission and experience requests on the Dialogs tab; answering a request from the page; refreshing; the marks on the three labels.
 

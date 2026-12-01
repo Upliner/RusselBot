@@ -476,8 +476,8 @@ impl Grid for Live<'_> {
     fn teleport_landmark(&mut self, asset: Uuid, now: Instant) -> Result<(), String> {
         self.session.teleport_landmark(asset, now)
     }
-    fn touch(&mut self, object: Uuid, now: Instant) -> Result<Touch, String> {
-        self.session.touch(object, now)
+    fn touch(&mut self, object: Uuid, click: udp::messages::Click, now: Instant) -> Result<Touch, String> {
+        self.session.touch(object, click, now)
     }
     fn inventory(&mut self, id: u64, deadline: Instant, what: inventory::What) -> Result<(), String> {
         self.session.present()?;
@@ -549,6 +549,9 @@ impl Grid for Live<'_> {
     }
     fn decline_inventory(&mut self, to: Uuid, from_object: bool, transaction: Uuid, trash: Uuid, now: Instant) -> Result<(), String> {
         self.session.decline_inventory(to, from_object, transaction, trash, now)
+    }
+    fn trash(&mut self, id: Uuid, is_folder: bool, trash: Uuid, now: Instant) -> Result<(), String> {
+        self.session.move_to_folder(id, is_folder, trash, now)
     }
     fn decline_teleport(&mut self, to: Uuid, lure: Uuid, now: Instant) -> Result<(), String> {
         self.session.decline_teleport(to, lure, now)
@@ -5277,6 +5280,7 @@ mod tests {
             transaction: Uuid::from_bytes([9; 16]),
             asset_type: inventory::ASSET_NOTECARD,
             text: "Rules".to_string(),
+            item: None,
         };
         bot.commands.inventory_offer(offer, Some(&mut grid), now);
         bot.follow_commands();

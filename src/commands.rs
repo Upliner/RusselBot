@@ -17,6 +17,7 @@ use crate::reconciler::same_region;
 use crate::rlv::{Check, Limits, Refusal, Restrictions, Sitting, Who};
 use crate::scan::{self, Query, Sighting};
 use crate::session::{InventoryOffer, Look, Placement, Thing, Touch, ATTACH_LIMIT, DETACH_LIMIT, NOT_CONNECTED};
+use crate::udp::messages::Click;
 use crate::udp::messages::{Vector3, MAX_TEXT};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Sender;
@@ -274,7 +275,8 @@ pub trait Grid {
     /// Asks for a teleport to where the landmark with this asset points.
     /// Ends like `teleport`.
     fn teleport_landmark(&mut self, asset: Uuid, now: Instant) -> Result<(), String>;
-    fn touch(&mut self, object: Uuid, now: Instant) -> Result<Touch, String>;
+    /// Clicks `object` where `click` says.
+    fn touch(&mut self, object: Uuid, click: Click, now: Instant) -> Result<Touch, String>;
     /// Hands the inventory worker a job, to be answered through
     /// `Commands::inventory_answer` with the same `id`. Refuses where the
     /// simulator has no inventory service.
@@ -311,6 +313,10 @@ pub trait Grid {
     /// Turns the inventory offer `transaction` of `to` down, with `trash`,
     /// the Trash folder, as the place for what was offered.
     fn decline_inventory(&mut self, to: Uuid, from_object: bool, transaction: Uuid, trash: Uuid, now: Instant) -> Result<(), String>;
+    /// Moves the inventory item `id`, or the folder `id`, to `trash`, the
+    /// Trash folder, as a viewer does with what its user declined. The
+    /// simulator does not answer.
+    fn trash(&mut self, id: Uuid, is_folder: bool, trash: Uuid, now: Instant) -> Result<(), String>;
     /// Tells the avatar `to` that its teleport offer `lure` is declined.
     fn decline_teleport(&mut self, to: Uuid, lure: Uuid, now: Instant) -> Result<(), String>;
     /// Accepts or declines the friendship offer `transaction` of the
@@ -998,7 +1004,7 @@ impl Commands {
                 let then = Then::Landmark { given: landmark.clone() };
                 self.find(&landmark, then, command, &reply, grid, now)
             }
-            Request::Touch(object) => self.touch(&object, &reply, grid, now),
+            Request::Touch(object, click) => self.touch(&object, click, &reply, grid, now),
             Request::Scan(args) => self.scan(&args, &reply, grid, now),
             Request::Friends => self.friends(&reply, grid, now),
             Request::Profile(avatar) => self.with_avatar(&avatar, After::Profile, &reply, grid, now),
@@ -1246,7 +1252,14 @@ impl Commands {
         Ok(())
     }
 
-    fn touch<G: Grid>(&mut self, object: &str, reply: &Sender<Response>, grid: Option<&mut G>, now: Instant) -> Result<Done, String> {
+    fn touch<G: Grid>(
+        &mut self,
+        object: &str,
+        click: Click,
+        reply: &Sender<Response>,
+        grid: Option<&mut G>,
+        now: Instant,
+    ) -> Result<Done, String> {
         let given = Uuid::parse_str(object.trim()).map_err(|_| format!("\"{}\" is not an object's UUID", object.trim()))?;
         let grid = grid.ok_or(NOT_CONNECTED)?;
         // Where no object has this UUID, an inventory item that is attached
@@ -1262,7 +1275,7 @@ impl Commands {
             // Not the session's own wait, which would touch the object as
             // soon as it is described, whatever it turns out to be.
             Check::LookFirst(why) => match grid.look_for(object, now)? {
-                Look::Waiting => return Ok(self.look(object, Request::Touch(object.to_string()), why, reply)),
+                Look::Waiting => return Ok(self.look(object, Request::Touch(object.to_string(), click), why, reply)),
                 Look::GaveUp => return Err(grid.unknown_object(object)),
                 Look::Known => {
                     let allowed = self.limits(&*grid).touch(&grid.thing(object));
@@ -1270,7 +1283,7 @@ impl Commands {
                 }
             },
         }
-        match grid.touch(object, now)? {
+        match grid.touch(object, click, now)? {
             Touch::Sent => {
                 crate::info!("control: touched {object}");
                 Ok(Done::Answer(None))
@@ -1835,11 +1848,25 @@ impl Commands {
                             to,
                             from_object,
                             transaction,
+                            asset_type,
+                            item,
                             ..
                         },
                         _,
                         true,
-                    ) => grid.decline_inventory(*to, *from_object, *transaction, folder, now),
+                    ) => {
+                        let declined = grid.decline_inventory(*to, *from_object, *transaction, folder, now);
+                        // The grid put what an avatar offers into the
+                        // inventory before it asked, and may leave it
+                        // there: it is moved as a viewer moves it.
+                        match (declined.is_ok(), item) {
+                            (true, Some(item)) => {
+                                let is_folder = *asset_type == inventory::ASSET_FOLDER;
+                                declined.and_then(|()| grid.trash(*item, is_folder, folder, now))
+                            }
+                            _ => declined,
+                        }
+                    }
                     (Ask::Friend { transaction, .. }, perms::Sender::Avatar { id, .. }, false) => {
                         grid.answer_friendship(*id, *transaction, folder, true, now)
                     }
@@ -3015,15 +3042,18 @@ impl Commands {
         let kind = request.kinds().first().map_or("", |kind| kind.name());
         match (sent, reply) {
             (Ok(()), Some(reply)) => {
-                let done = match decline {
-                    true => "declined",
-                    false => "accepted",
+                let moved = matches!(request.ask, Ask::Inventory { item: Some(_), .. });
+                let done = match (decline, moved) {
+                    (true, true) => "declined, and moved to the Trash",
+                    (true, false) => "declined",
+                    (false, _) => "accepted",
                 };
                 self.tell(format!("control: {command} {kind}: {what}: {done}"));
-                let answer = match (request.offered(), decline) {
-                    (Some(offered), false) => format!("accepted {offered} from {}", request.sender),
-                    (Some(offered), true) => format!("declined {offered} from {}", request.sender),
-                    (None, _) => format!("{done} the {what}"),
+                let answer = match (request.offered(), decline, moved) {
+                    (Some(offered), false, _) => format!("accepted {offered} from {}", request.sender),
+                    (Some(offered), true, true) => format!("declined {offered} from {}, and moved it to the Trash", request.sender),
+                    (Some(offered), true, false) => format!("declined {offered} from {}", request.sender),
+                    (None, _, _) => format!("{done} the {what}"),
                 };
                 let _ = reply.send(Response::Ok(Some(answer)));
             }
@@ -3226,6 +3256,7 @@ impl Commands {
             transaction: offer.transaction,
             asset_type: offer.asset_type,
             text: offer.text.trim().to_string(),
+            item: offer.item,
         };
         let request = perms::Request::new(sender, ask);
         // An object's offer names its owner by UUID only. The name is
@@ -3637,6 +3668,8 @@ pub(crate) mod tests {
         AcceptInventory(Uuid, bool, Uuid, Uuid),
         /// An inventory offer turned down: the same, with the Trash.
         DeclineInventory(Uuid, bool, Uuid, Uuid),
+        /// A move to the Trash: what, whether it is a folder, and the Trash.
+        Trash(Uuid, bool, Uuid),
         /// A declined teleport offer: whose, and the lure.
         DeclineTp(Uuid, Uuid),
         /// An answered friendship offer: whose, the transaction, the
@@ -3688,6 +3721,8 @@ pub(crate) mod tests {
         pub(crate) position: Option<Vector3>,
         /// What `touch` answers.
         pub(crate) touch: Result<Touch, String>,
+        /// Where each touch was to land, in the order they were made.
+        pub(crate) clicks: Vec<Click>,
         /// The inventory jobs handed over: id, deadline and what.
         pub(crate) jobs: Vec<(u64, Instant, What)>,
         /// The simulator has no inventory service.
@@ -3741,6 +3776,7 @@ pub(crate) mod tests {
                 offline: false,
                 position,
                 touch: Ok(Touch::Sent),
+                clicks: Vec::new(),
                 jobs: Vec::new(),
                 no_inventory: false,
                 outfit: false,
@@ -3889,9 +3925,10 @@ pub(crate) mod tests {
             self.calls.push(Call::Landmark(asset));
             Ok(())
         }
-        fn touch(&mut self, object: Uuid, _: Instant) -> Result<Touch, String> {
+        fn touch(&mut self, object: Uuid, click: Click, _: Instant) -> Result<Touch, String> {
             self.check()?;
             self.calls.push(Call::Touch(object));
+            self.clicks.push(click);
             self.touch.clone()
         }
         fn inventory(&mut self, id: u64, deadline: Instant, what: What) -> Result<(), String> {
@@ -3952,6 +3989,11 @@ pub(crate) mod tests {
         fn decline_inventory(&mut self, to: Uuid, from_object: bool, transaction: Uuid, trash: Uuid, _: Instant) -> Result<(), String> {
             self.check()?;
             self.calls.push(Call::DeclineInventory(to, from_object, transaction, trash));
+            Ok(())
+        }
+        fn trash(&mut self, id: Uuid, is_folder: bool, trash: Uuid, _: Instant) -> Result<(), String> {
+            self.check()?;
+            self.calls.push(Call::Trash(id, is_folder, trash));
             Ok(())
         }
         fn decline_teleport(&mut self, to: Uuid, lure: Uuid, _: Instant) -> Result<(), String> {
@@ -4459,7 +4501,7 @@ pub(crate) mod tests {
         let mut rig = Rig::new();
         assert!(error(&rig.command(Request::Sit("chair".into()))).contains("chair"));
         assert!(error(&rig.command(Request::Tp(Rig::words(&["north", "1"])))).contains("`x`"));
-        assert!(error(&rig.command(Request::Touch("thing".into()))).contains("thing"));
+        assert!(error(&rig.command(Request::Touch("thing".into(), Click::default()))).contains("thing"));
         rig.grid.offline = true;
         let requests = [
             Request::Stand,
@@ -4474,7 +4516,7 @@ pub(crate) mod tests {
                 to: jane().to_string(),
                 message: String::new(),
             },
-            Request::Touch(other_object().to_string()),
+            Request::Touch(other_object().to_string(), Click::default()),
             Request::Shout("hello".into()),
         ];
         for request in requests {
@@ -4840,6 +4882,12 @@ pub(crate) mod tests {
         Uuid::from_bytes([0x70; 16])
     }
 
+    /// What the offer with this transaction offers, as it lies in the
+    /// avatar's inventory.
+    fn offered_item(byte: u8) -> Uuid {
+        Uuid::from_u128(transaction(byte).as_u128() ^ 0xF00D)
+    }
+
     impl Rig {
         fn perms(&mut self, command: &str, kind: &str, who: &[&str]) -> Receiver<Response> {
             let (kind, who) = (kind.to_string(), Rig::words(who));
@@ -4896,14 +4944,21 @@ pub(crate) mod tests {
         }
 
         fn gives(&mut self, from: Uuid, name: &str, from_object: bool, from_group: bool, byte: u8) {
+            self.gives_a(inventory::ASSET_NOTECARD, from, name, from_object, from_group, byte);
+        }
+
+        /// An offer of something of this asset type. An avatar's offer
+        /// says which item it is; an object's does not.
+        fn gives_a(&mut self, asset_type: i32, from: Uuid, name: &str, from_object: bool, from_group: bool, byte: u8) {
             let offer = InventoryOffer {
                 from,
                 name: name.to_string(),
                 from_group,
                 from_object,
                 transaction: transaction(byte),
-                asset_type: inventory::ASSET_NOTECARD,
+                asset_type,
                 text: "Rules".to_string(),
+                item: (!from_object).then(|| offered_item(byte)),
             };
             self.commands.inventory_offer(offer, Some(&mut self.grid), self.now);
         }
@@ -5663,9 +5718,14 @@ pub(crate) mod tests {
     #[test]
     fn touch_answers_at_once_for_a_known_object() {
         let mut rig = Rig::new();
-        assert_eq!(ok(&rig.command(Request::Touch(other_object().to_string()))), None);
+        assert_eq!(ok(&rig.command(Request::Touch(other_object().to_string(), Click::default()))), None);
         assert_eq!(rig.calls(), [Call::Touch(other_object())]);
         assert!(!rig.commands.take_manual());
+        // Where the click lands goes with it: the middle of face 0, or
+        // where the command aimed it.
+        let aimed = Click { face: 2, at: [0.5, 0.9] };
+        assert_eq!(ok(&rig.command(Request::Touch(other_object().to_string(), aimed))), None);
+        assert_eq!(rig.grid.clicks, [Click::default(), aimed]);
     }
 
     #[test]
@@ -5679,11 +5739,11 @@ pub(crate) mod tests {
         rig.grid.worn = vec![(radio, item)];
         // Answered at once, with the attachment's root prim touched and
         // no scan started for the item's UUID.
-        assert_eq!(ok(&rig.command(Request::Touch(item.to_string()))), None);
+        assert_eq!(ok(&rig.command(Request::Touch(item.to_string(), Click::default()))), None);
         assert_eq!(rig.calls(), [Call::Touch(radio)]);
         // An item that is not attached is an object nobody knows.
         rig.grid.touch = Err("object is not known to the bot".to_string());
-        assert!(error(&rig.command(Request::Touch(loose.to_string()))).contains("not known"));
+        assert!(error(&rig.command(Request::Touch(loose.to_string(), Click::default()))).contains("not known"));
         assert_eq!(rig.calls(), [Call::Touch(loose)]);
     }
 
@@ -5691,8 +5751,8 @@ pub(crate) mod tests {
     fn touch_waits_for_a_scan_and_reports_how_it_ended() {
         let mut rig = Rig::new();
         rig.grid.touch = Ok(Touch::Waiting);
-        let found = rig.command(Request::Touch(other_object().to_string()));
-        let missing = rig.command(Request::Touch(jane().to_string()));
+        let found = rig.command(Request::Touch(other_object().to_string(), Click::default()));
+        let missing = rig.command(Request::Touch(jane().to_string(), Click::default()));
         assert!(found.try_recv().is_err() && missing.try_recv().is_err());
         rig.commands.touched(other_object());
         assert_eq!(ok(&found), None);
@@ -5700,7 +5760,7 @@ pub(crate) mod tests {
         rig.commands.touch_failed(jane(), "object is not known to the bot");
         assert!(error(&missing).contains("not known"));
 
-        let lost = rig.command(Request::Touch(jane().to_string()));
+        let lost = rig.command(Request::Touch(jane().to_string(), Click::default()));
         rig.commands.session_lost();
         assert!(error(&lost).contains("session was lost"));
     }
@@ -5709,7 +5769,7 @@ pub(crate) mod tests {
     fn touch_is_refused_when_the_object_is_unknown() {
         let mut rig = Rig::new();
         rig.grid.touch = Err("object is not known to the bot".to_string());
-        assert!(error(&rig.command(Request::Touch(other_object().to_string()))).contains("not known"));
+        assert!(error(&rig.command(Request::Touch(other_object().to_string(), Click::default()))).contains("not known"));
     }
 
     // ------------------------------------------------------- the inventory
@@ -7242,7 +7302,7 @@ pub(crate) mod tests {
     #[test]
     fn touching_is_held_by_what_the_object_is() {
         let (door, lever, button) = (other_object(), Uuid::from_bytes([0x61; 16]), Uuid::from_bytes([0x62; 16]));
-        let touch = |object: Uuid| Request::Touch(object.to_string());
+        let touch = |object: Uuid| Request::Touch(object.to_string(), Click::default());
         let mut rig = Rig::new();
         rig.described(door, Placement::InWorld, 1.0);
         rig.described(lever, Placement::InWorld, 1.0);
@@ -7402,7 +7462,7 @@ pub(crate) mod tests {
         // The session lost: every wait is answered.
         rig.grid.offline = false;
         let sit = rig.command(Request::Sit(chair.to_string()));
-        let touch = rig.command(Request::Touch(door.to_string()));
+        let touch = rig.command(Request::Touch(door.to_string(), Click::default()));
         rig.commands.session_lost();
         assert_eq!(error(&sit), "the session was lost");
         assert_eq!(error(&touch), "the session was lost");
@@ -7418,18 +7478,21 @@ pub(crate) mod tests {
             Uuid::from_bytes([0x62; 16]),
             Uuid::from_bytes([0x63; 16]),
         );
-        let touch = |object: Uuid| Request::Touch(object.to_string());
+        let touch = |object: Uuid| Request::Touch(object.to_string(), Click::default());
         let mut rig = Rig::new();
         rig.hold(&["touchattach"]);
         // Touch under a restriction: looked for, not touched with the
         // session's own wait.
-        let answer = rig.command(touch(door));
+        let aimed = Click { face: 3, at: [0.1, 0.2] };
+        let answer = rig.command(Request::Touch(door.to_string(), aimed));
         not_answered(&answer);
         assert_eq!(rig.calls(), [Call::LookFor(door)]);
-        // A door rezzed in the region: touched once it is described.
+        // A door rezzed in the region: touched once it is described,
+        // where the command aimed.
         rig.now_described(door, Placement::InWorld, 3.0);
         assert_eq!(answer.try_recv(), Ok(Response::Ok(None)));
         assert_eq!(rig.calls(), [Call::Touch(door)]);
+        assert_eq!(rig.grid.clicks, [aimed]);
         // Another's attachment: refused once described.
         let answer = rig.command(touch(hat));
         rig.calls();
@@ -9554,24 +9617,57 @@ pub(crate) mod tests {
         let answer = rig.decline("inventory", None);
         assert!(answer.try_recv().is_err(), "answered when the answer has gone out");
         rig.finds(inventory::FOLDER_TRASH, trash());
-        assert_eq!(rig.calls(), [Call::DeclineInventory(john(), false, transaction(1), trash())]);
-        assert_eq!(ok(&answer), Some(format!("declined notecard Rules from John Roe <{}>", john())));
+        // The giver is told, and the item, which the grid may leave where
+        // it delivered it, is moved to the Trash as a viewer moves it.
+        assert_eq!(
+            rig.calls(),
+            [
+                Call::DeclineInventory(john(), false, transaction(1), trash()),
+                Call::Trash(offered_item(1), false, trash())
+            ]
+        );
+        assert_eq!(
+            ok(&answer),
+            Some(format!(
+                "declined notecard Rules from John Roe <{}>, and moved it to the Trash",
+                john()
+            ))
+        );
         assert_eq!(rig.waiting(), [] as [&str; 0]);
         let told = rig.told();
         assert!(
             told.iter()
-                .any(|line| line.starts_with("control: decline inventory:") && line.ends_with("declined")),
+                .any(|line| line.starts_with("control: decline inventory:") && line.ends_with("declined, and moved to the Trash")),
             "{told:?}"
         );
-        // An object's offer goes to the Trash by the answer for objects.
-        rig.gives(jane(), "Vendor", true, false, 2);
-        rig.janes_name();
+        // A folder is moved as a folder.
+        rig.gives_a(inventory::ASSET_FOLDER, john(), "John Roe", false, false, 7);
         ok(&{
-            let answer = rig.decline("inventory", Some("Jane Doe"));
+            let answer = rig.decline("inventory", None);
             rig.finds(inventory::FOLDER_TRASH, trash());
             answer
         });
+        assert_eq!(
+            rig.calls(),
+            [
+                Call::DeclineInventory(john(), false, transaction(7), trash()),
+                Call::Trash(offered_item(7), true, trash())
+            ]
+        );
+        // An object's offer names no item: it goes to the Trash by the
+        // answer for objects, and nothing is moved.
+        rig.gives(jane(), "Vendor", true, false, 2);
+        rig.janes_name();
+        let answer = rig.decline("inventory", Some("Jane Doe"));
+        rig.finds(inventory::FOLDER_TRASH, trash());
+        assert!(!ok(&answer).unwrap().contains("moved"));
         assert_eq!(rig.calls(), [Call::DeclineInventory(jane(), true, transaction(2), trash())]);
+        // And an accepted offer stays where it is filed.
+        rig.gives(john(), "John Roe", false, false, 8);
+        let answer = rig.accept("inventory", None);
+        rig.files();
+        ok(&answer);
+        assert_eq!(rig.calls(), [Call::AcceptInventory(john(), false, transaction(8), notecards())]);
 
         // By number, one of three of one giver.
         for byte in [3, 4, 5] {
@@ -9581,7 +9677,13 @@ pub(crate) mod tests {
         let answer = rig.decline("inventory", Some(&format!("#{second}")));
         rig.finds(inventory::FOLDER_TRASH, trash());
         ok(&answer);
-        assert_eq!(rig.calls(), [Call::DeclineInventory(john(), false, transaction(4), trash())]);
+        assert_eq!(
+            rig.calls(),
+            [
+                Call::DeclineInventory(john(), false, transaction(4), trash()),
+                Call::Trash(offered_item(4), false, trash())
+            ]
+        );
         assert_eq!(rig.waiting().len(), 2);
 
         // Without the Trash the offer is not answered and keeps waiting.

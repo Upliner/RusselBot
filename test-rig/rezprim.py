@@ -10,6 +10,11 @@ For `rslbot ctl scan` the prim can be given what a scan lists:
   name=NAME    the prim's name (quote it in the shell when it has spaces)
   desc=TEXT    its description
   touch        a script in it that says `Touched.` when it is touched
+  where        a script in it that says where it was touched instead:
+               `Touched face <n> at <u>,<v>.`, with the face a script
+               reads with llDetectedTouchFace and the point it reads with
+               llDetectedTouchST, and `Touched nowhere.` for a click that
+               names no face
   child=NAME   a second prim named NAME, linked to the first as its child;
                its UUID is printed on a second line, after `child`
   childtouch   the script goes into the child prim instead (needs child=)
@@ -19,13 +24,13 @@ For `rslbot ctl scan` the prim can be given what a scan lists:
                before the wait
   wait=N       how long to wait before the renaming (default 20)
 
-Usage: rezprim.py [REGION] [name=NAME] [desc=TEXT] [touch] [child=NAME] [childtouch] [east=N] [rename=NAME] [wait=N]"""
+Usage: rezprim.py [REGION] [name=NAME] [desc=TEXT] [touch] [where] [child=NAME] [childtouch] [east=N] [rename=NAME] [wait=N]"""
 import hashlib, re, socket, struct, sys, time, urllib.request, uuid
 
 FIRST, LAST, PASSWORD = "Rig", "Owner", "rigowner"
 LOGIN = "http://127.0.0.1:9000/"
 ARGS = sys.argv[1:]
-WORDS = ("touch", "childtouch")
+WORDS = ("touch", "childtouch", "where")
 REGION = next((a for a in ARGS if "=" not in a and a not in WORDS), "Target")
 
 
@@ -35,7 +40,7 @@ def option(name):
 
 NAME, DESC, CHILD = option("name"), option("desc"), option("child")
 EAST = float(option("east") or 6.0)
-TOUCH, CHILD_TOUCH = "touch" in ARGS, "childtouch" in ARGS
+TOUCH, CHILD_TOUCH, WHERE = "touch" in ARGS, "childtouch" in ARGS, "where" in ARGS
 if CHILD_TOUCH and CHILD is None:
     sys.exit("childtouch needs child=NAME")
 SCRIPT = """default
@@ -43,6 +48,22 @@ SCRIPT = """default
     touch_start(integer count)
     {
         llSay(0, "Touched.");
+    }
+}
+"""
+if WHERE:
+    SCRIPT = """default
+{
+    touch_start(integer count)
+    {
+        integer face = llDetectedTouchFace(0);
+        vector at = llDetectedTouchST(0);
+        if (face == TOUCH_INVALID_FACE)
+        {
+            llSay(0, "Touched nowhere.");
+            return;
+        }
+        llSay(0, "Touched face " + (string)face + " at " + (string)llRound(at.x * 100.0) + "," + (string)llRound(at.y * 100.0) + ".");
     }
 }
 """
@@ -238,7 +259,7 @@ if CHILD is not None:
     # ObjectLink (Low 115): the first prim named becomes the root.
     send(low(115), agent + session + bytes([2]) + struct.pack("<II", prim[0], child[0]))
     idle(1)
-if TOUCH or CHILD_TOUCH:
+if TOUCH or CHILD_TOUCH or WHERE:
     put_script(child if CHILD_TOUCH else prim, upload_script())
 idle(1)
 print(prim[1], "%.1f %.1f %.1f" % place, flush=True)

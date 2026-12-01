@@ -1804,6 +1804,117 @@ twice.
 Not covered on this rig: experience requests from a grid (OpenSimulator
 has no experiences; item 491 draws their rows, and unit tests cover what
 the bot does with one); what Second Life does with the item of a declined
-avatar's offer; a friendship offered while the bot was offline on Second
-Life; the offering viewer's notice of a declined teleport offer, which
-OpenSimulator drops.
+avatar's offer, for which see [Requests on Second
+Life](#requests-on-second-life); a friendship offered while the bot was
+offline on Second Life; the offering viewer's notice of a declined
+teleport offer, which OpenSimulator drops.
+
+### Requests on Second Life
+
+From the log of the operator's run on Second Life on 2026-12-01
+(`test/mvf/test.log`), with `--verbose`: the bot as `MichaelVFox` in
+`Porten Hill`, the other avatar `AnnaNovykova99` with a viewer. Where the
+item was afterwards is the operator's word; the log holds no listing of
+the folders that names it.
+
+| # | Inject | Expected | Result (2026-12-01, Second Life) |
+|---|---|---|---|
+| 493 | The other avatar gives the bot the object `Mars Relay`; `decline inventory` | The giver is told; the item in the Trash | The answer went out and was acknowledged: `inventory offer from AnnaNovykova99 Resident <uuid> (object Mars Relay): waits`, then `inventory: asking for the contents of 1 folder(s)`, `sending ImprovedInstantMessage`, `control: decline inventory: ...: declined`. **The item stayed in Objects.** Second Life does not move a declined item on the answer, whatever folder it names; OpenSimulator does (item 489). This is what the bot's own move to the Trash was added for (item 496) |
+| 494 | The other avatar ends the friendship and offers it again, with the bot online; `decline friend` | The grid is told | Pass as far as the log goes: `received TerminateFriendship`, `<uuid> ended the friendship with the avatar`; `friendship offer from AnnaNovykova99 Resident <uuid>: waits`; `sending DeclineFriendship` |
+| 495 | The offer again; `accept friend` | A friend | Pass: `sending AcceptFriendship` after the look for the Calling Cards folder, `control: accept friend: ...: accepted`, and an `OnlineNotification` one second later |
+
+After that run the bot was changed to move what an avatar offered to the
+Trash itself when the offer is declined, with the messages a viewer
+sends. On the rig again, with the debug build and `--verbose`:
+
+| # | Inject | Expected | Result (2026-12-01, rig) |
+|---|---|---|---|
+| 496 | `asker.py 30 give=4 nobox`; `ctl decline inventory` | The decline, then the move; the item out of Scripts and in the Trash | Pass: `sending ImprovedInstantMessage`, `sending MoveInventoryItem`, `control: decline inventory: inventory offer from Rig Owner <...aa> (script Asker script): declined, and moved to the Trash`; the answer `declined script Asker script from Rig Owner <...aa>, and moved it to the Trash`; Scripts went from three entries to two and the Trash got a third `Asker script`; the helper prints `answer 6 from Sit Bot`. OpenSimulator would have moved the item on the answer alone, so the rig shows that the move is sent and does no harm, not that it is needed |
+
+Not tried on Second Life: the move to the Trash of item 496, which is
+what item 493 calls for; a folder declined; where an object's declined
+item ends up; a declined teleport offer; a friendship offered while the
+bot was offline; an experience request, with its permission bits and the
+name the grid gives.
+
+### A touch that says where it lands
+
+`rezprim.py name="Where box" where east=3` rezzes a box whose script says
+`Touched face <n> at <u>,<v>.` with what `llDetectedTouchFace` and
+`llDetectedTouchST` give it, the point in hundredths, and `Touched
+nowhere.` for a click that names no face. Run on 2026-12-01 with the debug
+build and `--verbose`, the bot standing a metre from the box; the box's
+lines are read from the bot's log of local chat.
+
+| # | Inject | Expected | Result (2026-12-01, rig) |
+|---|---|---|---|
+| 497 | `ctl touch <box>` | The middle of face 0 | Pass: `Touched face 0 at 50,50.` |
+| 498 | `ctl touch <box> --face 2 --at 0.5,0.9`; `ctl touch --at 0.25,0.75 <box>` | The face and the point given, the options before or after the object | Pass: `Touched face 2 at 50,90.`; `Touched face 0 at 25,75.` |
+| 499 | `ctl touch <box> --face 12`; `ctl touch <box> --at 0.5` | Status 1 naming the option; nothing sent | Pass: `"12" is not the number of a face: `--face` takes a whole number from 0 to 8`; `"0.5" is not a point on a face: `--at` takes two numbers from 0 to 1, across and up, as in `0.5,0.9``; the box said nothing |
+
+Not shown on the rig: what the box said to a touch of the build before,
+which sent no face (that build was not kept); it follows from the message
+alone. The other repair of that day, an idle request to the event queue
+that the simulator ends by closing the connection or with HTTP 500, cannot
+be shown here either: OpenSimulator ends its idle requests with HTTP 502,
+which the bot always took for "no events". It is covered by unit tests,
+and by the next run in a quiet region on Second Life. From the run that
+showed it (`test/mvf/test2.log`, the region `Orca Pointe`): `event queue:
+io: Peer disconnected` and `event queue: HTTP 500` 30 seconds apart, and
+`session lost: event queue unreachable for 60 s` three times in four
+minutes.
+
+The same log has, on Second Life, with `OlgaRiver` as the other avatar: a
+friendship offer accepted; a teleport offer declined (`sending
+ImprovedInstantMessage`, `control: decline tp: ...: declined`) and one
+accepted (`teleport finishing`, `connected, in region "Orca Pointe"`); and
+a request to be teleported declined, for which nothing was sent. Five
+touches of the `Directory Teleporter` and its child prims, without a face,
+brought no `ScriptQuestion` and no dialog: no experience request was seen.
+
+### Experiences on Second Life
+
+From the log of the operator's third run on Second Life on 2026-12-01
+(`test/mvf/test3.log`), with the two repairs above: the bot as
+`MichaelVFox`, taken to `Orca Pointe` by a landmark another avatar gave
+it, and the `Directory Teleporter 1126` there, an object of another
+avatar that offers the experience `LunaMare Gadgets`.
+
+| # | Inject | Expected | Result (2026-12-01, Second Life) |
+|---|---|---|---|
+| 500 | The other avatar gives the bot a landmark; `accept inventory`; `tplm` to it | The item filed; the avatar in the other region | Pass: `inventory offer from AnnaNovykova99 Resident <uuid> (landmark NEXT Nuda Veritas): waits`, `control: accept inventory: ...: accepted`; `teleporting to the landmark "NEXT Nuda Veritas"`, `connected, in region "Orca Pointe"` |
+| 501 | `touch <teleporter>`, plainly | With a face in the click, the script asks for its experience; the request waits, named | Pass: `received ScriptQuestion (105 bytes)` in the second of the touch, then `request from Directory Teleporter 1126 <uuid> of Ethan Darkward <uuid> to take part in the experience "LunaMare Gadgets" <7a9502f6-a9dd-11eb-9c2b-0242ac110003>: waits; `rslbot ctl accept experience` accepts it`. The same touch without a face brought nothing in the run before (`test2.log`) |
+| 502 | `decline experience` | The script is told that it was granted nothing | Pass: `sending ScriptAnswerYes`, `control: decline experience: ...: declined`; a second touch asked anew, so nothing was remembered against the experience |
+| 503 | `touch` again; `accept experience` | The script is granted what it asked for, as the mask came, and goes on | Pass: `sending ScriptAnswerYes`, `control: accept experience: ...: accepted`, and in the same second `TeleportStart`, `teleport progress: sending_landmark` and `TeleportLocal`: the teleporter moved the avatar within the region. A `GenericMessage` (Low 261, 205 bytes) came with it, which the bot does not read |
+
+The owner's name and the experience's name both came within the second,
+so the look-ups of `permission-requests`, "Learning who is behind a
+request" and "Learning the name of an experience", work on Second Life.
+The log does not print the permission bits of the request; that the
+script teleported the avatar on the answer shows the echoed mask held the
+teleport. The run was too short, a minute in `Orca Pointe`, to show the
+event queue's repair: no `event queue:` line and no lost session, where
+the run before lost its first after two minutes.
+
+Three more runs of the same evening (`test4.log` to `test6.log`), with
+`AnnaNovykova99` as the other avatar; what the other viewer and the
+folders showed is the operator's word:
+
+| # | Inject | Expected | Result (2026-12-01, Second Life) |
+|---|---|---|---|
+| 504 | The other avatar gives the bot the object `Lexi's Dance HUD (FP)`; `decline inventory` | With the bot's own move, the item in the Trash | Pass: `sending ImprovedInstantMessage`, `sending MoveInventoryItem`, `control: decline inventory: ...: declined, and moved to the Trash`; the operator found the item in the Trash. This is what item 493 lacked |
+| 505 | The other avatar offers friendship while the bot is offline; the bot logs in | The offer waits | **It did not appear.** The config of the run has no `fetch_offline_im`, so the bot did not ask the grid for what it stored (no `RetrieveInstantMessages` in the log), as `message-log` says it does not. Second Life keeps such an offer with the stored instant messages and does not send it by itself at login, unlike OpenSimulator (item 470). Not tried: the same with `fetch_offline_im = true` |
+| 506 | The offer again with the bot online; `accept friend` | A friend | Pass: `friendship offer from AnnaNovykova99 Resident <uuid>: waits`, `sending AcceptFriendship`, `control: accept friend: ...: accepted` |
+| 507 | A teleport offer declined (items of `test2.log`): what the offering viewer shows | A notice, or nothing | Nothing is shown to the avatar that offered. The viewer's source has no notice for it either; the answer only tells the grid |
+
+And once more with `fetch_offline_im = true` in the config
+(`test7.log`):
+
+| # | Inject | Expected | Result (2026-12-01, Second Life) |
+|---|---|---|---|
+| 508 | The other avatar offers friendship while the bot is offline; the bot logs in; `accept friend` | The stored offer arrives and waits; the answer by the simulator message with the ID the offer came with makes a friend | Pass: `sending RetrieveInstantMessages` at login; one second later three lines `friendship offer from AnnaNovykova99 Resident <uuid>: waits`, the offers of this run and of the two before it, of which the latest waits; `sending AcceptFriendship`, `control: accept friend: ...: accepted`, and an `OnlineNotification` in the same second. The operator saw the friendship made. So a stored offer can be answered as a live one is, without the service viewers use for it |
+
+Still not tried on Second Life: a quiet region for several minutes; what
+the bot's placement does when it holds a place and an experience
+teleports the avatar away.
+

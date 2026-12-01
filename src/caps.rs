@@ -317,16 +317,35 @@ pub enum PollResult {
     Failed(String),
 }
 
-pub fn classify_poll(status: u16, body: &str) -> PollResult {
+/// How long a simulator holds a request to its event queue at the least
+/// before it ends it for want of events. One that comes back sooner in
+/// one of the ways an idle request ends has failed.
+const MIN_HELD: Duration = Duration::from_secs(10);
+
+/// What the answer to a poll that the simulator held for `held` means.
+/// A simulator, or the proxy in front of it, ends a request it has no
+/// events for in several ways: OpenSimulator and some of Second Life's
+/// with 502, others with 499, 500, 503 or 504. Viewers take all of them
+/// for "no events" when the request was held long enough.
+pub fn classify_poll(status: u16, body: &str, held: Duration) -> PollResult {
     match status {
         200 => match parse_events(body) {
             Ok((id, events)) => PollResult::Events(id, events),
             Err(e) => PollResult::Failed(e),
         },
         502 => PollResult::Idle,
+        499 | 500 | 503 | 504 if held >= MIN_HELD => PollResult::Idle,
         404 => PollResult::Gone,
         other => PollResult::Failed(format!("HTTP {other}")),
     }
+}
+
+/// Whether a poll that ended with an I/O error of this kind after `held`
+/// had simply nothing to report: the other side closed a connection it
+/// had held long enough, which is another way an idle request ends.
+pub fn ended_idle(kind: std::io::ErrorKind, held: Duration) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    held >= MIN_HELD && matches!(kind, UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe)
 }
 
 /// Tracks how long requests have been failing without a success in between.
@@ -353,10 +372,13 @@ fn post(agent: &ureq::Agent, url: &str, body: &str) -> Result<(u16, String), ure
 }
 
 fn poll(agent: &ureq::Agent, url: &str, ack: Option<i64>) -> PollResult {
+    let sent = Instant::now();
     match post(agent, url, &poll_request(ack)) {
-        Ok((status, body)) => classify_poll(status, &body),
+        Ok((status, body)) => classify_poll(status, &body, sent.elapsed()),
         // A long poll that simply ran out of time had nothing to report.
         Err(ureq::Error::Timeout(_)) => PollResult::Idle,
+        // Nor had one whose connection was closed after it was held.
+        Err(ureq::Error::Io(e)) if ended_idle(e.kind(), sent.elapsed()) => PollResult::Idle,
         Err(e) => PollResult::Failed(e.to_string()),
     }
 }
@@ -535,6 +557,11 @@ pub fn run(seed_capability: &str, stop: &AtomicBool, mut emit: impl FnMut(CapsEv
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A request the simulator held as long as it holds an idle one.
+    const HELD: Duration = Duration::from_secs(30);
+    /// One that came back at once.
+    const AT_ONCE: Duration = Duration::from_millis(200);
 
     const EVENTS: &str = "<llsd><map><key>events</key><array>\
         <map><key>message</key><string>EnableSimulator</string><key>body</key><map></map></map>\
@@ -888,16 +915,85 @@ mod tests {
     #[test]
     fn incomplete_teleport_finish_is_a_failure() {
         let body = EVENTS.replace("<key>SimPort</key><integer>9001</integer>", "");
-        assert!(matches!(classify_poll(200, &body), PollResult::Failed(_)));
+        assert!(matches!(classify_poll(200, &body, HELD), PollResult::Failed(_)));
     }
 
     #[test]
     fn classifies_poll_statuses() {
-        assert!(matches!(classify_poll(200, EVENTS), PollResult::Events(Some(42), e) if e.len() == 2));
-        assert_eq!(classify_poll(502, ""), PollResult::Idle);
-        assert_eq!(classify_poll(404, ""), PollResult::Gone);
-        assert!(matches!(classify_poll(500, ""), PollResult::Failed(_)));
-        assert!(matches!(classify_poll(200, "garbage"), PollResult::Failed(_)));
+        assert!(matches!(classify_poll(200, EVENTS, HELD), PollResult::Events(Some(42), e) if e.len() == 2));
+        assert!(matches!(classify_poll(200, EVENTS, AT_ONCE), PollResult::Events(Some(42), _)));
+        // OpenSimulator's answer for "no events", at any age.
+        assert_eq!(classify_poll(502, "", HELD), PollResult::Idle);
+        assert_eq!(classify_poll(502, "", AT_ONCE), PollResult::Idle);
+        assert_eq!(classify_poll(404, "", HELD), PollResult::Gone);
+        assert!(matches!(classify_poll(200, "garbage", HELD), PollResult::Failed(_)));
+        // The other ways a simulator ends a request it held without
+        // events: "no events" when it was held, a failure when it was not.
+        for status in [499, 500, 503, 504] {
+            assert_eq!(classify_poll(status, "", HELD), PollResult::Idle, "{status}");
+            assert_eq!(classify_poll(status, "", Duration::from_secs(10)), PollResult::Idle, "{status}");
+            let early = classify_poll(status, "", Duration::from_secs(9));
+            assert_eq!(early, PollResult::Failed(format!("HTTP {status}")), "{status}");
+            assert!(matches!(classify_poll(status, "", AT_ONCE), PollResult::Failed(_)), "{status}");
+        }
+        // What is no end of an idle request stays a failure however long it took.
+        for status in [400, 401, 403, 501] {
+            assert!(matches!(classify_poll(status, "", HELD), PollResult::Failed(_)), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_connection_closed_after_it_was_held_had_nothing_to_report() {
+        use std::io::ErrorKind;
+        for kind in [
+            ErrorKind::UnexpectedEof,
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+        ] {
+            assert!(ended_idle(kind, HELD), "{kind:?}");
+            assert!(ended_idle(kind, Duration::from_secs(10)), "{kind:?}");
+            assert!(!ended_idle(kind, Duration::from_secs(9)), "{kind:?}");
+            assert!(!ended_idle(kind, AT_ONCE), "{kind:?}");
+        }
+        // A simulator that cannot be reached at all is no idle one.
+        for kind in [
+            ErrorKind::ConnectionRefused,
+            ErrorKind::NotFound,
+            ErrorKind::TimedOut,
+            ErrorKind::Other,
+        ] {
+            assert!(!ended_idle(kind, HELD), "{kind:?}");
+        }
+    }
+
+    /// The simulator of the run of 2026-12-01 ended its idle requests
+    /// after about 30 seconds, by closing the connection and with HTTP
+    /// 500 in turn: neither counts towards the 60 seconds that lose the
+    /// session, while the same answers given at once do.
+    #[test]
+    fn a_quiet_region_does_not_lose_the_session_and_a_failing_one_does() {
+        let start = Instant::now();
+        let mut window = FailureWindow::default();
+        let mut lost = false;
+        for round in 0..10u64 {
+            let ended = match round % 2 {
+                0 => ended_idle(std::io::ErrorKind::UnexpectedEof, Duration::from_secs(30)),
+                _ => classify_poll(500, "", Duration::from_secs(31)) == PollResult::Idle,
+            };
+            match ended {
+                true => window.succeeded(),
+                false => lost |= window.failed(start + Duration::from_secs(30 * (round + 1))),
+            }
+        }
+        assert!(!lost, "five minutes of idle requests");
+        // Answered at once, for a minute: the channel cannot be reached.
+        let mut window = FailureWindow::default();
+        let lost = (0..=60u64).any(|second| {
+            assert!(matches!(classify_poll(500, "", AT_ONCE), PollResult::Failed(_)));
+            window.failed(start + Duration::from_secs(second))
+        });
+        assert!(lost);
     }
 
     #[test]

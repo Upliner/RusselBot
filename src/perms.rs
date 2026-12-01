@@ -514,6 +514,9 @@ pub enum Ask {
         asset_type: i32,
         /// What the offer says is offered.
         text: String,
+        /// The item or folder as it lies in the inventory already, where
+        /// the offer says which: an avatar's does, an object's does not.
+        item: Option<Uuid>,
     },
     /// A script permission request for the permission bits `mask`. With
     /// `experience` it is an experience request, of that kind alone.
@@ -1392,6 +1395,7 @@ pub(crate) mod tests {
             transaction: Uuid::from_bytes([transaction; 16]),
             asset_type: inventory::ASSET_NOTECARD,
             text: "Rules".to_string(),
+            item: None,
         };
         Request::new(sender, ask)
     }
@@ -1920,6 +1924,7 @@ pub(crate) mod tests {
                     transaction: Uuid::nil(),
                     asset_type: inventory::ASSET_NOTECARD,
                     text: "Rules".to_string(),
+                    item: None,
                 },
                 false => Ask::Script {
                     object: ball(),

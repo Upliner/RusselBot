@@ -64,6 +64,8 @@ pub const SOUND_TRIGGER: MessageId = high(29);
 pub const COARSE_LOCATION_UPDATE: MessageId = medium(6);
 pub const AVATAR_PROPERTIES_REQUEST: MessageId = low(169);
 pub const AVATAR_PROPERTIES_REPLY: MessageId = low(171);
+pub const MOVE_INVENTORY_ITEM: MessageId = low(268);
+pub const MOVE_INVENTORY_FOLDER: MessageId = low(275);
 pub const ACCEPT_FRIENDSHIP: MessageId = low(297);
 pub const DECLINE_FRIENDSHIP: MessageId = low(298);
 pub const TERMINATE_FRIENDSHIP: MessageId = low(300);
@@ -181,6 +183,8 @@ pub fn name(id: MessageId) -> String {
         PARCEL_OVERLAY => "ParcelOverlay",
         ONLINE_NOTIFICATION => "OnlineNotification",
         OFFLINE_NOTIFICATION => "OfflineNotification",
+        MOVE_INVENTORY_ITEM => "MoveInventoryItem",
+        MOVE_INVENTORY_FOLDER => "MoveInventoryFolder",
         ACCEPT_FRIENDSHIP => "AcceptFriendship",
         DECLINE_FRIENDSHIP => "DeclineFriendship",
         TERMINATE_FRIENDSHIP => "TerminateFriendship",
@@ -517,6 +521,32 @@ pub fn inventory_declined(
     instant_message_with(agent, from_name, to, position, dialog, transaction, "", trash.as_bytes())
 }
 
+/// MoveInventoryItem, Low 268, Zerocoded: Stamp BOOL, then one
+/// InventoryData block of ItemID, FolderID and NewName Variable 1. Moves
+/// the item into `folder` under its own name, as a viewer does that sends
+/// an item to the Trash: restamped, and with no new name at all.
+pub fn move_inventory_item(agent: &Agent, item: Uuid, folder: Uuid) -> Outgoing {
+    Writer::agent(agent)
+        .u8(1) // Stamp
+        .u8(1) // InventoryData block count
+        .uuid(item)
+        .uuid(folder)
+        .variable1(&[]) // NewName
+        .finish(MOVE_INVENTORY_ITEM, true)
+}
+
+/// MoveInventoryFolder, Low 275, Zerocoded: Stamp BOOL, then one
+/// InventoryData block of FolderID and ParentID. Moves `folder` into
+/// `parent`.
+pub fn move_inventory_folder(agent: &Agent, folder: Uuid, parent: Uuid) -> Outgoing {
+    Writer::agent(agent)
+        .u8(1) // Stamp
+        .u8(1) // InventoryData block count
+        .uuid(folder)
+        .uuid(parent)
+        .finish(MOVE_INVENTORY_FOLDER, true)
+}
+
 /// An offer of friendship to the avatar `to`, as a viewer builds it: the
 /// folder for calling cards as the id, `text` as the message.
 pub fn friendship_offered(agent: &Agent, from_name: &str, to: Uuid, position: Vector3, folder: Uuid, text: &str) -> Outgoing {
@@ -722,22 +752,57 @@ pub fn teleport_landmark_request(agent: &Agent, landmark: Uuid) -> Outgoing {
     Writer::agent(agent).uuid(landmark).finish(TELEPORT_LANDMARK_REQUEST, true)
 }
 
+/// Where a click lands on a prim: which face, and the point on it, across
+/// and up, each from 0 to 1. Scripts read both (`llDetectedTouchFace`,
+/// `llDetectedTouchST`), and a click that says neither is no valid click
+/// to those that do.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Click {
+    pub face: i32,
+    pub at: [f32; 2],
+}
+
+impl Default for Click {
+    /// The middle of face 0.
+    fn default() -> Click {
+        Click { face: 0, at: [0.5, 0.5] }
+    }
+}
+
+impl Writer {
+    /// One `SurfaceInfo` block: UVCoord, STCoord, FaceIndex S32, Position,
+    /// Normal, Binormal. The point stands for both coordinates, as the
+    /// bot knows nothing of how the face's texture is laid; `position` is
+    /// where in the region the click lands.
+    fn surface(self, click: &Click, position: Vector3) -> Self {
+        let point = [click.at[0], click.at[1], 0.0];
+        self.u8(1) // SurfaceInfo block count
+            .vector3(point) // UVCoord
+            .vector3(point) // STCoord
+            .i32(click.face)
+            .vector3(position)
+            .vector3([0.0; 3]) // Normal
+            .vector3([0.0; 3]) // Binormal
+    }
+}
+
 /// ObjectGrab, Low 117, Zerocoded: LocalID U32, GrabOffset, then
-/// SurfaceInfo Variable. The press of a touch.
-pub fn object_grab(agent: &Agent, local_id: u32) -> Outgoing {
+/// SurfaceInfo Variable. The press of a touch, on `click`'s face and
+/// point, with `position` as where in the region that is.
+pub fn object_grab(agent: &Agent, local_id: u32, click: &Click, position: Vector3) -> Outgoing {
     Writer::agent(agent)
         .u32(local_id)
         .vector3([0.0; 3]) // GrabOffset
-        .u8(0) // SurfaceInfo block count
+        .surface(click, position)
         .finish(OBJECT_GRAB, true)
 }
 
 /// ObjectDeGrab, Low 119: LocalID U32, then SurfaceInfo Variable. The
-/// release of a touch.
-pub fn object_degrab(agent: &Agent, local_id: u32) -> Outgoing {
+/// release of a touch, where it was pressed.
+pub fn object_degrab(agent: &Agent, local_id: u32, click: &Click, position: Vector3) -> Outgoing {
     Writer::agent(agent)
         .u32(local_id)
-        .u8(0) // SurfaceInfo block count
+        .surface(click, position)
         .finish(OBJECT_DEGRAB, false)
 }
 
@@ -2929,12 +2994,40 @@ mod tests {
 
     #[test]
     fn encodes_a_touch() {
-        let msg = object_grab(&agent(), 0x0403_0201);
+        let floats = |values: &[f32]| values.iter().flat_map(|f| f.to_le_bytes()).collect::<Vec<u8>>();
+        // One SurfaceInfo block: UV and ST, the face, the position, and
+        // no normal or binormal.
+        let surface = |click: &Click, position: [f32; 3]| {
+            let point = [click.at[0], click.at[1], 0.0];
+            [
+                vec![1],
+                floats(&point),
+                floats(&point),
+                click.face.to_le_bytes().to_vec(),
+                floats(&position),
+                vec![0; 24],
+            ]
+            .concat()
+        };
+        // A plain click is the middle of face 0.
+        let (plain, place) = (Click::default(), [10.0, 20.0, 30.0]);
+        assert_eq!((plain.face, plain.at), (0, [0.5, 0.5]));
+        let msg = object_grab(&agent(), 0x0403_0201, &plain, place);
         assert_eq!((msg.id, msg.zerocoded), (low(117), true));
-        assert_eq!(msg.body, [agent_prefix(), vec![1, 2, 3, 4], vec![0; 12], vec![0]].concat());
-        let msg = object_degrab(&agent(), 0x0403_0201);
+        assert_eq!(
+            msg.body,
+            [agent_prefix(), vec![1, 2, 3, 4], vec![0; 12], surface(&plain, place)].concat()
+        );
+        let msg = object_degrab(&agent(), 0x0403_0201, &plain, place);
         assert_eq!((msg.id, msg.zerocoded), (low(119), false));
-        assert_eq!(msg.body, [agent_prefix(), vec![1, 2, 3, 4], vec![0]].concat());
+        assert_eq!(msg.body, [agent_prefix(), vec![1, 2, 3, 4], surface(&plain, place)].concat());
+        // An aimed one names its face and its point.
+        let aimed = Click { face: 2, at: [0.5, 0.9] };
+        let msg = object_grab(&agent(), 7, &aimed, [0.0; 3]);
+        assert_eq!(
+            msg.body,
+            [agent_prefix(), vec![7, 0, 0, 0], vec![0; 12], surface(&aimed, [0.0; 3])].concat()
+        );
     }
 
     #[test]
@@ -3908,6 +4001,29 @@ mod tests {
         let msg = request_object_properties_family(&agent(), object);
         assert_eq!((msg.id, msg.zerocoded), (medium(5), true));
         assert_eq!(msg.body, [agent_prefix(), vec![0; 4], vec![0x0B; 16]].concat());
+    }
+
+    #[test]
+    fn moves_of_an_item_and_of_a_folder_name_what_goes_where() {
+        let (what, to) = (Uuid::from_bytes([0x0D; 16]), Uuid::from_bytes([0x0E; 16]));
+        let item = move_inventory_item(&agent(), what, to);
+        assert_eq!((item.id, item.zerocoded), (low(268), true));
+        // Stamp, the block count, ItemID, FolderID and an empty NewName.
+        assert_eq!(
+            item.body,
+            [agent_prefix(), vec![1], vec![1], vec![0x0D; 16], vec![0x0E; 16], vec![0]].concat()
+        );
+        let folder = move_inventory_folder(&agent(), what, to);
+        assert_eq!((folder.id, folder.zerocoded), (low(275), true));
+        // Stamp, the block count, FolderID and ParentID.
+        assert_eq!(
+            folder.body,
+            [agent_prefix(), vec![1], vec![1], vec![0x0D; 16], vec![0x0E; 16]].concat()
+        );
+        assert_eq!(
+            (name(low(268)), name(low(275))),
+            ("MoveInventoryItem".to_string(), "MoveInventoryFolder".to_string())
+        );
     }
 
     #[test]

@@ -48,3 +48,43 @@ The bot SHALL remember, for each avatar, the latest teleport offer that avatar s
 #### Scenario: Declined offer
 - **WHEN** Jane Doe has offered the bot a teleport, `rslbot ctl decline tp "Jane Doe"` has been carried out, and `rslbot ctl accept tp "Jane Doe"` is run
 - **THEN** the command exits with status 1 saying there is no offer from Jane Doe, and the avatar stays where it is
+
+### Requirement: Touch command
+`touch <uuid> [--face <n>] [--at <u>,<v>]` SHALL make the avatar click the object with that UUID once, as a press followed at once by a release. A click SHALL say where it lands, as a viewer's does: the face of the prim, which is 0 unless `--face` gives another, a whole number from 0 to 8; the point on that face, which is its middle unless `--at` gives another, two numbers from 0 to 1 separated by a comma, across and up the face; and the place of the object in the region, as far as the bot knows it. The UUID of an inventory item that is attached to the bot's avatar (see `avatar-outfit`, "Knowing what is attached") SHALL stand for the root prim of that attachment when the bot has learned of no object with that UUID in the current region; the touch SHALL then be held to every rule that holds a touch of that attachment. It SHALL be answered with success once both have been handed to the simulator connection. It SHALL be answered with an error and send nothing when the argument is not a UUID, when `--face` or `--at` is given without what it takes, twice, or with a value outside its range, or when the bot has not learned of an object with that UUID in the current region and the UUID is not that of an item attached to the avatar. When the bot has not yet scanned the region (see "Object scan"), a `touch` with a UUID that is neither that of an object it knows nor that of such an item SHALL start the scan and wait up to 10 seconds for the object to be learned before answering.
+
+#### Scenario: Touching a scripted object
+- **WHEN** `rslbot ctl touch <uuid>` names a nearby object whose script reacts to touches
+- **THEN** the script's touch events fire once with the bot's avatar as the toucher
+
+#### Scenario: First touch without a configured scan
+- **WHEN** `scan_distance` is not configured and `rslbot ctl touch <uuid>` is run for the first time, naming an object 10 metres away
+- **THEN** the bot scans, the object is touched, and the command exits with status 0 within 11 seconds
+
+#### Scenario: Object out of range or unknown
+- **WHEN** `rslbot ctl touch <uuid>` names an object outside the scan distance or one that does not exist
+- **THEN** the command exits with status 1 saying the object is not known and naming the scan distance
+
+#### Scenario: Touching does not move the avatar
+- **WHEN** `rslbot ctl touch <uuid>` is run while the avatar is seated on the configured object
+- **THEN** the avatar stays seated and the bot's placement mode does not change
+
+#### Scenario: Touching an attachment by its inventory item
+- **WHEN** the avatar wears the object `Radio`, whose script reacts to touches, and `rslbot ctl touch <uuid>` is run with the UUID `rslbot ctl inventory -a` printed for `Radio`
+- **THEN** the radio's touch events fire once with the bot's avatar as the toucher, and the command exits with status 0 at once
+
+#### Scenario: Inventory item that is not attached
+- **WHEN** `rslbot ctl touch <uuid>` is run with the UUID of an inventory item that is not attached to the avatar
+- **THEN** the command exits with status 1 saying the object is not known
+
+#### Scenario: A script that asks which face was clicked
+- **WHEN** `rslbot ctl touch <uuid>` names an object whose script acts only on a click that names a face
+- **THEN** the script sees a click on face 0, at the middle of the face, and acts
+
+#### Scenario: A row of a board
+- **WHEN** `rslbot ctl touch <uuid> --face 2 --at 0.5,0.9` names a board whose script picks a row by where its face 2 was clicked
+- **THEN** the script sees a click on face 2 at 0.5 across and 0.9 up
+
+#### Scenario: Malformed place
+- **WHEN** `rslbot ctl touch <uuid> --at 0.5` or `rslbot ctl touch <uuid> --face 12` is run
+- **THEN** the command exits with status 1 naming the option and what it takes, and nothing is sent
+

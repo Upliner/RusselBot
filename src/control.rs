@@ -4,6 +4,7 @@
 
 use crate::escape::{escape, unescape};
 use crate::net::Event;
+use crate::udp::messages::Click;
 use crate::xmpp::channels::{Channel, ObjectsMode};
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,7 +50,7 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl decline group [WHO]
        rslbot ctl accepttp [AVATAR]
        rslbot ctl sendtp AVATAR [MESSAGE...]
-       rslbot ctl touch UUID
+       rslbot ctl touch UUID [--face N] [--at U,V]
        rslbot ctl scan [objects] [DISTANCE] [FILTER...]
        rslbot ctl scan avatars [DISTANCE]
        rslbot ctl friends
@@ -108,7 +109,9 @@ height. `tplm` teleports to where a landmark of the inventory points;
 LANDMARK is one argument, a path or a UUID as ITEM is.
 `requesttp` asks AVATAR to teleport the bot to them; `sendtp` offers AVATAR
 a teleport to the bot. `touch` clicks an object; the UUID of an inventory
-item that is attached to the avatar clicks that attachment. `status` shows
+item that is attached to the avatar clicks that attachment. The click lands
+in the middle of face 0 of the prim, or on the face N (0 to 8) and at the
+point U,V on it, across and up, each from 0 to 1. `status` shows
 where the avatar is and what it sits on; `quit` logs out and stops the bot.
 
 `scan` (or `scan objects`) lists the objects within DISTANCE metres of the
@@ -318,7 +321,9 @@ pub enum Request {
     /// A landmark of the inventory, as a path or a UUID, still to be read.
     Tplm(String),
     /// A UUID, still to be read.
-    Touch(String),
+    /// `touch UUID [--face N] [--at U,V]`: the object, still to be read,
+    /// and where the click lands.
+    Touch(String, Click),
     /// `[objects] [DISTANCE] [FILTER...]` or `avatars [DISTANCE]`, still
     /// to be read.
     Scan(Vec<String>),
@@ -392,7 +397,7 @@ impl Request {
             Request::Xmpp(_) => "xmpp",
             Request::SendTp { .. } => "sendtp",
             Request::Tplm(_) => "tplm",
-            Request::Touch(_) => "touch",
+            Request::Touch(..) => "touch",
             Request::Scan(_) => "scan",
             Request::Friends => "friends",
             Request::Profile(_) => "profile",
@@ -564,6 +569,59 @@ pub fn parse_amount(text: &str) -> Result<u32, String> {
         _ => Err(format!("the amount \"{text}\" is not a whole number of L$ from 1 to {max}")),
     }
 }
+
+/// The arguments of `touch`: the object, and with `--face N` and `--at
+/// U,V` where the click lands, which without them is the middle of face 0.
+fn touch_arguments(fields: Vec<String>) -> Result<(String, Click), String> {
+    const USAGE: &str = "`touch` takes an object's UUID and, if wanted, where the click lands: `touch UUID [--face N] [--at U,V]`";
+    let mut click = Click::default();
+    let (mut object, mut face, mut at) = (None, false, false);
+    let mut fields = fields.into_iter();
+    while let Some(field) = fields.next() {
+        match field.as_str() {
+            "--face" if face => return Err(format!("`--face` is given twice; {USAGE}")),
+            "--face" => {
+                let given = fields
+                    .next()
+                    .ok_or_else(|| format!("`--face` takes the number of a face; {USAGE}"))?;
+                let digits = !given.is_empty() && given.bytes().all(|byte| byte.is_ascii_digit());
+                click.face = match given.parse::<i32>() {
+                    Ok(number) if digits && number <= MAX_FACE => number,
+                    _ => {
+                        return Err(format!(
+                            "\"{given}\" is not the number of a face: `--face` takes a whole number from 0 to {MAX_FACE}"
+                        ))
+                    }
+                };
+                face = true;
+            }
+            "--at" if at => return Err(format!("`--at` is given twice; {USAGE}")),
+            "--at" => {
+                let given = fields.next().ok_or_else(|| format!("`--at` takes a point on the face; {USAGE}"))?;
+                let wrong = || {
+                    format!("\"{given}\" is not a point on a face: `--at` takes two numbers from 0 to 1, across and up, as in `0.5,0.9`")
+                };
+                let parts: Vec<&str> = given.split(',').collect();
+                let [u, v] = parts[..] else {
+                    return Err(wrong());
+                };
+                let read = |text: &str| text.trim().parse::<f32>().ok().filter(|value| (0.0..=1.0).contains(value));
+                click.at = match (read(u), read(v)) {
+                    (Some(u), Some(v)) => [u, v],
+                    _ => return Err(wrong()),
+                };
+                at = true;
+            }
+            _ if object.is_none() => object = Some(field),
+            _ => return Err(format!("`touch` takes one object, not also \"{field}\"; {USAGE}")),
+        }
+    }
+    let object = object.ok_or_else(|| format!("`touch` takes 1 argument, not 0; {USAGE}"))?;
+    Ok((object, click))
+}
+
+/// The highest face a prim has: nine faces at the most, counted from 0.
+const MAX_FACE: i32 = 8;
 
 /// The `perms` commands. Kinds and entries are still to be read.
 #[derive(Debug, Clone, PartialEq)]
@@ -903,8 +961,8 @@ impl Request {
                 Ok(Request::AddFriend { to, message })
             }
             "touch" => {
-                arguments(1)?;
-                Ok(Request::Touch(fields.remove(0)))
+                let (object, click) = touch_arguments(fields)?;
+                Ok(Request::Touch(object, click))
             }
             "scan" => Ok(Request::Scan(fields)),
             "friends" => arguments(0).map(|()| Request::Friends),
@@ -1502,7 +1560,7 @@ mod tests {
                 pay: None,
             })
         );
-        assert_eq!(Request::decode(b"touch\tabc"), Ok(Request::Touch(text("abc"))));
+        assert_eq!(Request::decode(b"touch\tabc"), Ok(Request::Touch(text("abc"), Click::default())));
         assert_eq!(Request::decode(b"home"), Ok(Request::Home));
         assert_eq!(Request::decode(b"persist"), Ok(Request::Persist { location: None, sit: None }));
         assert_eq!(
@@ -2113,6 +2171,41 @@ mod tests {
         assert!(read("decline\tgroup\t--pay\t5").unwrap_err().contains("no `--pay`"));
         assert!(read("decline\tgroup\ta\tb").unwrap_err().contains("`decline group [WHO]`"));
         assert_eq!(read("decline\tgroup").unwrap().name(), "decline");
+    }
+
+    #[test]
+    fn touch_takes_a_face_and_a_point() {
+        let read = |line: &str| Request::decode(line.as_bytes());
+        let touch = |face, at| Ok(Request::Touch("abc".into(), Click { face, at }));
+        // Without them, the middle of face 0.
+        assert_eq!(read("touch\tabc"), touch(0, [0.5, 0.5]));
+        assert_eq!(read("touch\tabc\t--face\t2"), touch(2, [0.5, 0.5]));
+        assert_eq!(read("touch\tabc\t--at\t0.5,0.9"), touch(0, [0.5, 0.9]));
+        // Both, in either order, before or after the object.
+        assert_eq!(read("touch\tabc\t--face\t8\t--at\t0,1"), touch(8, [0.0, 1.0]));
+        assert_eq!(read("touch\t--at\t0.25, 0.75\t--face\t0\tabc"), touch(0, [0.25, 0.75]));
+        for (line, said) in [
+            ("touch", "takes 1 argument, not 0"),
+            ("touch\ta\tb", "not also \"b\""),
+            ("touch\tabc\t--face", "`--face` takes the number of a face"),
+            ("touch\tabc\t--face\t9", "\"9\" is not the number of a face"),
+            ("touch\tabc\t--face\t-1", "\"-1\" is not the number of a face"),
+            ("touch\tabc\t--face\t+1", "\"+1\" is not the number of a face"),
+            ("touch\tabc\t--face\ttwo", "from 0 to 8"),
+            ("touch\tabc\t--face\t1\t--face\t2", "`--face` is given twice"),
+            ("touch\tabc\t--at", "`--at` takes a point on the face"),
+            ("touch\tabc\t--at\t0.5", "\"0.5\" is not a point on a face"),
+            ("touch\tabc\t--at\t0.5,1.5", "two numbers from 0 to 1"),
+            ("touch\tabc\t--at\t0.5,-0.1", "is not a point on a face"),
+            ("touch\tabc\t--at\t0.5,x", "is not a point on a face"),
+            ("touch\tabc\t--at\t1,2,3", "is not a point on a face"),
+            ("touch\tabc\t--at\t0,0\t--at\t1,1", "`--at` is given twice"),
+        ] {
+            let error = read(line).unwrap_err();
+            assert!(error.contains(said), "{line}: {error}");
+        }
+        assert!(help().contains("touch UUID [--face N] [--at U,V]\n"));
+        assert_eq!(read("touch\tabc").unwrap().name(), "touch");
     }
 
     #[test]

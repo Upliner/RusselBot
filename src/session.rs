@@ -12,7 +12,7 @@ use crate::persist::{Location, Sitting, World};
 use crate::reconciler::same_region;
 use crate::scan::Sighting;
 use crate::udp::circuit::Circuit;
-use crate::udp::messages::{self, Agent, AttachItem, Incoming, Outgoing, Properties, Transform, Vector3};
+use crate::udp::messages::{self, Agent, AttachItem, Click, Incoming, Outgoing, Properties, Transform, Vector3};
 use crate::udp::packet;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -361,6 +361,9 @@ pub struct InventoryOffer {
     /// What the offer says about the item: its name, and for an object's
     /// offer where the object is.
     pub text: String,
+    /// The item or folder as it lies in the avatar's inventory, where the
+    /// grid put it before it asked. An object's offer does not say.
+    pub item: Option<Uuid>,
 }
 
 /// A chat or instant message as the simulator delivered it; the names that
@@ -564,6 +567,8 @@ struct Sim {
     seat_named: Option<(u32, Properties)>,
     /// Touches waiting for their object to be described, with their deadline.
     wanted: Vec<(Uuid, Instant)>,
+    /// Where each of those touches is to land.
+    aims: HashMap<Uuid, Click>,
     /// Objects `look_for` waits to see described, with their deadline.
     sought: Vec<(Uuid, Instant)>,
     /// Attachments the simulator has described, by inventory item. One
@@ -1158,6 +1163,19 @@ impl<N: Net> Session<N> {
         Ok(())
     }
 
+    /// Moves the inventory item `id`, or the folder `id`, into `folder`,
+    /// as a viewer does that sends something to the Trash. The simulator
+    /// does not answer.
+    pub fn move_to_folder(&mut self, id: Uuid, is_folder: bool, folder: Uuid, now: Instant) -> Result<(), String> {
+        self.present()?;
+        let message = match is_folder {
+            true => messages::move_inventory_folder(&self.agent, id, folder),
+            false => messages::move_inventory_item(&self.agent, id, folder),
+        };
+        self.send(message, true, now);
+        Ok(())
+    }
+
     // ------------------------------------------------------------- groups
 
     /// Makes `group` the active group, nil for none. Answered with an
@@ -1257,9 +1275,12 @@ impl<N: Net> Session<N> {
         }
     }
 
-    fn send_touch(&mut self, local_id: u32, now: Instant) {
-        self.send(messages::object_grab(&self.agent, local_id), true, now);
-        self.send(messages::object_degrab(&self.agent, local_id), true, now);
+    /// A press and a release on `click`'s face and point of the object,
+    /// with where the object is in the region as far as that is known.
+    fn send_touch(&mut self, local_id: u32, click: Click, now: Instant) {
+        let position = self.place(local_id).unwrap_or_default();
+        self.send(messages::object_grab(&self.agent, local_id, &click, position), true, now);
+        self.send(messages::object_degrab(&self.agent, local_id, &click, position), true, now);
     }
 
     /// The simulator described an object.
@@ -1284,7 +1305,8 @@ impl<N: Net> Session<N> {
         }
         if sim.wanted.iter().any(|(wanted, _)| *wanted == object) {
             sim.wanted.retain(|(wanted, _)| *wanted != object);
-            self.send_touch(local_id, now);
+            let click = sim.aims.remove(&object).unwrap_or_default();
+            self.send_touch(local_id, click, now);
             self.events.push(SessionEvent::Touched(object));
         }
     }
@@ -1323,10 +1345,10 @@ impl<N: Net> Session<N> {
 
     /// Clicks `object` once. An object the simulator has not described is
     /// looked for with a scan, if none has run its course yet.
-    pub fn touch(&mut self, object: Uuid, now: Instant) -> Result<Touch, String> {
+    pub fn touch(&mut self, object: Uuid, click: Click, now: Instant) -> Result<Touch, String> {
         self.present()?;
         if let Some(local_id) = self.sim.objects.get(&object).copied() {
-            self.send_touch(local_id, now);
+            self.send_touch(local_id, click, now);
             return Ok(Touch::Sent);
         }
         let deadline = self.scan_deadline(now);
@@ -1336,6 +1358,8 @@ impl<N: Net> Session<N> {
         if !self.sim.wanted.iter().any(|(wanted, _)| *wanted == object) {
             self.sim.wanted.push((object, deadline));
         }
+        // The click that goes out when the object turns up is this one.
+        self.sim.aims.insert(object, click);
         Ok(Touch::Waiting)
     }
 
@@ -2475,6 +2499,11 @@ impl<N: Net> Session<N> {
                 let Some(asset_type) = offered_type(&bucket, from_object) else {
                     return crate::debug!("ignoring a malformed inventory offer from {from_name} <{from_agent}>");
                 };
+                // An avatar's offer names the item after the type.
+                let item = match from_object {
+                    false => bucket.get(1..17).and_then(|item| Uuid::from_slice(item).ok()),
+                    true => None,
+                };
                 let offer = InventoryOffer {
                     from: from_agent,
                     name: from_name,
@@ -2483,6 +2512,7 @@ impl<N: Net> Session<N> {
                     transaction: id,
                     asset_type,
                     text,
+                    item: item.filter(|item| !item.is_nil()),
                 };
                 return self.events.push(SessionEvent::InventoryOffer(offer));
             }
@@ -2700,6 +2730,7 @@ impl Sim {
             seat_asked: None,
             seat_named: None,
             wanted: Vec::new(),
+            aims: HashMap::new(),
             sought: Vec::new(),
             attachments: HashMap::new(),
             awaited_attach: Vec::new(),
@@ -4305,6 +4336,8 @@ mod tests {
                 transaction,
                 asset_type,
                 text: text.into(),
+                // An avatar's offer says which item it is; an object's does not.
+                item: (!from_object).then_some(Uuid::from_bytes(item)),
             })
         };
         // An avatar gives a notecard.
@@ -4826,7 +4859,10 @@ mod tests {
         assert_eq!(rig.session.offer_teleport(other_object(), "", now), refused);
         assert_eq!(rig.session.accept_teleport(other_object(), now), refused);
         assert_eq!(rig.session.teleport_landmark(other_object(), now), refused);
-        assert_eq!(rig.session.touch(other_object(), now), Err(NOT_CONNECTED.to_string()));
+        assert_eq!(
+            rig.session.touch(other_object(), Click::default(), now),
+            Err(NOT_CONNECTED.to_string())
+        );
         let handshake = [messages::USE_CIRCUIT_CODE, messages::COMPLETE_AGENT_MOVEMENT];
         assert_eq!(rig.sent_all().iter().map(|p| p.id).collect::<Vec<_>>(), handshake);
     }
@@ -4935,6 +4971,17 @@ mod tests {
             assert_eq!(sent.len(), 1);
             assert_eq!((sent[0].id, &sent[0].body), (messages::IMPROVED_INSTANT_MESSAGE, &expected.body));
         }
+        // What an avatar offered goes to the Trash as a viewer sends it there.
+        let (item, folder) = (Uuid::from_bytes([0x48; 16]), Uuid::from_bytes([0x49; 16]));
+        assert_eq!(rig.session.move_to_folder(item, false, trash, rig.now), Ok(()));
+        assert_eq!(rig.session.move_to_folder(folder, true, trash, rig.now), Ok(()));
+        let sent = rig.sent();
+        let moved = messages::move_inventory_item(&rig.agent(), item, trash);
+        let moved_folder = messages::move_inventory_folder(&rig.agent(), folder, trash);
+        assert_eq!(sent.len(), 2);
+        assert_eq!((sent[0].id, &sent[0].body), (messages::MOVE_INVENTORY_ITEM, &moved.body));
+        assert_eq!((sent[1].id, &sent[1].body), (messages::MOVE_INVENTORY_FOLDER, &moved_folder.body));
+        assert!(sent.iter().all(Packet::is_reliable));
         // Denying a script is the answer with no permission in it.
         let (object, item) = (Uuid::from_bytes([0x91; 16]), Uuid::from_bytes([0x92; 16]));
         assert_eq!(rig.session.grant_permissions(object, item, 0, rig.now), Ok(()));
@@ -5384,15 +5431,21 @@ mod tests {
             messages::OBJECT_UPDATE_COMPRESSED,
             &wire::object_update_compressed(&[(object(2), 500)]),
         );
-        assert_eq!(rig.session.touch(object(2), rig.now), Ok(Touch::Sent));
-        assert_eq!(rig.session.touch(object(1), rig.now), Ok(Touch::Sent));
+        let aimed = Click { face: 2, at: [0.5, 0.9] };
+        assert_eq!(rig.session.touch(object(2), Click::default(), rig.now), Ok(Touch::Sent));
+        assert_eq!(rig.session.touch(object(1), aimed, rig.now), Ok(Touch::Sent));
         let sent = rig.sent();
         let ids: Vec<_> = sent.iter().map(|p| p.id).collect();
         let (grab, release) = (messages::OBJECT_GRAB, messages::OBJECT_DEGRAB);
         assert_eq!(ids, [grab, release, grab, release]);
-        assert_eq!(sent[0].body, messages::object_grab(&rig.agent(), 500).body);
-        assert_eq!(sent[1].body, messages::object_degrab(&rig.agent(), 500).body);
-        assert_eq!(sent[2].body, messages::object_grab(&rig.agent(), 100).body);
+        // A plain touch lands on the middle of face 0, an aimed one where
+        // it was aimed; both say where in the region the object is.
+        let (plain, far) = (Click::default(), rig.session.place(500).unwrap_or_default());
+        let near = rig.session.place(100).unwrap_or_default();
+        assert_eq!(sent[0].body, messages::object_grab(&rig.agent(), 500, &plain, far).body);
+        assert_eq!(sent[1].body, messages::object_degrab(&rig.agent(), 500, &plain, far).body);
+        assert_eq!(sent[2].body, messages::object_grab(&rig.agent(), 100, &aimed, near).body);
+        assert_eq!(sent[3].body, messages::object_degrab(&rig.agent(), 100, &aimed, near).body);
         assert!(sent.iter().all(Packet::is_reliable));
         assert_eq!(rig.events(), []);
     }
@@ -5405,7 +5458,9 @@ mod tests {
         rig.receive(messages::OBJECT_UPDATE_CACHED, &wire::object_update_cached(&many[200..]));
         rig.sent();
 
-        assert_eq!(rig.session.touch(object(3), rig.now), Ok(Touch::Waiting));
+        // The touch waits with where it is to land.
+        let aimed = Click { face: 2, at: [0.5, 0.9] };
+        assert_eq!(rig.session.touch(object(3), aimed, rig.now), Ok(Touch::Waiting));
         // Everything mentioned so far is asked about, 255 at a time.
         let asked = requests(&rig.sent());
         assert_eq!(asked.iter().map(|body| body[32]).collect::<Vec<_>>(), [255, 45]);
@@ -5433,18 +5488,24 @@ mod tests {
             messages::OBJECT_UPDATE_COMPRESSED,
             &wire::object_update_compressed(&[(object(3), 2000)]),
         );
-        assert_eq!(rig.sent_ids(), [messages::OBJECT_GRAB, messages::OBJECT_DEGRAB]);
+        let sent = rig.sent();
+        let ids: Vec<_> = sent.iter().map(|p| p.id).collect();
+        assert_eq!(ids, [messages::OBJECT_GRAB, messages::OBJECT_DEGRAB]);
+        // The click that went out is the one that was asked for.
+        let at = rig.session.place(2000).unwrap_or_default();
+        assert_eq!(sent[0].body, messages::object_grab(&rig.agent(), 2000, &aimed, at).body);
+        assert_eq!(sent[1].body, messages::object_degrab(&rig.agent(), 2000, &aimed, at).body);
         assert_eq!(rig.events(), [SessionEvent::Touched(object(3))]);
         // Known now: later touches go straight out, and it is not asked about again.
         rig.receive(messages::OBJECT_UPDATE_CACHED, &wire::object_update_cached(&[2000]));
-        assert_eq!(rig.session.touch(object(3), rig.now), Ok(Touch::Sent));
+        assert_eq!(rig.session.touch(object(3), Click::default(), rig.now), Ok(Touch::Sent));
         assert_eq!(rig.sent_ids(), [messages::OBJECT_GRAB, messages::OBJECT_DEGRAB]);
     }
 
     #[test]
     fn touch_gives_up_when_the_scan_does_not_find_the_object() {
         let mut rig = Rig::entered();
-        assert_eq!(rig.session.touch(object(3), rig.now), Ok(Touch::Waiting));
+        assert_eq!(rig.session.touch(object(3), Click::default(), rig.now), Ok(Touch::Waiting));
         // Nothing to ask about yet: the scan starts with its wider
         // throttle alone.
         assert_eq!(rig.sent_ids(), [messages::AGENT_THROTTLE]);
@@ -5455,7 +5516,7 @@ mod tests {
         rig.advance(secs(1));
         assert_eq!(rig.events(), [SessionEvent::TouchFailed(object(3))]);
         // The scan has had its time: an unknown object is refused at once.
-        let refused = rig.session.touch(object(4), rig.now).unwrap_err();
+        let refused = rig.session.touch(object(4), Click::default(), rig.now).unwrap_err();
         assert!(refused.contains(&object(4).to_string()) && refused.contains("32 m"), "{refused}");
         assert_eq!(rig.sent_ids(), []);
     }
@@ -5468,7 +5529,7 @@ mod tests {
             &wire::object_update_compressed(&[(object(2), 500)]),
         );
         rig.receive(messages::KILL_OBJECT, &wire::kill_object(&[500]));
-        assert_eq!(rig.session.touch(object(2), rig.now), Ok(Touch::Waiting));
+        assert_eq!(rig.session.touch(object(2), Click::default(), rig.now), Ok(Touch::Waiting));
         assert_eq!(
             rig.sent_ids(),
             [messages::AGENT_THROTTLE],
@@ -5483,7 +5544,7 @@ mod tests {
             messages::OBJECT_UPDATE_COMPRESSED,
             &wire::object_update_compressed(&[(object(2), 500)]),
         );
-        assert_eq!(rig.session.touch(object(9), rig.now), Ok(Touch::Waiting));
+        assert_eq!(rig.session.touch(object(9), Click::default(), rig.now), Ok(Touch::Waiting));
         rig.sent();
         rig.session.handle_caps(1, finish(), rig.now);
         assert_eq!(
@@ -5495,7 +5556,7 @@ mod tests {
         // A new region: nothing known, and no scan until it is needed again.
         rig.receive(messages::OBJECT_UPDATE_CACHED, &wire::object_update_cached(&[700]));
         assert_eq!(requests(&rig.sent()), Vec::<Vec<u8>>::new());
-        assert_eq!(rig.session.touch(object(2), rig.now), Ok(Touch::Waiting));
+        assert_eq!(rig.session.touch(object(2), Click::default(), rig.now), Ok(Touch::Waiting));
         assert_eq!(
             requests(&rig.sent()),
             [messages::request_multiple_objects(&rig.agent(), &[700]).body]
@@ -5520,7 +5581,11 @@ mod tests {
         assert_eq!(update_fields(updates.last().unwrap()), (64.0, 0));
         // After its time, an unknown object is refused naming that distance.
         rig.advance(secs(10));
-        assert!(rig.session.touch(object(4), rig.now).unwrap_err().contains("64 m"));
+        assert!(rig
+            .session
+            .touch(object(4), Click::default(), rig.now)
+            .unwrap_err()
+            .contains("64 m"));
     }
 
     // -------------------------------------------------------- attachments
@@ -6175,7 +6240,7 @@ mod tests {
         rig.advance(secs(4));
         // A second look, and a touch, share the scan's deadline.
         assert_eq!(rig.session.look_for(chair, rig.now), Ok(Look::Waiting));
-        assert_eq!(rig.session.touch(object(0x31), rig.now), Ok(Touch::Waiting));
+        assert_eq!(rig.session.touch(object(0x31), Click::default(), rig.now), Ok(Touch::Waiting));
         rig.advance(secs(5));
         assert_eq!(rig.events(), []);
         rig.advance(secs(1));
@@ -6458,7 +6523,7 @@ mod tests {
         assert_eq!(throttles(&rig.sent()), vec![wide.clone()]);
         // Once per scan.
         rig.session.reach(Some(96.0), rig.now).unwrap();
-        assert_eq!(rig.session.touch(object(9), rig.now), Ok(Touch::Waiting));
+        assert_eq!(rig.session.touch(object(9), Click::default(), rig.now), Ok(Touch::Waiting));
         assert_eq!(throttles(&rig.sent()), Vec::<Vec<u8>>::new());
 
         // The next simulator gets the narrow one again.

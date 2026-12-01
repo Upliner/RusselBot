@@ -244,14 +244,14 @@ A request the command accepted SHALL be forgotten. `accept inventory`, `accept t
 | Request | What declining does |
 |---|---|
 | Teleport offer | the offering avatar is told that the offer was declined |
-| Inventory offer of an avatar | the giver is told that the offer was declined, and the answer names the avatar's Trash folder as the place for what was offered |
+| Inventory offer of an avatar | the giver is told that the offer was declined, the answer names the avatar's Trash folder as the place for what was offered, and the bot then moves what was offered to that folder itself |
 | Inventory offer of an object | the offer is answered as a viewer answers one its user discards: what was offered is to go to the avatar's Trash folder |
 | Request to be teleported to the bot's avatar | nothing is sent, as a viewer sends nothing; the request is forgotten |
 | Friendship offer | the grid is told that the avatar declines; the bot tells the offering avatar nothing |
 | Script permission request, an experience request among them | the script is told that it was granted nothing |
 | Invitation to a group | as "Accepting and declining an invitation" says |
 
-The Trash folder SHALL be found as the folder of an accepted inventory offer is (see "Accepting a request"); when it cannot be found, `decline inventory` SHALL be answered with an error and the offer SHALL keep waiting. The bot SHALL NOT move or delete anything in the inventory itself. The command SHALL be answered with an error when the avatar is not connected to a region, and with success once the answer has been handed to the simulator connection, or at once where nothing is sent, saying what was declined and whose it was, for an invitation naming the group and the inviter. It SHALL pay nothing and SHALL take no `--pay`. It SHALL NOT move the avatar or change the bot's placement mode, and no RLV restriction SHALL be applied to it. The bot SHALL decline no request by itself. It SHALL write a line to its operator log for every `decline` it carries out, saying what was declined, and for every one it refuses, with the reason.
+The Trash folder SHALL be found as the folder of an accepted inventory offer is (see "Accepting a request"); when it cannot be found, `decline inventory` SHALL be answered with an error and the offer SHALL keep waiting. What an avatar offers is in the inventory before the offer is answered, and a grid may leave it there when the offer is declined: the bot SHALL move the item or the folder that the offer names to the Trash folder, as a viewer does when its user declines. It SHALL move nothing else and SHALL delete nothing. The command SHALL be answered with an error when the avatar is not connected to a region, and with success once the answer has been handed to the simulator connection, or at once where nothing is sent, saying what was declined and whose it was, for an invitation naming the group and the inviter. It SHALL pay nothing and SHALL take no `--pay`. It SHALL NOT move the avatar or change the bot's placement mode, and no RLV restriction SHALL be applied to it. The bot SHALL decline no request by itself. It SHALL write a line to its operator log for every `decline` it carries out, saying what was declined, and for every one it refuses, with the reason.
 
 #### Scenario: Declined
 - **WHEN** Jane Doe's invitation into `Builders` waits and `rslbot ctl decline group Builders` is run
@@ -271,7 +271,15 @@ The Trash folder SHALL be found as the folder of an accepted inventory offer is 
 
 #### Scenario: Avatar's item declined
 - **WHEN** John Roe has given the avatar the notecard `Rules`, the offer waits, and `rslbot ctl decline inventory` is run
-- **THEN** John Roe is told that the offer was declined, and the command exits with status 0 naming the notecard and John Roe
+- **THEN** John Roe is told that the offer was declined, the notecard is in the avatar's Trash folder, and the command exits with status 0 naming the notecard and John Roe
+
+#### Scenario: Grid that leaves a declined item where it is
+- **WHEN** the grid has put the object `Mars Relay` that an avatar offers into the avatar's Objects folder and does not move it when the offer is declined, and `rslbot ctl decline inventory` is run
+- **THEN** `Mars Relay` is in the avatar's Trash folder and not in Objects
+
+#### Scenario: Avatar's folder declined
+- **WHEN** an avatar has offered the folder `Outfit`, the offer waits, and `rslbot ctl decline inventory` is run
+- **THEN** the folder `Outfit` is in the avatar's Trash folder
 
 #### Scenario: Object's item declined
 - **WHEN** the object `Vendor` has given the avatar the notecard `Rules`, the offer waits, and `rslbot ctl decline inventory` is run
