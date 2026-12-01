@@ -5757,8 +5757,9 @@ mod tests {
             let ok = written.find("<body>ok</body>").expect("ok");
             let offline = written.find("type='unavailable'").expect("offline");
             assert!(ok < offline, "{written}");
-            // Not again on the way out (the others were offline already).
-            assert_eq!(written.matches("type='unavailable'").count(), 1, "{written}");
+            // Not again on the way out: `$control` and `$dialogs`, once
+            // each (the others were offline already).
+            assert_eq!(written.matches("type='unavailable'").count(), 2, "{written}");
         }
 
         #[test]
@@ -5788,10 +5789,12 @@ mod tests {
                 rig.body(&format!("group${builders}@{DOMAIN}"), OWNER),
                 "[notice] Jane Doe: Early\nBefore the groups"
             );
-            // The grid tells the groups: by the name from then on.
+            // The grid tells the groups: the group's address comes online,
+            // and its messages come by the name from then on.
             rig.hear(SessionEvent::Groups(vec![crate::groups::tests::member(
                 builders, "Builders", 0, true,
             )]));
+            assert_eq!(rig.quiet(), format!("<presence from='{from}' to='{OWNER}'/>"));
             assert!(ok(&mut rig.bot, "xmpp\tstatus").ends_with(&format!("groups: on\n{from}\tBuilders")));
             rig.hear(line("anyone around?"));
             assert_eq!(
@@ -5840,8 +5843,11 @@ mod tests {
                 crate::groups::tests::member(second, "builders", 0, true),
             ]));
             let status = ok(&mut rig.bot, "xmpp\tstatus");
+            let shown = rig.quiet();
+            assert!(shown.contains(&format!("<presence type='unavailable' from='{from}'")), "{shown}");
             for id in [builders, second] {
                 assert!(status.contains(&format!("group${id}@{DOMAIN}\t")), "{status}");
+                assert!(shown.contains(&format!("<presence from='group${id}@{DOMAIN}'")), "{shown}");
             }
             rig.owner_sends(&from, "hi");
             let error = rig.fake.expect("</message>");
@@ -5871,7 +5877,15 @@ mod tests {
             // their addresses.
             rig.bot.drop_session();
             rig.bot.pass_changes();
+            rig.bot.xmpp_presence();
             assert!(ok(&mut rig.bot, "xmpp\tstatus").ends_with("groups: on"));
+            let gone = rig.quiet();
+            for id in [builders, second] {
+                assert!(
+                    gone.contains(&format!("<presence type='unavailable' from='group${id}@{DOMAIN}'")),
+                    "{gone}"
+                );
+            }
         }
 
         #[test]
@@ -5894,7 +5908,11 @@ mod tests {
         fn dialogs_are_sent_to_the_owners_and_answered_through_the_channel() {
             let mut rig = Rig::connected(true);
             let phone = format!("{OWNER}/phone");
-            // Channel off: the dialog waits unseen.
+            let presence = |kind: &str| format!("<presence {kind}from='{DIALOGS}' to='{OWNER}'/>");
+            // Channel off: the contact is offline, and the dialog waits
+            // unseen.
+            assert_eq!(rig.ctl("xmpp\tdisable\tdialogs"), Response::Ok(Some("dialogs is off".into())));
+            assert_eq!(rig.quiet(), presence("type='unavailable' "));
             rig.hear(dialog(-7600, &["Yes", "No"]));
             assert_eq!(rig.quiet(), "");
             assert!(ok(&mut rig.bot, "dialog\tlist").starts_with("1\twaiting\t"));
@@ -5903,6 +5921,8 @@ mod tests {
             assert_eq!(rig.ctl("xmpp\tenable\tdialogs"), Response::Ok(Some("dialogs is on".into())));
             assert!(rig.body(DIALOGS, OWNER).starts_with("#1 Vendor, owned by Jane Doe\n"));
             assert!(rig.body(DIALOGS, OWNER).starts_with("#2 Vendor, owned by Jane Doe\n"));
+            // And the contact is online again, wherever the avatar is.
+            assert_eq!(rig.quiet(), presence(""));
             // Dialog arrives: one message, and nothing to the grid.
             rig.hear(dialog(-7700, &["Red", "Green", "Blue"]));
             assert_eq!(
@@ -6029,11 +6049,12 @@ mod tests {
             let mut rig = Rig::connected(false);
             let fresh = format!(
                 "connected: yes\ncontrol: on $control@{DOMAIN}\nlocal: on $local@{DOMAIN}\n\
-                 dialogs: off $dialogs@{DOMAIN}\nobjects: on local\ngroups: off"
+                 dialogs: on $dialogs@{DOMAIN}\nobjects: on local\ngroups: off"
             );
             assert_eq!(ok(&mut rig.bot, "xmpp\tstatus"), fresh);
             let mode = rig.bot.status(Interface::Ctl);
             assert_eq!(ok(&mut rig.bot, "xmpp\tdisable\tlocal"), "local is off");
+            assert_eq!(ok(&mut rig.bot, "xmpp\tdisable\tdialogs"), "dialogs is off");
             assert_eq!(ok(&mut rig.bot, "xmpp\tenable\tdialogs\tgroups"), "dialogs is on, groups is on");
             assert_eq!(ok(&mut rig.bot, "xmpp\tenable\tcontrol"), "control is on");
             assert_eq!(ok(&mut rig.bot, "xmpp\tobjects\tchannel"), "the objects mode is channel");
@@ -6059,10 +6080,10 @@ mod tests {
 
             // XMPP server down: the command is carried out all the same.
             let mut down = Rig::new(false);
-            assert_eq!(ok(&mut down.bot, "xmpp\tenable\tdialogs"), "dialogs is on");
+            assert_eq!(ok(&mut down.bot, "xmpp\tenable\tgroups"), "groups is on");
             assert!(ok(&mut down.bot, "xmpp\tstatus").starts_with("connected: no\n"));
             down.connect();
-            assert!(ok(&mut down.bot, "xmpp\tstatus").contains("\ndialogs: on "));
+            assert!(ok(&mut down.bot, "xmpp\tstatus").ends_with("\ngroups: on"));
 
             // No gateway.
             let mut plain = bot(full(""));

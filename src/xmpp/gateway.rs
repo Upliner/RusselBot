@@ -913,7 +913,7 @@ mod tests {
             fake.rest(QUIET),
             "<presence from='$control@bot.rig.test' to='owner@rig.test'><status>Home</status></presence>\
              <presence from='$local@bot.rig.test' to='owner@rig.test'/>\
-             <presence type='unavailable' from='$dialogs@bot.rig.test' to='owner@rig.test'/>\
+             <presence from='$dialogs@bot.rig.test' to='owner@rig.test'/>\
              <presence type='unavailable' from='$objects@bot.rig.test' to='owner@rig.test'/>"
         );
     }
@@ -941,8 +941,12 @@ mod tests {
         fake.send("<presence type='probe' from='owner@rig.test' to='$control@bot.rig.test'/>");
         next(&mut gateway, &incoming, &home);
         assert!(fake.expect("</presence>").contains("<status>Home</status>"));
+        fake.send("<presence type='probe' from='owner@rig.test' to='$dialogs@bot.rig.test'/>");
+        next(&mut gateway, &incoming, &home);
+        assert_eq!(fake.expect("/>"), "<presence from='$dialogs@bot.rig.test' to='owner@rig.test'/>");
         // The bare domain, avatars, objects, a channel that is off and
         // what is nobody's are offline; any of them can be subscribed to.
+        gateway.switch(false, &[Channel::Dialogs]);
         for local in [
             "",
             "jane.doe@",
@@ -1082,6 +1086,7 @@ mod tests {
             owners: vec![OWNER.into()],
         };
         let mut gateway = Gateway::new(&config, events);
+        gateway.switch(false, &[Channel::Dialogs]);
         // Group channels switched on.
         let switched = gateway.switch(true, &[Channel::Groups]);
         assert_eq!(switched.answer, "groups is on");
@@ -1121,7 +1126,7 @@ mod tests {
             "connected: yes\n\
              control: on $control@bot.rig.test\n\
              local: on $local@bot.rig.test\n\
-             dialogs: off $dialogs@bot.rig.test\n\
+             dialogs: on $dialogs@bot.rig.test\n\
              objects: on local\n\
              groups: off"
         );
@@ -1363,7 +1368,9 @@ mod tests {
 
     #[test]
     fn dialogs_are_sent_and_their_closings_reported() {
-        let (mut gateway, _incoming, mut fake) = connected();
+        let (mut gateway, _incoming, mut fake) = connected_after(|gateway| {
+            gateway.switch(false, &[Channel::Dialogs]);
+        });
         // Channel off: nothing.
         gateway.dialog_began(&menu(4));
         gateway.dialog_closed(&menu(4), &Closing::Ignored);
@@ -1478,13 +1485,17 @@ mod tests {
         ] {
             assert!(written.contains(&sent), "{sent}: {written}");
         }
-        // Grid lost: the groups' addresses go offline with local chat.
+        // The avatar between two regions: local chat goes offline, and a
+        // group the avatar is still in stays online.
         gateway.update_presence(&presence::state(None, false));
         let written = fake.rest(QUIET);
-        assert!(
-            written.contains(&offline("group$builders")) && written.contains(&offline("$local")),
-            "{written}"
-        );
+        assert!(written.contains(&offline("$local")) && !written.contains("group$"), "{written}");
+        // Grid lost: the groups are forgotten, and their addresses go
+        // offline.
+        gateway.set_groups(&[]);
+        gateway.update_presence(&presence::state(None, false));
+        assert_eq!(fake.rest(QUIET), offline("group$builders"));
+        gateway.set_groups(&[(id(0x63), "builders".into())]);
         // The group channels switched off and on.
         gateway.update_presence(&home());
         fake.rest(QUIET);

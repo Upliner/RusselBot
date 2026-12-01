@@ -41,30 +41,34 @@ impl Presence {
 }
 
 /// The presence for the bot's state: `groups` are the local parts of the
-/// addresses of the avatar's groups. An address of a channel that is off
-/// is unavailable, and so is `$objects` in another mode than `channel`.
+/// addresses of the groups the avatar is in, as far as the bot knows them.
+/// While the bot runs, a channel that is on is online: `$dialogs`,
+/// `$objects` in the mode `channel` and every group's address whatever the
+/// avatar's whereabouts, `$local` while the avatar is in a region, and
+/// `$control` with the region as status, or away without one. An address
+/// of a channel that is off is unavailable, and so is `$objects` in
+/// another mode than `channel`.
 pub fn presence(state: &State, channels: &Channels, groups: &[String]) -> Presence {
-    let in_region = !state.stopping && state.region.is_some();
-    let available = |channel: Channel| match in_region && channels.is_on(channel) {
+    let on = |channel: Channel| !state.stopping && channels.is_on(channel);
+    let available = |online: bool| match online {
         true => Shown::Available(None),
         false => Shown::Unavailable,
     };
-    let control = match (&state.region, state.stopping || !channels.is_on(Channel::Control)) {
-        (_, true) => Shown::Unavailable,
-        (Some(region), false) => Shown::Available(Some(region.clone())),
-        (None, false) => Shown::Away(NOT_IN_A_REGION.to_string()),
-    };
-    let objects = match channels.mode {
-        ObjectsMode::Channel => available(Channel::Objects),
-        ObjectsMode::Local | ObjectsMode::Separate => Shown::Unavailable,
+    let control = match (&state.region, on(Channel::Control)) {
+        (_, false) => Shown::Unavailable,
+        (Some(region), true) => Shown::Available(Some(region.clone())),
+        (None, true) => Shown::Away(NOT_IN_A_REGION.to_string()),
     };
     let mut shown = vec![
         (CONTROL.to_string(), control),
-        (LOCAL.to_string(), available(Channel::Local)),
-        (DIALOGS.to_string(), available(Channel::Dialogs)),
-        (OBJECTS.to_string(), objects),
+        (LOCAL.to_string(), available(on(Channel::Local) && state.region.is_some())),
+        (DIALOGS.to_string(), available(on(Channel::Dialogs))),
+        (
+            OBJECTS.to_string(),
+            available(on(Channel::Objects) && channels.mode == ObjectsMode::Channel),
+        ),
     ];
-    shown.extend(groups.iter().map(|group| (group.clone(), available(Channel::Groups))));
+    shown.extend(groups.iter().map(|group| (group.clone(), available(on(Channel::Groups)))));
     Presence(shown)
 }
 
@@ -129,9 +133,11 @@ mod tests {
             five(&state(Some("Home"), false), &all),
             [Shown::Available(Some("Home".into())), online(), online(), online(), online()]
         );
+        // Not in a region: local chat is offline; what is switched on
+        // and does not depend on the place stays online.
         assert_eq!(
             five(&state(None, false), &all),
-            [Shown::Away("not in a region".into()), OFF, OFF, OFF, OFF]
+            [Shown::Away("not in a region".into()), OFF, online(), online(), online()]
         );
         for region in [Some("Home"), None] {
             assert_eq!(five(&state(region, true), &all), [OFF, OFF, OFF, OFF, OFF]);
@@ -157,7 +163,10 @@ mod tests {
     #[test]
     fn as_the_bot_starts() {
         let shown = five(&state(Some("Home"), false), &Channels::default());
-        assert_eq!(shown, [Shown::Available(Some("Home".into())), online(), OFF, OFF, OFF]);
+        assert_eq!(shown, [Shown::Available(Some("Home".into())), online(), online(), OFF, OFF]);
+        // Before the first login.
+        let shown = five(&state(None, false), &Channels::default());
+        assert_eq!(shown, [Shown::Away("not in a region".into()), OFF, online(), OFF, OFF]);
     }
 
     #[test]

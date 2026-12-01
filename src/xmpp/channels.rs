@@ -86,13 +86,13 @@ pub struct Channels {
 }
 
 impl Default for Channels {
-    /// As the bot starts: commands, local chat and objects' messages, the
-    /// last of them among the local chat.
+    /// As the bot starts: commands, local chat, dialogs and objects'
+    /// messages, the last of them among the local chat.
     fn default() -> Channels {
         Channels {
             control: true,
             local: true,
-            dialogs: false,
+            dialogs: true,
             objects: true,
             groups: false,
             mode: ObjectsMode::Local,
@@ -146,7 +146,7 @@ mod tests {
             .filter(|channel| channels.is_on(*channel))
             .map(Channel::name)
             .collect();
-        assert_eq!(on, ["control", "local", "objects"]);
+        assert_eq!(on, ["control", "local", "dialogs", "objects"]);
         assert_eq!(channels.mode, ObjectsMode::Local);
     }
 
@@ -160,7 +160,7 @@ mod tests {
         assert!(channels.set(Channel::Control, false));
         assert_eq!(channels.word(Channel::Control), "off");
         // The others are as they were.
-        assert!(channels.is_on(Channel::Local) && channels.is_on(Channel::Objects) && !channels.is_on(Channel::Dialogs));
+        assert!(channels.is_on(Channel::Local) && channels.is_on(Channel::Objects) && channels.is_on(Channel::Dialogs));
     }
 
     #[test]

@@ -267,7 +267,7 @@ Prosody 13 (`docs/test-rig.md`, items 165 to 178, 2026-11-20): starting
 before the server, IMs and local chat both ways, commands, a stranger
 refused, messages kept while Prosody was down and delivered with their
 times, a restart, a wrong secret and `quit`; and, with the addresses that
-carry a `$` (items 387 to 415, 2026-12-01): the channels switched on and
+carry a `$` (items 387 to 416, 2026-12-01): the channels switched on and
 off, an object's instant message in each of the three modes, script dialogs
 arriving and answered, and a group's chat both ways. The rig's client is a
 minimal script of the project's own; Gajim 2.6.0 and Dino 0.5.1 were tried
@@ -394,7 +394,7 @@ perms autoaccept anim all
 perms revoke anim 01234567-9abc-defe-dcba-987654321000
 autoreply message Hello, I'm bot. I won't respond to you in next 2 hours
 autoreply pause 2h
-xmpp enable dialogs groups
+xmpp enable groups
 xmpp objects channel
 # The rest: once the avatar is in place.
 persist cur cfg
@@ -2243,8 +2243,8 @@ or a `redirchat` is held, as RLV viewers do, since it is chat the avatar
 says in public. Answers on other channels are held to nothing.
 
 The owners of the [XMPP gateway](#xmpp-gateway) get each dialog as a
-message and answer it with a number, once its `dialogs` channel is
-switched on (`xmpp enable dialogs`; see "Dialogs" there).
+message and answer it with a number, unless its `dialogs` channel is
+switched off (`xmpp disable dialogs`; see "Dialogs" there).
 
 Not there: answering by rule, and the other things a script can pop up
 (`llLoadURL`, `llMapDestination`).
@@ -2641,8 +2641,8 @@ here are those of the interface `xmpp`: `status` has its `balance` and
 `limit` lines, and `pay`, `prices` and `payees` are carried out, only when
 `perms` in `[payments]` lists `xmpp` (see [Payments](#payments)).
 
-**Dialogs.** With `xmpp enable dialogs`, every [script
-dialog](#script-dialogs) that begins to wait arrives from `$dialogs@...`
+**Dialogs.** Every [script dialog](#script-dialogs) that begins to wait
+arrives from `$dialogs@...` (unless you `xmpp disable dialogs`)
 with its number, the object and its owner, the text, and the buttons
 numbered from 1:
 
@@ -2704,8 +2704,8 @@ addresses are five channels that can each be switched on and off, from
 `rslbot ctl`, from the page's console or from `$control@...` itself:
 
 ```sh
-rslbot ctl xmpp enable dialogs groups
-rslbot ctl xmpp disable local
+rslbot ctl xmpp enable groups
+rslbot ctl xmpp disable dialogs local
 rslbot ctl xmpp objects channel
 rslbot ctl xmpp status
 ```
@@ -2714,7 +2714,7 @@ rslbot ctl xmpp status
 |---|---|---|
 | `control` | `$control@...`: commands | on |
 | `local` | `$local@...`: local chat | on |
-| `dialogs` | `$dialogs@...`: script dialogs | off |
+| `dialogs` | `$dialogs@...`: script dialogs | on |
 | `objects` | The IMs of objects, wherever the objects mode sends them | on, mode `local` |
 | `groups` | All the groups' addresses | off |
 
@@ -2729,7 +2729,7 @@ page's console brings it back. `xmpp status` prints the lot:
 connected: yes
 control: on $control@russel.sl.example.org
 local: on $local@russel.sl.example.org
-dialogs: off $dialogs@russel.sl.example.org
+dialogs: on $dialogs@russel.sl.example.org
 objects: on local
 groups: off
 group$builders@russel.sl.example.org	Builders
@@ -2740,17 +2740,21 @@ None of this is saved. To start with other channels than these, begin the
 
 ```toml
 startup = '''
-xmpp enable dialogs groups
+xmpp enable groups
 xmpp objects channel
 '''
 ```
 
 **Presence.** `$control@...` is online with the region's name as status
 while the avatar is in a region, away with `not in a region` otherwise,
-and offline once the bot stops. `$local@...`, `$dialogs@...` and the
-groups' addresses are online while the avatar is in a region and their
-channel is on; `$objects@...` in the objects mode `channel` only. The
-domain, avatars' and objects' addresses always show as offline.
+and offline once the bot stops. `$local@...` is online while the avatar
+is in a region. `$dialogs@...` is online for as long as its channel is on,
+`$objects@...` for as long as `objects` is on and the objects mode is
+`channel`, and a group's address for as long as `groups` is on and the
+avatar is in the group, wherever the avatar is; between logins the bot
+does not know the groups, and their addresses are offline. The domain,
+avatars' and objects' addresses always show as offline. A client shows
+all this only for an address that is on its contact list.
 
 **Who may use it.** Only the `owners`, from any of their devices. Anyone
 else gets an error for every message, a refusal for every subscription,

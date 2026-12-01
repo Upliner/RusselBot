@@ -127,6 +127,13 @@ a CA of the rig's own, `test-rig/prosody/certs/rig-ca.crt`, which
   echo '127.0.0.1 rig.test' | sudo tee -a /etc/hosts
   sudo trust anchor test-rig/prosody/certs/rig-ca.crt
   ```
+- Conversations on an Android phone: Prosody listens on `127.0.0.1` only,
+  so the phone reaches it over USB. With USB debugging on and the phone
+  plugged in, `adb reverse tcp:5222 tcp:5222` makes the phone's own
+  `127.0.0.1:5222` the rig's, until the cable is pulled. In Conversations,
+  switch on "Extended connection settings" in the settings and add the
+  account `owner@rig.test` (password `owner`) with the hostname `127.0.0.1`
+  and the port 5222.
 
 `test-rig/xmpp.py ACCOUNT [ACTION...]` is a minimal client for the
 checklists: it logs in, sends presence, carries out actions such as
@@ -846,6 +853,15 @@ started anew (so the numbers begin at 1) and `dialogs` on:
 | 414 | `ctl say /78 dialog -7700 Red Green Blue`; owner to `$dialogs@`: `9`, `.`, `.green`, then `3` | an `error: ` message for each of the first three, with the buttons counted from 1 and no form of the `dialog` command; the dialog still waits and `3` answers it | Pass: `error: dialog 1 has 3 buttons: there is no button 9`; `error: a dot alone is the empty text, which only a text box takes: dialog 1 has 3 buttons; answer with a button's number, or a dot and its label`; `error: dialog 1 has no button "green"; its buttons are "Red", "Green", "Blue"`; then `#1 Asker box: answered with "Blue"` and `heard -7700: Blue from Sit Bot` |
 | 415 | `ctl say /79 textbox -7701`; owner: `1`, then `.open sesame` | an `error: ` message that says how a text box is answered; then the answer | Pass: `error: dialog 2 is a text box and has no buttons: answer with a dot and the text`; `#2 Asker box 2: answered with "open sesame"` |
 
+After these runs `dialogs` was made a channel that is on as the bot
+starts (items 399 and 400 were run while it started off), and `$dialogs`,
+`$objects` and the groups' addresses were made to show as online for as
+long as their channel is on, not only while the avatar is in a region:
+
+| # | Inject | Expected | Result (2026-12-01) |
+|---|---|---|---|
+| 416 | The bot started with `xmpp enable groups` as its startup script, in the group `Night Owls`; `ctl xmpp status`; owner: probes of `$dialogs@`, `$objects@` and `group$night\20owls@`; `ctl xmpp objects channel`; `ctl tp 128 128 25 Home` and back | `dialogs: on` without a command; `$dialogs@` and the group available, `$objects@` unavailable and then available with the mode `channel`; during the teleports only `$control@` (away, then the region) and `$local@` (offline, then online) change | Pass |
+
 Groups. On this machine the rig had been built before the groups store
 existed: `setup.sh` was run again and the `[Groups]` and
 `[GridUserService]` lines of [Groups](#groups) added to `OpenSim.ini`. The
@@ -883,6 +899,37 @@ reconnected at 03:58:41.
 | Gajim 2.6.0 | Everything as the specification describes, by the owner's account of it: presence, the answers, the nickname, the failed message, the delayed pongs |
 | Dino 0.5.1 | Received the messages. Could not send: Dino starts every new conversation with OMEMO on (its default encryption) and refuses to send to an address that publishes no OMEMO devices, which no address of the gateway does. Switching the conversation to "Unencrypted" with the lock icon in the message box is Dino's way round it. After that, by the owner's account and the bot's log: an IM to Rig Owner (in Cyrillic) went out and its pong came back with the nickname `Rig Owner`, a line in local chat was said, and `hi` to `no.body@bot.rig.test` showed as failed with the reason (`im refused: the grid knows no avatar named "no.body"` at 04:03:37) |
 | Conversations | Not tried (Android) |
+
+Tried again on 2026-12-01 with the addresses that carry a `$`
+(`add-xmpp-service-channels`), the rig bot in `Target` with `dialogs` and
+`groups` switched on and in the group `Night Owls`. The owner, by hand:
+conversations with `$control@`, `$local@`, `$dialogs@`, `$objects@` and
+`group$night\20owls@bot.rig.test`; `xmpp disable local` and `xmpp enable
+local`, `say /78 im locked`, a text box answered with `.some text`, and
+`group.py say "Night Owls" hello all`.
+
+| Client | What it showed |
+|---|---|
+| Gajim 2.7.0 | Takes every address with a `$` as it is: `$control`, `$local`, `$dialogs` and `$objects` are listed under those names, and the answers (`local is on`), the object's IM (`Asker box [im]: locked`) and the report of the dialog (`#4 Asker box 2: answered with "some text"`) arrived in their conversations. The group's line arrived as `Rig Owner: hello all`, the conversation titled with the nickname and the address, `Night Owls (group$night\20owls@bot.rig.test)`: Gajim shows the escape `\20` as it is and does not turn it back into a space. `$control@` and `$local@`, which were on the contact list, showed as online; the others were not on the list (no subscription request reached the bot) and showed as offline, so their presence was not seen |
+
+Later that day, on the build that has `dialogs` on from the start and shows
+`$dialogs@`, `$objects@` in the mode `channel` and the groups' addresses as
+online, the bot started with `xmpp enable groups`. The owner added the
+contacts by hand (the bot asks nobody for a subscription) and tried, by
+hand: `xmpp objects channel` and `xmpp objects separate` with `say /78 im
+test2` and `say /78 im test3` after them, a text box answered with `.some
+text`, a line typed into the group's conversation, and `group.py say "Night
+Owls" hello phone`. The phone was a Galaxy A16 with Android 16, reaching
+Prosody over USB (`adb reverse`, see "XMPP server (Prosody)" above).
+
+| Client | What it showed |
+|---|---|
+| Dino 0.5.1 | Takes every address with a `$` as it is and lists the conversations by their addresses: `$control@`, `$local@`, `$dialogs@`, `$objects@`, `obj$4760805b-…@` and `group$night\20owls@bot.rig.test`, the escape `\20` shown as it is. It titles a conversation with the address, not with the nickname the messages carry. Arrived, each in its conversation: `the objects mode is separate`, `Asker box: test2` from `$objects@`, `test3` from the object's own address, `#2 Asker box 2: answered with "some text"`, and the owner's `test from dino` in the group came back as `Sit Bot: test from dino`. The group's conversation was unencrypted (an open padlock in the message box); whether it had to be switched, as on 2026-11-20, was not noted. Everything else was fine, by the owner's account |
+| Conversations 2.21.2 | Takes the group's address as it is and titles the conversation with it, `group$night\20o…`, the escape shown as it is. `Rig Owner: hello phone` arrived, and the owner's `Test hello`, sent twice, came back each time as `Sit Bot: Test hello`. The conversation was unencrypted (the message box read "Unencrypted message"); whether it started so was not noted. Everything else was fine, by the owner's account |
+
+No client of the three turns `\20` back into a space. The owner accepts
+that: the escape stays (XEP-0106), and a client that knows it would show the
+space.
 
 Not covered on this rig: a hypergrid visitor's address, an IM from a
 script, offline IMs (which the rig cannot produce), an avatar with a display name of its

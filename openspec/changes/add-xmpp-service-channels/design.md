@@ -69,7 +69,7 @@ A function gives the channel (`control`, `local`, `dialogs`, `objects`, `groups`
 
 ### The gateway is made with the bot and connected later, and holds the channels
 
-A small `Channels` value (five booleans, `control`, `local` and `objects` true, and the objects mode, `local`) is a field of `Gateway`. The startup script's head runs before the component may be connected, so making the gateway and connecting it are two steps: `Gateway::new` in `Bot::new`, and `Gateway::connect` where `start_gateway` is called, after the head. An `xmpp` command of the head then sets the channels of a gateway that exists and is not connected yet. `Gateway::switch` and `Gateway::set_mode` change the state and return the command's answer, the lines for the operator log, and whether `dialogs` was switched on, upon which the main loop hands the waiting dialogs over to be announced; the presence that changed goes out with the next `update_presence`.
+A small `Channels` value (five booleans, all but `groups` true, and the objects mode, `local`) is a field of `Gateway`. The startup script's head runs before the component may be connected, so making the gateway and connecting it are two steps: `Gateway::new` in `Bot::new`, and `Gateway::connect` where `start_gateway` is called, after the head. An `xmpp` command of the head then sets the channels of a gateway that exists and is not connected yet. `Gateway::switch` and `Gateway::set_mode` change the state and return the command's answer, the lines for the operator log, and whether `dialogs` was switched on, upon which the main loop hands the waiting dialogs over to be announced; the presence that changed goes out with the next `update_presence`.
 
 *Why not a copy of the state in `Bot`,* as first planned: it would be a second holder of the same thing, kept in step by hand, only to bridge the moment before the gateway is started.
 
@@ -89,7 +89,7 @@ The request gives objects two controls, and they are kept apart: the objects mod
 | `channel` | `$objects` | `Collar: locked` | none | `objects` on |
 | `separate` | `obj$<uuid>` | `locked` | `Collar` | `objects` on |
 
-*Why `objects` is on from the start.* The mode the bot starts in would otherwise do nothing, and an object's messages reach the owners today; starting with them off would lose them silently on upgrade.
+*Why `objects` is on from the start.* The mode the bot starts in would otherwise do nothing, and an object's messages reach the owners today; starting with them off would lose them silently on upgrade. `dialogs` is on from the start as well: a dialog is something an object wants of the avatar now, there are few of them, and an owner who has to switch the channel on first learns of the dialog too late. Only `groups` starts off, for the volume.
 
 *Why `[im]` in the mode `local`.* Local chat already marks every line that is not plain speech with its kind in brackets (`Collar [owner]: ready`), and an owner has to be able to tell a script's instant message, which only the avatar got, from something said aloud. The record's own kind, `object`, would read as "said by an object", which every such line is.
 
@@ -98,6 +98,10 @@ The request gives objects two controls, and they are kept apart: the objects mod
 *An object without a UUID in the mode `separate`* has no address of its own to come from, and is sent as the mode `channel` sends it. It used to come from the bare domain; moving it keeps everything of objects under the one switch.
 
 `$objects` shows as available only in the mode `channel`, where it is the place to look; in the other modes it is a contact that at most passes on the rare message without a UUID.
+
+### A channel is online when it is on
+
+`$dialogs`, `$objects` (in the mode `channel`) and the groups' addresses show as online for as long as their channel is on and the bot runs; only `$local` goes offline when the avatar is in no region, and `$control` says so in its status. The first cut tied all of them to the region, and so every teleport took every contact offline for a moment and brought it back, a group's too, though the avatar was in it all along. What an owner reads from the dot is "is this switched on", which the switch answers; whether the avatar is in a region is what `$control` is for. A group's address still goes offline when the session ends, because the bot forgets the groups then and so has no address to show.
 
 ### What is off is dropped where it arises, and answers always go out
 
@@ -177,7 +181,7 @@ What `$dialogs` and a group channel carry out goes through `control_as` with `In
 ## Migration Plan
 
 1. The owner adds `$control@<domain>` and `$local@<domain>` to the contacts, and removes the bare domain, `local@<domain>` and the `obj-<uuid>` contacts. Until then a command sent to the old address comes back with the new address in the error.
-2. To have dialogs and groups from the start, or objects elsewhere than in local chat, a startup script begins with `xmpp enable dialogs groups` and `xmpp objects channel` or `xmpp objects separate`.
+2. To have groups from the start, or objects elsewhere than in local chat, a startup script begins with `xmpp enable groups` and `xmpp objects channel` or `xmpp objects separate`.
 3. Going back is running the previous build: nothing is stored.
 
 ## Open Questions

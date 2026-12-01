@@ -26,7 +26,7 @@ In an XMPP client the gateway's own contacts sit among the avatars and look like
 - **Switching channels on and off**, from every interface:
   - `xmpp enable <channel>...` and `xmpp disable <channel>...`, with the channels `control`, `local`, `dialogs`, `objects` and `groups`; `groups` stands for all group channels together, and `objects` for the instant messages of objects in whatever mode.
   - `xmpp status` lists the channels, whether each is on, the objects mode, and the addresses, the groups' among them.
-  - `control`, `local` and `objects` are on when the bot starts, `dialogs` and `groups` are off. A setting lasts until the bot exits. `xmpp` is a setting command of the startup script, so a script that begins with `xmpp enable dialogs groups` has them on from the start.
+  - `control`, `local`, `dialogs` and `objects` are on when the bot starts, `groups` is off. A setting lasts until the bot exits. `xmpp` is a setting command of the startup script, so a script that begins with `xmpp enable groups` has them on from the start.
   - A channel that is off shows as offline, sends nothing, and answers a message with an error that says how to switch it on. Avatars' addresses are not a channel and cannot be switched off.
 
 Not in this change: a config key for the channels the bot starts with (the startup script does it); multi-user chat rooms (XEP-0045) for local chat or for groups; listing the channels through service discovery or pushing them into the owner's contact list; answering a dialog by a rule; a channel for the friends list, for payments or for permission requests.

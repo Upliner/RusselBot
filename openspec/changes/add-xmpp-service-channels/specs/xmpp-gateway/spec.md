@@ -3,11 +3,11 @@
 ## ADDED Requirements
 
 ### Requirement: Service channels
-The gateway SHALL have five service channels, each on or off: `control`, the address `$control@<domain>`; `local`, `$local@<domain>`; `dialogs`, `$dialogs@<domain>`; `objects`, the instant messages of objects (see "Object instant messages"); and `groups`, the addresses of all the avatar's groups (see "Group addresses"). When the bot starts, `control`, `local` and `objects` SHALL be on and `dialogs` and `groups` off. A state SHALL last until an `xmpp` command changes it or the bot exits.
+The gateway SHALL have five service channels, each on or off: `control`, the address `$control@<domain>`; `local`, `$local@<domain>`; `dialogs`, `$dialogs@<domain>`; `objects`, the instant messages of objects (see "Object instant messages"); and `groups`, the addresses of all the avatar's groups (see "Group addresses"). When the bot starts, `control`, `local`, `dialogs` and `objects` SHALL be on and `groups` off. A state SHALL last until an `xmpp` command changes it or the bot exits.
 
 #### Scenario: Fresh start
 - **WHEN** the bot starts with an `[xmpp]` table and no startup script
-- **THEN** `xmpp status` gives `control`, `local` and `objects` as `on` and `dialogs` and `groups` as `off`
+- **THEN** `xmpp status` gives `control`, `local`, `dialogs` and `objects` as `on` and `groups` as `off`
 
 #### Scenario: Kept across a login and a reconnection
 - **WHEN** `dialogs` was switched on, the session is lost and the avatar logs in again, and the XMPP server is restarted
@@ -79,8 +79,8 @@ Every `xmpp` command SHALL be carried out whether or not the avatar is connected
 - **THEN** the command exits with status 0 and `local` is off after the next login
 
 #### Scenario: XMPP server down
-- **WHEN** the component is not connected and `rslbot ctl xmpp enable dialogs` is run
-- **THEN** the command exits with status 0, and the dialogs channel is on once the component connects
+- **WHEN** the component is not connected and `rslbot ctl xmpp enable groups` is run
+- **THEN** the command exits with status 0, and the group channels are on once the component connects
 
 ### Requirement: Malformed xmpp commands
 `xmpp` without a further word, with a word other than `enable`, `disable`, `objects` and `status`, or `xmpp status` with a further argument, SHALL be answered with an error that names the forms. `xmpp objects` without a mode, with a word that is none of the three modes, or with more than one word SHALL be answered with an error that names the three. Nothing SHALL be changed by either.
@@ -106,7 +106,7 @@ Every `xmpp` command SHALL be carried out whether or not the avatar is connected
 
 #### Scenario: Default state with one group
 - **WHEN** the component `bot.example.org` is connected, nothing was switched, and the avatar is in `Builders` only
-- **THEN** `xmpp status` prints `connected: yes`, `control: on $control@bot.example.org`, `local: on $local@bot.example.org`, `dialogs: off $dialogs@bot.example.org`, `objects: on local`, `groups: off`, and `group$builders@bot.example.org`, a tab and `Builders`
+- **THEN** `xmpp status` prints `connected: yes`, `control: on $control@bot.example.org`, `local: on $local@bot.example.org`, `dialogs: on $dialogs@bot.example.org`, `objects: on local`, `groups: off`, and `group$builders@bot.example.org`, a tab and `Builders`
 
 #### Scenario: Groups listed while their channel is off
 - **WHEN** `groups` is off and the avatar is in `Builders`
@@ -198,7 +198,7 @@ While the `dialogs` channel is on, every script dialog that begins to wait (see 
 - **THEN** each owner receives one message from `$dialogs@<domain>` for dialog 6, and nothing is sent to the grid
 
 #### Scenario: Channel off
-- **WHEN** `dialogs` is off and a dialog arrives
+- **WHEN** `dialogs` was switched off and a dialog arrives
 - **THEN** the dialog waits and `dialog list` shows it, and the owners receive nothing
 
 #### Scenario: Switched on while dialogs wait
@@ -622,13 +622,13 @@ A message with a body that an owner sends to `$control@<domain>` while the `cont
 ### Requirement: Presence and subscriptions
 The bot SHALL approve a subscription request from an owner to any address of its domain with `subscribed`, and SHALL answer an owner's unsubscription with `unsubscribed`. It SHALL send presence to every owner for `$control@<domain>`, `$local@<domain>`, `$dialogs@<domain>`, `$objects@<domain>` and the address of every group the avatar is in when the component connects and when it stops, SHALL send the presence of each such address whenever what the table below gives for it changes, and SHALL answer an owner's presence probe with the current state:
 
-| Bot state | `$control` | `$local`, `$dialogs`, `$objects`, a group's address |
-|---|---|---|
-| The avatar is in a region | available, with the region's name as status | available |
-| Any other state while the bot runs | away, with status `not in a region` | unavailable |
-| The bot stopping | unavailable | unavailable |
+| Bot state | `$control` | `$local` | `$dialogs`, `$objects`, a group's address |
+|---|---|---|---|
+| The avatar is in a region | available, with the region's name as status | available | available |
+| Any other state while the bot runs | away, with status `not in a region` | unavailable | available |
+| The bot stopping | unavailable | unavailable | unavailable |
 
-An address of a channel that is off SHALL be unavailable in every state (see "A channel that is off"), and `$objects@<domain>` SHALL be unavailable as well while the objects mode is not `channel`. A group's address SHALL be available only while the bot knows the group as one of the avatar's: when the avatar leaves a group, or a group's address changes (see "Group addresses"), the address it had SHALL be sent as unavailable. The bare domain, avatar and object addresses, and every other address SHALL be answered as unavailable.
+So `$dialogs@<domain>` SHALL be available whenever the `dialogs` channel is on, `$objects@<domain>` whenever the `objects` channel is on and the objects mode is `channel`, and a group's address whenever the `groups` channel is on and the bot knows the group as one of the avatar's, in a region or not. An address of a channel that is off SHALL be unavailable in every state (see "A channel that is off"), and `$objects@<domain>` SHALL be unavailable as well while the objects mode is not `channel`. What the bot knows of the groups ends with the session (see `groups`, "The avatar's groups"), and the groups' addresses with it: when the avatar leaves a group, when a group's address changes (see "Group addresses"), and when the session ends, the address a group had SHALL be sent as unavailable. The bare domain, avatar and object addresses, and every other address SHALL be answered as unavailable.
 
 #### Scenario: Adding the bot
 - **WHEN** an owner adds `$control@russel.sl.example.org` to their contacts while the avatar is in region `Home`
@@ -640,7 +640,15 @@ An address of a channel that is off SHALL be unavailable in every state (see "A 
 
 #### Scenario: Grid lost
 - **WHEN** the grid session is lost and the bot waits to log in again, with all five channels on
-- **THEN** `$control@<domain>` shows as away with `not in a region`, and `$local@<domain>`, `$dialogs@<domain>` and the groups' addresses as offline
+- **THEN** `$control@<domain>` shows as away with `not in a region`, `$local@<domain>` and the groups' addresses, which the bot no longer knows, as offline, and `$dialogs@<domain>` stays online
+
+#### Scenario: Before the first login
+- **WHEN** the component connects while the bot has not logged in yet, with nothing switched
+- **THEN** `$dialogs@<domain>` shows as online, `$control@<domain>` as away, and `$local@<domain>` as offline
+
+#### Scenario: Groups during a teleport
+- **WHEN** `groups` is on, the avatar is in `Builders` and teleports to another region
+- **THEN** `group$builders@<domain>` stays online throughout, while `$local@<domain>` is offline until the avatar has arrived
 
 #### Scenario: Bare domain
 - **WHEN** an owner who has `russel.sl.example.org` among the contacts asks for its presence while the avatar is in a region
@@ -655,15 +663,15 @@ An address of a channel that is off SHALL be unavailable in every state (see "A 
 - **THEN** the owners see `group$dancers@<domain>` go offline
 
 #### Scenario: Objects mode
-- **WHEN** the avatar is in a region, `objects` is on and `xmpp objects channel` is carried out, and later `xmpp objects local`
-- **THEN** the owners see `$objects@<domain>` come online and then go offline
+- **WHEN** `objects` is on and `xmpp objects channel` is carried out, and later `xmpp objects local`
+- **THEN** the owners see `$objects@<domain>` come online and then go offline, whether or not the avatar is in a region
 
 #### Scenario: An object's own address
 - **WHEN** an owner's client probes `obj$<uuid>@<domain>` in the mode `separate`
 - **THEN** it is answered as unavailable
 
 #### Scenario: Channel off
-- **WHEN** `dialogs` is off and an owner's client probes `$dialogs@<domain>` while the avatar is in a region
+- **WHEN** `dialogs` was switched off and an owner's client probes `$dialogs@<domain>` while the avatar is in a region
 - **THEN** it is answered as unavailable
 
 ### Requirement: Messages wait while the component is disconnected

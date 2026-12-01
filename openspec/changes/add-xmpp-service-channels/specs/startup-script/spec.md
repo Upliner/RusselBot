@@ -18,8 +18,8 @@ The setting commands are every `perms` command, every `autoreply` command, every
 - **THEN** the bot answers `Away`
 
 #### Scenario: XMPP channels from the start
-- **WHEN** the config has an `[xmpp]` table and the script starts with `xmpp enable dialogs groups` and `xmpp disable local`, and a dialog arrives in the second the avatar enters its first region
-- **THEN** the owners receive the dialog's message, and `$local@<domain>` has shown as offline since the component connected
+- **WHEN** the config has an `[xmpp]` table and the script starts with `xmpp enable groups` and `xmpp disable local`, and a line of a group's chat arrives in the second the grid has told the avatar's groups
+- **THEN** the owners receive the line from the group's address, and `$local@<domain>` has shown as offline since the component connected
 
 #### Scenario: Setting command further down
 - **WHEN** the script has `say hello` followed by `rlv mode on`

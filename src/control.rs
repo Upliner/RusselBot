@@ -247,8 +247,8 @@ and passes nothing on. `xmpp objects` says where the instant messages of
 objects go: `local` among the local chat, `channel` to the one contact
 `$objects@...`, `separate` to a contact for each object, `obj$UUID@...`.
 `xmpp status` prints the channels with their addresses. The bot starts with
-`control`, `local` and `objects` on and the mode `local`. None of it is
-saved; the config's startup script sets it at every start.
+all but `groups` on and the mode `local`. None of it is saved; the config's
+startup script sets it at every start.
 
 The same commands, without `rslbot ctl` in front, are the lines of the
 config's startup script (`startup`), which the bot carries out when it

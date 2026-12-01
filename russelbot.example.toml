@@ -176,9 +176,9 @@ sit = "00000000-0000-0000-0000-000000000000"
 # messages with as a contact (jane.doe@russel.sl.example.org), local chat as
 # the contact $local@russel.sl.example.org, and send commands, as
 # `rslbot ctl` takes them, to $control@russel.sl.example.org. Script dialogs
-# ($dialogs@...) and the avatar's groups (group$NAME@...) are contacts too
-# once switched on: `xmpp enable dialogs groups`, which a startup script
-# can begin with. Everyone else is refused. The server needs the component
+# arrive from $dialogs@..., and the avatar's groups are contacts too
+# (group$NAME@...) once switched on: `xmpp enable groups`, which a startup
+# script can begin with. Everyone else is refused. The server needs the component
 # in its config; for Prosody:
 #   component_interfaces = { "127.0.0.1" }
 #   Component "russel.sl.example.org"
