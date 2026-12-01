@@ -1397,8 +1397,37 @@ the run and start at 1 with each start of the bot.
 | 377 | Text typed into a text box, the World tab, back | The text and the tick of "Show answered" are kept | Pass |
 | 378 | `ctl dialog ignore 7` and `ctl dialog answer 8 "from ctl"` while the tab is shown | The rows gone and the mark off within two seconds | Pass: `No dialog waits.` |
 
-Not run: the line the tab shows while the avatar is not connected, and
-anything on Second Life. Open there: what the grid does with the object's
-UUID in an answer (OpenSim ignores it and has the avatar say the label on
-the channel, heard in the whole region), and which index a viewer sends
-for a text box (the bot sends 0, which OpenSim does not read).
+Not run: the line the tab shows while the avatar is not connected.
+
+### Dialogs on Second Life
+
+From the logs of two runs on Second Life by the operator on 2026-12-01,
+the debug build with `--verbose`, RLV off, the commands given with
+`rslbot ctl`: `test/mvf/test_dlg.log`, the bot `MichaelVFox` standing in
+Porten Hill beside a second avatar that wears an OpenCollar collar and
+cuffs, and `test/an/test_dlg1.log`, the bot as that second account,
+`AnnaNovykova99`, wearing the collar itself. Whether an object heard an
+answer is read from what it did next: a line of chat, or its next menu
+within the same second. The logs hold no positions; the distance in item
+384 and the leaving in item 386 are the operator's word.
+
+| # | Inject | Expected | Result (2026-12-01, Second Life) |
+|---|---|---|---|
+| 379 | `ctl touch` on an object in the region that another avatar owns (`Slaughter Altar [M]`); `ctl dialog answer 1 OK` | The dialog waits, with the owner; the answer sent | Pass as far as seen: `dialog 1 of Slaughter Altar [M] <uuid>, owned by Mikey Orcenhall <uuid>, on channel -844458113: waits`, then `answered dialog 1 ... with "OK"`. The object did nothing that shows it heard. Second Life sends the owner's UUID, in all 39 dialogs of both runs, and a Resident's name as `AnnaNovykova99 Resident` |
+| 380 | `ctl say /1 an menu`, which the other avatar's collar and cuffs both answer; `ctl dialog answer` by number and label through the collar's menus, 21 times | A dialog of each object, each with its number; the objects hear the labels | Pass: dialogs 3 and 4 in the same second, of `Collar` and `Hera Cuffs`, both owned by the wearer; after `Grab`, `Unleash` and `LOCK` the collar said `You grab ...'s leash`, `You unleash ...` and `Access Denied`, and its next menu came within a second of each answer that leads to one. `LOCK` drew `Access Denied` alone and the cuffs' `Close` nothing, as they should; one `Grab` drew nothing: item 386. Each menu of the collar has a channel of its own; the cuffs keep one |
+| 381 | The collar's `Set Title`, a text box: `ctl dialog answer 20 test`; twice more with `""` | The text heard, with the index 0 the bot sends; an empty text sent | Pass: `answered dialog 20 ... with "test"` and, for 22 and 25, `with ""`; the collar's next menu in the same second each time. The title itself was not looked at |
+| 382 | `ctl dialog answer 23 "☑ Show"` | A label that is not ASCII is matched and heard | Pass: answered, the next menu in the same second |
+| 383 | The bot wearing the collar: `ctl touch` on it, two answers, and dialog 3 left waiting in Porten Hill; `ctl tp Azimunga 127 127`; four seconds after arriving, `ctl dialog answer 3 Settings` | The worn object hears the answer in the other region | Pass: `connected, in region "Azimunga"`, `answered dialog 3 of Collar <uuid> with "Settings"`, and dialog 4 of the same UUID in the same second. The simulator that got the answer had not sent the dialog |
+| 384 | `ctl touch` on an object in the region that another avatar owns (`Gantry Trapdoors x 6`), two answers, and dialog 8 left waiting; `ctl tp Azimunga 80 127`, about 47 m away and more than 20 m from the object; `ctl dialog answer 8 Utilities` and three answers more | The object hears the answers from there | Pass: `teleport arrived` within the region, then each of the four answers followed by the object's next menu within a second. The object used one channel for all its menus, so each replaced the one before |
+| 385 | `ctl dialog ignore 5` and `ctl dialog ignore 12` | Nothing sent | Pass: `ignored dialog 5 of Collar <uuid>` and no `ScriptDialogReply` in the log; the same for 12 |
+| 386 | In the first run: the avatar that wears the collar leaves while dialog 15 waits, and comes back half a minute later; `ctl dialog answer 15 Grab` in between | The command succeeds; the collar is not there to hear it | Pass: a `KillObject` at 05:30:53, `answered dialog 15 of Collar <uuid> with "Grab"` at 05:31:00 and neither a line of chat nor a menu after it, where the three `Grab` before each drew both within a second; at 05:31:26 a `KillObject`, two `AvatarAppearance` and some thirty `ObjectUpdate`, and at 05:31:40 the collar answered `/1 an menu` again. That the avatar left is the operator's word; the log shows it only so |
+
+Not tried on Second Life: a text box answered from more than 20 metres or
+after a teleport; an answer to an object left behind in another region,
+and to one that has moved more than 20 metres within the region since it
+showed the dialog; an object of a group; the RLV rule for channel 0; the Dialogs tab. Not determined: what
+the grid does with the object's UUID in an answer, as every answer carried
+the one the dialog gave (OpenSim ignores it and has the avatar say the
+label on the channel, heard in the whole region). Which index a viewer
+sends for a text box was read from the viewers' source and is 0, as the
+bot sends (`design.md` of `add-script-dialogs`, Open Questions).

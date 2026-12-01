@@ -50,9 +50,17 @@ told: its about text was 516 bytes, more than the simulator connection
 carries, and the run was not logged verbosely. The RLV restrictions on the
 scans have not been tried on Second Life.
 Script dialogs, the `dialog` commands, the RLV rule for answers on channel
-0 and the Dialogs tab are verified there too (2026-11-27); nothing of them
-has been tried on Second Life, where it is not known what the grid does
-with the object's UUID an answer names.
+0 and the Dialogs tab are verified there too (2026-11-27). On Second Life
+(2026-12-01, two accounts, 39 dialogs) the `dialog` commands were tried:
+menus of objects in the region and of things worn by the bot's avatar and
+by another were answered and the objects reacted, as they did to a text
+box's text, to an empty one and to a label that is not ASCII; an answer was
+heard from more than 20 metres from the object, and one to a dialog of a
+worn collar after a teleport to another region; one to the collar of an
+avatar that had left was not. Not tried there: a text box answered
+from afar or after a teleport, an object of a group, the RLV rule and the
+Dialogs tab. What the grid does with the object's UUID an answer names is
+not known: every answer named the right one.
 The movement, teleport-offer and touch commands have not been tried on
 Second Life yet, and neither has `persist` with the position tracking under
 it: whether Second Life answers the bot's question about a seat, and the
@@ -2209,14 +2217,15 @@ send, up to 254 bytes, and may be empty. An answer needs the avatar in a
 region; what was wrong with a refused one is said, and the dialog keeps
 waiting.
 
-What waits: the latest dialog of each object and channel, so a menu that
-is sent again replaces the one before, whose number then names nothing;
-at least the last 100; all of them until the session ends. A dialog of
-something the avatar wears can still be answered after a teleport. One of
-an object left behind can be answered too, and the command succeeds, but
-the object is not there to hear it. The 100 dialogs answered or ignored
-last are kept, for `dialog list all` and the page, until the bot stops;
-they cannot be answered again.
+What waits: the latest dialog of each object and channel, so a menu that is
+sent again replaces the one before, whose number then names nothing; at
+least the last 100; all of them until the session ends. An object that
+stays where it is hears the answer however far the avatar has gone from it
+within the region. A dialog of something the avatar wears can still be
+answered after a teleport. One of an object left behind can be answered
+too, and the command succeeds, but the object is not there to hear it. The
+100 dialogs answered or ignored last are kept, for `dialog list all` and
+the page, until the bot stops; they cannot be answered again.
 
 While [RLV](#rlv) is on, an answer on channel 0 is refused while `sendchat`
 or a `redirchat` is held, as RLV viewers do, since it is chat the avatar
