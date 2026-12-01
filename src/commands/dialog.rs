@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::control::DialogRequest;
-use crate::dialogs::{Closing, Received};
+use crate::dialogs::{Answer, Closing, Dialog, Received};
 
 impl Commands {
     /// A script showed the avatar a dialog: it waits for the operator.
@@ -25,6 +25,17 @@ impl Commands {
         self.dialogs.take_changed()
     }
 
+    /// The dialogs that began to wait and those that were answered or
+    /// ignored since this was last asked, for the XMPP gateway.
+    pub fn take_dialog_events(&mut self) -> Vec<crate::dialogs::Event> {
+        self.dialogs.take_events()
+    }
+
+    /// The dialogs that wait, in the order of their numbers.
+    pub fn dialogs_waiting(&self) -> Vec<crate::dialogs::Dialog> {
+        self.dialogs.waiting().to_vec()
+    }
+
     /// A login succeeded: the page asks for the dialogs again.
     pub fn dialogs_session_began(&mut self) {
         self.dialogs.session_began();
@@ -38,20 +49,10 @@ impl Commands {
                 Ok(Done::Answer((!text.is_empty()).then_some(text)))
             }
             DialogRequest::Answer { which, label, index } => {
-                let grid = grid.ok_or(NOT_CONNECTED)?;
-                grid.present()?;
-                let dialog = self.dialogs.named(&which)?.clone();
-                let answer = dialog.answer(&label, index.as_deref())?;
-                // The restrictions come last: a command that names no
-                // dialog or no button is told that.
-                let allowed = self.limits(&*grid).dialog_answer(dialog.channel);
-                allowed.map_err(|refusal| self.refused(refusal))?;
-                grid.answer_dialog(dialog.object, dialog.channel, answer.index, &answer.label, now)?;
-                self.dialogs.close(dialog.number, Closing::Answered(answer.label.clone()));
-                let done = format!("answered {dialog} with \"{}\"", answer.label);
-                self.tell(format!("{}: dialog answer: {done}", self.origin.tag()));
-                Ok(Done::Answer(Some(done)))
+                self.dialog_answer(&which, grid, now, |dialog| dialog.answer(&label, index.as_deref()))
             }
+            // The same answer, named as the XMPP dialogs contact names it.
+            DialogRequest::Reply { which, reply } => self.dialog_answer(&which, grid, now, |dialog| dialog.reply(&reply)),
             DialogRequest::Ignore(which) => {
                 let dialog = self.dialogs.named(&which)?.clone();
                 self.dialogs.close(dialog.number, Closing::Ignored);
@@ -60,6 +61,31 @@ impl Commands {
                 Ok(Done::Answer(Some(done)))
             }
         }
+    }
+
+    /// Answers the waiting dialog `which` names with what `answer` makes
+    /// of it, as a viewer does when its user presses a button or sends a
+    /// text.
+    fn dialog_answer<G: Grid>(
+        &mut self,
+        which: &str,
+        grid: Option<&mut G>,
+        now: Instant,
+        answer: impl FnOnce(&Dialog) -> Result<Answer, String>,
+    ) -> Result<Done, String> {
+        let grid = grid.ok_or(NOT_CONNECTED)?;
+        grid.present()?;
+        let dialog = self.dialogs.named(which)?.clone();
+        let answer = answer(&dialog)?;
+        // The restrictions come last: a command that names no dialog or
+        // no button is told that.
+        let allowed = self.limits(&*grid).dialog_answer(dialog.channel);
+        allowed.map_err(|refusal| self.refused(refusal))?;
+        grid.answer_dialog(dialog.object, dialog.channel, answer.index, &answer.label, now)?;
+        self.dialogs.close(dialog.number, Closing::Answered(answer.label.clone()));
+        let done = format!("answered {dialog} with \"{}\"", answer.label);
+        self.tell(format!("{}: dialog answer: {done}", self.origin.tag()));
+        Ok(Done::Answer(Some(done)))
     }
 }
 

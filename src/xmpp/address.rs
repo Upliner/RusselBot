@@ -1,15 +1,32 @@
 //! Contact addresses: the local parts made from avatars' names (with the
-//! escapes of XEP-0106) and objects' UUIDs, the addresses a stanza is sent
-//! to and from, the owners, and the UUIDs the bot has used addresses for.
+//! escapes of XEP-0106), the gateway's own, which all have a `$`, the
+//! addresses a stanza is sent to and from, the owners, and the UUIDs the
+//! bot has used addresses for.
 
+use super::channels::Channel;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+/// What every local part has that is not an avatar's.
+pub const MARK: char = '$';
+/// The local part of the control contact.
+pub const CONTROL: &str = "$control";
 /// The local part of the local chat contact.
-pub const LOCAL: &str = "local";
+pub const LOCAL: &str = "$local";
+/// The local part of the dialogs contact.
+pub const DIALOGS: &str = "$dialogs";
+/// The local part of the one contact for all objects.
+pub const OBJECTS: &str = "$objects";
 /// The local parts of objects start with this.
-pub const OBJECT_PREFIX: &str = "obj-";
+pub const OBJECT_PREFIX: &str = "obj$";
+/// The local parts of groups start with this.
+pub const GROUP_PREFIX: &str = "group$";
+/// What the local chat contact was before the `$`. It stays no avatar's,
+/// so that a message meant for local chat is not sent to one.
+pub const OLD_LOCAL: &str = "local";
+/// The longest local part an address may have, in bytes.
+const MAX_LOCAL: usize = 1023;
 
 /// The characters XEP-0106 escapes, with their escapes.
 const ESCAPES: [(char, &str); 10] = [
@@ -76,7 +93,8 @@ pub fn unescape_local(text: &str) -> String {
 /// The local part of an avatar's address: `first`, or `first.last` when
 /// the last name is not `Resident`, from its legacy name `First Last`, in
 /// lower case and escaped; its UUID when the name is not known or would
-/// give the local chat contact, a UUID or an object's address.
+/// give what local chat's address was, a UUID, or a local part with the
+/// `$` of the gateway's own addresses.
 pub fn avatar_local(legacy: &str, id: Uuid) -> String {
     let fallback = || id.hyphenated().to_string();
     let legacy = legacy.trim();
@@ -90,7 +108,7 @@ pub fn avatar_local(legacy: &str, id: Uuid) -> String {
         None => lower.clone(),
     };
     let local = escape_local(&name);
-    if local == LOCAL || local.starts_with(OBJECT_PREFIX) || Uuid::parse_str(&local).is_ok() || local.len() > 1023 {
+    if local == OLD_LOCAL || local.contains(MARK) || Uuid::parse_str(&local).is_ok() || local.len() > MAX_LOCAL {
         return fallback();
     }
     local
@@ -100,17 +118,73 @@ pub fn object_local(id: Uuid) -> String {
     format!("{OBJECT_PREFIX}{}", id.hyphenated())
 }
 
+/// The local part of a group's address: `group$` and the name in lower
+/// case, escaped; `group$` and the UUID when the name is `shared` with
+/// another of the avatar's groups, is empty, is a UUID, starts or ends
+/// with a space (which no escaped local part may), or has a character an
+/// XMPP server would not take: anything but letters, digits, spaces and
+/// printable ASCII.
+pub fn group_local(name: &str, id: Uuid, shared: bool) -> String {
+    let by_id = || format!("{GROUP_PREFIX}{}", id.hyphenated());
+    let lower = name.to_lowercase();
+    let taken = |ch: char| ch.is_alphanumeric() || ch == ' ' || ch.is_ascii_graphic();
+    if shared || lower.is_empty() || lower != lower.trim() || Uuid::parse_str(&lower).is_ok() || !lower.chars().all(taken) {
+        return by_id();
+    }
+    let local = format!("{GROUP_PREFIX}{}", escape_local(&lower));
+    match local.len() > MAX_LOCAL {
+        true => by_id(),
+        false => local,
+    }
+}
+
+/// The group the part after `group$` of an address stands for, as a
+/// `group` command takes it: a UUID, or the name with its escapes undone.
+pub fn group_named(rest: &str) -> String {
+    match Uuid::parse_str(rest) {
+        Ok(id) => id.hyphenated().to_string(),
+        Err(_) => unescape_local(rest),
+    }
+}
+
 /// Who a stanza is addressed to, within the component's domain.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Contact {
-    /// The bare domain: commands.
+    /// The bare domain: the gateway itself, which is no contact.
+    Gateway,
+    /// `$control@`: commands.
     Control,
-    /// `local@`: local chat.
+    /// `$local@`: local chat.
     Local,
+    /// `$dialogs@`: script dialogs.
+    Dialogs,
+    /// `$objects@`: the instant messages of all objects.
+    Objects,
+    /// A group's address: what follows `group$`, in lower case.
+    Group(String),
     /// An object's address.
     Object,
+    /// Nobody: `local`, where local chat used to be, with the local part
+    /// that took its place; and any other local part with a `$` that is
+    /// none of the above.
+    Nobody(Option<&'static str>),
     /// Any other local part: an avatar.
     Avatar(String),
+}
+
+impl Contact {
+    /// The service channel the contact belongs to, if it is one that can
+    /// be switched off.
+    pub fn channel(&self) -> Option<Channel> {
+        match self {
+            Contact::Control => Some(Channel::Control),
+            Contact::Local => Some(Channel::Local),
+            Contact::Dialogs => Some(Channel::Dialogs),
+            Contact::Objects | Contact::Object => Some(Channel::Objects),
+            Contact::Group(_) => Some(Channel::Groups),
+            Contact::Gateway | Contact::Nobody(_) | Contact::Avatar(_) => None,
+        }
+    }
 }
 
 /// The contact `to` names, when it is an address of `domain`; the resource
@@ -125,14 +199,23 @@ pub fn contact(to: &str, domain: &str) -> Option<Contact> {
         return None;
     }
     Some(match local {
-        None => Contact::Control,
+        None => Contact::Gateway,
         Some(local) => {
             let local = local.to_lowercase();
             match local.as_str() {
                 "" => return None,
+                CONTROL => Contact::Control,
                 LOCAL => Contact::Local,
+                DIALOGS => Contact::Dialogs,
+                OBJECTS => Contact::Objects,
+                OLD_LOCAL => Contact::Nobody(Some(LOCAL)),
                 _ if local.starts_with(OBJECT_PREFIX) => Contact::Object,
-                _ => Contact::Avatar(local),
+                _ => match local.strip_prefix(GROUP_PREFIX) {
+                    Some("") => Contact::Nobody(None),
+                    Some(rest) => Contact::Group(rest.to_string()),
+                    None if local.contains(MARK) => Contact::Nobody(None),
+                    None => Contact::Avatar(local),
+                },
             }
         }
     })
@@ -255,38 +338,150 @@ mod tests {
     }
 
     #[test]
-    fn names_that_would_be_another_contact() {
+    fn avatar_called_local() {
         assert_eq!(avatar_local("local Resident", id(2)), id(2).to_string());
         assert_eq!(avatar_local("Local", id(2)), id(2).to_string());
-        assert_eq!(avatar_local("obj-x Resident", id(2)), id(2).to_string());
-        assert_eq!(avatar_local("Obj-1 Smith", id(2)), id(2).to_string());
         assert_eq!(avatar_local(&format!("{} Resident", id(9)), id(2)), id(2).to_string());
-        // Only exactly `local` is the chat contact.
+        // Only exactly `local` was the chat contact.
         assert_eq!(avatar_local("local Doe", id(2)), "local.doe");
     }
 
     #[test]
+    fn name_with_a_dollar_sign() {
+        for name in [
+            "$control Resident",
+            "group$builders Resident",
+            "$Local",
+            "Cash$ Money",
+            "obj$x Smith",
+            "a b$",
+        ] {
+            assert_eq!(avatar_local(name, id(2)), id(2).to_string(), "{name}");
+        }
+    }
+
+    #[test]
+    fn name_that_starts_with_obj() {
+        assert_eq!(avatar_local("obj-x Resident", id(2)), "obj-x");
+        assert_eq!(avatar_local("Obj-1 Smith", id(2)), "obj-1.smith");
+    }
+
+    #[test]
     fn objects() {
-        assert_eq!(object_local(id(0xC0)), format!("obj-{}", id(0xC0)));
+        assert_eq!(object_local(id(0xC0)), format!("obj${}", id(0xC0)));
+    }
+
+    const DOMAIN: &str = "russel.sl.example.org";
+
+    fn to(local: &str) -> Option<Contact> {
+        contact(&format!("{local}@{DOMAIN}"), DOMAIN)
     }
 
     #[test]
     fn contacts_of_the_domain() {
-        let domain = "russel.sl.example.org";
-        assert_eq!(contact("russel.sl.example.org", domain), Some(Contact::Control));
-        assert_eq!(contact("Russel.SL.example.org/x", domain), Some(Contact::Control));
-        assert_eq!(contact("local@russel.sl.example.org", domain), Some(Contact::Local));
-        assert_eq!(contact("LOCAL@russel.sl.example.org/r", domain), Some(Contact::Local));
+        assert_eq!(contact("russel.sl.example.org", DOMAIN), Some(Contact::Gateway));
+        assert_eq!(contact("Russel.SL.example.org/x", DOMAIN), Some(Contact::Gateway));
+        for (local, contact) in [
+            ("$control", Contact::Control),
+            ("$local", Contact::Local),
+            ("$dialogs", Contact::Dialogs),
+            ("$objects", Contact::Objects),
+        ] {
+            assert_eq!(to(local), Some(contact.clone()), "{local}");
+            // In any letter case, and with a resource.
+            let shouted = format!("{}@Russel.SL.Example.org/phone", local.to_uppercase());
+            assert_eq!(super::contact(&shouted, DOMAIN), Some(contact), "{shouted}");
+        }
+        assert_eq!(to("group$builders"), Some(Contact::Group("builders".into())));
+        assert_eq!(to("Group$Night\\20Owls"), Some(Contact::Group("night\\20owls".into())));
+        assert_eq!(to(&format!("GROUP${}", id(4))), Some(Contact::Group(id(4).to_string())));
+        assert_eq!(to(&format!("obj${}", id(3))), Some(Contact::Object));
+        assert_eq!(to(&format!("OBJ${}", id(3))), Some(Contact::Object));
+        assert_eq!(to("Jane.Doe"), Some(Contact::Avatar("jane.doe".into())));
+        assert_eq!(contact("jane.doe@other.example.org", DOMAIN), None);
+        assert_eq!(contact("$control@other.example.org", DOMAIN), None);
+        assert_eq!(contact("@russel.sl.example.org", DOMAIN), None);
+    }
+
+    #[test]
+    fn addresses_that_stand_for_nobody() {
+        // Where local chat was: the error names where it is.
+        assert_eq!(to("local"), Some(Contact::Nobody(Some("$local"))));
+        assert_eq!(to("LOCAL"), Some(Contact::Nobody(Some("$local"))));
+        // A `$` and none of the gateway's own.
+        for local in ["$friends", "x$y", "group$", "$", "$control2", "jane$doe"] {
+            assert_eq!(to(local), Some(Contact::Nobody(None)), "{local}");
+        }
+    }
+
+    #[test]
+    fn an_old_object_address_is_an_avatars() {
+        let old = format!("obj-{}", id(3));
+        assert_eq!(to(&old), Some(Contact::Avatar(old)));
+    }
+
+    #[test]
+    fn the_channel_a_contact_belongs_to() {
+        assert_eq!(Contact::Control.channel(), Some(Channel::Control));
+        assert_eq!(Contact::Local.channel(), Some(Channel::Local));
+        assert_eq!(Contact::Dialogs.channel(), Some(Channel::Dialogs));
+        assert_eq!(Contact::Objects.channel(), Some(Channel::Objects));
+        assert_eq!(Contact::Object.channel(), Some(Channel::Objects));
+        assert_eq!(Contact::Group("x".into()).channel(), Some(Channel::Groups));
+        for contact in [Contact::Gateway, Contact::Nobody(None), Contact::Avatar("jane.doe".into())] {
+            assert_eq!(contact.channel(), None);
+        }
+    }
+
+    #[test]
+    fn group_addresses() {
+        // Ordinary name; name with a space.
+        assert_eq!(group_local("Builders", id(1), false), "group$builders");
+        assert_eq!(group_local("Night Owls", id(1), false), "group$night\\20owls");
+        // Two groups with one name: each its UUID.
+        assert_eq!(group_local("Friends", id(1), true), format!("group${}", id(1)));
+        assert_eq!(group_local("friends", id(2), true), format!("group${}", id(2)));
+        // One of the two is left: the name again.
+        assert_eq!(group_local("friends", id(2), false), "group$friends");
+        // A name that cannot be an address.
+        for name in ["Party \u{1F389}", "", "Tab\there", "caf\u{e9} \u{2014} bar", " Padded", "Padded "] {
+            assert_eq!(group_local(name, id(3), false), format!("group${}", id(3)), "{name:?}");
+        }
+        assert_eq!(group_local(&id(9).to_string(), id(3), false), format!("group${}", id(3)));
+        assert_eq!(group_local(&"x".repeat(1100), id(3), false), format!("group${}", id(3)));
+        // Letters and digits of any script keep the name.
         assert_eq!(
-            contact(&format!("obj-{}@russel.sl.example.org", id(3)), domain),
-            Some(Contact::Object)
+            group_local(
+                "\u{411}\u{443}\u{434}\u{456}\u{432}\u{435}\u{43b}\u{44c}\u{43d}\u{438}\u{43a}\u{438} 2",
+                id(3),
+                false
+            ),
+            "group$\u{431}\u{443}\u{434}\u{456}\u{432}\u{435}\u{43b}\u{44c}\u{43d}\u{438}\u{43a}\u{438}\\202"
         );
-        assert_eq!(
-            contact("Jane.Doe@russel.sl.example.org", domain),
-            Some(Contact::Avatar("jane.doe".into()))
-        );
-        assert_eq!(contact("jane.doe@other.example.org", domain), None);
-        assert_eq!(contact("@russel.sl.example.org", domain), None);
+        assert_eq!(group_local("Cash$ & Co.", id(3), false), "group$cash$\\20\\26\\20co.");
+    }
+
+    #[test]
+    fn the_way_back_from_a_group_address() {
+        for name in [
+            "Builders",
+            "Night Owls",
+            "Cash$ & Co.",
+            "a/b:c@d",
+            "\u{411}\u{443}\u{434}",
+            "back\\slash",
+            "a\\20b",
+        ] {
+            let local = group_local(name, id(1), false);
+            let Some(Contact::Group(rest)) = to(&local) else {
+                panic!("{local} is no group's address");
+            };
+            assert_eq!(group_named(&rest), name.to_lowercase(), "{name}");
+        }
+        let Some(Contact::Group(rest)) = to(&group_local("Friends", id(7), true)) else {
+            panic!("no group's address");
+        };
+        assert_eq!(group_named(&rest), id(7).to_string());
     }
 
     #[test]

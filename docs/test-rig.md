@@ -130,7 +130,8 @@ a CA of the rig's own, `test-rig/prosody/certs/rig-ca.crt`, which
 
 `test-rig/xmpp.py ACCOUNT [ACTION...]` is a minimal client for the
 checklists: it logs in, sends presence, carries out actions such as
-`msg:bot.rig.test:status` or `sub:bot.rig.test`, and prints every stanza it
+`'msg:$control@bot.rig.test:status'` or `'sub:$control@bot.rig.test'` (in
+single quotes, for the shell's sake of the `$`), and prints every stanza it
 receives. Any desktop client works too, with the account and server
 `127.0.0.1`, port 5222, encryption off.
 
@@ -650,6 +651,7 @@ rslbot ctl say /79 give        # the second box gives the bot a copy of its scri
 test-rig/asker.py 14 give=4 nobox   # Rig Owner itself gives the bot the script, and prints the answer
 rslbot ctl say /78 dialog -7700 Red Green Blue   # the first box shows the bot a dialog with three buttons on channel -7700
 rslbot ctl say /79 textbox -7701   # the second box shows the bot a text box on channel -7701
+rslbot ctl say /78 im locked       # the first box sends the bot the instant message `locked`
 ```
 
 The number after `ask` is the permission bits: 16 trigger animations, 4
@@ -660,7 +662,8 @@ after the channel; a text box asks `Type a text`. After either, the box
 listens on that channel as well and says `heard <channel>: <message> from
 <name>` on channel 0 for what is said there, which is how the bot's answer
 to a dialog shows; on channel 0 itself it does not listen, since an answer
-there is chat everyone hears. `Rig Owner`
+there is chat everyone hears. `im` sends the speaker the words after it
+with `llInstantMessage`, an instant message from an object. `Rig Owner`
 cannot be logged in twice, so `asker.py` and `listen.py` take turns. Boxes
 from an earlier run have to go first, or every request is made twice: on
 the OpenSim console `change region Target`, `delete object name "Asker
@@ -783,6 +786,85 @@ speaks as `Rig Owner` (address `rig.owner@bot.rig.test`).
 | 176 | Owner: `msg:bot.rig.test:quit` | `ok`, then unavailable presence from both addresses; the bot logs out and exits 0 | Pass (before a fix the same day, the unavailable presence went out twice) |
 | 177 | Config with a wrong `secret` | `the server refused: not-authorized (...)` naming `bot.rig.test`, retried after 5 and 10 s; the secret nowhere in the log; `rslbot ctl status` answered | Pass |
 | 178 | Owner: `im "Rig Owner" see you later` and `help` to the domain | `sent to Rig Owner <uuid>` once the name is found; the command list | Pass |
+
+### Service channels
+
+Items 166 to 178 above were run with the addresses of that time: the bare
+domain for commands, `local@` for local chat and `obj-<uuid>@` for an
+object. Since `add-xmpp-service-channels` these are `$control@`, `$local@`
+and, in the objects mode `separate`, `obj$<uuid>@`; the items below are the
+runs with the new addresses.
+
+Before anything was built on the `$`, the build of the day before was asked
+whether Prosody carries such addresses at all:
+
+| # | Inject | Expected | Result (2026-12-01, OpenSim feccd9cc53, Prosody 13.0.7) |
+|---|---|---|---|
+| 387 | The build before the change; owner: `'msg:$control@bot.rig.test:x'`, `'msg:group$a\20b@bot.rig.test:x'`, `'msg:obj$<a uuid>@bot.rig.test:x'` | each stanza reaches the component with its local part as it was sent, and the bot's error comes back from that same address | Pass: the bot (which then took each for an avatar's name) logged `im refused: the grid knows no avatar named "$control"`, `"group$a b"` and `"obj$1111...5555"`, and the three `item-not-found` errors came back from `$control@bot.rig.test`, `group$a\20b@bot.rig.test` and `obj$1111...5555@bot.rig.test` |
+
+The runs below were made with the debug build, the config of item 1
+without `sit` plus `socket = true`, `[logs]` with `im` and `chat`, the
+`[xmpp]` table of [XMPP server (Prosody)](#xmpp-server-prosody) and a
+`RUSSELBOT_SOCK` of the run's own. The owner's side is
+`test-rig/xmpp.py owner`, kept logged in while the commands were given;
+`<box>` is the first asker box's UUID.
+
+| # | Inject | Expected | Result (2026-12-01, OpenSim feccd9cc53, Prosody 13.0.7) |
+|---|---|---|---|
+| 388 | Owner: `'sub:$control@bot.rig.test' 'sub:$local@bot.rig.test'` | `subscribed` for both; `$control@` available with status `Target`, `$local@` available | Pass |
+| 389 | Owner: `msg:bot.rig.test:status`, `msg:local@bot.rig.test:hello`, `'msg:$friends@bot.rig.test:hello'` | an error for each, naming `$control@bot.rig.test` for the domain and `$local@bot.rig.test` for `local@`; no command carried out, nothing said, no IM sent | Pass: `service-unavailable` `the domain itself takes no messages; commands go to $control@bot.rig.test`; `item-not-found` `this address is nobody's; write to $local@bot.rig.test`; `item-not-found` ``$friends@bot.rig.test is no address of this bot; `xmpp status` lists them`` |
+| 390 | Owner: `'msg:$control@bot.rig.test:xmpp status'` | one message from `$control@` with `connected: yes`, the three addresses, `objects: on local`, `groups: off` | Pass |
+| 391 | `ctl xmpp disable local`, then `ctl xmpp enable local`, the owner online | `local is off`, `local is on`; unavailable and then available presence from `$local@` | Pass |
+| 392 | Owner to `$control@`: `xmpp disable control`, then `status`; `ctl xmpp enable control`; owner: `xmpp status` | the answer `control is off` and `$control@` offline; an error naming `xmpp enable control`; online again with status `Target`; the status | Pass. The unavailable presence reaches the owner before the answer does |
+| 393 | `ctl say /78 im locked one` (the objects mode `local`, as the bot starts) | `Asker box [im]: locked one` from `$local@` | Pass |
+| 394 | `ctl xmpp disable local`; `ctl say /78 im locked two`; `ctl xmpp enable local` | nothing for the owner; the IM in `im.tsv` | Pass |
+| 395 | `ctl xmpp objects channel`; `ctl say /78 im locked three` | `$objects@` comes online; `Asker box: locked three` from it | Pass |
+| 396 | `ctl xmpp objects separate`; `ctl say /78 im locked four` | `$objects@` goes offline; `locked four` from `obj$<box>@bot.rig.test` with the nickname `Asker box` | Pass |
+| 397 | `ctl xmpp disable objects`; `ctl say /78 im locked five` | nothing for the owner; `im.tsv` has all five as kind `object` | Pass |
+| 398 | Owner: `'msg:$objects@bot.rig.test:hi'`, `'msg:obj$<box>@bot.rig.test:hi'` | `feature-not-implemented` with `objects cannot receive instant messages` for both | Pass |
+| 399 | The config with `startup` holding the one line `xmpp enable dialogs groups`; start the bot; `ctl xmpp status` | the script's line and its answer in the log before the component connects; `dialogs: on`, `groups: on` | Pass: `startup: line 1 answered: dialogs is on, groups is on`, then `component bot.rig.test connected` |
+
+Dialogs, with the bot of item 388 (`dialogs` off as it starts):
+
+| # | Inject | Expected | Result (2026-12-01) |
+|---|---|---|---|
+| 400 | `ctl say /79 dialog -7702 A B`; two seconds later `ctl xmpp enable dialogs` | nothing while the channel is off; then the message of dialog 1 from `$dialogs@` | Pass: `#1 Asker box 2, owned by Rig Owner`, `Pick one`, `of these`, `1. A`, `2. B` |
+| 401 | `ctl say /78 dialog -7700 Red Green Blue`; owner to `$dialogs@`: `2` | the message of dialog 2 with `1. Red`, `2. Green`, `3. Blue`; `#2 Asker box: answered with "Green"`; the box says `heard -7700: Green from Sit Bot` | Pass |
+| 402 | The same dialog again; owner: `0` | `#3 Asker box: ignored`; the box hears nothing | Pass |
+| 403 | The same dialog again; owner: `.Blue` | `#4 Asker box: answered with "Blue"`; `heard -7700: Blue` | Pass |
+| 404 | Owner: `1:1` (dialog 1 of the second box still waits) | `#1 Asker box 2: answered with "A"`; `heard -7702: A` | Pass |
+| 405 | `ctl say /79 textbox -7701`; owner: `1`, then `.open sesame` | the message of dialog 5 ending `(text box: answer with a dot and the text)`; an `error: ` message for `1`; `#5 Asker box 2: answered with "open sesame"`; `heard -7701: open sesame` | Pass: ``error: dialog 5 is a text box and has no buttons: `dialog answer 5 TEXT` ``, the `dialog` command's wording, which was changed after this run (item 415) |
+| 406 | `ctl say /78 dialog -7700 Red Green Blue`; owner: `9`, then `Green` | an `error: ` message for each, to the sender only; dialog 6 still waits | Pass: `error: "8" is not the place of a button: dialog 6 has 3 buttons, counted from 0`, the `dialog` command's wording, which counts from 0 and was changed after this run (item 414), and `error: "Green" is no answer to a dialog: ...` with the forms |
+| 407 | `ctl dialog answer 6 Red` | the answer on the control socket; `#6 Asker box: answered with "Red"` on `$dialogs@`; `heard -7700: Red` | Pass |
+
+The refusals of items 405 and 406 spoke as the `dialog` command does. They
+were reworded for who answers on the channel, and run again with a bot
+started anew (so the numbers begin at 1) and `dialogs` on:
+
+| # | Inject | Expected | Result (2026-12-01) |
+|---|---|---|---|
+| 414 | `ctl say /78 dialog -7700 Red Green Blue`; owner to `$dialogs@`: `9`, `.`, `.green`, then `3` | an `error: ` message for each of the first three, with the buttons counted from 1 and no form of the `dialog` command; the dialog still waits and `3` answers it | Pass: `error: dialog 1 has 3 buttons: there is no button 9`; `error: a dot alone is the empty text, which only a text box takes: dialog 1 has 3 buttons; answer with a button's number, or a dot and its label`; `error: dialog 1 has no button "green"; its buttons are "Red", "Green", "Blue"`; then `#1 Asker box: answered with "Blue"` and `heard -7700: Blue from Sit Bot` |
+| 415 | `ctl say /79 textbox -7701`; owner: `1`, then `.open sesame` | an `error: ` message that says how a text box is answered; then the answer | Pass: `error: dialog 2 is a text box and has no buttons: answer with a dot and the text`; `#2 Asker box 2: answered with "open sesame"` |
+
+Groups. On this machine the rig had been built before the groups store
+existed: `setup.sh` was run again and the `[Groups]` and
+`[GridUserService]` lines of [Groups](#groups) added to `OpenSim.ini`. The
+bot ran with the startup script of item 399.
+
+| # | Inject | Expected | Result (2026-12-01) |
+|---|---|---|---|
+| 408 | `group.py create Builders open`; `ctl group join <uuid>`, the owner online | `group$builders@bot.rig.test` comes online; `xmpp status` ends with that address, a tab and `Builders` | Pass |
+| 409 | `group.py say Builders hello all` | `Rig Owner: hello all` from `group$builders@` with the nickname `Builders` | Pass |
+| 410 | `group.py notice Builders Meeting "Tonight at eight" item` | `[notice] Rig Owner: Meeting`, `Tonight at eight`, `[attachment: Agenda]` from the same address | Pass |
+| 411 | Owner to `group$builders@bot.rig.test`: `see you at eight` | said in the group; `Sit Bot: see you at eight` comes back from the group's address | Pass |
+| 412 | `group.py create builders open`, for a second group of the name | both groups get `group$<uuid>@` | Not possible here: OpenSim answers `A group with the same name already exists`. Unit tests only |
+| 413 | `ctl group leave Builders`, the owner online; owner to `group$builders@` and to `group$<uuid>@`: a line each | the address goes offline; `item-not-found` for both, with the command's reason | Pass: `the avatar is in no group named "builders"` and `the avatar is not in the group <uuid>`. In the first run the condition was `service-unavailable`; it was changed and the item run again |
+
+Not covered on this rig: a real client with the `$` addresses (the items
+under "Desktop clients" below were run before them), an object's IM
+without a UUID, a stored notice, a group name with characters an address
+cannot carry (unit tests for all three), and anything of this on Second
+Life.
 
 ### Desktop clients
 

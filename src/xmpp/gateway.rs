@@ -1,24 +1,30 @@
 //! What the main loop keeps of the gateway: the connection, the owners,
-//! the addresses used, the presence sent and the messages that wait. It
-//! turns owners' stanzas into control requests, recorded messages into
-//! stanzas, and answers into messages or errors.
+//! the channels that are on, the avatar's groups, the addresses used, the
+//! presence sent and the messages that wait. It turns owners' stanzas into
+//! control requests, what the bot records and what it learns of dialogs
+//! into stanzas, and answers into messages or errors.
 
 use super::address::{self, AddressBook, Contact, Recipient};
+use super::answer;
+use super::channels::{Channel, Channels, ObjectsMode};
 use super::chat;
 use super::conn::{self, Settings, Stop, Writer, XmppEvent};
-use super::presence::{self, Presence};
+use super::presence::{self, Presence, State};
 use super::queue::{Outgoing, WaitQueue};
 use super::stanza::{self, Condition, Shown, Stanza, NS_DISCO_INFO, NS_PING};
 use super::stream::Element;
-use crate::config::XmppConfig;
-use crate::control::{request_line, Request, Response};
-use crate::msglog::{Channel, Record};
+use crate::config::{Secret, XmppConfig};
+use crate::control::{request_line, GroupRequest, Request, Response};
+use crate::dialogs::{Closing, Dialog};
+use crate::grouplog::GroupMessage;
+use crate::msglog::{Channel as Log, Record};
 use crate::net::Event;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
 
 /// How long an owner's request waits for the bot's answer, as a control
 /// connection does.
@@ -35,6 +41,19 @@ fn epoch_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
+/// How a contact answers what an owner sent it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Style {
+    /// Everything with a message: the text or `ok`, and `error: ` with
+    /// the reason. The control contact.
+    Message,
+    /// Only an error, with a message. The dialogs contact, whose
+    /// successes the reports of the closings tell.
+    ErrorMessage,
+    /// Only an error, with an error stanza. Local chat, groups, avatars.
+    ErrorStanza,
+}
+
 /// Where the answer to an owner's request goes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Pending {
@@ -43,9 +62,7 @@ pub struct Pending {
     /// The address of the component the request was sent to.
     contact: String,
     id: Option<String>,
-    /// The control contact answers every command with a message; the others
-    /// answer only an error, with an error stanza.
-    control: bool,
+    style: Style,
 }
 
 /// The bot's answer to an owner's request.
@@ -70,9 +87,16 @@ pub struct Waiting {
     pending: Pending,
 }
 
-/// The stanza error condition for the error text of `im` or `say`.
+/// The stanza error condition for the error text of `im`, `say` or
+/// `group chat`.
 pub fn condition(text: &str) -> Condition {
-    if text.contains("knows no avatar") || text.contains("is not an avatar name") {
+    let nobody = [
+        "knows no avatar",
+        "is not an avatar name",
+        "is in no group named",
+        "is not in the group",
+    ];
+    if nobody.iter().any(|words| text.contains(words)) {
         Condition::ItemNotFound
     } else if text.contains("there is no text") || text.contains("bytes long; the limit") {
         Condition::NotAcceptable
@@ -81,10 +105,41 @@ pub fn condition(text: &str) -> Condition {
     }
 }
 
+/// What an `xmpp` command that switches something did.
+#[derive(Debug, Default, PartialEq)]
+pub struct Switched {
+    /// The command's answer: the state of what it named.
+    pub answer: String,
+    /// A line for the operator log for each thing that changed.
+    pub log: Vec<String>,
+    /// The dialogs channel was switched on: the dialogs that wait are to
+    /// be announced.
+    pub dialogs_on: bool,
+}
+
+/// One of the avatar's groups, with the local part of its address.
+struct Group {
+    id: Uuid,
+    name: String,
+    local: String,
+}
+
+/// What it takes to connect the component.
+struct Connect {
+    server: String,
+    secret: Secret,
+}
+
 pub struct Gateway {
     domain: String,
     owners: Vec<String>,
     events: Sender<Event>,
+    connect: Connect,
+    /// The channels that are on, and the objects mode.
+    channels: Channels,
+    /// The avatar's groups, as far as the bot knows them, in the order of
+    /// `group list`.
+    groups: Vec<Group>,
     /// The connection the main loop uses, by its generation.
     connection: Option<(u64, Writer)>,
     queue: WaitQueue,
@@ -93,34 +148,58 @@ pub struct Gateway {
     sent: Option<Presence>,
     /// Requests waiting for their answers.
     waiting: Arc<AtomicUsize>,
+    /// Whether the bot is done with the gateway.
+    stopped: bool,
     stop: Option<Stop>,
 }
 
 impl Gateway {
-    /// Starts connecting the component.
-    pub fn start(config: &XmppConfig, events: Sender<Event>) -> Gateway {
-        Gateway::start_with(config, events, Settings::default())
-    }
-
-    pub fn start_with(config: &XmppConfig, events: Sender<Event>, settings: Settings) -> Gateway {
-        let stop = conn::spawn(
-            config.component.clone(),
-            config.server.clone(),
-            config.secret.clone(),
-            settings,
-            events.clone(),
-        );
+    /// The gateway as the bot starts, not connected yet: `xmpp` commands
+    /// of the startup script set its channels before `connect`.
+    pub fn new(config: &XmppConfig, events: Sender<Event>) -> Gateway {
         Gateway {
             domain: config.component.clone(),
             owners: config.owners.clone(),
             events,
+            connect: Connect {
+                server: config.server.clone(),
+                secret: config.secret.clone(),
+            },
+            channels: Channels::default(),
+            groups: Vec::new(),
             connection: None,
             queue: WaitQueue::default(),
             book: AddressBook::default(),
             sent: None,
             waiting: Arc::new(AtomicUsize::new(0)),
-            stop: Some(stop),
+            stopped: false,
+            stop: None,
         }
+    }
+
+    /// Starts connecting the component.
+    pub fn connect(&mut self) {
+        self.connect_with(Settings::default());
+    }
+
+    pub fn connect_with(&mut self, settings: Settings) {
+        if self.stopped || self.stop.is_some() {
+            return;
+        }
+        self.stop = Some(conn::spawn(
+            self.domain.clone(),
+            self.connect.server.clone(),
+            self.connect.secret.clone(),
+            settings,
+            self.events.clone(),
+        ));
+    }
+
+    #[cfg(test)]
+    pub fn start_with(config: &XmppConfig, events: Sender<Event>, settings: Settings) -> Gateway {
+        let mut gateway = Gateway::new(config, events);
+        gateway.connect_with(settings);
+        gateway
     }
 
     fn address(&self, local: Option<&str>) -> String {
@@ -134,6 +213,93 @@ impl Gateway {
     pub fn is_connected(&self) -> bool {
         self.connection.is_some()
     }
+
+    // --------------------------------------------------------- channels
+
+    #[cfg(test)]
+    pub fn channels(&self) -> Channels {
+        self.channels
+    }
+
+    /// `xmpp enable` and `xmpp disable`: switches the channels on or off.
+    /// The owners see it with the next `update_presence`.
+    pub fn switch(&mut self, on: bool, channels: &[Channel]) -> Switched {
+        let mut switched = Switched::default();
+        let mut states = Vec::new();
+        for channel in channels {
+            if self.channels.set(*channel, on) {
+                let line = format!("xmpp: the channel `{}` is {}", channel.name(), self.channels.word(*channel));
+                switched.log.push(line);
+                switched.dialogs_on |= on && *channel == Channel::Dialogs;
+            }
+            let state = format!("{} is {}", channel.name(), self.channels.word(*channel));
+            if !states.contains(&state) {
+                states.push(state);
+            }
+        }
+        switched.answer = states.join(", ");
+        switched
+    }
+
+    /// `xmpp objects`: sets where the instant messages of objects go.
+    pub fn set_mode(&mut self, mode: ObjectsMode) -> Switched {
+        let mut switched = Switched {
+            answer: format!("the objects mode is {}", mode.name()),
+            ..Switched::default()
+        };
+        if self.channels.mode != mode {
+            self.channels.mode = mode;
+            switched.log.push(format!("xmpp: the objects mode is `{}`", mode.name()));
+        }
+        switched
+    }
+
+    /// The avatar's groups as the bot knows them now, in the order of
+    /// `group list`; none when it does not know them. Each gets its
+    /// address: by its name, or by its UUID when another has that name.
+    pub fn set_groups(&mut self, groups: &[(Uuid, String)]) {
+        let lower: Vec<String> = groups.iter().map(|(_, name)| name.to_lowercase()).collect();
+        self.groups = groups
+            .iter()
+            .zip(&lower)
+            .map(|((id, name), mine)| {
+                let shared = lower.iter().filter(|other| *other == mine).count() > 1;
+                Group {
+                    id: *id,
+                    name: name.clone(),
+                    local: address::group_local(name, *id, shared),
+                }
+            })
+            .collect();
+    }
+
+    /// The answer to `xmpp status`.
+    pub fn status(&self) -> String {
+        let connected = if self.connection.is_some() { "yes" } else { "no" };
+        let mut lines = vec![format!("connected: {connected}")];
+        for (channel, local) in [
+            (Channel::Control, address::CONTROL),
+            (Channel::Local, address::LOCAL),
+            (Channel::Dialogs, address::DIALOGS),
+        ] {
+            let state = self.channels.word(channel);
+            lines.push(format!("{}: {state} {}", channel.name(), self.address(Some(local))));
+        }
+        lines.push(format!(
+            "objects: {} {}",
+            self.channels.word(Channel::Objects),
+            self.channels.mode.name()
+        ));
+        lines.push(format!("groups: {}", self.channels.word(Channel::Groups)));
+        lines.extend(
+            self.groups
+                .iter()
+                .map(|group| format!("{}\t{}", self.address(Some(&group.local)), group.name)),
+        );
+        lines.join("\n")
+    }
+
+    // ------------------------------------------------------------ sending
 
     /// Writes a stanza now, or not at all.
     fn write(&mut self, stanza: String) -> bool {
@@ -174,33 +340,61 @@ impl Gateway {
         }
     }
 
-    /// Sends the owners what changed of the presence of the bare domain
-    /// and `local@`.
-    pub fn update_presence(&mut self, wanted: &Presence) {
+    /// A message to every owner from the contact with this local part.
+    fn tell(&mut self, local: &str, body: String, nick: Option<String>, time: u64, offline: bool) {
+        let from = self.address(Some(local));
+        self.send(Outgoing::Chat {
+            from,
+            to: None,
+            body,
+            nick,
+            time,
+            offline,
+        });
+    }
+
+    /// The presence of the gateway's addresses for the bot's state.
+    fn wanted(&self, state: &State) -> Presence {
+        let groups: Vec<String> = self.groups.iter().map(|group| group.local.clone()).collect();
+        presence::presence(state, &self.channels, &groups)
+    }
+
+    /// Sends the owners what changed of the presence of the gateway's
+    /// addresses.
+    pub fn update_presence(&mut self, state: &State) {
         if self.connection.is_none() {
             return;
         }
-        for (local, shown) in presence::changes(self.sent.as_ref(), wanted) {
+        let wanted = self.wanted(state);
+        self.send_presence(wanted);
+    }
+
+    fn send_presence(&mut self, wanted: Presence) {
+        for (local, shown) in presence::changes(self.sent.as_ref(), &wanted) {
             for owner in self.owners.clone() {
-                let from = self.address(local);
+                let from = self.address(Some(&local));
                 if !self.write(stanza::presence(&from, &owner, &shown)) {
                     return;
                 }
             }
         }
-        self.sent = Some(wanted.clone());
+        self.sent = Some(wanted);
     }
 
-    /// Hands a message written to the logs to the owners.
+    /// Hands a message written to the logs to the owners, unless a
+    /// channel it needs is off.
     pub fn record(&mut self, record: &Record, now: Instant) {
-        if record.channel == Channel::Im {
+        if record.channel == Log::Im {
             if let Some(id) = record.avatar_uuid {
                 self.book.learn(&address::avatar_local(&record.avatar_name, id), id, now);
             }
         }
-        let Some(delivery) = chat::delivery(record) else {
+        let Some(delivery) = chat::delivery(record, self.channels.mode) else {
             return;
         };
+        if !delivery.needs.iter().all(|channel| self.channels.is_on(*channel)) {
+            return;
+        }
         let from = self.address(delivery.from.as_deref());
         self.send(Outgoing::Chat {
             from,
@@ -212,13 +406,46 @@ impl Gateway {
         });
     }
 
-    /// Deals with what the connection reports. `wanted` is the presence
-    /// for the bot's state now. A request from an owner is returned, to be
+    /// A script dialog began to wait, or waits as the dialogs channel is
+    /// switched on: the owners get it.
+    pub fn dialog_began(&mut self, dialog: &Dialog) {
+        if self.channels.is_on(Channel::Dialogs) {
+            self.tell(address::DIALOGS, chat::dialog_body(dialog), None, epoch_now(), false);
+        }
+    }
+
+    /// A dialog was answered or ignored, through whatever interface: the
+    /// owners get one line saying so.
+    pub fn dialog_closed(&mut self, dialog: &Dialog, closing: &Closing) {
+        if self.channels.is_on(Channel::Dialogs) {
+            self.tell(address::DIALOGS, chat::closed_body(dialog, closing), None, epoch_now(), false);
+        }
+    }
+
+    /// Hands a recorded group message to the owners, from the group's
+    /// address.
+    pub fn group_message(&mut self, message: &GroupMessage) {
+        if !self.channels.is_on(Channel::Groups) {
+            return;
+        }
+        let local = match self.groups.iter().find(|group| group.id == message.group) {
+            Some(group) => group.local.clone(),
+            // A group the bot does not know as the avatar's: by its UUID.
+            None => address::group_local("", message.group, true),
+        };
+        let nick = Some(message.group_name.trim().to_string()).filter(|name| !name.is_empty());
+        self.tell(&local, chat::group_body(message), nick, message.time, message.offline);
+    }
+
+    // ---------------------------------------------------------- receiving
+
+    /// Deals with what the connection reports. `state` is the bot's state
+    /// now, for the presence. A request from an owner is returned, to be
     /// carried out and then passed to `waited`.
-    pub fn handle(&mut self, event: XmppEvent, wanted: &Presence) -> Option<Command> {
+    pub fn handle(&mut self, event: XmppEvent, state: &State) -> Option<Command> {
         match event {
             XmppEvent::Connected { generation, writer } => {
-                if self.stop.is_none() {
+                if self.stopped {
                     writer.close(CLOSE_LIMIT);
                     return None;
                 }
@@ -230,7 +457,7 @@ impl Gateway {
                 if dropped > 0 {
                     crate::info!("xmpp: {dropped} messages for the owners were dropped while the component was not connected");
                 }
-                self.update_presence(wanted);
+                self.update_presence(state);
                 self.drain();
                 None
             }
@@ -244,7 +471,7 @@ impl Gateway {
             }
             XmppEvent::Stanza { generation, element } => {
                 if self.connection.as_ref().is_some_and(|(current, _)| *current == generation) {
-                    self.stanza(&element, wanted)
+                    self.stanza(&element, state)
                 } else {
                     None
                 }
@@ -256,7 +483,7 @@ impl Gateway {
         }
     }
 
-    fn stanza(&mut self, element: &Element, wanted: &Presence) -> Option<Command> {
+    fn stanza(&mut self, element: &Element, state: &State) -> Option<Command> {
         match stanza::classify(element) {
             Stanza::Error | Stanza::Other(_) => None,
             Stanza::Iq {
@@ -269,7 +496,7 @@ impl Gateway {
                 let id = id.unwrap_or_default();
                 let contact = address::contact(&to, &self.domain);
                 let answer = match (child.as_ref().map(|(ns, name)| (ns.as_str(), name.as_str())), &contact) {
-                    (Some((NS_DISCO_INFO, "query")), Some(Contact::Control)) if kind == "get" => stanza::disco_info_result(&to, &from, &id),
+                    (Some((NS_DISCO_INFO, "query")), Some(Contact::Gateway)) if kind == "get" => stanza::disco_info_result(&to, &from, &id),
                     (Some((NS_PING, "ping")), Some(_)) if kind == "get" => stanza::iq_result(&to, &from, &id),
                     _ => stanza::error_reply("iq", &to, &from, Some(&id), Condition::ServiceUnavailable, ""),
                 };
@@ -278,7 +505,7 @@ impl Gateway {
             }
             Stanza::Iq { .. } => None,
             Stanza::Presence { kind, from, to } => {
-                self.presence_stanza(kind.as_deref(), from.as_deref(), &to, wanted);
+                self.presence_stanza(kind.as_deref(), from.as_deref(), &to, state);
                 None
             }
             Stanza::Message { kind, from, to, id, body } => {
@@ -302,30 +529,36 @@ impl Gateway {
                 // Chat states and the like.
                 let body = body?;
                 let bare_to = to.split_once('/').map_or(to.as_str(), |(bare, _)| bare).to_lowercase();
+                let style = match contact {
+                    Contact::Control => Style::Message,
+                    Contact::Dialogs => Style::ErrorMessage,
+                    _ => Style::ErrorStanza,
+                };
                 let pending = Pending {
                     owner: from,
                     contact: bare_to,
                     id,
-                    control: contact == Contact::Control,
+                    style,
                 };
                 self.message(contact, body, pending)
             }
         }
     }
 
-    fn presence_stanza(&mut self, kind: Option<&str>, from: Option<&str>, to: &str, wanted: &Presence) {
+    fn presence_stanza(&mut self, kind: Option<&str>, from: Option<&str>, to: &str, state: &State) {
         let Some(from) = from else {
             return;
         };
         let owner = address::is_owner(&self.owners, Some(from));
-        let Some(contact) = address::contact(to, &self.domain) else {
+        if address::contact(to, &self.domain).is_none() {
             return;
-        };
+        }
         let bare_to = to.split_once('/').map_or(to, |(bare, _)| bare).to_lowercase();
-        let shown = match contact {
-            Contact::Control => wanted.domain.clone(),
-            Contact::Local => wanted.local.clone(),
-            Contact::Avatar(_) | Contact::Object => Shown::Unavailable,
+        // The bare domain, avatars, objects and what is nobody's have no
+        // presence, and show as unavailable.
+        let shown = match bare_to.split_once('@') {
+            Some((local, _)) => self.wanted(state).shown(local),
+            None => Shown::Unavailable,
         };
         match (kind, owner) {
             (Some("subscribe"), true) => {
@@ -350,6 +583,33 @@ impl Gateway {
     /// An owner's message with a body, to `contact`.
     fn message(&mut self, contact: Contact, body: String, pending: Pending) -> Option<Command> {
         let busy = self.waiting.load(Ordering::SeqCst) >= MAX_WAITING;
+        // What takes no message at all, whatever is on.
+        match &contact {
+            Contact::Gateway => {
+                let reason = format!(
+                    "the domain itself takes no messages; commands go to {}",
+                    self.address(Some(address::CONTROL))
+                );
+                return self.refuse_with(&pending, Condition::ServiceUnavailable, &reason);
+            }
+            Contact::Nobody(Some(instead)) => {
+                let reason = format!("this address is nobody's; write to {}", self.address(Some(instead)));
+                return self.refuse_with(&pending, Condition::ItemNotFound, &reason);
+            }
+            Contact::Nobody(None) => {
+                let reason = format!("{} is no address of this bot; `xmpp status` lists them", pending.contact);
+                return self.refuse_with(&pending, Condition::ItemNotFound, &reason);
+            }
+            Contact::Objects | Contact::Object => {
+                return self.refuse_with(&pending, Condition::FeatureNotImplemented, OBJECTS_CANNOT);
+            }
+            _ => {}
+        }
+        if let Some(channel) = contact.channel().filter(|channel| !self.channels.is_on(*channel)) {
+            let name = channel.name();
+            let reason = format!("the `{name}` channel is switched off; `xmpp enable {name}` switches it on");
+            return self.refuse_with(&pending, Condition::ServiceUnavailable, &reason);
+        }
         let request = match contact {
             Contact::Control => {
                 let args = match crate::control::split(&body) {
@@ -373,6 +633,17 @@ impl Gateway {
                 }
             }
             Contact::Local => Request::Say(body),
+            Contact::Dialogs => match answer::dialog_request(&body) {
+                Ok(request) => Request::Dialog(request),
+                Err(reason) => {
+                    crate::info!("xmpp: bad answer to a dialog from {}: {reason}", pending.owner);
+                    return self.refuse(&pending, reason);
+                }
+            },
+            Contact::Group(rest) => Request::Group(GroupRequest::Chat {
+                group: address::group_named(&rest),
+                text: body,
+            }),
             Contact::Avatar(local) => {
                 let to = match self.book.recipient(&local) {
                     Recipient::Id(id) => id.to_string(),
@@ -380,18 +651,7 @@ impl Gateway {
                 };
                 Request::Im { to, text: body }
             }
-            Contact::Object => {
-                let error = stanza::error_reply(
-                    "message",
-                    &pending.contact,
-                    &pending.owner,
-                    pending.id.as_deref(),
-                    Condition::FeatureNotImplemented,
-                    OBJECTS_CANNOT,
-                );
-                self.send(Outgoing::Raw(error));
-                return None;
-            }
+            Contact::Gateway | Contact::Nobody(_) | Contact::Objects | Contact::Object => return None,
         };
         if busy {
             let reason = format!("the bot is busy: {MAX_WAITING} commands wait for their answers; try again");
@@ -407,6 +667,21 @@ impl Gateway {
 
     fn refuse(&mut self, pending: &Pending, reason: String) -> Option<Command> {
         self.answer(pending, Response::Error(reason));
+        None
+    }
+
+    /// Refuses a message with an error stanza of this condition, whatever
+    /// the contact's own way of answering.
+    fn refuse_with(&mut self, pending: &Pending, condition: Condition, reason: &str) -> Option<Command> {
+        let error = stanza::error_reply(
+            "message",
+            &pending.contact,
+            &pending.owner,
+            pending.id.as_deref(),
+            condition,
+            reason,
+        );
+        self.send(Outgoing::Raw(error));
         None
     }
 
@@ -431,45 +706,48 @@ impl Gateway {
         }
     }
 
+    /// The bot's answer goes to the owner, as the contact answers: also
+    /// when its channel has been switched off since the request was taken.
     fn answer(&mut self, pending: &Pending, response: Response) {
-        if pending.control {
-            let body = match response {
-                Response::Ok(None) => "ok".to_string(),
-                Response::Ok(Some(text)) => text,
-                Response::Error(text) => format!("error: {text}"),
-            };
-            self.send(Outgoing::Chat {
-                from: self.domain.clone(),
-                to: Some(pending.owner.clone()),
-                body,
-                nick: None,
-                time: epoch_now(),
-                offline: false,
-            });
-        } else if let Response::Error(text) = response {
-            let error = stanza::error_reply(
-                "message",
-                &pending.contact,
-                &pending.owner,
-                pending.id.as_deref(),
-                condition(&text),
-                &text,
-            );
-            self.send(Outgoing::Raw(error));
-        }
+        let body = match (pending.style, response) {
+            (Style::Message, Response::Ok(None)) => "ok".to_string(),
+            (Style::Message, Response::Ok(Some(text))) => text,
+            (Style::Message | Style::ErrorMessage, Response::Error(text)) => format!("error: {text}"),
+            (Style::ErrorMessage | Style::ErrorStanza, Response::Ok(_)) => return,
+            (Style::ErrorStanza, Response::Error(text)) => {
+                let error = stanza::error_reply(
+                    "message",
+                    &pending.contact,
+                    &pending.owner,
+                    pending.id.as_deref(),
+                    condition(&text),
+                    &text,
+                );
+                return self.send(Outgoing::Raw(error));
+            }
+        };
+        self.send(Outgoing::Chat {
+            from: pending.contact.clone(),
+            to: Some(pending.owner.clone()),
+            body,
+            nick: None,
+            time: epoch_now(),
+            offline: false,
+        });
     }
 
     /// The bot stops: the owners see its addresses go offline, and the
     /// stream is closed.
     pub fn stop(&mut self) {
+        self.stopped = true;
         if let Some(stop) = self.stop.take() {
             stop.stop();
         }
-        // Both addresses, unless both have gone offline already.
-        let stopping = presence::presence(None, true);
-        if self.sent.as_ref() != Some(&stopping) {
+        // Every address, unless all have gone offline already.
+        let stopping = self.wanted(&presence::state(None, true));
+        if self.sent.as_ref() != Some(&stopping) && self.connection.is_some() {
             self.sent = None;
-            self.update_presence(&stopping);
+            self.send_presence(stopping);
         }
         if let Some((_, writer)) = self.connection.take() {
             writer.close(CLOSE_LIMIT);
@@ -486,11 +764,26 @@ impl Gateway {
 mod tests {
     use super::*;
     use crate::config::Secret;
+    use crate::control::DialogRequest;
+    use crate::dialogs::{Kind as DialogKind, Owner, Reply};
+    use crate::grouplog::Kind as GroupKind;
     use crate::xmpp::conn::tests::{Fake, SECRET};
 
     const OWNER: &str = "owner@rig.test";
+    const QUIET: Duration = Duration::from_millis(150);
 
-    fn connected() -> (Gateway, Receiver<Event>, Fake) {
+    fn home() -> State {
+        presence::state(Some("Home"), false)
+    }
+
+    fn id(byte: u8) -> Uuid {
+        Uuid::from_bytes([byte; 16])
+    }
+
+    /// A gateway whose component is connected while the avatar is in
+    /// `Home`, after `set` had its way with it, and with the presence it
+    /// sends on connecting read away.
+    fn connected_after(set: impl FnOnce(&mut Gateway)) -> (Gateway, Receiver<Event>, Fake) {
         let mut fake = Fake::new();
         let config = XmppConfig {
             component: "bot.rig.test".into(),
@@ -503,97 +796,224 @@ mod tests {
             first_delay: Duration::from_millis(50),
             ..Settings::default()
         };
-        let mut gateway = Gateway::start_with(&config, events, settings);
+        let mut gateway = Gateway::new(&config, events);
+        set(&mut gateway);
+        gateway.connect_with(settings);
         fake.accept();
-        let home = presence::presence(Some("Home"), false);
-        next(&mut gateway, &incoming, &home);
+        next(&mut gateway, &incoming, &home());
         assert!(gateway.is_connected());
-        fake.expect("from='local@bot.rig.test' to='owner@rig.test'/>");
+        // The last of what is sent on connecting: the four named
+        // addresses, and each group's after them.
+        let last = gateway.wanted(&home());
+        let last = presence::changes(None, &last).pop().unwrap().0;
+        fake.expect(&format!("from='{last}@bot.rig.test' to='owner@rig.test'/>"));
         (gateway, incoming, fake)
     }
 
-    fn next(gateway: &mut Gateway, incoming: &Receiver<Event>, wanted: &Presence) -> Option<Command> {
+    fn connected() -> (Gateway, Receiver<Event>, Fake) {
+        connected_after(|_| {})
+    }
+
+    fn next(gateway: &mut Gateway, incoming: &Receiver<Event>, state: &State) -> Option<Command> {
         match incoming.recv_timeout(Duration::from_secs(5)).expect("an event") {
-            Event::Xmpp(event) => gateway.handle(event, wanted),
+            Event::Xmpp(event) => gateway.handle(event, state),
             _ => panic!("not from the gateway"),
         }
     }
 
-    #[test]
-    fn adding_the_bot() {
-        let (mut gateway, incoming, mut fake) = connected();
-        let home = presence::presence(Some("Home"), false);
-        fake.send("<presence type='subscribe' from='owner@rig.test' to='bot.rig.test'/>");
-        assert!(next(&mut gateway, &incoming, &home).is_none());
-        assert_eq!(
-            fake.expect("/>"),
-            "<presence type='subscribed' from='bot.rig.test' to='owner@rig.test'/>"
-        );
-        assert_eq!(
-            fake.expect("</presence>"),
-            "<presence from='bot.rig.test' to='owner@rig.test'><status>Home</status></presence>"
-        );
-        fake.send("<presence type='subscribe' from='owner@rig.test' to='local@bot.rig.test'/>");
-        next(&mut gateway, &incoming, &home);
-        fake.expect("type='subscribed'");
-        assert_eq!(fake.expect("/>"), "from='local@bot.rig.test' to='owner@rig.test'/>");
-        // Probes are answered from the same state; avatars are offline.
-        fake.send("<presence type='probe' from='owner@rig.test' to='bot.rig.test'/>");
-        next(&mut gateway, &incoming, &home);
-        assert!(fake.expect("</presence>").contains("<status>Home</status>"));
-        fake.send("<presence type='probe' from='owner@rig.test' to='jane.doe@bot.rig.test'/>");
-        next(&mut gateway, &incoming, &home);
-        assert_eq!(
-            fake.expect("/>"),
-            "<presence type='unavailable' from='jane.doe@bot.rig.test' to='owner@rig.test'/>"
-        );
-        fake.send("<presence type='unsubscribe' from='owner@rig.test' to='bot.rig.test'/>");
-        next(&mut gateway, &incoming, &home);
-        assert_eq!(
-            fake.expect("/>"),
-            "<presence type='unsubscribed' from='bot.rig.test' to='owner@rig.test'/>"
-        );
-        // Strangers' probes are not answered.
-        fake.send("<presence type='probe' from='x@elsewhere.org' to='bot.rig.test'/>");
-        next(&mut gateway, &incoming, &home);
-        assert_eq!(fake.rest(Duration::from_millis(150)), "");
+    /// The owner sends `body` to the address with this local part; what
+    /// the gateway makes of it.
+    fn owner_sends(gateway: &mut Gateway, incoming: &Receiver<Event>, fake: &mut Fake, to: &str, body: &str) -> Option<Command> {
+        fake.send(&format!(
+            "<message type='chat' id='m1' from='owner@rig.test/phone' to='{to}'><body>{}</body></message>",
+            stanza::escape_text(body)
+        ));
+        next(gateway, incoming, &home())
     }
 
-    #[test]
-    fn teleport_and_grid_lost() {
-        let (mut gateway, _incoming, mut fake) = connected();
-        gateway.update_presence(&presence::presence(Some("Home"), false));
-        assert_eq!(fake.rest(Duration::from_millis(100)), "", "nothing changed");
-        gateway.update_presence(&presence::presence(Some("Away"), false));
-        assert_eq!(
-            fake.rest(Duration::from_millis(150)),
-            "<presence from='bot.rig.test' to='owner@rig.test'><status>Away</status></presence>"
-        );
-        gateway.update_presence(&presence::presence(None, false));
-        assert_eq!(
-            fake.rest(Duration::from_millis(150)),
-            "<presence from='bot.rig.test' to='owner@rig.test'><show>away</show><status>not in a region</status></presence>\
-             <presence type='unavailable' from='local@bot.rig.test' to='owner@rig.test'/>"
-        );
-    }
-
-    #[test]
-    fn messages_wait_while_disconnected_and_go_out_with_their_time() {
-        let (mut gateway, incoming, mut fake) = connected();
-        let home = presence::presence(Some("Home"), false);
-        let jane = uuid::Uuid::from_bytes([1; 16]);
-        let im = |text: &str, time| Record {
-            channel: Channel::Im,
-            time,
-            kind: "im".into(),
+    fn chat(text: &str) -> Record {
+        Record {
+            channel: Log::Chat,
+            time: 1_795_021_463,
+            kind: "say".into(),
             avatar_name: "Jane Doe".into(),
             display_name: String::new(),
             object_name: String::new(),
             object_uuid: None,
             text: text.into(),
-            avatar_uuid: Some(jane),
+            avatar_uuid: Some(id(1)),
             offline: false,
+        }
+    }
+
+    fn im(text: &str, time: u64) -> Record {
+        Record {
+            channel: Log::Im,
+            kind: "im".into(),
+            time,
+            ..chat(text)
+        }
+    }
+
+    fn collar(text: &str) -> Record {
+        Record {
+            channel: Log::Im,
+            kind: "object".into(),
+            avatar_name: String::new(),
+            avatar_uuid: None,
+            object_name: "Collar".into(),
+            object_uuid: Some(id(0xC0)),
+            ..chat(text)
+        }
+    }
+
+    fn menu(number: u64) -> Dialog {
+        Dialog {
+            number,
+            object: id(0x51),
+            object_name: "Vendor".into(),
+            owner: Owner::Avatar("Jane Doe".into()),
+            owner_id: Some(id(1)),
+            text: "Pick a colour".into(),
+            channel: -7700,
+            kind: DialogKind::Buttons(vec!["Red".into(), "Green".into(), "Blue".into()]),
+        }
+    }
+
+    fn said(group: Uuid, name: &str, text: &str) -> GroupMessage {
+        GroupMessage {
+            time: 1_795_021_463,
+            kind: GroupKind::Chat,
+            group,
+            group_name: name.into(),
+            avatar: Some(id(1)),
+            avatar_name: "Jane Doe".into(),
+            display_name: "Janey".into(),
+            subject: String::new(),
+            attachment: String::new(),
+            text: text.into(),
+            offline: false,
+        }
+    }
+
+    #[test]
+    fn what_is_sent_on_connecting() {
+        let mut fake = Fake::new();
+        let config = XmppConfig {
+            component: "bot.rig.test".into(),
+            server: fake.address(),
+            secret: Secret::new(SECRET),
+            owners: vec![OWNER.into()],
         };
+        let (events, incoming) = mpsc::channel();
+        let mut gateway = Gateway::start_with(&config, events, Settings::default());
+        fake.accept();
+        next(&mut gateway, &incoming, &home());
+        assert_eq!(
+            fake.rest(QUIET),
+            "<presence from='$control@bot.rig.test' to='owner@rig.test'><status>Home</status></presence>\
+             <presence from='$local@bot.rig.test' to='owner@rig.test'/>\
+             <presence type='unavailable' from='$dialogs@bot.rig.test' to='owner@rig.test'/>\
+             <presence type='unavailable' from='$objects@bot.rig.test' to='owner@rig.test'/>"
+        );
+    }
+
+    #[test]
+    fn adding_the_bot() {
+        let (mut gateway, incoming, mut fake) = connected();
+        let home = home();
+        fake.send("<presence type='subscribe' from='owner@rig.test' to='$control@bot.rig.test'/>");
+        assert!(next(&mut gateway, &incoming, &home).is_none());
+        assert_eq!(
+            fake.expect("/>"),
+            "<presence type='subscribed' from='$control@bot.rig.test' to='owner@rig.test'/>"
+        );
+        assert_eq!(
+            fake.expect("</presence>"),
+            "<presence from='$control@bot.rig.test' to='owner@rig.test'><status>Home</status></presence>"
+        );
+        fake.send("<presence type='subscribe' from='owner@rig.test' to='$Local@bot.rig.test'/>");
+        next(&mut gateway, &incoming, &home);
+        fake.expect("type='subscribed'");
+        assert_eq!(fake.expect("/>"), "from='$local@bot.rig.test' to='owner@rig.test'/>");
+        assert_eq!(fake.expect("/>"), "<presence from='$local@bot.rig.test' to='owner@rig.test'/>");
+        // Probes are answered from the same state.
+        fake.send("<presence type='probe' from='owner@rig.test' to='$control@bot.rig.test'/>");
+        next(&mut gateway, &incoming, &home);
+        assert!(fake.expect("</presence>").contains("<status>Home</status>"));
+        // The bare domain, avatars, objects, a channel that is off and
+        // what is nobody's are offline; any of them can be subscribed to.
+        for local in [
+            "",
+            "jane.doe@",
+            "obj$c0c0c0c0-c0c0-c0c0-c0c0-c0c0c0c0c0c0@",
+            "$dialogs@",
+            "$objects@",
+            "$friends@",
+            "local@",
+        ] {
+            fake.send(&format!("<presence type='probe' from='owner@rig.test' to='{local}bot.rig.test'/>"));
+            next(&mut gateway, &incoming, &home);
+            assert_eq!(
+                fake.expect("/>"),
+                format!("<presence type='unavailable' from='{local}bot.rig.test' to='owner@rig.test'/>")
+            );
+        }
+        fake.send("<presence type='subscribe' from='owner@rig.test' to='bot.rig.test'/>");
+        next(&mut gateway, &incoming, &home);
+        assert_eq!(
+            fake.rest(QUIET),
+            "<presence type='subscribed' from='bot.rig.test' to='owner@rig.test'/>\
+             <presence type='unavailable' from='bot.rig.test' to='owner@rig.test'/>"
+        );
+        fake.send("<presence type='unsubscribe' from='owner@rig.test' to='$control@bot.rig.test'/>");
+        next(&mut gateway, &incoming, &home);
+        assert_eq!(
+            fake.expect("/>"),
+            "<presence type='unsubscribed' from='$control@bot.rig.test' to='owner@rig.test'/>"
+        );
+        // Strangers' probes are not answered.
+        fake.send("<presence type='probe' from='x@elsewhere.org' to='$control@bot.rig.test'/>");
+        next(&mut gateway, &incoming, &home);
+        assert_eq!(fake.rest(QUIET), "");
+    }
+
+    #[test]
+    fn teleport_and_grid_lost() {
+        let (mut gateway, _incoming, mut fake) = connected();
+        gateway.update_presence(&home());
+        assert_eq!(fake.rest(Duration::from_millis(100)), "", "nothing changed");
+        gateway.update_presence(&presence::state(Some("Away"), false));
+        assert_eq!(
+            fake.rest(QUIET),
+            "<presence from='$control@bot.rig.test' to='owner@rig.test'><status>Away</status></presence>"
+        );
+        gateway.update_presence(&presence::state(None, false));
+        assert_eq!(
+            fake.rest(QUIET),
+            "<presence from='$control@bot.rig.test' to='owner@rig.test'><show>away</show><status>not in a region</status></presence>\
+             <presence type='unavailable' from='$local@bot.rig.test' to='owner@rig.test'/>"
+        );
+    }
+
+    #[test]
+    fn stopping_sends_every_address_offline_once() {
+        let (mut gateway, _incoming, mut fake) = connected_after(|gateway| {
+            gateway.switch(true, &[Channel::Groups]);
+            gateway.set_groups(&[(id(0x61), "Builders".into())]);
+        });
+        gateway.stop();
+        let written = fake.rest(QUIET);
+        for local in ["$control", "$local", "$dialogs", "$objects", "group$builders"] {
+            let gone = format!("<presence type='unavailable' from='{local}@bot.rig.test' to='owner@rig.test'/>");
+            assert_eq!(written.matches(&gone).count(), 1, "{local}: {written}");
+        }
+    }
+
+    #[test]
+    fn messages_wait_while_disconnected_and_go_out_with_their_time() {
+        let (mut gateway, incoming, mut fake) = connected();
+        let home = home();
         // The server goes away.
         fake.send("</stream:stream>");
         next(&mut gateway, &incoming, &home);
@@ -611,6 +1031,26 @@ mod tests {
     }
 
     #[test]
+    fn a_dialog_during_an_outage_waits_with_its_time() {
+        let (mut gateway, incoming, mut fake) = connected_after(|gateway| {
+            gateway.switch(true, &[Channel::Dialogs]);
+        });
+        fake.send("</stream:stream>");
+        next(&mut gateway, &incoming, &home());
+        let before = epoch_now();
+        gateway.dialog_began(&menu(6));
+        fake.accept();
+        next(&mut gateway, &incoming, &home());
+        let written = fake.expect("</message>");
+        assert!(
+            written.contains("from='$dialogs@bot.rig.test' to='owner@rig.test'><body>#6 Vendor, owned by Jane Doe\nPick a colour\n1. Red\n2. Green\n3. Blue</body><delay xmlns='urn:xmpp:delay'"),
+            "{written}"
+        );
+        let stamp = crate::log::format_timestamp(before);
+        assert!(written.contains(&stamp[..16]), "{written}");
+    }
+
+    #[test]
     fn error_conditions_follow_the_commands_answers() {
         assert_eq!(condition("the grid knows no avatar named \"no.body\""), Condition::ItemNotFound);
         assert_eq!(
@@ -623,5 +1063,564 @@ mod tests {
             Condition::NotAcceptable
         );
         assert_eq!(condition("not connected to a region"), Condition::ServiceUnavailable);
+        // A group's address that names no group of the avatar's.
+        for naming in [
+            crate::groups::Naming::NoName("dancers".into()),
+            crate::groups::Naming::NotIn(id(0x62)),
+        ] {
+            assert_eq!(condition(&naming.to_string()), Condition::ItemNotFound, "{naming}");
+        }
+    }
+
+    #[test]
+    fn switching_answers_with_the_states_and_logs_what_changed() {
+        let (events, _incoming) = mpsc::channel();
+        let config = XmppConfig {
+            component: "bot.rig.test".into(),
+            server: "127.0.0.1:1".into(),
+            secret: Secret::new(SECRET),
+            owners: vec![OWNER.into()],
+        };
+        let mut gateway = Gateway::new(&config, events);
+        // Group channels switched on.
+        let switched = gateway.switch(true, &[Channel::Groups]);
+        assert_eq!(switched.answer, "groups is on");
+        assert_eq!(switched.log, ["xmpp: the channel `groups` is on"]);
+        assert!(!switched.dialogs_on);
+        // Already on: the state, and no line.
+        let again = gateway.switch(true, &[Channel::Control]);
+        assert_eq!(again.answer, "control is on");
+        assert_eq!(again.log, [] as [&str; 0]);
+        // Several channels, one of them the dialogs.
+        let several = gateway.switch(true, &[Channel::Dialogs, Channel::Groups, Channel::Dialogs]);
+        assert_eq!(several.answer, "dialogs is on, groups is on");
+        assert_eq!(several.log, ["xmpp: the channel `dialogs` is on"]);
+        assert!(several.dialogs_on);
+        let off = gateway.switch(false, &[Channel::Local, Channel::Dialogs]);
+        assert_eq!(off.answer, "local is off, dialogs is off");
+        assert_eq!(off.log.len(), 2);
+        assert!(!off.dialogs_on);
+        // The objects mode: set, and set again; the channel is as it was.
+        gateway.switch(false, &[Channel::Objects]);
+        let mode = gateway.set_mode(ObjectsMode::Separate);
+        assert_eq!(mode.answer, "the objects mode is separate");
+        assert_eq!(mode.log, ["xmpp: the objects mode is `separate`"]);
+        let same = gateway.set_mode(ObjectsMode::Separate);
+        assert_eq!(same.answer, "the objects mode is separate");
+        assert_eq!(same.log, [] as [&str; 0]);
+        assert!(!gateway.channels().is_on(Channel::Objects));
+        assert_eq!(gateway.channels().mode, ObjectsMode::Separate);
+    }
+
+    #[test]
+    fn status_lists_the_channels_and_the_groups() {
+        let (mut gateway, _incoming, _fake) = connected();
+        // Fresh start, groups not known.
+        assert_eq!(
+            gateway.status(),
+            "connected: yes\n\
+             control: on $control@bot.rig.test\n\
+             local: on $local@bot.rig.test\n\
+             dialogs: off $dialogs@bot.rig.test\n\
+             objects: on local\n\
+             groups: off"
+        );
+        // The groups are listed whether their channel is on or off.
+        gateway.set_groups(&[(id(0x61), "Builders".into()), (id(0x62), "Night Owls".into())]);
+        let groups = "group$builders@bot.rig.test\tBuilders\ngroup$night\\20owls@bot.rig.test\tNight Owls";
+        assert!(
+            gateway.status().ends_with(&format!("groups: off\n{groups}")),
+            "{}",
+            gateway.status()
+        );
+        gateway.switch(true, &[Channel::Groups]);
+        gateway.set_mode(ObjectsMode::Channel);
+        let status = gateway.status();
+        assert!(status.ends_with(&format!("objects: on channel\ngroups: on\n{groups}")), "{status}");
+        gateway.stop();
+        assert!(gateway.status().starts_with("connected: no\n"));
+    }
+
+    #[test]
+    fn a_channel_that_is_off() {
+        let (mut gateway, incoming, mut fake) = connected();
+        // Switched off: offline.
+        gateway.switch(false, &[Channel::Local]);
+        gateway.update_presence(&home());
+        assert_eq!(
+            fake.rest(QUIET),
+            "<presence type='unavailable' from='$local@bot.rig.test' to='owner@rig.test'/>"
+        );
+        // What is heard meanwhile is not sent.
+        gateway.record(&chat("hi all"), Instant::now());
+        assert_eq!(fake.rest(QUIET), "");
+        // A message to it is refused, with how to switch it on.
+        assert!(owner_sends(&mut gateway, &incoming, &mut fake, "$local@bot.rig.test", "hello").is_none());
+        let error = fake.expect("</message>");
+        assert!(
+            error.starts_with("<message type='error' from='$local@bot.rig.test' to='owner@rig.test/phone' id='m1'>")
+                && error.contains("<service-unavailable")
+                && error.contains("`local`")
+                && error.contains("`xmpp enable local`"),
+            "{error}"
+        );
+        // Switched on again: online, and what was heard is not made up for.
+        gateway.switch(true, &[Channel::Local]);
+        gateway.update_presence(&home());
+        assert_eq!(fake.rest(QUIET), "<presence from='$local@bot.rig.test' to='owner@rig.test'/>");
+        gateway.record(&chat("still there?"), Instant::now());
+        assert!(fake.expect("</message>").contains("<body>Jane Doe: still there?</body>"));
+        // Control switched off: no command is taken.
+        gateway.switch(false, &[Channel::Control]);
+        assert!(owner_sends(&mut gateway, &incoming, &mut fake, "$control@bot.rig.test", "status").is_none());
+        let error = fake.expect("</message>");
+        assert!(error.contains("type='error'") && error.contains("`xmpp enable control`"), "{error}");
+    }
+
+    #[test]
+    fn a_line_heard_during_an_outage_while_local_was_on_is_delivered() {
+        let (mut gateway, incoming, mut fake) = connected();
+        fake.send("</stream:stream>");
+        next(&mut gateway, &incoming, &home());
+        gateway.record(&chat("kept"), Instant::now());
+        // Off: not kept.
+        gateway.switch(false, &[Channel::Local]);
+        gateway.record(&chat("dropped"), Instant::now());
+        gateway.switch(true, &[Channel::Local]);
+        fake.accept();
+        next(&mut gateway, &incoming, &home());
+        let written = fake.rest(QUIET);
+        assert!(written.contains("<body>Jane Doe: kept</body>"), "{written}");
+        assert!(!written.contains("dropped"), "{written}");
+    }
+
+    #[test]
+    fn instant_messages_with_every_channel_off() {
+        let (mut gateway, incoming, mut fake) = connected();
+        gateway.switch(false, &Channel::ALL);
+        gateway.update_presence(&home());
+        fake.rest(QUIET);
+        gateway.record(&im("hello", 1_795_021_463), Instant::now());
+        assert!(fake
+            .expect("</message>")
+            .starts_with("<message type='chat' from='jane.doe@bot.rig.test'"));
+        // The grid's own, from the bare domain.
+        let grid = Record {
+            avatar_name: "Second Life".into(),
+            avatar_uuid: None,
+            ..im("Your object has been returned", 1_795_021_463)
+        };
+        gateway.record(&grid, Instant::now());
+        assert_eq!(
+            fake.expect("</message>"),
+            "<message type='chat' from='bot.rig.test' to='owner@rig.test'><body>Second Life: Your object has been returned</body></message>"
+        );
+        // And an owner's reply is a request.
+        let command = owner_sends(&mut gateway, &incoming, &mut fake, "jane.doe@bot.rig.test", "see you").unwrap();
+        assert_eq!(
+            command.request,
+            Request::Im {
+                to: id(1).to_string(),
+                text: "see you".into()
+            }
+        );
+    }
+
+    #[test]
+    fn addresses_that_take_no_message() {
+        let (mut gateway, incoming, mut fake) = connected();
+        let mut refused = |to: &str, body: &str| {
+            assert!(owner_sends(&mut gateway, &incoming, &mut fake, to, body).is_none(), "{to}");
+            fake.expect("</message>")
+        };
+        // Command sent to the bare domain.
+        let error = refused("bot.rig.test", "status");
+        assert!(
+            error.starts_with("<message type='error' from='bot.rig.test' to='owner@rig.test/phone' id='m1'>")
+                && error.contains("$control@bot.rig.test"),
+            "{error}"
+        );
+        // Message to the old local chat address.
+        let error = refused("local@bot.rig.test", "hello");
+        assert!(
+            error.contains("<item-not-found") && error.contains("$local@bot.rig.test"),
+            "{error}"
+        );
+        // No such channel.
+        for to in ["$friends@bot.rig.test", "x$y@bot.rig.test", "group$@bot.rig.test"] {
+            let error = refused(to, "hello");
+            assert!(error.contains("<item-not-found") && error.contains(to), "{error}");
+        }
+    }
+
+    #[test]
+    fn objects_take_no_message_whatever_is_on() {
+        let (mut gateway, incoming, mut fake) = connected();
+        let object = format!("obj${}@bot.rig.test", id(0xC0));
+        for mode in ObjectsMode::ALL {
+            for on in [true, false] {
+                gateway.set_mode(mode);
+                gateway.switch(on, &[Channel::Objects]);
+                for to in [object.as_str(), "$objects@bot.rig.test"] {
+                    assert!(owner_sends(&mut gateway, &incoming, &mut fake, to, "hi").is_none());
+                    let error = fake.expect("</message>");
+                    assert!(
+                        error.contains("<feature-not-implemented") && error.contains("objects cannot receive instant messages"),
+                        "{to}: {error}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn object_instant_messages_go_where_the_mode_says() {
+        let (mut gateway, _incoming, mut fake) = connected();
+        let now = Instant::now();
+        // The mode the bot starts in: merged into local chat.
+        gateway.record(&collar("locked"), now);
+        assert_eq!(
+            fake.expect("</message>"),
+            "<message type='chat' from='$local@bot.rig.test' to='owner@rig.test'><body>Collar [im]: locked</body></message>"
+        );
+        // ... and only while local chat is on.
+        gateway.switch(false, &[Channel::Local]);
+        gateway.update_presence(&home());
+        gateway.record(&collar("unseen"), now);
+        assert_eq!(
+            fake.rest(QUIET),
+            "<presence type='unavailable' from='$local@bot.rig.test' to='owner@rig.test'/>"
+        );
+        // One channel for all objects, whether or not local chat is on;
+        // it shows as online in this mode only.
+        gateway.set_mode(ObjectsMode::Channel);
+        gateway.update_presence(&home());
+        assert_eq!(fake.rest(QUIET), "<presence from='$objects@bot.rig.test' to='owner@rig.test'/>");
+        gateway.record(&collar("locked"), now);
+        let vendor = Record {
+            object_name: "Vendor".into(),
+            object_uuid: Some(id(0x51)),
+            ..collar("sold")
+        };
+        gateway.record(&vendor, now);
+        assert_eq!(
+            fake.rest(QUIET),
+            "<message type='chat' from='$objects@bot.rig.test' to='owner@rig.test'><body>Collar: locked</body></message>\
+             <message type='chat' from='$objects@bot.rig.test' to='owner@rig.test'><body>Vendor: sold</body></message>"
+        );
+        // An address for each object.
+        gateway.set_mode(ObjectsMode::Separate);
+        gateway.update_presence(&home());
+        assert_eq!(
+            fake.rest(QUIET),
+            "<presence type='unavailable' from='$objects@bot.rig.test' to='owner@rig.test'/>"
+        );
+        gateway.record(&collar("unlocked"), now);
+        assert_eq!(
+            fake.expect("</message>"),
+            format!(
+                "<message type='chat' from='obj${}@bot.rig.test' to='owner@rig.test'><body>unlocked</body>\
+                 <nick xmlns='http://jabber.org/protocol/nick'>Collar</nick></message>",
+                id(0xC0)
+            )
+        );
+        // Without a UUID: as the mode `channel` sends it.
+        let unnamed = Record {
+            object_uuid: None,
+            ..collar("locked")
+        };
+        gateway.record(&unnamed, now);
+        assert!(fake
+            .expect("</message>")
+            .starts_with("<message type='chat' from='$objects@bot.rig.test' to='owner@rig.test'><body>Collar: locked</body>"));
+        // A stored one carries its time.
+        let stored = Record {
+            offline: true,
+            ..collar("while you were away")
+        };
+        gateway.record(&stored, now);
+        assert!(fake.expect("</message>").contains("stamp='2026-11-18T17:04:23Z'"));
+        // Object messages switched off: nothing, in any mode; what objects
+        // say in local chat is another matter.
+        gateway.switch(false, &[Channel::Objects]);
+        gateway.switch(true, &[Channel::Local]);
+        gateway.update_presence(&home());
+        fake.rest(QUIET);
+        for mode in ObjectsMode::ALL {
+            gateway.set_mode(mode);
+            gateway.record(&collar("locked"), now);
+        }
+        let ready = Record {
+            channel: Log::Chat,
+            kind: "owner".into(),
+            ..collar("ready")
+        };
+        gateway.record(&ready, now);
+        let written = fake.rest(QUIET);
+        assert!(written.ends_with("<body>Collar [owner]: ready</body></message>"), "{written}");
+        assert!(!written.contains("locked"), "{written}");
+    }
+
+    #[test]
+    fn dialogs_are_sent_and_their_closings_reported() {
+        let (mut gateway, _incoming, mut fake) = connected();
+        // Channel off: nothing.
+        gateway.dialog_began(&menu(4));
+        gateway.dialog_closed(&menu(4), &Closing::Ignored);
+        assert_eq!(fake.rest(QUIET), "");
+        gateway.switch(true, &[Channel::Dialogs]);
+        gateway.update_presence(&home());
+        assert_eq!(fake.rest(QUIET), "<presence from='$dialogs@bot.rig.test' to='owner@rig.test'/>");
+        gateway.dialog_began(&menu(6));
+        assert_eq!(
+            fake.expect("</message>"),
+            "<message type='chat' from='$dialogs@bot.rig.test' to='owner@rig.test'>\
+             <body>#6 Vendor, owned by Jane Doe\nPick a colour\n1. Red\n2. Green\n3. Blue</body></message>"
+        );
+        gateway.dialog_closed(&menu(6), &Closing::Answered("Green".into()));
+        assert_eq!(
+            fake.expect("</message>"),
+            "<message type='chat' from='$dialogs@bot.rig.test' to='owner@rig.test'><body>#6 Vendor: answered with \"Green\"</body></message>"
+        );
+        gateway.dialog_closed(&menu(7), &Closing::Ignored);
+        assert!(fake.expect("</message>").contains("<body>#7 Vendor: ignored</body>"));
+    }
+
+    #[test]
+    fn answers_on_the_dialogs_channel() {
+        let (mut gateway, incoming, mut fake) = connected_after(|gateway| {
+            gateway.switch(true, &[Channel::Dialogs]);
+        });
+        let to = "$dialogs@bot.rig.test";
+        // A button's number, for the dialog read last.
+        let command = owner_sends(&mut gateway, &incoming, &mut fake, to, "2").unwrap();
+        assert_eq!(
+            command.request,
+            Request::Dialog(DialogRequest::Reply {
+                which: "last".into(),
+                reply: Reply::Button(2)
+            })
+        );
+        // Carried out: no answer of its own.
+        command.reply.send(Response::Ok(Some("answered dialog 6".into()))).unwrap();
+        gateway.waited(command.waiting);
+        assert_eq!(fake.rest(QUIET), "");
+        // Refused by the command: a message with the reason, to the
+        // sender.
+        let command = owner_sends(&mut gateway, &incoming, &mut fake, to, "6:.Red").unwrap();
+        assert_eq!(
+            command.request,
+            Request::Dialog(DialogRequest::Reply {
+                which: "6".into(),
+                reply: Reply::Text("Red".into())
+            })
+        );
+        command.reply.send(Response::Error("dialog 6 was answered".into())).unwrap();
+        gateway.waited(command.waiting);
+        assert_eq!(
+            fake.expect("</message>"),
+            "<message type='chat' from='$dialogs@bot.rig.test' to='owner@rig.test/phone'><body>error: dialog 6 was answered</body></message>"
+        );
+        let command = owner_sends(&mut gateway, &incoming, &mut fake, to, "0").unwrap();
+        assert_eq!(command.request, Request::Dialog(DialogRequest::Ignore("last".into())));
+        // Not an answer: refused with the forms, and nothing for the bot.
+        assert!(owner_sends(&mut gateway, &incoming, &mut fake, to, "Green").is_none());
+        let refusal = fake.expect("</message>");
+        assert!(
+            refusal.starts_with("<message type='chat' from='$dialogs@bot.rig.test' to='owner@rig.test/phone'><body>error: ")
+                && refusal.contains("a dot and a button's label"),
+            "{refusal}"
+        );
+        // A stranger answers nothing.
+        fake.send("<message type='chat' id='s1' from='someone@elsewhere.org/x' to='$dialogs@bot.rig.test'><body>1</body></message>");
+        assert!(next(&mut gateway, &incoming, &home()).is_none());
+        assert!(fake.expect("</message>").contains("<forbidden"));
+    }
+
+    #[test]
+    fn group_addresses_come_and_go_with_the_groups() {
+        let (mut gateway, _incoming, mut fake) = connected_after(|gateway| {
+            gateway.switch(true, &[Channel::Groups]);
+        });
+        let online = |local: &str| format!("<presence from='{local}@bot.rig.test' to='owner@rig.test'/>");
+        let offline = |local: &str| format!("<presence type='unavailable' from='{local}@bot.rig.test' to='owner@rig.test'/>");
+        // The grid tells the groups; then the avatar joins one.
+        gateway.set_groups(&[(id(0x61), "Builders".into())]);
+        gateway.update_presence(&home());
+        assert_eq!(fake.rest(QUIET), online("group$builders"));
+        gateway.set_groups(&[(id(0x61), "Builders".into()), (id(0x62), "Dancers".into())]);
+        gateway.update_presence(&home());
+        assert_eq!(fake.rest(QUIET), online("group$dancers"));
+        // Group left.
+        gateway.set_groups(&[(id(0x61), "Builders".into())]);
+        gateway.update_presence(&home());
+        assert_eq!(fake.rest(QUIET), offline("group$dancers"));
+        // A second group of the name: both by their UUIDs, and the name's
+        // address is nobody's.
+        gateway.set_groups(&[(id(0x61), "Builders".into()), (id(0x63), "builders".into())]);
+        gateway.update_presence(&home());
+        let written = fake.rest(QUIET);
+        for sent in [
+            online(&format!("group${}", id(0x61))),
+            online(&format!("group${}", id(0x63))),
+            offline("group$builders"),
+        ] {
+            assert!(written.contains(&sent), "{sent}: {written}");
+        }
+        // One of the two is left: the name again.
+        gateway.set_groups(&[(id(0x63), "builders".into())]);
+        gateway.update_presence(&home());
+        let written = fake.rest(QUIET);
+        for sent in [
+            online("group$builders"),
+            offline(&format!("group${}", id(0x61))),
+            offline(&format!("group${}", id(0x63))),
+        ] {
+            assert!(written.contains(&sent), "{sent}: {written}");
+        }
+        // Grid lost: the groups' addresses go offline with local chat.
+        gateway.update_presence(&presence::state(None, false));
+        let written = fake.rest(QUIET);
+        assert!(
+            written.contains(&offline("group$builders")) && written.contains(&offline("$local")),
+            "{written}"
+        );
+        // The group channels switched off and on.
+        gateway.update_presence(&home());
+        fake.rest(QUIET);
+        gateway.switch(false, &[Channel::Groups]);
+        gateway.update_presence(&home());
+        assert_eq!(fake.rest(QUIET), offline("group$builders"));
+        gateway.switch(true, &[Channel::Groups]);
+        gateway.update_presence(&home());
+        assert_eq!(fake.rest(QUIET), online("group$builders"));
+    }
+
+    #[test]
+    fn group_messages_come_from_the_groups_address() {
+        let (mut gateway, _incoming, mut fake) = connected();
+        gateway.set_groups(&[(id(0x61), "Builders".into())]);
+        // Channel off: nothing.
+        gateway.group_message(&said(id(0x61), "Builders", "unseen"));
+        assert_eq!(fake.rest(QUIET), "");
+        gateway.switch(true, &[Channel::Groups]);
+        gateway.update_presence(&home());
+        fake.rest(QUIET);
+        gateway.group_message(&said(id(0x61), "Builders", "anyone around?"));
+        assert_eq!(
+            fake.expect("</message>"),
+            "<message type='chat' from='group$builders@bot.rig.test' to='owner@rig.test'><body>Janey (Jane Doe): anyone around?</body>\
+             <nick xmlns='http://jabber.org/protocol/nick'>Builders</nick></message>"
+        );
+        // A line the bot said.
+        let own = GroupMessage {
+            kind: GroupKind::ChatOut,
+            avatar_name: "Russel Bot".into(),
+            display_name: String::new(),
+            ..said(id(0x61), "Builders", "see you at eight")
+        };
+        gateway.group_message(&own);
+        assert!(fake.expect("</message>").contains("<body>Russel Bot: see you at eight</body>"));
+        // A stored notice carries the time it was sent.
+        let notice = GroupMessage {
+            kind: GroupKind::Notice,
+            subject: "Meeting".into(),
+            offline: true,
+            ..said(id(0x61), "Builders", "Tonight at eight")
+        };
+        gateway.group_message(&notice);
+        let written = fake.expect("</message>");
+        assert!(
+            written.contains("<body>[notice] Janey (Jane Doe): Meeting\nTonight at eight</body>")
+                && written.contains("stamp='2026-11-18T17:04:23Z'"),
+            "{written}"
+        );
+        // A group the bot does not know as the avatar's: by its UUID, with
+        // the name the message was recorded with.
+        gateway.group_message(&said(id(0x77), "Dancers", "hello"));
+        let written = fake.expect("</message>");
+        assert!(
+            written.starts_with(&format!("<message type='chat' from='group${}@bot.rig.test'", id(0x77)))
+                && written.contains("<nick xmlns='http://jabber.org/protocol/nick'>Dancers</nick>"),
+            "{written}"
+        );
+    }
+
+    #[test]
+    fn speaking_in_a_group() {
+        let (mut gateway, incoming, mut fake) = connected_after(|gateway| {
+            gateway.switch(true, &[Channel::Groups]);
+            gateway.set_groups(&[(id(0x61), "Builders".into()), (id(0x62), "Night Owls".into())]);
+        });
+        let spoken = |group: &str, text: &str| {
+            Request::Group(GroupRequest::Chat {
+                group: group.into(),
+                text: text.into(),
+            })
+        };
+        let command = owner_sends(
+            &mut gateway,
+            &incoming,
+            &mut fake,
+            "group$builders@bot.rig.test",
+            "see you at eight",
+        )
+        .unwrap();
+        assert_eq!(command.request, spoken("builders", "see you at eight"));
+        // Said: nothing is answered.
+        command.reply.send(Response::Ok(Some("said in Builders".into()))).unwrap();
+        gateway.waited(command.waiting);
+        assert_eq!(fake.rest(QUIET), "");
+        // Name with a space, in any letter case; by UUID.
+        let command = owner_sends(&mut gateway, &incoming, &mut fake, "Group$Night\\20Owls@bot.rig.test", "hello").unwrap();
+        assert_eq!(command.request, spoken("night owls", "hello"));
+        let by_id = format!("group${}@bot.rig.test", id(0x62));
+        let command = owner_sends(&mut gateway, &incoming, &mut fake, &by_id, "hi").unwrap();
+        assert_eq!(command.request, spoken(&id(0x62).to_string(), "hi"));
+        // A group the avatar is not in: the command's error comes back as
+        // an error stanza.
+        let command = owner_sends(&mut gateway, &incoming, &mut fake, "group$dancers@bot.rig.test", "hi").unwrap();
+        assert_eq!(command.request, spoken("dancers", "hi"));
+        command
+            .reply
+            .send(Response::Error("the avatar is in no group named \"dancers\"".into()))
+            .unwrap();
+        gateway.waited(command.waiting);
+        let error = fake.expect("</message>");
+        assert!(
+            error.starts_with("<message type='error' from='group$dancers@bot.rig.test' to='owner@rig.test/phone' id='m1'>")
+                && error.contains("\"dancers\""),
+            "{error}"
+        );
+        // A chat state without a body: nothing.
+        fake.send("<message type='chat' from='owner@rig.test/phone' to='group$builders@bot.rig.test'><composing xmlns='http://jabber.org/protocol/chatstates'/></message>");
+        assert!(next(&mut gateway, &incoming, &home()).is_none());
+        assert_eq!(fake.rest(QUIET), "");
+        // The group channels off: refused before anything is asked of the
+        // bot.
+        gateway.switch(false, &[Channel::Groups]);
+        assert!(owner_sends(&mut gateway, &incoming, &mut fake, "group$builders@bot.rig.test", "hi").is_none());
+        let error = fake.rest(QUIET);
+        assert!(error.contains("`xmpp enable groups`"), "{error}");
+    }
+
+    #[test]
+    fn a_command_is_answered_after_control_was_switched_off() {
+        let (mut gateway, incoming, mut fake) = connected();
+        let command = owner_sends(&mut gateway, &incoming, &mut fake, "$control@bot.rig.test", "tp 128 128 25 Home").unwrap();
+        gateway.waited(command.waiting);
+        assert_eq!(gateway.waiting(), 1);
+        gateway.switch(false, &[Channel::Control]);
+        gateway.update_presence(&home());
+        assert_eq!(
+            fake.rest(QUIET),
+            "<presence type='unavailable' from='$control@bot.rig.test' to='owner@rig.test'/>"
+        );
+        command.reply.send(Response::Ok(Some("arrived in Home".into()))).unwrap();
+        next(&mut gateway, &incoming, &home());
+        assert_eq!(
+            fake.expect("</message>"),
+            "<message type='chat' from='$control@bot.rig.test' to='owner@rig.test/phone'><body>arrived in Home</body></message>"
+        );
     }
 }

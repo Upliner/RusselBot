@@ -248,7 +248,7 @@ A message with a body that an owner sends to `$dialogs@<domain>` SHALL be read, 
 - **THEN** nothing is sent to the grid, every dialog waits as before, and the owner receives an error giving the forms, the dot in front of a label among them
 
 ### Requirement: What an answer on the dialogs channel does
-An answer SHALL be carried out as a command of `script-dialogs`, with `<which>` the number given or else `last`: `0` as `dialog ignore <which>`; a number n from 1 as `dialog answer <which> "" <n-1>`, the button the dialog's message numbered n; and a dot with a text as `dialog answer <which> <text>`. It SHALL have that command's effects, errors, RLV rule and log lines, and SHALL be a command of the interface `xmpp`.
+An answer SHALL be carried out as a command of `script-dialogs`, with `<which>` the number given or else `last`: `0` as `dialog ignore <which>`; a number n from 1 as `dialog answer <which> "" <n-1>`, the button the dialog's message numbered n; and a dot with a text as `dialog answer <which> <text>`. It SHALL have that command's effects, RLV rule and log lines, and SHALL be a command of the interface `xmpp`.
 
 #### Scenario: Button by number
 - **WHEN** dialog 6 waits with the buttons `Red`, `Green` and `Blue` and an owner sends `2`
@@ -270,21 +270,32 @@ An answer SHALL be carried out as a command of `script-dialogs`, with `<which>` 
 - **WHEN** an owner sends `.` for that text box
 - **THEN** an answer with an empty label is sent
 
+#### Scenario: Channel 0 under sendchat
+- **WHEN** a collar holds `sendchat`, dialog 9 is on channel 0 and an owner sends `9:1`
+- **THEN** the answer is refused as `rslbot ctl dialog answer 9 "" 0` would be, and the owner receives that error
+
+### Requirement: Reasons of a refused answer on the dialogs channel
+An answer that the command it stands for would refuse SHALL be refused with that command's reason. Where the reason is about the buttons or about how to answer, it SHALL instead be given in the channel's terms: the buttons counted from 1, as the dialog's message numbers them, and the channel's forms in place of the command's. No reason SHALL count a button from 0 or name a form of the `dialog` command. Nothing SHALL be sent to the grid, and the dialog SHALL keep waiting.
+
 #### Scenario: Number past the buttons
 - **WHEN** dialog 6 has three buttons and an owner sends `4`
-- **THEN** nothing is sent, dialog 6 still waits, and the owner receives the error saying that the dialog has 3 buttons
+- **THEN** nothing is sent, dialog 6 still waits, and the owner receives the error saying that dialog 6 has 3 buttons and that there is no button 4
 
 #### Scenario: Number for a text box
 - **WHEN** a text box waits as dialog 8 and an owner sends `1`
-- **THEN** nothing is sent and the owner receives the error saying that a text box has no buttons
+- **THEN** nothing is sent and the owner receives the error saying that dialog 8 is a text box without buttons, to be answered with a dot and the text
+
+#### Scenario: A dot alone for a menu
+- **WHEN** dialog 6 has three buttons and an owner sends `.`
+- **THEN** nothing is sent and the owner receives the error saying that only a text box takes the empty text, and that dialog 6 has 3 buttons
+
+#### Scenario: Label that is no button
+- **WHEN** dialog 6 has the buttons `Red`, `Green` and `Blue` and an owner sends `.green`
+- **THEN** nothing is sent and the owner receives the command's error, naming `green` and the three buttons
 
 #### Scenario: Dialog already answered
 - **WHEN** dialog 6 was answered from the page and an owner sends `6:1`
 - **THEN** nothing is sent and the owner receives the error saying that dialog 6 was answered
-
-#### Scenario: Channel 0 under sendchat
-- **WHEN** a collar holds `sendchat`, dialog 9 is on channel 0 and an owner sends `9:1`
-- **THEN** the answer is refused as `rslbot ctl dialog answer 9 "" 0` would be, and the owner receives that error
 
 ### Requirement: Refused answers on the dialogs channel
 A message to `$dialogs@<domain>` that is refused, for its form or by the command it stands for, SHALL be answered with one message from `$dialogs@<domain>` to its sender, holding `error: ` followed by the reason. A message that is carried out SHALL get no answer of its own: the report of "Closed dialogs are reported" says what was done.
@@ -325,7 +336,7 @@ While the `dialogs` channel is on, every dialog that is closed, answered or igno
 - **THEN** the owners receive no report
 
 ### Requirement: Group addresses
-Each group the avatar is in SHALL have the address `group$<name>@<domain>`, `<name>` being the group's name in lower case, escaped as XEP-0106 escapes. It SHALL have `group$<uuid>@<domain>` instead, with its UUID in lower case with hyphens, when another of the avatar's groups has the same name without regard to letter case, when the name is empty or is a UUID, or when it has a character that is not a letter, a digit, a space or a printable ASCII character.
+Each group the avatar is in SHALL have the address `group$<name>@<domain>`, `<name>` being the group's name in lower case, escaped as XEP-0106 escapes. It SHALL have `group$<uuid>@<domain>` instead, with its UUID in lower case with hyphens, when another of the avatar's groups has the same name without regard to letter case, when the name is empty, is a UUID or starts or ends with a space, or when it has a character that is not a letter, a digit, a space or a printable ASCII character.
 
 #### Scenario: Ordinary name
 - **WHEN** the avatar is in `Builders`
@@ -367,10 +378,10 @@ While the `groups` channel is on, every group message the bot records (see `grou
 - **THEN** the owners receive it from `group$builders@<domain>` marked as sent at 09:00
 
 ### Requirement: Group messages of a group the bot does not know
-A group message of a group the bot does not know as one of the avatar's when the message is recorded, as before the grid has told the avatar's groups, SHALL be sent from `group$<uuid>@<domain>` with the group's UUID, and SHALL carry as nickname the group's name as the message is recorded with it.
+A group message of a group the bot does not know as one of the avatar's when the message is recorded, as a notice that comes before the grid has told the avatar's groups, SHALL be sent from `group$<uuid>@<domain>` with the group's UUID, and SHALL carry as nickname the group's name the message is recorded with, when it has one.
 
 #### Scenario: Groups not told yet
-- **WHEN** `groups` is on and a line of chat of `Builders` is recorded before the grid has told the avatar's groups
+- **WHEN** `groups` is on and a notice of `Builders` is recorded before the grid has told the avatar's groups
 - **THEN** the owners receive it from `group$<uuid>@<domain>` with the UUID of `Builders`
 
 ### Requirement: Body of a group message

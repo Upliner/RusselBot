@@ -1056,6 +1056,12 @@ impl Commands {
         std::mem::take(&mut self.group.records)
     }
 
+    /// The avatar's groups as the bot knows them, UUID and name, in the
+    /// order of `group list`: for the addresses of the XMPP gateway.
+    pub fn group_names(&self) -> Vec<(Uuid, String)> {
+        self.group.groups.names()
+    }
+
     /// Whether the avatar's groups or the waiting invitations changed
     /// since this was last asked, or the session began or ended.
     pub fn take_groups_changed(&mut self) -> bool {

@@ -41,7 +41,7 @@ mod xmpp;
 use autoreply::Autoreply;
 use commands::{Commands, Grid, SentIm};
 use config::{Config, Persist, PersistOverride, Place, RlvPersist, Sit, Source};
-use control::{AutoreplyRequest, DialogRequest, GroupRequest, PayTo, Request, Response, RlvRequest};
+use control::{AutoreplyRequest, DialogRequest, GroupRequest, PayTo, Request, Response, RlvRequest, XmppRequest};
 use login::Outcome;
 use msglog::{Channel, Logs, Recorded, Recorder};
 use names::{Lookup, Search};
@@ -583,8 +583,8 @@ impl Bot {
             world: None,
             #[cfg(test)]
             grid: None,
-            // Started once the head of the startup script has run.
-            xmpp: None,
+            // Connected once the head of the startup script has run.
+            xmpp: config.xmpp.as_ref().map(|xmpp| xmpp::gateway::Gateway::new(xmpp, events.clone())),
             web: config.web.as_ref().map(|_| {
                 let started = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
                 web::hub::Hub::new(started)
@@ -647,8 +647,9 @@ impl Bot {
     /// first login, which may take a while, and after the head of the
     /// startup script.
     fn start_gateway(&mut self) {
-        let events = self.events.clone();
-        self.xmpp = self.config.xmpp.as_ref().map(|xmpp| xmpp::gateway::Gateway::start(xmpp, events));
+        if let Some(xmpp) = &mut self.xmpp {
+            xmpp.connect();
+        }
     }
 
     /// Carries out the setting commands at the head of the startup
@@ -1152,6 +1153,7 @@ impl Bot {
                 | Request::Status
                 | Request::Perms(_)
                 | Request::Autoreply(_)
+                | Request::Xmpp(_)
                 | Request::Friends
                 | Request::Profile(_)
                 | Request::Quit
@@ -1208,6 +1210,12 @@ impl Bot {
                         info!("control: autoreply refused: {reason}");
                         Response::Error(reason)
                     }
+                });
+            }
+            Request::Xmpp(request) => {
+                let _ = reply.send(match self.xmpp_command(request) {
+                    Ok(answer) => Response::Ok(Some(answer)),
+                    Err(reason) => Response::Error(reason),
                 });
             }
             Request::Quit => {
@@ -1669,9 +1677,13 @@ impl Bot {
                         hub.transaction(&transaction);
                     }
                 }
-                // Not for the owners of the XMPP gateway.
+                // For the owners of the XMPP gateway through its group
+                // channels only.
                 Recorded::Group(message) => {
                     self.logs.write_group(&message);
+                    if let Some(xmpp) = &mut self.xmpp {
+                        xmpp.group_message(&message);
+                    }
                     if let Some(hub) = &mut self.web {
                         hub.group(&message);
                     }
@@ -1734,10 +1746,11 @@ impl Bot {
 
     // ------------------------------------------------------------- XMPP
 
-    /// The presence of the gateway's addresses for the bot's state now.
-    fn xmpp_wanted(&self) -> xmpp::presence::Presence {
+    /// The bot's state now, as the presence of the gateway's addresses
+    /// depends on it.
+    fn xmpp_wanted(&self) -> xmpp::presence::State {
         let region = self.session.as_ref().and_then(|session| session.region());
-        xmpp::presence::presence(region, self.stopping)
+        xmpp::presence::state(region, self.stopping)
     }
 
     /// Sends the owners what changed of the gateway's presence.
@@ -1745,6 +1758,62 @@ impl Bot {
         let wanted = self.xmpp_wanted();
         if let Some(xmpp) = &mut self.xmpp {
             xmpp.update_presence(&wanted);
+        }
+    }
+
+    /// An `xmpp` command: the channels of the gateway and the objects
+    /// mode. It needs a gateway and nothing else, neither a grid nor a
+    /// connected component.
+    fn xmpp_command(&mut self, request: XmppRequest) -> Result<String, String> {
+        let Some(xmpp) = &mut self.xmpp else {
+            let reason = "there is no XMPP gateway: the config has no `[xmpp]` table".to_string();
+            if request != XmppRequest::Status {
+                info!("control: xmpp refused: {reason}");
+            }
+            return Err(reason);
+        };
+        let switched = match request {
+            XmppRequest::Status => return Ok(xmpp.status()),
+            XmppRequest::Switch { on, channels } => xmpp.switch(on, &channels),
+            XmppRequest::Objects(mode) => xmpp.set_mode(mode),
+        };
+        for line in &switched.log {
+            info!("control: {line}");
+        }
+        if switched.dialogs_on {
+            for dialog in self.commands.dialogs_waiting() {
+                xmpp.dialog_began(&dialog);
+            }
+        }
+        self.xmpp_presence();
+        Ok(switched.answer)
+    }
+
+    /// Hands the gateway what changed since this was last called: the
+    /// dialogs that began to wait and those that were closed, and the
+    /// avatar's groups. The pages get the word that either changed.
+    fn pass_changes(&mut self) {
+        let events = self.commands.take_dialog_events();
+        if let Some(xmpp) = &mut self.xmpp {
+            for event in &events {
+                match event {
+                    dialogs::Event::Began(dialog) => xmpp.dialog_began(dialog),
+                    dialogs::Event::Closed(dialog, closing) => xmpp.dialog_closed(dialog, closing),
+                }
+            }
+        }
+        if self.commands.take_groups_changed() {
+            if let Some(xmpp) = &mut self.xmpp {
+                xmpp.set_groups(&self.commands.group_names());
+            }
+            if let Some(hub) = &mut self.web {
+                hub.groups_changed();
+            }
+        }
+        if self.commands.take_dialogs_changed() {
+            if let Some(hub) = &mut self.web {
+                hub.dialogs_changed();
+            }
         }
     }
 
@@ -1763,6 +1832,8 @@ impl Bot {
         if let Some(xmpp) = &mut self.xmpp {
             xmpp.waited(waiting);
         }
+        // What the request did to a dialog is reported at once.
+        self.pass_changes();
         flow
     }
 
@@ -1795,16 +1866,7 @@ impl Bot {
     /// that the groups changed. Nothing is put together while no page is
     /// open.
     fn web_status(&mut self) {
-        if self.commands.take_groups_changed() {
-            if let Some(hub) = &mut self.web {
-                hub.groups_changed();
-            }
-        }
-        if self.commands.take_dialogs_changed() {
-            if let Some(hub) = &mut self.web {
-                hub.dialogs_changed();
-            }
-        }
+        self.pass_changes();
         if self.web.as_ref().is_some_and(web::hub::Hub::watched) {
             let status = self.status(Interface::Web);
             if let Some(hub) = &mut self.web {
@@ -2639,6 +2701,7 @@ fn run_loop(bot: &mut Bot, incoming: &Receiver<Event>) -> i32 {
         bot.restore_attachments(Instant::now());
         bot.pay_due(Instant::now());
         bot.service_messages();
+        bot.pass_changes();
         bot.xmpp_presence();
         bot.web_status();
         let mut wake = Instant::now() + IDLE_WAIT;
@@ -5115,6 +5178,8 @@ mod tests {
 
         const OWNER: &str = "owner@rig.test";
         const DOMAIN: &str = "bot.rig.test";
+        const CONTROL: &str = "$control@bot.rig.test";
+        const DIALOGS: &str = "$dialogs@bot.rig.test";
 
         fn jane() -> Uuid {
             Uuid::from_bytes([0x1a; 16])
@@ -5168,7 +5233,8 @@ mod tests {
             fn connected_with(more: &str, grid: bool) -> Rig {
                 let mut rig = Rig::with(more, grid);
                 rig.connect();
-                rig.fake.expect(&format!("from='local@{DOMAIN}' to='{OWNER}'/>"));
+                // The last of the four addresses whose presence is sent.
+                rig.fake.expect(&format!("from='$objects@{DOMAIN}' to='{OWNER}'/>"));
                 rig
             }
 
@@ -5182,6 +5248,7 @@ mod tests {
                 let event = self.incoming.recv_timeout(Duration::from_secs(5)).expect("an event");
                 let flow = self.bot.handle(event);
                 self.bot.service_messages();
+                self.bot.pass_changes();
                 self.bot.xmpp_presence();
                 flow
             }
@@ -5219,6 +5286,38 @@ mod tests {
                 self.bot.service_messages();
             }
 
+            /// What the session reports, and what the main loop then
+            /// passes on.
+            fn hear(&mut self, event: SessionEvent) {
+                hear(&mut self.bot, event);
+                self.bot.service_messages();
+                self.bot.pass_changes();
+                self.bot.xmpp_presence();
+            }
+
+            /// A command from the control socket.
+            fn ctl(&mut self, line: &str) -> Response {
+                let response = command(&mut self.bot, line);
+                self.bot.pass_changes();
+                self.bot.xmpp_presence();
+                response
+            }
+
+            /// The body of the next message, which comes from `from` and
+            /// goes to `to`.
+            fn body(&mut self, from: &str, to: &str) -> String {
+                let message = self.fake.expect("</message>");
+                assert!(
+                    message.starts_with(&format!("<message type='chat' from='{from}' to='{to}'>")),
+                    "{message}"
+                );
+                let body = message.split_once("<body>").unwrap().1.split_once("</body>").unwrap().0;
+                body.replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&quot;", "\"")
+                    .replace("&amp;", "&")
+            }
+
             fn quiet(&mut self) -> String {
                 self.fake.rest(Duration::from_millis(150))
             }
@@ -5253,12 +5352,12 @@ mod tests {
             rig.heard(Channel::Chat, from_jane("say", "live"), vec![janes_names()]);
             let written = rig.fake.expect("<body>Janey (Jane Doe): live</body></message>");
             let domain = written.find(&format!(
-                "<presence from='{DOMAIN}' to='{OWNER}'><show>away</show><status>not in a region</status></presence>"
+                "<presence from='{CONTROL}' to='{OWNER}'><show>away</show><status>not in a region</status></presence>"
             ));
-            let local = written.find(&format!("<presence type='unavailable' from='local@{DOMAIN}' to='{OWNER}'/>"));
+            let local = written.find(&format!("<presence type='unavailable' from='$local@{DOMAIN}' to='{OWNER}'/>"));
             let early = written.find("<body>Janey (Jane Doe): early</body><delay xmlns='urn:xmpp:delay'");
             let live = written.find(&format!(
-                "<message type='chat' from='local@{DOMAIN}' to='{OWNER}'><body>Janey (Jane Doe): live</body></message>"
+                "<message type='chat' from='$local@{DOMAIN}' to='{OWNER}'><body>Janey (Jane Doe): live</body></message>"
             ));
             assert!(
                 domain.is_some() && local.is_some() && early.is_some() && live.is_some(),
@@ -5277,9 +5376,16 @@ mod tests {
                 error.contains("type='error'") && error.contains("<forbidden ") && error.contains(&format!("to='{stranger}'")),
                 "{error}"
             );
-            assert!(matches!(rig.from(stranger, DOMAIN, "quit"), Flow::Continue));
+            assert!(matches!(rig.from(stranger, CONTROL, "quit"), Flow::Continue));
             assert!(rig.fake.expect("</message>").contains("<forbidden "));
             assert!(!rig.bot.stopping);
+            // Stranger answers a dialog.
+            ok(&mut rig.bot, "xmpp\tenable\tdialogs");
+            rig.hear(SessionEvent::Dialog(crate::dialogs::tests::menu(-7700, &["Yes", "No"])));
+            rig.fake.expect("</message>");
+            assert!(matches!(rig.from(stranger, DIALOGS, "1"), Flow::Continue));
+            assert!(rig.fake.expect("</message>").contains("<forbidden "));
+            assert!(ok(&mut rig.bot, "dialog\tlist").starts_with("1\twaiting\t"));
             assert_eq!(rig.calls(), []);
 
             rig.fake
@@ -5300,12 +5406,12 @@ mod tests {
                 "{disco}"
             );
             rig.fake.send(&format!(
-                "<iq type='get' id='p1' from='{stranger}' to='local@{DOMAIN}'><ping xmlns='urn:xmpp:ping'/></iq>"
+                "<iq type='get' id='p1' from='{stranger}' to='$local@{DOMAIN}'><ping xmlns='urn:xmpp:ping'/></iq>"
             ));
             rig.next();
             assert_eq!(
                 rig.fake.expect("/>"),
-                format!("<iq type='result' from='local@{DOMAIN}' to='{stranger}' id='p1'/>")
+                format!("<iq type='result' from='$local@{DOMAIN}' to='{stranger}' id='p1'/>")
             );
             rig.fake.send(&format!(
                 "<iq type='get' id='v1' from='{OWNER}/phone' to='jane.doe@{DOMAIN}'><vCard xmlns='vcard-temp'/></iq>"
@@ -5322,23 +5428,17 @@ mod tests {
 
         /// The body of the next message from the control contact.
         fn answer(rig: &mut Rig) -> String {
-            let message = rig.fake.expect("</message>");
-            assert!(
-                message.starts_with(&format!("<message type='chat' from='{DOMAIN}' to='{OWNER}/phone'>")),
-                "{message}"
-            );
-            let body = message.split_once("<body>").unwrap().1.split_once("</body>").unwrap().0;
-            body.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+            rig.body(CONTROL, &format!("{OWNER}/phone"))
         }
 
         #[test]
         fn the_control_contact_is_the_interface_xmpp() {
             for (perms, shown) in [("[\"xmpp\"]", true), ("[\"ctl\"]", false)] {
                 let mut rig = Rig::connected_with(&format!("[payments]\nlimit = \"unlimited\"\nperms = {perms}\n"), true);
-                rig.owner_sends(DOMAIN, "status");
+                rig.owner_sends(CONTROL, "status");
                 let status = answer(&mut rig);
                 assert_eq!(status.ends_with("balance: unknown\nlimit: unlimited"), shown, "{perms}: {status}");
-                rig.owner_sends(DOMAIN, &format!("pay 10 avatar {}", jane()));
+                rig.owner_sends(CONTROL, &format!("pay 10 avatar {}", jane()));
                 if shown {
                     assert_eq!(rig.calls(), []);
                     let (id, names) = janes_names();
@@ -5353,25 +5453,25 @@ mod tests {
         #[test]
         fn commands_are_answered_as_the_control_socket_answers_them() {
             let mut rig = Rig::connected(false);
-            rig.owner_sends(DOMAIN, "status");
+            rig.owner_sends(CONTROL, "status");
             assert_eq!(answer(&mut rig), rig.bot.status(Interface::Xmpp));
-            rig.owner_sends(DOMAIN, "sit ground");
+            rig.owner_sends(CONTROL, "sit ground");
             let reason = refused(&mut rig.bot, "sit\tground");
             assert_eq!(answer(&mut rig), format!("error: {reason}"));
-            rig.owner_sends(DOMAIN, "im \"Jane Doe hi");
+            rig.owner_sends(CONTROL, "im \"Jane Doe hi");
             let unclosed = answer(&mut rig);
             assert!(unclosed.starts_with("error: ") && unclosed.contains("quote"), "{unclosed}");
-            rig.owner_sends(DOMAIN, "dance");
+            rig.owner_sends(CONTROL, "dance");
             assert!(answer(&mut rig).starts_with("error: "));
-            rig.owner_sends(DOMAIN, "");
+            rig.owner_sends(CONTROL, "");
             assert!(answer(&mut rig).contains("help"));
-            rig.owner_sends(DOMAIN, "help");
+            rig.owner_sends(CONTROL, "help");
             assert!(answer(&mut rig).contains("\nim AVATAR MESSAGE...\n"));
-            rig.owner_sends(DOMAIN, &"x".repeat(8193));
+            rig.owner_sends(CONTROL, &"x".repeat(8193));
             assert!(answer(&mut rig).contains("8192"));
-            rig.owner_sends(DOMAIN, "autoreply message back soon");
+            rig.owner_sends(CONTROL, "autoreply message back soon");
             assert_eq!(answer(&mut rig), "autoreply: on, message: back soon");
-            rig.owner_sends(DOMAIN, "autoreply off");
+            rig.owner_sends(CONTROL, "autoreply off");
             assert_eq!(answer(&mut rig), "autoreply: off");
         }
 
@@ -5379,7 +5479,7 @@ mod tests {
         fn owners_messages_become_commands_ims_and_chat() {
             let mut rig = Rig::connected(true);
             // Name with a space: the answer comes once the name is found.
-            rig.owner_sends(DOMAIN, "im \"Jane Doe\" see you later");
+            rig.owner_sends(CONTROL, "im \"Jane Doe\" see you later");
             let query = rig.lookup();
             rig.bot.avatars_found(query, &[(jane(), "Jane Doe".into())], Instant::now());
             assert_eq!(rig.calls(), [Call::Im(jane(), "see you later".into())]);
@@ -5428,7 +5528,7 @@ mod tests {
             assert_eq!(rig.calls(), []);
 
             // Reply to an object.
-            rig.owner_sends(&format!("obj-{}@{DOMAIN}", collar()), "hi");
+            rig.owner_sends(&format!("obj${}@{DOMAIN}", collar()), "hi");
             assert!(rig.fake.expect("</message>").contains("<feature-not-implemented "));
             assert_eq!(rig.calls(), []);
 
@@ -5441,9 +5541,9 @@ mod tests {
             assert_eq!(rig.quiet(), "");
 
             // Owner speaks in local chat, with the chat-bar forms.
-            rig.owner_sends(&format!("local@{DOMAIN}"), "hello everyone");
-            rig.owner_sends(&format!("local@{DOMAIN}"), "/shout come here");
-            rig.owner_sends(&format!("local@{DOMAIN}"), "/7 open");
+            rig.owner_sends(&format!("$local@{DOMAIN}"), "hello everyone");
+            rig.owner_sends(&format!("$local@{DOMAIN}"), "/shout come here");
+            rig.owner_sends(&format!("$local@{DOMAIN}"), "/7 open");
             assert_eq!(
                 rig.calls(),
                 [
@@ -5455,7 +5555,7 @@ mod tests {
             assert_eq!(rig.quiet(), "");
 
             // Too long.
-            rig.owner_sends(&format!("local@{DOMAIN}"), &"x".repeat(2000));
+            rig.owner_sends(&format!("$local@{DOMAIN}"), &"x".repeat(2000));
             assert!(rig.fake.expect("</message>").contains("<not-acceptable "));
             assert_eq!(rig.calls(), []);
         }
@@ -5466,7 +5566,7 @@ mod tests {
             rig.bot.names_resolved(vec![janes_names()], vec![], Instant::now());
             rig.heard(Channel::Im, from_jane("im", "hello"), vec![janes_names()]);
             rig.fake.expect("</message>");
-            rig.owner_sends(DOMAIN, "tp 128 128 25 Home");
+            rig.owner_sends(CONTROL, "tp 128 128 25 Home");
             assert!(matches!(&rig.calls()[..], [Call::Teleport(region, _)] if region == "Home"));
             rig.owner_sends(&format!("jane.doe@{DOMAIN}"), "hi");
             assert_eq!(rig.calls(), [Call::Im(jane(), "hi".into())]);
@@ -5480,11 +5580,11 @@ mod tests {
         fn a_seventeenth_waiting_command_is_answered_as_busy() {
             let mut rig = Rig::connected(true);
             for n in 0..16 {
-                rig.owner_sends(DOMAIN, &format!("im \"Name{n} Doe\" hi"));
+                rig.owner_sends(CONTROL, &format!("im \"Name{n} Doe\" hi"));
                 rig.lookup();
             }
             assert_eq!(rig.bot.xmpp.as_ref().unwrap().waiting(), 16);
-            rig.owner_sends(DOMAIN, "im \"Name16 Doe\" hi");
+            rig.owner_sends(CONTROL, "im \"Name16 Doe\" hi");
             assert!(answer(&mut rig).starts_with("error: the bot is busy"));
             assert_eq!(rig.calls(), []);
         }
@@ -5501,25 +5601,39 @@ mod tests {
                      <nick xmlns='http://jabber.org/protocol/nick'>Janey</nick></message>"
                 )
             );
-            // IM from an object.
+            // IM from an object: among the local chat, as the bot starts.
             let object = session::Source::Object {
                 id: Some(collar()),
                 name: "Collar".into(),
                 owner: jane(),
             };
-            rig.heard(Channel::Im, message("object", object, "locked"), vec![janes_names()]);
+            rig.heard(Channel::Im, message("object", object.clone(), "locked"), vec![janes_names()]);
+            assert_eq!(
+                rig.fake.expect("</message>"),
+                format!("<message type='chat' from='$local@{DOMAIN}' to='{OWNER}'><body>Collar [im]: locked</body></message>")
+            );
+            // In the mode `separate`: from the object's own address.
+            assert_eq!(
+                rig.ctl("xmpp\tobjects\tseparate"),
+                Response::Ok(Some("the objects mode is separate".into()))
+            );
+            rig.heard(Channel::Im, message("object", object.clone(), "unlocked"), vec![janes_names()]);
             let im = rig.fake.expect("</message>");
             assert!(
-                im.starts_with(&format!("<message type='chat' from='obj-{}@{DOMAIN}'", collar())),
+                im.starts_with(&format!("<message type='chat' from='obj${}@{DOMAIN}'", collar())),
                 "{im}"
             );
-            assert!(im.contains("<body>locked</body>") && im.contains(">Collar</nick>"), "{im}");
+            assert!(im.contains("<body>unlocked</body>") && im.contains(">Collar</nick>"), "{im}");
+            // Object messages switched off.
+            rig.ctl("xmpp\tdisable\tobjects");
+            rig.heard(Channel::Im, message("object", object, "unseen"), vec![janes_names()]);
+            assert_eq!(rig.quiet(), "");
             // Offline IM, with the time it was sent.
             let mut stored = from_jane("im", "while you were out");
             stored.sent_at = Some(1_795_021_463);
             rig.heard(Channel::Im, stored, vec![janes_names()]);
             assert!(rig.fake.expect("</message>").contains("stamp='2026-11-18T17:04:23Z'"));
-            // From the grid itself: the control contact.
+            // From the grid itself: the bare domain.
             let grid = session::Source::System {
                 name: "Second Life".into(),
             };
@@ -5531,10 +5645,9 @@ mod tests {
 
             // Chat heard, shout and emote, an object to its owner.
             rig.heard(Channel::Chat, from_jane("say", "hi all"), vec![janes_names()]);
-            assert!(rig
-                .fake
-                .expect("</message>")
-                .contains(&format!("from='local@{DOMAIN}' to='{OWNER}'><body>Janey (Jane Doe): hi all</body>")));
+            assert!(rig.fake.expect("</message>").contains(&format!(
+                "from='$local@{DOMAIN}' to='{OWNER}'><body>Janey (Jane Doe): hi all</body>"
+            )));
             let bob = Uuid::from_bytes([0xb0; 16]);
             let bobs = names::Names {
                 legacy: "bob Resident".into(),
@@ -5583,7 +5696,7 @@ mod tests {
         }
 
         #[test]
-        fn group_messages_are_not_passed_on() {
+        fn group_messages_are_not_passed_on_while_the_group_channels_are_off() {
             let mut rig = Rig::connected(true);
             let builders = crate::groups::tests::builders();
             let groups = vec![crate::groups::tests::member(builders, "Builders", 0, true)];
@@ -5624,8 +5737,10 @@ mod tests {
             assert_eq!(
                 written,
                 format!(
-                    "<presence type='unavailable' from='{DOMAIN}' to='{OWNER}'/>\
-                     <presence type='unavailable' from='local@{DOMAIN}' to='{OWNER}'/></stream:stream>"
+                    "<presence type='unavailable' from='{CONTROL}' to='{OWNER}'/>\
+                     <presence type='unavailable' from='$local@{DOMAIN}' to='{OWNER}'/>\
+                     <presence type='unavailable' from='$dialogs@{DOMAIN}' to='{OWNER}'/>\
+                     <presence type='unavailable' from='$objects@{DOMAIN}' to='{OWNER}'/></stream:stream>"
                 )
             );
         }
@@ -5633,7 +5748,7 @@ mod tests {
         #[test]
         fn quit_is_answered_before_the_addresses_go_offline() {
             let mut rig = Rig::connected(false);
-            assert!(matches!(rig.owner_sends(DOMAIN, "quit"), Flow::Exit(EXIT_OK)));
+            assert!(matches!(rig.owner_sends(CONTROL, "quit"), Flow::Exit(EXIT_OK)));
             // As the main loop would before it ends.
             rig.bot.xmpp_presence();
             rig.bot.flush_messages();
@@ -5642,8 +5757,402 @@ mod tests {
             let ok = written.find("<body>ok</body>").expect("ok");
             let offline = written.find("type='unavailable'").expect("offline");
             assert!(ok < offline, "{written}");
-            // Not again on the way out (`local@` was offline already).
+            // Not again on the way out (the others were offline already).
             assert_eq!(written.matches("type='unavailable'").count(), 1, "{written}");
+        }
+
+        #[test]
+        fn group_messages_go_to_the_owners_through_the_group_channels() {
+            let mut rig = Rig::connected(true);
+            assert_eq!(rig.ctl("xmpp\tenable\tgroups"), Response::Ok(Some("groups is on".into())));
+            let builders = crate::groups::tests::builders();
+            let from = format!("group$builders@{DOMAIN}");
+            rig.bot.names_resolved(vec![janes_names()], vec![], Instant::now());
+            let line = |text: &str| SessionEvent::GroupChat {
+                session: builders,
+                from: jane(),
+                name: "Jane Doe".into(),
+                text: text.into(),
+            };
+            let notice = |text: &str| SessionEvent::GroupNotice {
+                group: builders,
+                sender: None,
+                name: "Jane Doe".into(),
+                text: text.into(),
+                bucket: Vec::new(),
+                sent_at: None,
+            };
+            // Groups not told yet: a notice comes by the group's UUID.
+            rig.hear(notice("Early|Before the groups"));
+            assert_eq!(
+                rig.body(&format!("group${builders}@{DOMAIN}"), OWNER),
+                "[notice] Jane Doe: Early\nBefore the groups"
+            );
+            // The grid tells the groups: by the name from then on.
+            rig.hear(SessionEvent::Groups(vec![crate::groups::tests::member(
+                builders, "Builders", 0, true,
+            )]));
+            assert!(ok(&mut rig.bot, "xmpp\tstatus").ends_with(&format!("groups: on\n{from}\tBuilders")));
+            rig.hear(line("anyone around?"));
+            assert_eq!(
+                rig.fake.expect("</message>"),
+                format!(
+                    "<message type='chat' from='{from}' to='{OWNER}'><body>Janey (Jane Doe): anyone around?</body>\
+                     <nick xmlns='http://jabber.org/protocol/nick'>Builders</nick></message>"
+                )
+            );
+            // A notice, and a line that looks like a command.
+            rig.hear(notice("Meeting|Tonight at eight"));
+            assert_eq!(rig.body(&from, OWNER), "[notice] Jane Doe: Meeting\nTonight at eight");
+            rig.hear(line("quit"));
+            assert_eq!(rig.body(&from, OWNER), "Janey (Jane Doe): quit");
+            assert!(!rig.bot.stopping);
+            assert_eq!(rig.calls(), []);
+
+            // Owner speaks in the group, whose session the avatar is in
+            // since a line came: the line is said, nothing is answered, and
+            // it comes back from the group's address.
+            rig.owner_sends(&from, "see you at eight");
+            assert_eq!(rig.calls(), [Call::GroupChat(builders, "see you at eight".into())]);
+            // Recorded without waiting for the avatar's own display name.
+            rig.bot.flush_messages();
+            assert_eq!(rig.body(&from, OWNER), "Sit Bot: see you at eight");
+            assert_eq!(rig.quiet(), "");
+            // A line said from the control socket comes the same way.
+            rig.ctl("group\tchat\tBuilders\thello");
+            assert_eq!(rig.calls(), [Call::GroupChat(builders, "hello".into())]);
+            // Recorded without waiting for the avatar's own display name.
+            rig.bot.flush_messages();
+            assert_eq!(rig.body(&from, OWNER), "Sit Bot: hello");
+
+            // A group the avatar is not in: the command's error.
+            rig.owner_sends(&format!("group$dancers@{DOMAIN}"), "hi");
+            let error = rig.fake.expect("</message>");
+            assert!(
+                error.contains("type='error'") && error.contains(&format!("from='group$dancers@{DOMAIN}'")) && error.contains("dancers"),
+                "{error}"
+            );
+            assert_eq!(rig.calls(), []);
+            // Two groups with one name: the name's address names neither.
+            let second = crate::groups::tests::dancers();
+            rig.hear(SessionEvent::Groups(vec![
+                crate::groups::tests::member(builders, "Builders", 0, true),
+                crate::groups::tests::member(second, "builders", 0, true),
+            ]));
+            let status = ok(&mut rig.bot, "xmpp\tstatus");
+            for id in [builders, second] {
+                assert!(status.contains(&format!("group${id}@{DOMAIN}\t")), "{status}");
+            }
+            rig.owner_sends(&from, "hi");
+            let error = rig.fake.expect("</message>");
+            assert!(
+                error.contains(&builders.to_string()) && error.contains(&second.to_string()),
+                "{error}"
+            );
+            assert_eq!(rig.calls(), []);
+            // By UUID, in a group nobody has spoken in: the bot enters the
+            // session first, and the line follows the grid's word.
+            rig.owner_sends(&format!("group${second}@{DOMAIN}"), "hi");
+            assert_eq!(rig.calls(), [Call::StartSession(second)]);
+            rig.hear(SessionEvent::GroupSession {
+                group: second,
+                ok: true,
+                error: String::new(),
+            });
+            assert_eq!(rig.calls(), [Call::GroupChat(second, "hi".into())]);
+            // The command's answer comes: nothing of it goes to the owner.
+            rig.next();
+            // Recorded without waiting for the avatar's own display name.
+            rig.bot.flush_messages();
+            assert_eq!(rig.body(&format!("group${second}@{DOMAIN}"), OWNER), "Sit Bot: hi");
+            assert_eq!(rig.quiet(), "");
+
+            // The session ends: the groups are forgotten, and with them
+            // their addresses.
+            rig.bot.drop_session();
+            rig.bot.pass_changes();
+            assert!(ok(&mut rig.bot, "xmpp\tstatus").ends_with("groups: on"));
+        }
+
+        #[test]
+        fn speaking_in_a_group_between_logins_fails_with_the_reason() {
+            let mut rig = Rig::connected(false);
+            ok(&mut rig.bot, "xmpp\tenable\tgroups");
+            rig.owner_sends(&format!("group$builders@{DOMAIN}"), "hi");
+            let error = rig.fake.expect("</message>");
+            let reason = refused(&mut rig.bot, "group\tchat\tbuilders\thi");
+            assert!(error.contains("type='error'") && error.contains(&escape_text(&reason)), "{error}");
+        }
+
+        const VENDOR: Uuid = crate::dialogs::tests::VENDOR;
+
+        fn dialog(channel: i32, buttons: &[&str]) -> SessionEvent {
+            SessionEvent::Dialog(crate::dialogs::tests::menu(channel, buttons))
+        }
+
+        #[test]
+        fn dialogs_are_sent_to_the_owners_and_answered_through_the_channel() {
+            let mut rig = Rig::connected(true);
+            let phone = format!("{OWNER}/phone");
+            // Channel off: the dialog waits unseen.
+            rig.hear(dialog(-7600, &["Yes", "No"]));
+            assert_eq!(rig.quiet(), "");
+            assert!(ok(&mut rig.bot, "dialog\tlist").starts_with("1\twaiting\t"));
+            // Switched on while dialogs wait: they are sent, oldest first.
+            rig.hear(dialog(-7601, &["Yes", "No"]));
+            assert_eq!(rig.ctl("xmpp\tenable\tdialogs"), Response::Ok(Some("dialogs is on".into())));
+            assert!(rig.body(DIALOGS, OWNER).starts_with("#1 Vendor, owned by Jane Doe\n"));
+            assert!(rig.body(DIALOGS, OWNER).starts_with("#2 Vendor, owned by Jane Doe\n"));
+            // Dialog arrives: one message, and nothing to the grid.
+            rig.hear(dialog(-7700, &["Red", "Green", "Blue"]));
+            assert_eq!(
+                rig.body(DIALOGS, OWNER),
+                "#3 Vendor, owned by Jane Doe\nPick a colour\n1. Red\n2. Green\n3. Blue"
+            );
+            assert_eq!(rig.calls(), []);
+            // The page's word that the dialogs changed has gone out with it.
+            assert!(!rig.bot.commands.take_dialogs_changed());
+
+            // Number past the buttons: refused in the channel's terms, the
+            // buttons counted from 1, and the dialog waits.
+            rig.owner_sends(DIALOGS, "4");
+            assert_eq!(rig.body(DIALOGS, &phone), "error: dialog 3 has 3 buttons: there is no button 4");
+            // A label that is no button: the command's own reason.
+            rig.owner_sends(DIALOGS, ".green");
+            let reason = refused(&mut rig.bot, "dialog\tanswer\t3\tgreen");
+            assert!(reason.contains("\"green\"") && reason.contains("\"Green\""), "{reason}");
+            assert_eq!(rig.body(DIALOGS, &phone), format!("error: {reason}"));
+            // A dot alone, for a menu.
+            rig.owner_sends(DIALOGS, ".");
+            assert!(rig.body(DIALOGS, &phone).contains("only a text box takes"));
+            assert!(ok(&mut rig.bot, "dialog\tlist").contains("3\twaiting\t"));
+            // Not an answer.
+            rig.owner_sends(DIALOGS, "Green");
+            let forms = rig.body(DIALOGS, &phone);
+            assert!(
+                forms.starts_with("error: ") && forms.contains("a dot and a button's label"),
+                "{forms}"
+            );
+            assert_eq!(rig.calls(), []);
+            // Button by number, for the dialog read last: the report is
+            // all the owner gets.
+            rig.owner_sends(DIALOGS, "2");
+            assert_eq!(rig.calls(), [Call::AnswerDialog(VENDOR, -7700, 1, "Green".into())]);
+            assert_eq!(rig.body(DIALOGS, OWNER), "#3 Vendor: answered with \"Green\"");
+            assert_eq!(rig.quiet(), "");
+            assert!(ok(&mut rig.bot, "dialog\tlist\tall").contains("3\tanswered\t"));
+            // Dialog already answered.
+            rig.owner_sends(DIALOGS, "3:1");
+            assert_eq!(rig.body(DIALOGS, &phone), "error: dialog 3 was answered");
+            // A dialog named, by label; and `0` ignores.
+            rig.owner_sends(DIALOGS, "1:.No");
+            assert_eq!(rig.calls(), [Call::AnswerDialog(VENDOR, -7600, 1, "No".into())]);
+            assert_eq!(rig.body(DIALOGS, OWNER), "#1 Vendor: answered with \"No\"");
+            rig.owner_sends(DIALOGS, "0");
+            assert_eq!(rig.calls(), []);
+            assert_eq!(rig.body(DIALOGS, OWNER), "#2 Vendor: ignored");
+            // Nothing waits.
+            rig.owner_sends(DIALOGS, "1");
+            assert_eq!(rig.body(DIALOGS, &phone), "error: no dialog waits");
+
+            // Text box: a number is refused, a dot and a text is sent, and
+            // a dot alone is the empty text.
+            rig.hear(SessionEvent::Dialog(crate::dialogs::tests::text_box(-7701)));
+            assert_eq!(
+                rig.body(DIALOGS, OWNER),
+                "#4 Vendor, owned by Jane Doe\nPick a colour\n(text box: answer with a dot and the text)"
+            );
+            rig.owner_sends(DIALOGS, "1");
+            assert_eq!(
+                rig.body(DIALOGS, &phone),
+                "error: dialog 4 is a text box and has no buttons: answer with a dot and the text"
+            );
+            rig.owner_sends(DIALOGS, ".open sesame");
+            assert_eq!(rig.calls(), [Call::AnswerDialog(VENDOR, -7701, 0, "open sesame".into())]);
+            assert_eq!(rig.body(DIALOGS, OWNER), "#4 Vendor: answered with \"open sesame\"");
+            rig.hear(SessionEvent::Dialog(crate::dialogs::tests::text_box(-7701)));
+            rig.fake.expect("</message>");
+            rig.owner_sends(DIALOGS, ".");
+            assert_eq!(rig.calls(), [Call::AnswerDialog(VENDOR, -7701, 0, String::new())]);
+            assert_eq!(rig.body(DIALOGS, OWNER), "#5 Vendor: answered with \"\"");
+
+            // Answered and ignored from elsewhere: reported all the same.
+            rig.hear(dialog(-7700, &["Red", "Green", "Blue"]));
+            rig.fake.expect("</message>");
+            assert!(matches!(rig.ctl("dialog\tanswer\t6\tRed"), Response::Ok(_)));
+            assert_eq!(rig.body(DIALOGS, OWNER), "#6 Vendor: answered with \"Red\"");
+            rig.hear(dialog(-7700, &["Red", "Green", "Blue"]));
+            rig.fake.expect("</message>");
+            // Menu sent again: the new dialog's message, and no report.
+            rig.hear(dialog(-7700, &["Red", "Green", "Blue"]));
+            assert!(rig.body(DIALOGS, OWNER).starts_with("#8 Vendor"));
+            assert!(matches!(rig.ctl("dialog\tignore\tlast"), Response::Ok(_)));
+            assert_eq!(rig.body(DIALOGS, OWNER), "#8 Vendor: ignored");
+            // Session ends with two dialogs waiting: no report.
+            rig.calls();
+            rig.hear(dialog(-7700, &["Yes"]));
+            rig.hear(dialog(-7701, &["Yes"]));
+            rig.fake.expect("</message>");
+            rig.fake.expect("</message>");
+            rig.bot.drop_session();
+            rig.bot.pass_changes();
+            assert_eq!(rig.quiet(), "");
+        }
+
+        #[test]
+        fn an_answer_on_the_dialogs_channel_is_held_to_the_commands_rules() {
+            // Channel 0 under sendchat.
+            let mut rig = Rig::connected_with("", true);
+            ok(&mut rig.bot, "rlv\tmode\ton");
+            ok(&mut rig.bot, "xmpp\tenable\tdialogs");
+            rig.bot.grid.as_mut().unwrap().kept.set(rlv::Who::Operator, "", "sendchat", None);
+            rig.hear(dialog(0, &["Yes", "No"]));
+            rig.fake.expect("</message>");
+            rig.owner_sends(DIALOGS, "1:1");
+            let reason = refused(&mut rig.bot, "dialog\tanswer\t1\t\t0");
+            assert!(reason.contains("refused by RLV: sendchat"), "{reason}");
+            assert_eq!(rig.body(DIALOGS, &format!("{OWNER}/phone")), format!("error: {reason}"));
+            assert_eq!(rig.calls(), []);
+            assert!(ok(&mut rig.bot, "dialog\tlist").starts_with("1\twaiting\t"));
+
+            // Between logins.
+            let mut rig = Rig::connected(false);
+            ok(&mut rig.bot, "xmpp\tenable\tdialogs");
+            rig.owner_sends(DIALOGS, ".Yes");
+            let reason = refused(&mut rig.bot, "dialog\tanswer\tlast\tYes");
+            assert_eq!(rig.body(DIALOGS, &format!("{OWNER}/phone")), format!("error: {reason}"));
+        }
+
+        #[test]
+        fn the_xmpp_command_needs_the_gateway_and_no_grid() {
+            // Fresh start, between logins, with the component connected.
+            let mut rig = Rig::connected(false);
+            let fresh = format!(
+                "connected: yes\ncontrol: on $control@{DOMAIN}\nlocal: on $local@{DOMAIN}\n\
+                 dialogs: off $dialogs@{DOMAIN}\nobjects: on local\ngroups: off"
+            );
+            assert_eq!(ok(&mut rig.bot, "xmpp\tstatus"), fresh);
+            let mode = rig.bot.status(Interface::Ctl);
+            assert_eq!(ok(&mut rig.bot, "xmpp\tdisable\tlocal"), "local is off");
+            assert_eq!(ok(&mut rig.bot, "xmpp\tenable\tdialogs\tgroups"), "dialogs is on, groups is on");
+            assert_eq!(ok(&mut rig.bot, "xmpp\tenable\tcontrol"), "control is on");
+            assert_eq!(ok(&mut rig.bot, "xmpp\tobjects\tchannel"), "the objects mode is channel");
+            assert_eq!(ok(&mut rig.bot, "xmpp\tdisable\tobjects"), "objects is off");
+            // Setting the mode leaves the channel as it was.
+            assert_eq!(ok(&mut rig.bot, "xmpp\tobjects\tseparate"), "the objects mode is separate");
+            let status = ok(&mut rig.bot, "xmpp\tstatus");
+            assert!(
+                status.contains("\nlocal: off ")
+                    && status.contains("\ndialogs: on ")
+                    && status.ends_with("objects: off separate\ngroups: on"),
+                "{status}"
+            );
+            // Nothing of the placement changed.
+            assert_eq!(rig.bot.status(Interface::Ctl), mode);
+            // Kept across a login and a reconnection.
+            rig.bot.drop_session();
+            rig.fake.send("</stream:stream>");
+            rig.next();
+            assert!(ok(&mut rig.bot, "xmpp\tstatus").starts_with("connected: no\n"));
+            rig.connect();
+            assert_eq!(ok(&mut rig.bot, "xmpp\tstatus"), status);
+
+            // XMPP server down: the command is carried out all the same.
+            let mut down = Rig::new(false);
+            assert_eq!(ok(&mut down.bot, "xmpp\tenable\tdialogs"), "dialogs is on");
+            assert!(ok(&mut down.bot, "xmpp\tstatus").starts_with("connected: no\n"));
+            down.connect();
+            assert!(ok(&mut down.bot, "xmpp\tstatus").contains("\ndialogs: on "));
+
+            // No gateway.
+            let mut plain = bot(full(""));
+            for line in ["xmpp\tenable\tgroups", "xmpp\tobjects\tchannel", "xmpp\tstatus"] {
+                assert!(refused(&mut plain, line).contains("`[xmpp]`"), "{line}");
+            }
+        }
+
+        #[test]
+        fn switching_a_channel_shows_as_presence() {
+            let mut rig = Rig::connected(false);
+            // Between logins `$control` is away; switched off it is
+            // offline, and back it is away again.
+            assert_eq!(rig.ctl("xmpp\tdisable\tcontrol"), Response::Ok(Some("control is off".into())));
+            assert_eq!(rig.quiet(), format!("<presence type='unavailable' from='{CONTROL}' to='{OWNER}'/>"));
+            // Already off: no presence.
+            rig.ctl("xmpp\tdisable\tcontrol");
+            assert_eq!(rig.quiet(), "");
+            rig.ctl("xmpp\tenable\tcontrol");
+            assert!(rig
+                .quiet()
+                .starts_with(&format!("<presence from='{CONTROL}' to='{OWNER}'><show>away</show>")));
+        }
+
+        #[test]
+        fn control_switched_off_through_itself() {
+            let mut rig = Rig::connected(false);
+            rig.owner_sends(CONTROL, "xmpp disable control");
+            let written = rig.quiet();
+            assert!(written.contains("<body>control is off</body>"), "{written}");
+            assert!(
+                written.contains(&format!("<presence type='unavailable' from='{CONTROL}' to='{OWNER}'/>")),
+                "{written}"
+            );
+            // No command is taken there now.
+            rig.owner_sends(CONTROL, "status");
+            let error = rig.fake.expect("</message>");
+            assert!(error.contains("type='error'") && error.contains("`xmpp enable control`"), "{error}");
+            // The control socket brings it back.
+            assert_eq!(rig.ctl("xmpp\tenable\tcontrol"), Response::Ok(Some("control is on".into())));
+            rig.quiet();
+            rig.owner_sends(CONTROL, "xmpp status");
+            assert!(answer(&mut rig).contains("control: on "));
+        }
+
+        #[test]
+        fn old_addresses_answer_with_the_new_ones() {
+            let mut rig = Rig::connected(true);
+            // Command sent to the bare domain.
+            rig.owner_sends(DOMAIN, "status");
+            let error = rig.fake.expect("</message>");
+            assert!(error.contains("type='error'") && error.contains(CONTROL), "{error}");
+            // Message to the old local chat address: nothing is said, and
+            // no avatar called `local` is looked for.
+            rig.owner_sends(&format!("local@{DOMAIN}"), "hello");
+            let error = rig.fake.expect("</message>");
+            assert!(
+                error.contains("<item-not-found ") && error.contains(&format!("$local@{DOMAIN}")),
+                "{error}"
+            );
+            // No such channel.
+            rig.owner_sends(&format!("$friends@{DOMAIN}"), "hello");
+            assert!(rig.fake.expect("</message>").contains("<item-not-found "));
+            // Reply to the objects channel.
+            rig.owner_sends(&format!("$objects@{DOMAIN}"), "hi");
+            assert!(rig.fake.expect("</message>").contains("<feature-not-implemented "));
+            assert_eq!(rig.calls(), []);
+        }
+
+        #[test]
+        fn xmpp_commands_at_the_head_of_the_startup_script() {
+            let table = format!("[xmpp]\ncomponent = \"{DOMAIN}\"\nsecret = \"{SECRET}\"\nowners = [\"{OWNER}\"]\n");
+            let script = "xmpp enable dialogs groups\nxmpp disable local\nxmpp objects channel\n";
+            let config = |table: &str| full(&format!("startup = '''\n{script}'''\n{table}"));
+            // Carried out before the component is connected and before
+            // any login.
+            let mut bot = bot(config(&table));
+            bot.startup_head(Instant::now()).unwrap();
+            assert_eq!(
+                ok(&mut bot, "xmpp\tstatus"),
+                format!(
+                    "connected: no\ncontrol: on $control@{DOMAIN}\nlocal: off $local@{DOMAIN}\n\
+                     dialogs: on $dialogs@{DOMAIN}\nobjects: on channel\ngroups: on"
+                )
+            );
+            // Without a gateway the line is a mistake in the config.
+            let mut plain = super::bot(config(""));
+            let error = plain.startup_head(Instant::now()).unwrap_err();
+            assert_eq!(error.line, 1);
+            assert!(error.reason.contains("`[xmpp]`"), "{}", error.reason);
         }
 
         #[test]

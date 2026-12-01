@@ -67,9 +67,11 @@ The bare domain keeps what belongs to a component as such: service discovery, pi
 
 A function gives the channel (`control`, `local`, `dialogs`, `objects`, `groups`) a contact belongs to, if any. `Objects` and `Object` are the exception to the gate: they answer every message with "objects cannot receive instant messages", on or off, since that is the more useful thing to be told. For the others the gate "is this channel on" is applied in one place, before a message becomes a request, and in one place for presence.
 
-### The channels' state lives in `Bot` and is handed to the gateway
+### The gateway is made with the bot and connected later, and holds the channels
 
-A small `Channels` value (five booleans, `control`, `local` and `objects` true, and the objects mode, `local`) is a field of `Bot`, not of `Gateway`, because the startup script's head runs before the gateway exists. `Gateway::start` takes it; the `xmpp` command changes `Bot`'s copy and, when there is a gateway, calls `Gateway::set_channels`, which sends the presence that changed and, for `dialogs` switched on, takes the waiting dialogs to announce.
+A small `Channels` value (five booleans, `control`, `local` and `objects` true, and the objects mode, `local`) is a field of `Gateway`. The startup script's head runs before the component may be connected, so making the gateway and connecting it are two steps: `Gateway::new` in `Bot::new`, and `Gateway::connect` where `start_gateway` is called, after the head. An `xmpp` command of the head then sets the channels of a gateway that exists and is not connected yet. `Gateway::switch` and `Gateway::set_mode` change the state and return the command's answer, the lines for the operator log, and whether `dialogs` was switched on, upon which the main loop hands the waiting dialogs over to be announced; the presence that changed goes out with the next `update_presence`.
+
+*Why not a copy of the state in `Bot`,* as first planned: it would be a second holder of the same thing, kept in step by hand, only to bridge the moment before the gateway is started.
 
 `Request::Xmpp(XmppRequest::{Enable, Disable, Objects, Status})` is parsed in `src/control.rs` and carried out in `src/main.rs`, where `status` and `quit` are, since `Commands` knows nothing of the gateway. It is refused there when `config.xmpp` is `None`. `startup::is_setting` takes every `Request::Xmpp`.
 
@@ -103,13 +105,13 @@ The check is made where something for the owners comes into being: `record` for 
 
 ### Presence is a map
 
-`Presence` becomes an ordered map from a local part to `Shown`, and `changes(last, now)` gives every address whose entry differs, with `Unavailable` for one that is in `last` and not in `now`. The main loop builds the wanted map from four inputs: the region, the stopping flag, the channels, and the groups' addresses. A group that is left, or whose address changes because a second group of its name came or went, drops out of the map and is sent as unavailable by the same rule. The bare domain is not in the map.
+`Presence` becomes an ordered map from a local part to `Shown`, and `changes(last, now)` gives every address whose entry differs, with `Unavailable` for one that is in `last` and not in `now`. The map is built from four inputs: the region and the stopping flag, which the main loop hands over as the bot's `State`, and the channels and the groups' addresses, which the gateway holds. A group that is left, or whose address changes because a second group of its name came or went, drops out of the map and is sent as unavailable by the same rule. The bare domain is not in the map.
 
 The groups reach the gateway as a list of `(uuid, name)` whenever `Commands::take_groups_changed` fires and when the session ends (an empty list). The gateway keeps it to turn a group message's UUID into an address and for `xmpp status`.
 
 ### A group's address, and why the way back needs no table
 
-`group_local(name, id, others)` gives `group$` + the escaped lower-case name, or `group$` + the UUID when the name is shared (compared as `Groups::named` compares, in lower case), is empty, parses as a UUID, would make the local part longer than 1023 bytes, or has a character that is not alphanumeric, a space or printable ASCII.
+`group_local(name, id, shared)` gives `group$` + the escaped lower-case name, or `group$` + the UUID when the name is shared (compared as `Groups::named` compares, in lower case), is empty, parses as a UUID, starts or ends with a space (which XEP-0106 does not allow an escaped local part, and which `Groups::named` would trim away on the way back), would make the local part longer than 1023 bytes, or has a character that is not alphanumeric, a space or printable ASCII.
 
 *Why the last rule.* An XMPP server prepares a local part with PRECIS or nodeprep, which refuse symbols outside ASCII, emoji among them, and the stanza would be dropped by the server without a word to the bot. Letters and digits of any script pass both, so a Cyrillic group name keeps its name address.
 
@@ -123,17 +125,19 @@ A `chat_out` record, a line the bot said, goes to the owners like the others, so
 
 ### Dialogs: events out of `dialogs.rs`, requests in
 
-`Dialogs` gains a list of what happened, beside its flag: `Began(Dialog)` when a dialog starts to wait and `Closed(Dialog, Closing)` when one is answered or ignored. A replacement, the bound of 100 and the end of a session add nothing to it. The main loop drains the list after every step and hands each entry to the gateway, which sends the dialog's message or the report when `dialogs` is on. The flag and the page's event are untouched.
+`Dialogs` gains a list of what happened, beside its flag: `Began(Dialog)` when a dialog starts to wait and `Closed(Dialog, Closing)` when one is answered or ignored. A replacement, the bound of 100 and the end of a session add nothing to it. The list is bounded, so that a bot whose main loop never takes it (a test) does not grow one. The main loop drains the list after every step and hands each entry to the gateway, which sends the dialog's message or the report when `dialogs` is on. The flag and the page's event are untouched.
 
 An owner's message is only translated:
 
 | Body | Request |
 |---|---|
 | `[n:]0` | `DialogRequest::Ignore(which)` |
-| `[n:]k`, k ≥ 1 | `DialogRequest::Answer { which, label: "", index: Some(k - 1) }` |
-| `[n:].text` | `DialogRequest::Answer { which, label: text, index: None }` |
+| `[n:]k`, k ≥ 1 | `DialogRequest::Reply { which, reply: Reply::Button(k) }` |
+| `[n:].text` | `DialogRequest::Reply { which, reply: Reply::Text(text) }` |
 
-with `which` the digits given or `last`. The gateway does not look at the dialogs to do this, so every refusal (no such dialog, already answered, no such button, a text box given a number, not connected, `sendchat` on channel 0) is the command's own error with the command's own wording, and the operator log gets the lines `script-dialogs` already asks for.
+with `which` the digits given or `last`. The gateway does not look at the dialogs to do this: `Reply` is carried out where `Answer` is, by the same steps (the dialog found, the answer checked against it, the RLV rule, the one call to the grid, the closing, the log line), so no rule of answering exists twice.
+
+*Why a request of its own and not `Answer` with the place counted down by one.* That was the first cut, and on the rig the owner who sent `9` to a menu of three read `"8" is not the place of a button ... counted from 0`, and one who sent a number to a text box was pointed at `dialog answer 5 TEXT`: right for who typed the command, wrong for who typed `9`. The reason has to be worded where the dialog is known, in `dialogs.rs`, and it can only be worded for the channel if the request says that it came from there. `Dialog::reply` does that for what is about the buttons or about how to answer; everything else (no such dialog, already answered, a label that is no button, the text too long, not connected, `sendchat` on channel 0) is the command's reason as it is, which reads the same from both sides. No command line is read as `Reply`.
 
 *The dialog's ID is the number `script-dialogs` gives.* It is short, never reused while the bot runs, and already what `dialog list`, the page and the log show. A second numbering for XMPP would give one dialog two names.
 

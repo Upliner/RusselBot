@@ -162,6 +162,55 @@ impl Dialog {
     }
 }
 
+/// An answer as the XMPP dialogs contact takes one: a button by the number
+/// the dialog's message gave it, or a text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reply {
+    /// A button's number, counted from 1.
+    Button(u32),
+    /// A button's label, or the text for a text box.
+    Text(String),
+}
+
+impl Dialog {
+    /// What is sent when the dialog is answered with `reply`. The errors
+    /// are worded for who answers on the dialogs contact: buttons counted
+    /// from 1, and no form of the `dialog` command.
+    pub fn reply(&self, reply: &Reply) -> Result<Answer, String> {
+        let number = self.number;
+        let buttons = match (&self.kind, reply) {
+            (Kind::Buttons(buttons), _) => buttons,
+            (Kind::Text, Reply::Button(_)) => {
+                return Err(format!(
+                    "dialog {number} is a text box and has no buttons: answer with a dot and the text"
+                ))
+            }
+            // A text box takes any text, as the command gives it one.
+            (Kind::Text, Reply::Text(text)) => return self.answer(text, None),
+        };
+        let count = match buttons.len() {
+            1 => "1 button".to_string(),
+            count => format!("{count} buttons"),
+        };
+        match reply {
+            Reply::Button(wanted) => match buttons.get((*wanted as usize).wrapping_sub(1)) {
+                Some(label) => Ok(Answer {
+                    index: *wanted as i32 - 1,
+                    label: label.clone(),
+                }),
+                None => Err(format!("dialog {number} has {count}: there is no button {wanted}")),
+            },
+            Reply::Text(label) if label.is_empty() => Err(format!(
+                "a dot alone is the empty text, which only a text box takes: dialog {number} has {count}; \
+                 answer with a button's number, or a dot and its label"
+            )),
+            // A label that is no button's is refused as the command
+            // refuses it, naming the buttons there are.
+            Reply::Text(label) => self.answer(label, None),
+        }
+    }
+}
+
 /// What a `ScriptDialogReply` carries beside the object and the channel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Answer {
@@ -216,6 +265,20 @@ fn parse_which(given: &str) -> Result<Which, String> {
     }
 }
 
+/// What happened to a dialog, for whoever passes dialogs on as they come
+/// and go. A dialog that is forgotten while it waits, replaced by a newer
+/// one, dropped for the bound or with the session, is not among these.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// A dialog began to wait.
+    Began(Dialog),
+    /// A dialog was answered or ignored.
+    Closed(Dialog, Closing),
+}
+
+/// The most events kept for one that never takes them.
+const MAX_EVENTS: usize = 2 * (MAX_WAITING + MAX_CLOSED);
+
 #[derive(Debug, Default)]
 pub struct Dialogs {
     last_number: u64,
@@ -224,6 +287,8 @@ pub struct Dialogs {
     /// In the order they were closed.
     closed: VecDeque<(Dialog, Closing)>,
     changed: bool,
+    /// What happened since `take_events`, oldest first.
+    events: VecDeque<Event>,
 }
 
 impl Dialogs {
@@ -260,7 +325,23 @@ impl Dialogs {
             self.waiting.remove(0);
         }
         self.changed = true;
-        self.waiting.last().expect("just pushed")
+        let dialog = self.waiting.last().expect("just pushed");
+        self.events.push_back(Event::Began(dialog.clone()));
+        if self.events.len() > MAX_EVENTS {
+            self.events.pop_front();
+        }
+        dialog
+    }
+
+    /// The dialogs that began to wait and those that were answered or
+    /// ignored since this was last asked, in the order it happened.
+    pub fn take_events(&mut self) -> Vec<Event> {
+        self.events.drain(..).collect()
+    }
+
+    /// The dialogs that wait, in the order of their numbers.
+    pub fn waiting(&self) -> &[Dialog] {
+        &self.waiting
     }
 
     /// The session ended: nothing waits any more. What was closed stays.
@@ -311,11 +392,15 @@ impl Dialogs {
     pub fn close(&mut self, number: u64, closing: Closing) -> Option<Dialog> {
         let at = self.waiting.iter().position(|dialog| dialog.number == number)?;
         let dialog = self.waiting.remove(at);
-        self.closed.push_back((dialog.clone(), closing));
+        self.closed.push_back((dialog.clone(), closing.clone()));
         if self.closed.len() > MAX_CLOSED {
             self.closed.pop_front();
         }
         self.changed = true;
+        self.events.push_back(Event::Closed(dialog.clone(), closing));
+        if self.events.len() > MAX_EVENTS {
+            self.events.pop_front();
+        }
         Some(dialog)
     }
 
@@ -504,6 +589,152 @@ pub(crate) mod tests {
         assert_eq!(dialogs.list_text(true).lines().count(), 1);
         dialogs.session_began();
         assert!(dialogs.list_text(true).starts_with("1\tanswered\t"));
+    }
+
+    #[test]
+    fn a_reply_by_number_counts_the_buttons_from_one() {
+        let mut dialogs = Dialogs::default();
+        let dialog = dialogs.received(menu(-7700, &["-", "Up", "-"])).clone();
+        let sent = |index: i32, label: &str| {
+            Ok(Answer {
+                index,
+                label: label.into(),
+            })
+        };
+        assert_eq!(dialog.reply(&Reply::Button(1)), sent(0, "-"));
+        assert_eq!(dialog.reply(&Reply::Button(2)), sent(1, "Up"));
+        assert_eq!(dialog.reply(&Reply::Button(3)), sent(2, "-"));
+        // Past the buttons: the number as it was given.
+        for wanted in [4, 0, u32::MAX] {
+            assert_eq!(
+                dialog.reply(&Reply::Button(wanted)),
+                Err(format!("dialog 1 has 3 buttons: there is no button {wanted}"))
+            );
+        }
+        let one = dialogs.received(menu(-7701, &["OK"])).clone();
+        assert_eq!(
+            one.reply(&Reply::Button(2)),
+            Err("dialog 2 has 1 button: there is no button 2".into())
+        );
+    }
+
+    #[test]
+    fn a_reply_by_text_is_a_label_or_a_text_boxs_text() {
+        let mut dialogs = Dialogs::default();
+        let dialog = dialogs.received(menu(-7700, &COLOURS)).clone();
+        assert_eq!(
+            dialog.reply(&Reply::Text("Blue".into())),
+            Ok(Answer {
+                index: 2,
+                label: "Blue".into()
+            })
+        );
+        // A label that is no button: as the command says it.
+        assert_eq!(dialog.reply(&Reply::Text("green".into())), dialog.answer("green", None));
+        assert!(dialog.reply(&Reply::Text("green".into())).unwrap_err().contains("\"green\""));
+        // A dot alone, for a menu.
+        let reason = dialog.reply(&Reply::Text(String::new())).unwrap_err();
+        assert!(
+            reason.contains("only a text box takes") && reason.contains("dialog 1 has 3 buttons"),
+            "{reason}"
+        );
+        // A text box: any text, the empty one too, up to the limit; and
+        // no number.
+        let text_box = dialogs.received(text_box(-7701)).clone();
+        for text in ["open sesame", ""] {
+            assert_eq!(
+                text_box.reply(&Reply::Text(text.into())),
+                Ok(Answer {
+                    index: 0,
+                    label: text.into()
+                })
+            );
+        }
+        let long = "x".repeat(MAX_ANSWER + 1);
+        assert_eq!(text_box.reply(&Reply::Text(long.clone())), text_box.answer(&long, None));
+        assert_eq!(
+            text_box.reply(&Reply::Button(1)),
+            Err("dialog 2 is a text box and has no buttons: answer with a dot and the text".into())
+        );
+    }
+
+    #[test]
+    fn no_error_of_a_reply_names_the_command_or_counts_from_zero() {
+        let mut dialogs = Dialogs::default();
+        let menu = dialogs.received(menu(-7700, &COLOURS)).clone();
+        let text_box = dialogs.received(text_box(-7701)).clone();
+        let refusals = [
+            menu.reply(&Reply::Button(9)),
+            menu.reply(&Reply::Text(String::new())),
+            menu.reply(&Reply::Text("green".into())),
+            text_box.reply(&Reply::Button(1)),
+            text_box.reply(&Reply::Text("x".repeat(MAX_ANSWER + 1))),
+        ];
+        for refusal in refusals {
+            let reason = refusal.unwrap_err();
+            assert!(
+                !reason.contains("dialog answer") && !reason.contains("counted from 0") && !reason.contains("INDEX"),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn what_began_and_what_was_closed_is_kept_to_be_taken() {
+        let mut dialogs = Dialogs::default();
+        assert_eq!(dialogs.take_events(), []);
+        let first = dialogs.received(menu(-7700, &COLOURS)).clone();
+        let second = dialogs.received(text_box(-7701)).clone();
+        assert_eq!(dialogs.waiting(), [first.clone(), second.clone()]);
+        assert_eq!(dialogs.take_events(), [Event::Began(first.clone()), Event::Began(second.clone())]);
+        assert_eq!(dialogs.take_events(), [], "taken once");
+        // Answered and ignored: each with how it was closed.
+        dialogs.close(first.number, Closing::Answered("Green".into()));
+        dialogs.close(second.number, Closing::Ignored);
+        assert_eq!(
+            dialogs.take_events(),
+            [
+                Event::Closed(first, Closing::Answered("Green".into())),
+                Event::Closed(second, Closing::Ignored)
+            ]
+        );
+        // A number that does not wait closes nothing.
+        assert!(dialogs.close(99, Closing::Ignored).is_none());
+        assert_eq!(dialogs.take_events(), []);
+    }
+
+    #[test]
+    fn a_forgotten_dialog_is_no_event() {
+        let mut dialogs = Dialogs::default();
+        dialogs.received(menu(-7700, &COLOURS));
+        dialogs.take_events();
+        // Replaced: the new one began, and nothing is said of the old one.
+        let again = dialogs.received(menu(-7700, &COLOURS)).clone();
+        assert_eq!(dialogs.take_events(), [Event::Began(again)]);
+        // The bound: the oldest is dropped without a word.
+        for channel in 0..MAX_WAITING as i32 {
+            dialogs.received(menu(channel, &COLOURS));
+        }
+        let events = dialogs.take_events();
+        assert_eq!(events.len(), MAX_WAITING);
+        assert!(events.iter().all(|event| matches!(event, Event::Began(_))));
+        assert_eq!(dialogs.waiting().len(), MAX_WAITING);
+        // The session ends: nothing waits, and no event says so.
+        dialogs.session_ended();
+        assert_eq!(dialogs.take_events(), []);
+        assert_eq!(dialogs.waiting(), []);
+        dialogs.session_began();
+        assert_eq!(dialogs.take_events(), []);
+    }
+
+    #[test]
+    fn events_nobody_takes_are_bounded() {
+        let mut dialogs = Dialogs::default();
+        for _ in 0..MAX_EVENTS {
+            let number = dialogs.received(menu(-7700, &COLOURS)).number;
+            dialogs.close(number, Closing::Ignored);
+        }
+        assert_eq!(dialogs.take_events().len(), MAX_EVENTS);
     }
 
     #[test]

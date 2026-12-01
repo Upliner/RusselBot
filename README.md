@@ -266,9 +266,12 @@ component server in the tests, and on the local OpenSim with a local
 Prosody 13 (`docs/test-rig.md`, items 165 to 178, 2026-11-20): starting
 before the server, IMs and local chat both ways, commands, a stranger
 refused, messages kept while Prosody was down and delivered with their
-times, a restart, a wrong secret and `quit`. The rig's client is a minimal
-script of the project's own; Gajim 2.6.0 and Dino 0.5.1 were tried on the
-rig too. Gajim showed everything as described. Dino showed everything as
+times, a restart, a wrong secret and `quit`; and, with the addresses that
+carry a `$` (items 387 to 415, 2026-12-01): the channels switched on and
+off, an object's instant message in each of the three modes, script dialogs
+arriving and answered, and a group's chat both ways. The rig's client is a
+minimal script of the project's own; Gajim 2.6.0 and Dino 0.5.1 were tried
+on the rig too, with the addresses of before the `$`. Gajim showed everything as described. Dino showed everything as
 well, but sends only once a conversation is switched to unencrypted (see
 "Encryption" under [XMPP gateway](#xmpp-gateway)). Conversations,
 ejabberd and Second Life have not been tried.
@@ -391,6 +394,8 @@ perms autoaccept anim all
 perms revoke anim 01234567-9abc-defe-dcba-987654321000
 autoreply message Hello, I'm bot. I won't respond to you in next 2 hours
 autoreply pause 2h
+xmpp enable dialogs groups
+xmpp objects channel
 # The rest: once the avatar is in place.
 persist cur cfg
 '''
@@ -408,9 +413,10 @@ before the tables (`[xmpp]`) at the end of the file. `startup_file =
   belongs to the argument, so an autoreply text can have several lines.
   Blank lines and lines that start with `#` are skipped.
 * The **setting commands** at the head of the script are carried out
-  before the first login: `perms`, `autoreply`, and `rlv` other than
-  `rlv cmd`. RLV is then on, and the rules are there, when the avatar
-  arrives. The head ends at the first other command, so put the setting
+  before the first login: `perms`, `autoreply`, `xmpp`, and `rlv` other
+  than `rlv cmd`. RLV is then on, the rules are there, and the channels of
+  the [XMPP gateway](#xmpp-gateway) are as you want them, when the avatar
+  arrives. (`xmpp` in a config without an `[xmpp]` table is a config error.) The head ends at the first other command, so put the setting
   commands first: one further down waits with the rest.
 * **The rest** starts once the avatar is at the place the config describes
   (logged in, and seated when `sit` names an object; after sitting the bot
@@ -665,8 +671,10 @@ A notice's attachment is named, never taken. A line the grid delivers back
 that the bot said itself, as OpenSim and, by all signs, Second Life do, is
 not recorded twice. Lines of conferences
 (ad-hoc sessions) are not recorded. The bot answers no group message by
-itself, and none is passed to the owners of the
-[XMPP gateway](#xmpp-gateway). Under [RLV](#restrictions) `recvim`, a
+itself. The owners of the [XMPP gateway](#xmpp-gateway) get the group
+messages from an address for each group, and can speak in a group there,
+once its `groups` channel is switched on (`xmpp enable groups`; see
+"Groups" there); otherwise none is passed to them. Under [RLV](#restrictions) `recvim`, a
 line is recorded as `(blocked by RLV: recvim)`.
 
 ### Transactions
@@ -773,6 +781,9 @@ target/release/rslbot ctl rlv cmd @versionnum=5     # an RLV command, by hand
 | `rlv status` | Print the RLV mode, the two `rlv persist` settings, and the restrictions that are kept |
 | `rlv reset` | Forget every restriction |
 | `rlv cmd COMMAND...` | Carry out RLV commands as if an object had sent them, and print what became of each. Restrictions given this way are held apart from every object's |
+| `xmpp enable CHANNEL...`, `xmpp disable CHANNEL...` | Switch channels of the [XMPP gateway](#xmpp-gateway) on or off: `control`, `local`, `dialogs`, `objects`, `groups`. See [Channels](#channels) |
+| `xmpp objects MODE` | Where the instant messages of objects go on the gateway: `local`, `channel` or `separate` |
+| `xmpp status` | Print whether the gateway is connected, each channel with its state and address, and the address of each group |
 | `status` | Print where the avatar is and what it sits on |
 | `pay AMOUNT avatar AVATAR... [-d DESCRIPTION...]`, `pay AMOUNT object UUID` | Pay an avatar, with a description if you like, or an object nearby. Only with a `[payments]` table; see [Payments](#payments) |
 | `prices UUID` | Print what an object offers to be paid |
@@ -2231,9 +2242,12 @@ While [RLV](#rlv) is on, an answer on channel 0 is refused while `sendchat`
 or a `redirchat` is held, as RLV viewers do, since it is chat the avatar
 says in public. Answers on other channels are held to nothing.
 
-Not there: answering by rule, telling the XMPP owners that a dialog
-arrived (the commands work there), and the other things a script can pop
-up (`llLoadURL`, `llMapDestination`).
+The owners of the [XMPP gateway](#xmpp-gateway) get each dialog as a
+message and answer it with a number, once its `dialogs` channel is
+switched on (`xmpp enable dialogs`; see "Dialogs" there).
+
+Not there: answering by rule, and the other things a script can pop up
+(`llLoadURL`, `llMapDestination`).
 
 ### Autoreplies
 
@@ -2319,7 +2333,7 @@ unlimited_list = ["Owner Resident"]
 | Key of `[payments]` | Required | Meaning |
 |---|---|---|
 | `limit` | yes | What the bot may pay in one period: a whole number of L$ from 0 to 2147483647, or `"unlimited"`. A number needs `transactions` under `[logs]` |
-| `perms` | yes | The interfaces that may pay: any of `"ctl"` (`rslbot ctl` and the startup script), `"xmpp"` (the [XMPP gateway](#xmpp-gateway)'s control contact) and `"web"` (the [web interface](#web-interface) and its console). `[]` lets none pay |
+| `perms` | yes | The interfaces that may pay: any of `"ctl"` (`rslbot ctl` and the startup script), `"xmpp"` (the [XMPP gateway](#xmpp-gateway)'s control contact, `$control@...`) and `"web"` (the [web interface](#web-interface) and its console). `[]` lets none pay |
 | `limit_renew` | no | The length of a period: `7d`, `12h`, `1d12h`, up to 365 days. Without it the limit never renews |
 | `whitelist` | no | With it, only who is on it, or on `unlimited_list`, can be paid. `[]` lets only `unlimited_list` be paid |
 | `blacklist` | no | Who is on it is never paid, whatever the other lists say |
@@ -2487,8 +2501,9 @@ The bot can be an XMPP (Jabber) gateway: it connects to an XMPP server on
 the same host as an external component (XEP-0114) and owns a domain there,
 such as `russel.sl.example.org`. The owners' XMPP accounts then use the
 avatar from any XMPP client, on any device: every avatar it exchanges
-instant messages with is a contact, local chat is a contact, and commands
-go to the domain itself. The XMPP server keeps the history and the offline
+instant messages with is a contact, and so are local chat, the bot's
+commands, the dialogs scripts show the avatar, and each of its groups. The
+XMPP server keeps the history and the offline
 messages and pushes to phones, as for any other contact. Several bots, on
 one grid or several, are several components with domains of their own on
 the same server, and can share one owner account.
@@ -2536,10 +2551,11 @@ the same server, and can share one owner account.
    | `secret` | yes | The server's secret for the component. It never appears in the bot's log or errors |
    | `owners` | yes | Bare addresses (`user@domain`, no resource) of the accounts that may use the gateway |
 
-3. Restart the bot, and add `russel.sl.example.org` and
-   `local@russel.sl.example.org` to the owner's contacts. Messages arrive
+3. Restart the bot, and add `$control@russel.sl.example.org` and
+   `$local@russel.sl.example.org` to the owner's contacts. Messages arrive
    without that too, but most clients show presence, and some show
-   messages, only for contacts on the list.
+   messages, only for contacts on the list. `xmpp status`, sent to
+   `$control@...`, lists every address there is.
 
 The component connects when the bot starts, before the first login, and
 stays connected whether or not the avatar is on a grid. When the server is
@@ -2552,16 +2568,30 @@ holds up the grid session.
 
 | Address | What it is |
 |---|---|
-| `russel.sl.example.org` | The bot: commands, and the bot's state as presence |
-| `local@russel.sl.example.org` | Local chat |
 | `jane.doe@russel.sl.example.org` | The avatar Jane Doe; `bob@...` for `bob Resident` |
-| `<uuid>@russel.sl.example.org` | An avatar by UUID: one whose name is not known, or would give one of the other addresses (`local Resident`, say) |
-| `obj-<uuid>@russel.sl.example.org` | An object that sent an IM |
+| `<uuid>@russel.sl.example.org` | An avatar by UUID: one whose name is not known, has a `$` in it, or is `local` |
+| `$control@russel.sl.example.org` | The bot: commands, and the bot's state as presence |
+| `$local@russel.sl.example.org` | Local chat |
+| `$dialogs@russel.sl.example.org` | The dialogs scripts show the avatar |
+| `$objects@russel.sl.example.org` | The instant messages of all objects, in the objects mode `channel` |
+| `obj$<uuid>@russel.sl.example.org` | One object that sent an IM, in the objects mode `separate` |
+| `group$builders@russel.sl.example.org` | The group `Builders`; `group$<uuid>@...` when the name will not do |
+| `russel.sl.example.org` | The gateway itself: service discovery, and the grid's own messages. No contact, and it takes no messages |
 
-An avatar's address is made from its legacy name in lower case, `first` or
+Whatever is not an avatar has a `$` in its address, and no avatar has one:
+an avatar whose name has a `$` gets its UUID as address. An avatar's
+address is made from its legacy name in lower case, `first` or
 `first.last`, with the characters an address cannot hold escaped as
 XEP-0106 says: a hypergrid visitor `Ann.Lee @osgrid.org:8002` is
 `ann.lee.\40osgrid.org\3a8002@...`.
+
+**Coming from the addresses without the `$`.** Until December 2026
+commands went to the domain itself, local chat was `local@...`, and each
+object had `obj-<uuid>@...`. Add `$control@...` and `$local@...` to your
+contacts and remove the old ones: a message to the domain or to
+`local@...` now comes back with an error that names the new address, and
+is not carried out. Objects' instant messages arrive in local chat unless
+you choose otherwise (`xmpp objects separate` is what it was before).
 
 **Instant messages.** An IM to the avatar comes from the sender's address,
 with the display name as nickname, as soon as the bot records it (see
@@ -2571,19 +2601,35 @@ the time they were sent. A message to an avatar's address is sent to it as
 avatars the grid's search does not know, such as hypergrid visitors, can be
 answered. To start a conversation, write to `first.last@...`: the name is
 looked up as `im` looks it up. A refused or failed IM comes back as an
-error with the reason, which most clients show on the message. IMs from
-objects come from `obj-<uuid>@...` with the object's name as nickname and
-cannot be answered; an IM from the grid itself comes from the domain.
+error with the reason, which most clients show on the message. An IM from
+the grid itself comes from the domain.
 
-**Local chat.** Every line the avatar hears arrives from `local@...` as
+**Objects.** A script can send the avatar an instant message and cannot
+receive one, so what objects send only ever arrives. Where it arrives is
+the objects mode, set with `xmpp objects MODE`:
+
+| Mode | An IM `locked` from the object `Collar` arrives |
+|---|---|
+| `local`, as the bot starts | from `$local@...`, among the chat, as `Collar [im]: locked`; a viewer shows it there too |
+| `channel` | from `$objects@...`, as `Collar: locked`: one conversation for all objects |
+| `separate` | from `obj$<uuid>@...`, as `locked`, with `Collar` as nickname: a conversation for each object |
+
+A message to `$objects@...` or to an object's address comes back with an
+error, in every mode. `xmpp disable objects` stops the IMs of objects
+altogether, whatever the mode; in the mode `local` they also stop with
+`xmpp disable local`, since they come from that contact. What an object
+says in chat (`llSay`, `llOwnerSay`) is local chat, not an IM, and none of
+this applies to it.
+
+**Local chat.** Every line the avatar hears arrives from `$local@...` as
 `Name: text`: the display name with the legacy name in parentheses,
 ` shouts` or ` whispers` after the name, `[owner]` and the like for other
 kinds (`Collar [owner]: ready`), and `/me` emotes as `Name waves`. A
-message to `local@...` is said as `say` says it, so `/shout`, `/whisper`,
+message to `$local@...` is said as `say` says it, so `/shout`, `/whisper`,
 `/7 text` and `//` work as in a viewer's chat bar. The avatar's own lines
 come back as the simulator delivers them.
 
-**Commands.** A message to the domain is one command line, read as
+**Commands.** A message to `$control@...` is one command line, read as
 `rslbot ctl` reads its arguments: `status`, `tp 128 128 25 Home`,
 `im "Jane Doe" see you later`. An argument with spaces goes in double
 quotes; inside them `\"` is a double quote and `\\` a backslash. Every
@@ -2595,10 +2641,116 @@ here are those of the interface `xmpp`: `status` has its `balance` and
 `limit` lines, and `pay`, `prices` and `payees` are carried out, only when
 `perms` in `[payments]` lists `xmpp` (see [Payments](#payments)).
 
-**Presence.** The domain is online with the region's name as status while
-the avatar is in a region, away with `not in a region` otherwise, and
-offline once the bot stops; `local@...` is online while the avatar is in a
-region. Avatars' addresses always show as offline.
+**Dialogs.** With `xmpp enable dialogs`, every [script
+dialog](#script-dialogs) that begins to wait arrives from `$dialogs@...`
+with its number, the object and its owner, the text, and the buttons
+numbered from 1:
+
+```
+#6 Vendor, owned by Jane Doe
+Pick a colour
+1. Red
+2. Green
+3. Blue
+```
+
+A message to `$dialogs@...` answers:
+
+| You send | It does |
+|---|---|
+| `2` | Presses button 2 of the dialog that arrived last |
+| `0` | Ignores that dialog |
+| `.Green` | Presses the button labelled `Green`. For a text box, a dot and the text sends the text; a dot alone sends the empty text |
+| `5:2`, `5:0`, `5:.Green` | The same for dialog 5, whichever arrived last |
+
+The number in front of the colon is the dialog's number, the one `dialog
+list` and the page show. A label needs its dot: a bare word presses
+nothing, so a reply typed into the wrong conversation does no harm. An
+answer is carried out as `dialog answer` or `dialog ignore` is, and a
+refusal comes back as `error: ` and the reason, such as `dialog 6 has 3
+buttons: there is no button 9`. When a dialog is answered or
+ignored, here, from `rslbot ctl` or on the page, the conversation gets one
+line, `#6 Vendor: answered with "Green"` or `#6 Vendor: ignored`, so it
+always shows what still waits. A dialog that is forgotten, because the
+object sent its menu again or the session ended, gets no line. When the
+channel is switched on, the dialogs that wait then are sent.
+
+**Groups.** With `xmpp enable groups`, each group the avatar is in has an
+address, `group$` and its name in lower case, escaped like an avatar's:
+`group$builders@...`, `group$night\20owls@...`. A group gets `group$` and
+its UUID instead when another of the avatar's groups has the same name,
+or when the name has characters an address cannot carry (an emoji, say).
+`xmpp status` lists the address of every group. What is said in a group's
+chat arrives from its address as `Name: text`, like local chat, with the
+group's name as nickname; the avatar's own lines arrive too, whoever had
+it say them. A notice arrives as
+
+```
+[notice] Jane Doe: Meeting
+Tonight at eight
+[attachment: Agenda]
+```
+
+A message to a group's address is said in that group's chat as [`group
+chat`](#groups) says it, and a refusal comes back as an error on the
+message. The group channels are off when the bot starts: group chat can
+be a lot, and it shares the 500 messages that wait while the component is
+not connected with everything else.
+
+### Channels
+
+`$control`, `$local`, `$dialogs`, the IMs of objects and the groups'
+addresses are five channels that can each be switched on and off, from
+`rslbot ctl`, from the page's console or from `$control@...` itself:
+
+```sh
+rslbot ctl xmpp enable dialogs groups
+rslbot ctl xmpp disable local
+rslbot ctl xmpp objects channel
+rslbot ctl xmpp status
+```
+
+| Channel | What it is | As the bot starts |
+|---|---|---|
+| `control` | `$control@...`: commands | on |
+| `local` | `$local@...`: local chat | on |
+| `dialogs` | `$dialogs@...`: script dialogs | off |
+| `objects` | The IMs of objects, wherever the objects mode sends them | on, mode `local` |
+| `groups` | All the groups' addresses | off |
+
+A channel that is off shows as offline, passes nothing on, keeps nothing
+for later, and answers a message with an error that says how to switch it
+on. Instant messages with avatars are no channel and cannot be switched
+off. `xmpp disable control`, sent to `$control@...`, is answered and then
+leaves no way back through XMPP: `rslbot ctl xmpp enable control` or the
+page's console brings it back. `xmpp status` prints the lot:
+
+```
+connected: yes
+control: on $control@russel.sl.example.org
+local: on $local@russel.sl.example.org
+dialogs: off $dialogs@russel.sl.example.org
+objects: on local
+groups: off
+group$builders@russel.sl.example.org	Builders
+```
+
+None of this is saved. To start with other channels than these, begin the
+[startup script](#startup-script) with the commands:
+
+```toml
+startup = '''
+xmpp enable dialogs groups
+xmpp objects channel
+'''
+```
+
+**Presence.** `$control@...` is online with the region's name as status
+while the avatar is in a region, away with `not in a region` otherwise,
+and offline once the bot stops. `$local@...`, `$dialogs@...` and the
+groups' addresses are online while the avatar is in a region and their
+channel is on; `$objects@...` in the objects mode `channel` only. The
+domain, avatars' and objects' addresses always show as offline.
 
 **Who may use it.** Only the `owners`, from any of their devices. Anyone
 else gets an error for every message, a refusal for every subscription,
@@ -2618,11 +2770,12 @@ Messages for the owners that come while the component is not connected
 wait, the newest 500 of them, and are delivered with their time once it is
 connected again; the log says how many were dropped.
 
-Not supported yet: the friends list and friends' online status, a group
-chat room for local chat or for groups, the avatars nearby, profile
+Not supported yet: the friends list and friends' online status, a chat
+room (XEP-0045) for local chat or for a group, the avatars nearby, profile
 pictures, ad-hoc command forms, delivery receipts, IMs sent with
-`rslbot ctl` in the XMPP conversation, TLS on the component connection,
-and a server on another host.
+`rslbot ctl` in the XMPP conversation, a list of the channels in the
+client's service discovery, a config key for the channels the bot starts
+with, TLS on the component connection, and a server on another host.
 
 ## Web interface
 

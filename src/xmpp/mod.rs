@@ -3,6 +3,8 @@
 //! local chat and one for commands.
 
 pub mod address;
+pub mod answer;
+pub mod channels;
 pub mod chat;
 pub mod conn;
 pub mod gateway;

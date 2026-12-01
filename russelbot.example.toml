@@ -174,9 +174,12 @@ sit = "00000000-0000-0000-0000-000000000000"
 # as an external component and owns the domain `component` there. The
 # owners' XMPP accounts then see every avatar the bot exchanges instant
 # messages with as a contact (jane.doe@russel.sl.example.org), local chat as
-# the contact local@russel.sl.example.org, and send commands, as
-# `rslbot ctl` takes them, to russel.sl.example.org itself. Everyone else is
-# refused. The server needs the component in its config; for Prosody:
+# the contact $local@russel.sl.example.org, and send commands, as
+# `rslbot ctl` takes them, to $control@russel.sl.example.org. Script dialogs
+# ($dialogs@...) and the avatar's groups (group$NAME@...) are contacts too
+# once switched on: `xmpp enable dialogs groups`, which a startup script
+# can begin with. Everyone else is refused. The server needs the component
+# in its config; for Prosody:
 #   component_interfaces = { "127.0.0.1" }
 #   Component "russel.sl.example.org"
 #       component_secret = "..."
@@ -223,8 +226,8 @@ sit = "00000000-0000-0000-0000-000000000000"
 # Optional: payments. Without this table the bot pays nothing. With it,
 # `pay`, `prices` and `payees` are carried out for the interfaces `perms`
 # lists: "ctl" (`rslbot ctl` and the startup script), "xmpp" (the control
-# contact of `[xmpp]`) and "web" (the web interface and its console); an
-# empty array lets none of them pay.
+# contact of `[xmpp]`, $control@...) and "web" (the web interface and its
+# console); an empty array lets none of them pay.
 #
 # `limit` is how many L$ the bot may pay in one period, or "unlimited". A
 # number needs `transactions` in `[logs]`: the bot counts what it paid from

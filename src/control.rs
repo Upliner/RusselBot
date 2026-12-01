@@ -4,6 +4,7 @@
 
 use crate::escape::{escape, unescape};
 use crate::net::Event;
+use crate::xmpp::channels::{Channel, ObjectsMode};
 use std::io::{self, ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -86,6 +87,9 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl autoreply message TEXT...
        rslbot ctl autoreply pause DURATION
        rslbot ctl autoreply refresh | on | off | status
+       rslbot ctl xmpp enable | disable CHANNEL...
+       rslbot ctl xmpp objects local | channel | separate
+       rslbot ctl xmpp status
        rslbot ctl quit
 
 Sends a command to a running bot that has `socket = true` in its config.
@@ -234,6 +238,18 @@ and `off` switch it on with the text it has and off; `autoreply status`
 prints all of this. None of it is saved; the config's startup script sets
 it at every start.
 
+`xmpp enable` and `xmpp disable` switch channels of the XMPP gateway on and
+off: `control` (commands, at `$control@...`), `local` (local chat, at
+`$local@...`), `dialogs` (script dialogs, at `$dialogs@...`), `objects` (the
+instant messages of objects) and `groups` (an address for each of the
+avatar's groups, `group$NAME@...`). A channel that is off shows as offline
+and passes nothing on. `xmpp objects` says where the instant messages of
+objects go: `local` among the local chat, `channel` to the one contact
+`$objects@...`, `separate` to a contact for each object, `obj$UUID@...`.
+`xmpp status` prints the channels with their addresses. The bot starts with
+`control`, `local` and `objects` on and the mode `local`. None of it is
+saved; the config's startup script sets it at every start.
+
 The same commands, without `rslbot ctl` in front, are the lines of the
 config's startup script (`startup`), which the bot carries out when it
 starts. The socket address is taken from the environment variable
@@ -327,6 +343,7 @@ pub enum Request {
     Rlv(RlvRequest),
     Perms(PermsRequest),
     Autoreply(AutoreplyRequest),
+    Xmpp(XmppRequest),
     Quit,
 }
 
@@ -348,6 +365,7 @@ impl Request {
             Request::Dialog(dialog) => dialog.name(),
             Request::Perms(_) => "perms",
             Request::Autoreply(_) => "autoreply",
+            Request::Xmpp(_) => "xmpp",
             Request::SendTp { .. } => "sendtp",
             Request::Touch(_) => "touch",
             Request::Scan(_) => "scan",
@@ -426,13 +444,19 @@ pub enum DialogRequest {
         index: Option<String>,
     },
     Ignore(String),
+    /// An answer from the XMPP dialogs contact: a button by its number
+    /// counted from 1, or a text. No command line is read as this.
+    Reply {
+        which: String,
+        reply: crate::dialogs::Reply,
+    },
 }
 
 impl DialogRequest {
     pub fn name(&self) -> &'static str {
         match self {
             DialogRequest::List { .. } => "dialog list",
-            DialogRequest::Answer { .. } => "dialog answer",
+            DialogRequest::Answer { .. } | DialogRequest::Reply { .. } => "dialog answer",
             DialogRequest::Ignore(_) => "dialog ignore",
         }
     }
@@ -543,6 +567,19 @@ pub enum AutoreplyRequest {
     Refresh,
     On,
     Off,
+    Status,
+}
+
+/// The `xmpp` commands: the channels of the XMPP gateway.
+#[derive(Debug, Clone, PartialEq)]
+pub enum XmppRequest {
+    /// `xmpp enable CHANNEL...` (`on`) or `xmpp disable CHANNEL...`.
+    Switch {
+        on: bool,
+        channels: Vec<Channel>,
+    },
+    /// `xmpp objects MODE`: where the instant messages of objects go.
+    Objects(ObjectsMode),
     Status,
 }
 
@@ -920,6 +957,37 @@ impl Request {
                     Some("on") => bare(AutoreplyRequest::On, "on"),
                     Some("off") => bare(AutoreplyRequest::Off, "off"),
                     Some("status") => bare(AutoreplyRequest::Status, "status"),
+                    _ => Err(FORMS.to_string()),
+                }
+            }
+            "xmpp" => {
+                const FORMS: &str = "`xmpp` takes `enable CHANNEL...`, `disable CHANNEL...`, `objects MODE` or `status`";
+                let mut fields = fields.into_iter();
+                let form = fields.next();
+                let rest: Vec<String> = fields.collect();
+                match form.as_deref() {
+                    Some(word @ ("enable" | "disable")) if rest.is_empty() => {
+                        Err(format!("`xmpp {word}` takes the channels to switch: {}", Channel::NAMES))
+                    }
+                    Some(word @ ("enable" | "disable")) => {
+                        let named = |name: &String| {
+                            Channel::named(name)
+                                .ok_or_else(|| format!("\"{name}\" is no channel of `xmpp`; the channels are {}", Channel::NAMES))
+                        };
+                        let channels = rest.iter().map(named).collect::<Result<Vec<Channel>, String>>()?;
+                        Ok(Request::Xmpp(XmppRequest::Switch {
+                            on: word == "enable",
+                            channels,
+                        }))
+                    }
+                    Some("objects") => match &rest[..] {
+                        [mode] => match ObjectsMode::named(mode) {
+                            Some(mode) => Ok(Request::Xmpp(XmppRequest::Objects(mode))),
+                            None => Err(format!("\"{mode}\" is no objects mode; the modes are {}", ObjectsMode::NAMES)),
+                        },
+                        _ => Err(format!("`xmpp objects` takes 1 argument, the mode: {}", ObjectsMode::NAMES)),
+                    },
+                    Some("status") if rest.is_empty() => Ok(Request::Xmpp(XmppRequest::Status)),
                     _ => Err(FORMS.to_string()),
                 }
             }
@@ -2122,13 +2190,93 @@ mod tests {
         }
     }
 
+    #[test]
+    fn xmpp_requests_are_read() {
+        let read = |line: &str| Request::decode(line.as_bytes());
+        let switch = |on, channels: &[Channel]| {
+            Ok(Request::Xmpp(XmppRequest::Switch {
+                on,
+                channels: channels.to_vec(),
+            }))
+        };
+        assert_eq!(read("xmpp\tenable\tgroups"), switch(true, &[Channel::Groups]));
+        assert_eq!(read("xmpp\tdisable\tcontrol"), switch(false, &[Channel::Control]));
+        // Several channels.
+        assert_eq!(
+            read("xmpp\tenable\tdialogs\tgroups"),
+            switch(true, &[Channel::Dialogs, Channel::Groups])
+        );
+        assert_eq!(
+            read("xmpp\tdisable\tcontrol\tlocal\tdialogs\tobjects\tgroups"),
+            switch(false, &Channel::ALL)
+        );
+        for (word, mode) in [
+            ("local", ObjectsMode::Local),
+            ("channel", ObjectsMode::Channel),
+            ("separate", ObjectsMode::Separate),
+        ] {
+            assert_eq!(
+                read(&format!("xmpp\tobjects\t{word}")),
+                Ok(Request::Xmpp(XmppRequest::Objects(mode)))
+            );
+        }
+        assert_eq!(read("xmpp\tstatus"), Ok(Request::Xmpp(XmppRequest::Status)));
+        assert_eq!(read("xmpp\tstatus").unwrap().name(), "xmpp");
+        // As the XMPP control contact and the console split a line, and
+        // as `rslbot ctl` passes its arguments on.
+        let quoted = split("xmpp enable \"dialogs\" groups").unwrap();
+        assert_eq!(read(&request_line(&quoted)), switch(true, &[Channel::Dialogs, Channel::Groups]));
+    }
+
+    #[test]
+    fn malformed_xmpp_commands() {
+        let refused = |line: &str| Request::decode(line.as_bytes()).unwrap_err();
+        // No word, an unknown form, and `status` with an argument: the
+        // forms.
+        for line in ["xmpp", "xmpp\trestart", "xmpp\tstatus\tnow", "xmpp\tEnable\tlocal"] {
+            let reason = refused(line);
+            for form in ["`enable CHANNEL...`", "`disable CHANNEL...`", "`objects MODE`", "`status`"] {
+                assert!(reason.contains(form), "{line}: {reason}");
+            }
+        }
+        // Not a channel: the word and the five channels.
+        let reason = refused("xmpp\tenable\tdialogs\tfriends");
+        assert!(reason.contains("\"friends\""), "{reason}");
+        for channel in Channel::ALL {
+            assert!(reason.contains(&format!("`{}`", channel.name())), "{reason}");
+        }
+        // No channel.
+        for line in ["xmpp\tenable", "xmpp\tdisable"] {
+            assert!(refused(line).contains(Channel::NAMES), "{line}");
+        }
+        // Not a mode, no mode, and more than one word: the three modes.
+        let reason = refused("xmpp\tobjects\tmerged");
+        assert!(reason.contains("\"merged\"") && reason.contains(ObjectsMode::NAMES), "{reason}");
+        for line in ["xmpp\tobjects", "xmpp\tobjects\tlocal\tchannel"] {
+            assert!(refused(line).contains(ObjectsMode::NAMES), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_usage_and_help_list_the_xmpp_forms() {
+        let help = help();
+        for line in [
+            "xmpp enable | disable CHANNEL...",
+            "xmpp objects local | channel | separate",
+            "xmpp status",
+        ] {
+            assert!(CTL_USAGE.contains(&format!("rslbot ctl {line}\n")), "{line}");
+            assert!(help.contains(&format!("\n{line}\n")), "{line}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_usage_points_at_the_startup_script_for_what_is_not_saved() {
         let flowed = CTL_USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
-        // Once each for `perms`, `rlv` and `autoreply`, and once for what
-        // the script is.
-        assert_eq!(flowed.matches("startup script").count(), 4, "{flowed}");
+        // Once each for `perms`, `rlv`, `autoreply` and `xmpp`, and once
+        // for what the script is.
+        assert_eq!(flowed.matches("startup script").count(), 5, "{flowed}");
         assert!(flowed.contains("without `rslbot ctl` in front, are the lines of the config's startup script (`startup`)"));
         // The deprecated tables are no longer where the operator is sent.
         for table in ["[perms.autoaccept]", "[perms.except]", "[autoreply]", "[persist]"] {
@@ -2152,7 +2300,7 @@ mod tests {
         // What is not saved belongs in the startup script, not in the
         // deprecated tables; how `rslbot ctl` relates to it is left out.
         let flowed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert_eq!(flowed.matches("the config's startup script").count(), 3, "{text}");
+        assert_eq!(flowed.matches("the config's startup script").count(), 4, "{text}");
         assert!(!text.contains("[autoreply]") && !text.contains("[perms."), "{text}");
         assert!(!text.contains("are the lines of"), "{text}");
         assert!(text.contains("`say` speaks in local chat"), "{text}");

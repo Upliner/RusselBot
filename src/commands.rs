@@ -938,6 +938,7 @@ impl Commands {
             | Request::Status
             | Request::Rlv(_)
             | Request::Autoreply(_)
+            | Request::Xmpp(_)
             | Request::Quit
             | Request::Pay { .. }
             | Request::Prices(_)

@@ -81,7 +81,7 @@ pub fn parse(text: &str) -> Result<Vec<Line>, ScriptError> {
 /// carried out before the first login.
 pub fn is_setting(request: &Request) -> bool {
     match request {
-        Request::Perms(_) | Request::Autoreply(_) => true,
+        Request::Perms(_) | Request::Autoreply(_) | Request::Xmpp(_) => true,
         Request::Rlv(rlv) => !matches!(rlv, RlvRequest::Cmd(_)),
         _ => false,
     }
@@ -350,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn setting_commands_are_perms_autoreply_and_rlv_but_rlv_cmd() {
+    fn setting_commands_are_perms_autoreply_xmpp_and_rlv_but_rlv_cmd() {
         for line in [
             "perms autoaccept anim all",
             "perms revoke anim all",
@@ -363,6 +363,10 @@ mod tests {
             "rlv persist override sit tp",
             "rlv status",
             "rlv reset",
+            "xmpp enable dialogs groups",
+            "xmpp disable local",
+            "xmpp objects channel",
+            "xmpp status",
         ] {
             assert!(is_setting(&requests(line)[0]), "{line}");
         }

@@ -211,11 +211,23 @@ impl Groups {
         }
     }
 
+    /// The groups in the order `group list` has them: by name without
+    /// regard to letter case.
+    fn listed(&self) -> Vec<&Membership> {
+        let mut groups: Vec<&Membership> = self.list.iter().collect();
+        groups.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+        groups
+    }
+
+    /// The UUID and the name of each group, in the order of `group list`.
+    pub fn names(&self) -> Vec<(Uuid, String)> {
+        self.listed().into_iter().map(|group| (group.id, group.name.clone())).collect()
+    }
+
     /// The answer to `group list`: UUID, flags and name of each group,
     /// ordered by name without regard to letter case.
     pub fn list_text(&self) -> String {
-        let mut groups: Vec<&Membership> = self.list.iter().collect();
-        groups.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+        let groups = self.listed();
         let line = |group: &&Membership| {
             let mut flags = Vec::new();
             if self.active == Some(group.id) {
