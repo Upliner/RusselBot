@@ -127,7 +127,7 @@ button {
   white-space: nowrap;
 }
 
-button.small, .rows button, .tree button, .picks button.x, .notice button {
+button.small, .rows button, .tree button, .picks button.x, .notice button, .msg.ask button, .dialog-rows li.request button {
   background: transparent;
   color: var(--accent);
   border-color: var(--line);
@@ -138,7 +138,7 @@ button.small, .rows button, .tree button, .picks button.x, .notice button {
 
 button:hover { filter: brightness(1.08); }
 button.secondary { background: transparent; color: var(--accent); border-color: var(--line); }
-button.small:hover, .rows button:hover, .tree button:hover, button.secondary:hover { background: var(--hover); filter: none; }
+button.small:hover, .rows button:hover, .tree button:hover, button.secondary:hover, .msg.ask button:hover, .dialog-rows li.request button:hover { background: var(--hover); filter: none; }
 button:disabled { opacity: .55; cursor: default; }
 button.busy { cursor: progress; }
 button.busy::after { content: " …"; }
@@ -646,3 +646,26 @@ ul { list-style: none; margin: 0; padding: 0; }
   .log { height: 45vh; }
   .login { margin: 6vh .8rem 0; }
 }
+
+/* Requests that wait: rows above a conversation and above the inventory,
+   and lines among a conversation's messages. */
+.requests { margin: 0 0 .5rem; }
+.requests .result { flex: 1 1 100%; margin: 0; }
+.requests .said { white-space: pre-wrap; overflow-wrap: anywhere; }
+.offers h3 { margin: .2rem 0 .3rem; font-size: 1rem; }
+.picks .count.ask { background: var(--accent); color: var(--accent-text); }
+.msg.ask { justify-content: center; }
+.msg.ask .bubble {
+  background: transparent;
+  border: 1px solid var(--accent);
+  max-width: 100%;
+  width: 100%;
+}
+.msg.ask.past .bubble { border-color: var(--line); color: var(--muted); }
+.msg.ask .what { font-weight: 600; }
+.msg.ask .said { margin: .2rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg.ask .acts { display: flex; flex-wrap: wrap; gap: .3rem; margin-top: .3rem; }
+.msg.ask .outcome { font-style: italic; }
+.msg.ask .result { margin: .3rem 0 0; }
+.dialog-rows li.request { border-left: 3px solid var(--accent); padding-left: .5rem; }
+.dialog-rows li.request .acts { display: flex; flex-wrap: wrap; gap: .3rem; }

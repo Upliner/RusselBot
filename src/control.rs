@@ -45,6 +45,7 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl requesttp AVATAR [MESSAGE...]
        rslbot ctl accept KIND [WHO]
        rslbot ctl accept group [WHO] [--pay SUM]
+       rslbot ctl decline KIND [WHO]
        rslbot ctl decline group [WHO]
        rslbot ctl accepttp [AVATAR]
        rslbot ctl sendtp AVATAR [MESSAGE...]
@@ -52,6 +53,7 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl scan [objects] [DISTANCE] [FILTER...]
        rslbot ctl scan avatars [DISTANCE]
        rslbot ctl friends
+       rslbot ctl addfriend AVATAR [MESSAGE...]
        rslbot ctl profile AVATAR
        rslbot ctl group list | invitations
        rslbot ctl group activate GROUP | none
@@ -79,6 +81,7 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl perms autoaccept KIND all | WHO...
        rslbot ctl perms revoke KIND all | WHO...
        rslbot ctl perms status
+       rslbot ctl perms waiting
        rslbot ctl rlv mode on | off | override
        rslbot ctl rlv persist follow | drop
        rslbot ctl rlv persist override none | sit | tp | sit tp
@@ -157,13 +160,18 @@ OBJECT-UUID:CHANNEL, the UUID of the object or of its owner, or the
 owner's name.
 
 `accept` accepts a request that waits because the bot did not accept it by
-itself. KIND is what was asked: `tp` (a teleport offer), `inventory` (an
-inventory offer), what a script asked permission for: `anim`, `attach`,
-`controls`, `camera`, or `group` (an invitation). Without WHO the request
-received last is accepted, with WHO the last one from that avatar, that
-object, or an object of that avatar. WHO is one argument, an avatar as
-above or an object's UUID. A script that asked for several permissions is
-granted all of them. `accept group` and `decline group` take the one
+itself. KIND is what was asked: `tp` (a teleport offer), `tprequest` (an
+avatar asks to be teleported to the bot, and accepting offers that),
+`inventory` (an inventory offer), `friend` (a friendship offer), what a
+script asked permission for: `anim`, `attach`, `controls`, `camera`,
+`experience` (to take part in an experience), or `group` (an invitation).
+Without WHO the request received last is accepted, with WHO the last one
+from that avatar, that object, or an object of that avatar. WHO is one
+argument, an avatar as above, an object's or an experience's UUID, or `#`
+and a request's number as `perms waiting` lists it, which a shell needs
+quoted: '#7'. A script that asked for several permissions is granted all of
+them. `decline` turns such a request down as a viewer's user does, and
+forgets it. `accept group` and `decline group` take the one
 invitation WHO names: its group by name or UUID, or its inviter; when WHO
 names more than one, or is left out while several wait, they list them.
 `accepttp [AVATAR]` is the older name of `accept tp [AVATAR]` and is
@@ -290,9 +298,16 @@ pub enum Request {
         /// `--pay SUM`, for an invitation with a fee.
         pay: Option<u32>,
     },
-    /// `decline group [WHO]`, WHO still to be read.
+    /// `decline KIND [WHO]`, both still to be read; `decline group [WHO]`
+    /// names an invitation as `accept group` does.
     Decline {
+        kind: String,
         who: Option<String>,
+    },
+    /// `addfriend AVATAR [MESSAGE...]`.
+    AddFriend {
+        to: String,
+        message: String,
     },
     Group(GroupRequest),
     Dialog(DialogRequest),
@@ -369,6 +384,7 @@ impl Request {
             Request::AskTp { .. } => "requesttp",
             Request::Accept { .. } => "accept",
             Request::Decline { .. } => "decline",
+            Request::AddFriend { .. } => "addfriend",
             Request::Group(group) => group.name(),
             Request::Dialog(dialog) => dialog.name(),
             Request::Perms(_) => "perms",
@@ -563,6 +579,8 @@ pub enum PermsRequest {
         who: Vec<String>,
     },
     Status,
+    /// `perms waiting`
+    Waiting,
 }
 
 /// The `autoreply` commands.
@@ -734,11 +752,16 @@ impl Request {
                 })
             }
             "decline" => match fields.first().map(String::as_str) {
-                None => Err("`decline` takes `group` and, if wanted, who sent the invitation: `decline group [WHO]`".to_string()),
+                None => Err(
+                    "`decline` takes a kind of request and, if wanted, who sent it: `decline KIND [WHO]`; \
+                     a name of two words has to be quoted"
+                        .to_string(),
+                ),
                 Some("group") if fields.iter().any(|arg| arg == "--pay") => {
                     Err("`decline group` pays nothing and takes no `--pay`".to_string())
                 }
                 Some("group") if given <= 2 => Ok(Request::Decline {
+                    kind: "group".to_string(),
                     who: fields.get(1).cloned(),
                 }),
                 Some("group") => Err(
@@ -746,7 +769,18 @@ impl Request {
                      a name of two words has to be quoted"
                         .to_string(),
                 ),
-                Some(_) => Err("only invitations to groups can be declined: `decline group [WHO]`".to_string()),
+                Some(_) if given > 2 => Err(
+                    "`decline` takes a kind of request and, if wanted, who sent it: `decline KIND [WHO]`; \
+                     a name of two words has to be quoted"
+                        .to_string(),
+                ),
+                Some(_) => {
+                    let mut fields = fields.into_iter();
+                    Ok(Request::Decline {
+                        kind: fields.next().unwrap_or_default(),
+                        who: fields.next(),
+                    })
+                }
             },
             "group" => {
                 let mut rest: Vec<String> = fields.iter().skip(1).cloned().collect();
@@ -836,6 +870,8 @@ impl Request {
                 let perms = match fields.next().as_deref() {
                     Some("status") if given == 1 => PermsRequest::Status,
                     Some("status") => return Err("`perms status` takes no arguments".to_string()),
+                    Some("waiting") if given == 1 => PermsRequest::Waiting,
+                    Some("waiting") => return Err("`perms waiting` takes no arguments".to_string()),
                     Some(command @ ("autoaccept" | "revoke")) => {
                         let (Some(kind), who) = (fields.next(), fields.collect::<Vec<_>>()) else {
                             return Err(usage(command));
@@ -848,7 +884,11 @@ impl Request {
                             _ => PermsRequest::Revoke { kind, who },
                         }
                     }
-                    _ => return Err("`perms` takes `autoaccept KIND all|WHO...`, `revoke KIND all|WHO...` or `status`".to_string()),
+                    _ => {
+                        return Err(
+                            "`perms` takes `autoaccept KIND all|WHO...`, `revoke KIND all|WHO...`, `status` or `waiting`".to_string(),
+                        )
+                    }
                 };
                 Ok(Request::Perms(perms))
             }
@@ -856,6 +896,11 @@ impl Request {
                 at_least(1)?;
                 let (to, message) = avatar_and_message(fields);
                 Ok(Request::SendTp { to, message })
+            }
+            "addfriend" => {
+                at_least(1)?;
+                let (to, message) = avatar_and_message(fields);
+                Ok(Request::AddFriend { to, message })
             }
             "touch" => {
                 arguments(1)?;
@@ -2057,19 +2102,71 @@ mod tests {
             .unwrap_err()
             .contains("`accept group [WHO] [--pay SUM]`"));
         assert!(read("accept\tgroup\t--pay\tlots").unwrap_err().contains("\"lots\""));
-        assert_eq!(read("decline\tgroup"), Ok(Request::Decline { who: None }));
-        assert_eq!(
-            read("decline\tgroup\tJane Doe"),
+        let decline = |kind: &str, who: Option<&str>| {
             Ok(Request::Decline {
-                who: Some("Jane Doe".into())
+                kind: kind.into(),
+                who: who.map(str::to_string),
             })
-        );
-        assert!(read("decline\ttp\tJane Doe")
-            .unwrap_err()
-            .contains("only invitations to groups can be declined"));
+        };
+        assert_eq!(read("decline\tgroup"), decline("group", None));
+        assert_eq!(read("decline\tgroup\tJane Doe"), decline("group", Some("Jane Doe")));
         assert!(read("decline\tgroup\t--pay\t5").unwrap_err().contains("no `--pay`"));
-        assert!(read("decline").unwrap_err().contains("`decline group [WHO]`"));
+        assert!(read("decline\tgroup\ta\tb").unwrap_err().contains("`decline group [WHO]`"));
         assert_eq!(read("decline\tgroup").unwrap().name(), "decline");
+    }
+
+    #[test]
+    fn decline_addfriend_and_perms_waiting_are_read() {
+        let read = |line: &str| Request::decode(line.as_bytes());
+        let decline = |kind: &str, who: Option<&str>| {
+            Ok(Request::Decline {
+                kind: kind.into(),
+                who: who.map(str::to_string),
+            })
+        };
+        // The kind and whom it names are read by the command, as `accept`'s.
+        assert_eq!(read("decline\ttp"), decline("tp", None));
+        assert_eq!(read("decline\ttp\tJane Doe"), decline("tp", Some("Jane Doe")));
+        assert_eq!(read("decline\tinventory\t#5"), decline("inventory", Some("#5")));
+        assert_eq!(read("decline\tmoney"), decline("money", None));
+        for line in ["decline", "decline\ttp\tJane\tDoe"] {
+            assert!(read(line).unwrap_err().contains("`decline KIND [WHO]`"), "{line}");
+        }
+        // A number reaches `accept` as it was written, from a line of the
+        // control socket and from one the console or the gateway split.
+        let accepted = Ok(Request::Accept {
+            kind: "tp".into(),
+            who: Some("#7".into()),
+            pay: None,
+        });
+        assert_eq!(read("accept\ttp\t#7"), accepted);
+        for line in ["accept tp #7", "accept tp \"#7\""] {
+            let words = split(line).unwrap();
+            assert_eq!(read(&words.join("\t")), accepted, "{line}");
+        }
+
+        let addfriend = |to: &str, message: &str| {
+            Ok(Request::AddFriend {
+                to: to.into(),
+                message: message.into(),
+            })
+        };
+        assert_eq!(read("addfriend\tAnn Poe"), addfriend("Ann Poe", ""));
+        assert_eq!(
+            read("addfriend\tAnn Poe\twe met\tat the club"),
+            addfriend("Ann Poe", "we met at the club")
+        );
+        assert!(read("addfriend").unwrap_err().contains("`addfriend`"));
+        assert_eq!(read("addfriend\tAnn Poe").unwrap().name(), "addfriend");
+
+        assert_eq!(read("perms\twaiting"), Ok(Request::Perms(PermsRequest::Waiting)));
+        assert!(read("perms\twaiting\ttp")
+            .unwrap_err()
+            .contains("`perms waiting` takes no arguments"));
+        assert!(read("perms\tlist").unwrap_err().contains("`waiting`"));
+        for line in ["decline KIND [WHO]", "addfriend AVATAR [MESSAGE...]", "perms waiting"] {
+            assert!(help().contains(&format!("{line}\n")), "{line}");
+        }
     }
 
     #[test]

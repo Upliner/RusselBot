@@ -757,7 +757,9 @@ target/release/rslbot ctl rlv cmd @versionnum=5     # an RLV command, by hand
 | `tp X Y [Z] [REGION...]` | Teleport. Without `REGION`, inside the current region; without `Z`, at the current height. Answers on arrival or with the reason it failed |
 | `tplm LANDMARK` | Teleport to where a landmark of the inventory points. `LANDMARK` is one argument, a path or a UUID as the [inventory](#inventory) commands take an item. Answers on arrival or with the reason it failed |
 | `requesttp AVATAR [MESSAGE...]` | Ask the avatar to teleport the bot to them; when they agree, the bot goes |
-| `accept KIND [WHO]` | Accept a request that waits: `accept tp` a teleport offer (and go), `accept inventory` an inventory offer, `accept anim`, `attach`, `controls` or `camera` a script's request for permissions. Without `WHO`, the one that came last. See [Permission requests](#permission-requests) |
+| `accept KIND [WHO]` | Accept a request that waits: `accept tp` a teleport offer (and go), `accept tprequest` an avatar's request to be teleported to the bot, `accept inventory` an inventory offer, `accept friend` a friendship offer, `accept anim`, `attach`, `controls` or `camera` a script's request for permissions, `accept experience` its request to take part in an experience. Without `WHO`, the one that came last; `#` and a number names one. See [Permission requests](#permission-requests) |
+| `decline KIND [WHO]` | Turn such a request down as a viewer's user does, and forget it. See [Declining](#declining) |
+| `addfriend AVATAR [MESSAGE...]` | Offer an avatar friendship. See [Friends](#friends) |
 | `accepttp [AVATAR]` | The older name of `accept tp [AVATAR]`; deprecated |
 | `sendtp AVATAR [MESSAGE...]` | Offer the avatar a teleport to the bot |
 | `touch UUID` | Click that object once |
@@ -775,6 +777,7 @@ target/release/rslbot ctl rlv cmd @versionnum=5     # an RLV command, by hand
 | `home` | The same as `persist last last`: hold the place last persisted again, or the configured one when nothing was persisted |
 | `perms autoaccept KIND WHO...`, `perms revoke KIND WHO...` | Add to, or take away from, the requests of a kind the bot accepts by itself; `WHO` is `all`, or avatars and objects. See [Permission requests](#permission-requests) |
 | `perms status` | Print what is accepted by itself for each kind, and the requests that wait |
+| `perms waiting` | List the requests that wait, with their numbers, one line of tab-separated fields each |
 | `rlv mode on`, `rlv mode off` | Switch [RLV](#rlv) on or off. Off keeps the restrictions and applies none |
 | `rlv mode override` | Let the next command through whatever the [restrictions](#restrictions) say; see [Override](#override) |
 | `rlv persist follow`, `rlv persist drop` | What a sit, stand or teleport forced through RLV does to the place the bot holds |
@@ -990,8 +993,14 @@ compared with the names the offers came with and is not looked up on the
 grid. Whether an old offer still works is up to the grid, and its refusal
 is what the command prints. `accepttp` is the older name of `accept tp`.
 
-When an avatar asks to be teleported to the bot, that is noted on standard
-error as well, and `sendtp AVATAR` is the answer if you want to give one.
+When an avatar asks to be teleported to the bot, that is a request of the
+kind `tprequest` (see [Permission requests](#permission-requests)): it is
+noted on standard error and waits, the latest one per avatar, unless
+`tprequest` is auto-accepted for that avatar. `accept tprequest AVATAR`
+answers it with a teleport offer, as `sendtp AVATAR` without a message
+does; `sendtp AVATAR` with a message of your own answers it as well; and
+`decline tprequest AVATAR` drops it without a word, as a viewer does. The
+bot's avatar stays where it is either way.
 
 ### Touching objects
 
@@ -1266,15 +1275,37 @@ it).
 
 The list is the one the grid gives at login, kept up to date while the bot
 runs: from the simulator's notices that friends come online and go
-offline, from a friend ending the friendship, and from an avatar
-accepting a friendship the avatar offered from a viewer. The bot itself
-never offers, accepts or ends a friendship, and leaves offers made to the
-avatar unanswered. Right after a login a friend that is online may show as
+offline, from a friend ending the friendship, from an avatar accepting a
+friendship the avatar offered, and from the bot accepting one. Right
+after a login a friend that is online may show as
 `offline` for a moment, until the simulator's notice has come. The names
 are looked up at the first `friends`, which with many friends can take
 until its 10-second limit; what is missing then is `?`, and the next
 `friends` has it. `friends` is not held to RLV restrictions and does not
 use up an [override](#override).
+
+```sh
+rslbot ctl addfriend "Ann Poe"                      # offers friendship
+rslbot ctl addfriend "Ann Poe" we met at the club   # with a message of your own
+rslbot ctl accept friend "Ann Poe"                  # accepts her offer
+rslbot ctl decline friend "Ann Poe"                 # declines it
+```
+
+`addfriend AVATAR [MESSAGE...]` offers an avatar friendship, with `Will you
+be my friend?` when no message is given. It is answered when the offer has
+gone out; the avatar is a friend once it accepts, which the log notes, and
+a decline is not told to anybody. It is refused for an avatar that is a
+friend already and for the bot's own.
+
+A friendship offered to the avatar is a request of the kind `friend` (see
+[Permission requests](#permission-requests)): it waits, the latest of each
+avatar, until `accept friend` or `decline friend`, unless a `perms
+autoaccept friend` rule accepts it. Accepting makes the avatar a friend at
+once. Both the offer and the acceptance name the Calling Cards folder, as
+a viewer's do, so the bot reads the top level of the inventory first: on a
+simulator without an inventory service neither is sent, and an offer made
+to the avatar keeps waiting. The bot does not end a friendship or change
+what friends may do. No RLV restriction applies to any of this.
 
 ### Profiles
 
@@ -2022,11 +2053,28 @@ has one or more kinds:
 | `controls` | A script asks for permission to take the avatar's controls |
 | `camera` | A script asks for permission to track or control the camera |
 | `group` | A member of a group invites the avatar into it |
+| `tprequest` | An avatar asks to be teleported to the bot's avatar |
+| `friend` | An avatar offers friendship |
+| `experience` | A script asks the avatar to take part in an experience |
 
 A script may ask for several permissions at once, and such a request has
 all their kinds. A script that asks for anything else (to take money from
 the avatar, to teleport it, ...) is never granted anything, by itself or
 on command; the log says which permission stood in the way.
+
+A request made for an experience (Second Life has them, OpenSimulator does
+not) is different: it has the one kind `experience`, whatever permissions
+the experience brings, the teleport among them. Accepting it grants the
+script what it asked for, as a viewer's Yes does, and the grid then
+remembers that the avatar allowed the experience. The bot asks the grid
+what the experience is called, for the log and the lists; a rule names an
+experience by its UUID. A request that names an experience and asks to
+take money or for privileged access to land is no experience request, as
+in a viewer, and is refused like any other that asks for those.
+
+The three kinds at the end of the table came after the config's `perms`
+table was replaced by the startup script: they are set with `perms`
+commands only.
 
 With [RLV](#rlv) on, restrictions come before all of this: `tplure` drops
 teleport offers, `denypermission` drops a script's request to attach or to
@@ -2065,6 +2113,8 @@ word) or a UUID:
 | An object that gives inventory | its owner | its owner |
 | An object whose script asks for permissions | its owner | the object, or its owner |
 | A member who invites into a group | the inviter | the group, or the inviter |
+| An avatar that asks for a teleport or offers friendship | that avatar | that avatar |
+| An object whose script asks for an experience | its owner | the experience, the object, or its owner |
 
 So an avatar's name or UUID stands for the avatar and for everything it
 owns, and an object's UUID for that object. Names are compared, in any
@@ -2101,8 +2151,12 @@ What accepting does:
   top level of the inventory for this, so a simulator without an inventory
   service leaves the offer waiting.
 * A script's request: the script is granted every permission it asked for.
+* A request to be teleported to the bot: that avatar is sent a teleport
+  offer.
+* A friendship offer: the avatar becomes a friend (see [Friends](#friends)).
+* An experience's request: the script is granted what it asked for.
 
-Neither of the last two moves the avatar or changes what the bot holds.
+Only the first moves the avatar or changes what the bot holds.
 
 #### Invitations to groups
 
@@ -2140,13 +2194,13 @@ two wait, the command answers nothing and lists them with their groups'
 UUIDs. An acceptance joins a group and may cost money, so the latest is
 not good enough. `accept group` is answered when the grid lists the group
 (within 15 seconds); a fee is paid as for `group join`, and one the bot
-refuses to pay leaves the invitation waiting. `decline` takes `group`
-only.
+refuses to pay leaves the invitation waiting.
 
 #### Requests that wait
 
 A request that was not accepted by itself is kept until the session ends:
-the latest teleport offer of each avatar, every inventory offer, and the
+the latest teleport offer, the latest request to be teleported and the
+latest friendship offer of each avatar, every inventory offer, and the
 latest request of each script, which is also forgotten when the script
 asks again or the avatar leaves the region. The log names the command
 that accepts it:
@@ -2165,8 +2219,63 @@ rslbot ctl accept tp                      # the latest teleport offer
 
 `WHO` is one argument, and matches as an entry does. A script's request
 is found under each of its kinds, and accepting it grants everything it
-asked for; the answer says what that was. There is no command to refuse a
-request: one that is left alone ends with the session.
+asked for; the answer says what that was.
+
+Every request that waits has a number, counted up from 1 for as long as
+the bot runs and never used twice. `perms waiting` lists what waits with
+its numbers, and `#` and a number in place of `WHO` names that one
+request, which is how one of three items from the same giver is told
+apart. A shell takes an unquoted `#` for a comment, so quote it:
+
+```sh
+rslbot ctl perms waiting
+rslbot ctl accept inventory '#5'
+rslbot ctl decline tp '#7'
+```
+
+`perms waiting` prints one line per request, invitations left out (they
+are in `group invitations`), with eleven fields separated by tabs:
+
+| # | Field |
+|---|---|
+| 1 | the number |
+| 2 | when it arrived, in seconds since 1970 |
+| 3 | its kinds, separated by commas: `tp`, `anim,controls`, ... |
+| 4 | `avatar` or `object`: who sent it |
+| 5 | the sender's UUID; `?` for the object of an inventory offer, which does not say |
+| 6 | the sender's name |
+| 7 | for an object, `avatar` or `group`, as its owner is, or `?` when the simulator did not confirm the owner; empty for an avatar |
+| 8 | the owner's UUID, or `?` |
+| 9 | the owner's name, or `?` |
+| 10 | the type of what an inventory offer offers (`notecard`, ...), or the UUID of an experience |
+| 11 | the message of a teleport offer, a request to be teleported or a friendship offer; the name of what is offered; the name of the experience, or `?` |
+
+A tab, a line end and a backslash inside a field are written as `\t`,
+`\n`, `\r` and `\\`. The command works between logins, when it prints
+nothing, and it does not use up an [override](#override).
+
+#### Declining
+
+`decline KIND [WHO]` turns down the request that `accept KIND [WHO]` would
+accept, and forgets it. The bot declines nothing by itself. What is sent
+is what a viewer sends when its user declines:
+
+| Request | What declining does |
+|---|---|
+| Teleport offer | the offering avatar is told that the offer was declined (OpenSimulator does not pass this on) |
+| Inventory offer of an avatar | the giver is told, and the answer names the Trash folder as the place for the item |
+| Inventory offer of an object | the item is sent to the Trash, as a viewer's Discard does it |
+| Request to be teleported | nothing is sent: a viewer sends nothing either |
+| Friendship offer | the grid is told; the offering avatar hears nothing from the bot |
+| A script's request, an experience's among them | the script is told that it was granted nothing |
+| Invitation to a group | see [above](#invitations-to-groups) |
+
+The grids put an offered item into the inventory when it is offered, so
+declining is about where it goes: OpenSimulator moves it to the Trash on
+the bot's answer. The bot itself moves and deletes nothing in the
+inventory, and it has to find the Trash folder first: on a simulator
+without an inventory service an inventory offer cannot be declined and
+keeps waiting. No RLV restriction keeps a request from being declined.
 
 #### Changing the rules while the bot runs
 
@@ -2203,6 +2312,9 @@ attach: none
 controls: none
 camera: none
 group: none
+tprequest: none
+friend: none
+experience: none
 waiting: tp from John Roe <uuid>
 ```
 
@@ -2975,7 +3087,21 @@ online, and a click on a friend opens the conversation. An object's
 instant messages are not here: they are lines of the Local chat tab, as an
 object cannot be answered. (Until 2026-12-01 each object had a
 conversation of its own on this tab.) A conversation with an avatar has
-"Pay", which shows the Money tab with that avatar as the payee.
+"Pay", which shows the Money tab with that avatar as the payee, "Request
+teleport", which is `requesttp` (the bot goes when that avatar answers
+with an offer), and, for an avatar that is not a friend, "Add friend",
+which is `addfriend`.
+
+What an avatar asks or offers and the bot did not accept by itself is in
+its conversation too, each with "Accept" and "Decline" (see [Permission
+requests](#permission-requests)). A teleport offer and a request to be
+teleported to the bot stand among the messages, where their time puts
+them, as a viewer shows them; once answered, from here or anywhere else,
+the line stays without its buttons and says what became of it, until the
+page is loaded again. Friendship offers and inventory offers stand above
+the messages and go when they are answered. An avatar of whom something
+waits has a conversation even if it never wrote, such conversations come
+first in the list, and the tab's label is marked while one waits.
 
 **Groups.** On top, the invitations that wait, each with its group, the
 inviter, the fee, "Accept" and "Reject"; one with a fee is confirmed in
@@ -3000,8 +3126,12 @@ presses that button of that very dialog: if the object has sent its menu
 again meanwhile, the press is refused and the new menu is shown. "Ignore"
 closes a dialog without an answer. "Show answered" adds the last 100 that
 were answered or ignored, with what was sent and nothing to press; it is
-off again when the page is loaded anew. The tab's label is marked while a
-dialog waits.
+off again when the page is loaded anew. Above the dialogs are the requests
+of scripts that wait: for permission to animate the avatar, to attach to
+it, to take its controls or to use the camera, and to take part in an
+experience, each with its number, the object, its owner, what is asked
+for, "Accept" and "Decline". The tab's label is marked while a dialog or
+such a request waits.
 
 **Inventory.** My Inventory as a tree. A folder is read when you open it,
 so a large inventory costs nothing until you look into it. An object has
@@ -3014,6 +3144,11 @@ It stays open, with what it showed, while the object stays attached. A
 landmark has "Teleport", which is [`tplm`](#moving-and-staying-put): the
 avatar goes where the landmark points and the bot leaves it there. A link
 to a landmark has no button; use `tplm` with its path in the Console.
+Above the tree are the items objects have offered and the bot did not
+accept by itself, each with the object, its owner, "Accept" and
+"Decline"; the tab's label is marked while one waits. (What avatars offer
+is in their conversations on the IM tab.) The tree is not listed again
+after an answer: open the folder anew to see what came.
 
 **Money.** There only while the web interface may pay: with a
 `[payments]` table whose `perms` lists `web` (see [Payments](#payments));

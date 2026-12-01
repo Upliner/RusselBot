@@ -18,6 +18,7 @@ const FETCH_ITEMS: &str = "FetchInventory2";
 const INVENTORY_API: &str = "InventoryAPIv3";
 const UPDATE_APPEARANCE: &str = "UpdateAvatarAppearance";
 const CHAT_SESSIONS: &str = "ChatSessionRequest";
+const EXPERIENCE_INFO: &str = "GetExperienceInfo";
 /// Continuous failure for this long means the session is gone.
 pub const FAILURE_LIMIT: Duration = Duration::from_secs(60);
 const RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -97,6 +98,9 @@ pub enum CapsEvent {
     /// The simulator's chat-session service URL, or that it has none. Sent
     /// once, after `Inventory`.
     ChatSessions(Option<String>),
+    /// The simulator's service that names experiences, or that it has
+    /// none. Sent once, after `ChatSessions`.
+    Experiences(Option<String>),
 }
 
 /// Where the simulator answers for the inventory; each may be missing.
@@ -130,6 +134,7 @@ pub struct Seed {
     pub profiles: Option<String>,
     pub inventory: InventoryUrls,
     pub chat_sessions: Option<String>,
+    pub experiences: Option<String>,
 }
 
 pub fn seed_request() -> String {
@@ -143,6 +148,7 @@ pub fn seed_request() -> String {
         INVENTORY_API,
         UPDATE_APPEARANCE,
         CHAT_SESSIONS,
+        EXPERIENCE_INFO,
     ]
     .map(|name| Value::Str(name.to_string()));
     xml::write_llsd(&Value::Array(names.to_vec()))
@@ -164,6 +170,7 @@ pub fn parse_seed_reply(body: &str) -> Result<Seed, String> {
                 appearance: url(UPDATE_APPEARANCE),
             },
             chat_sessions: url(CHAT_SESSIONS),
+            experiences: url(EXPERIENCE_INFO),
         }),
         None => Err("simulator offers no EventQueueGet capability".to_string()),
     }
@@ -395,6 +402,58 @@ pub fn spawn_take_up() -> std::sync::mpsc::Sender<TakeUp> {
     sender
 }
 
+/// Where the service at `cap` says what the experience `id` is: as a
+/// viewer asks, for one experience.
+pub fn experience_info_url(cap: &str, id: Uuid) -> String {
+    format!("{}/id/?page_size=1&public_id={id}", cap.trim_end_matches('/'))
+}
+
+/// The name of the experience `id` in the service's answer, if it gives
+/// one.
+pub fn parse_experience_name(body: &str, id: Uuid) -> Option<String> {
+    let reply = xml::parse_llsd(body).ok()?;
+    let keys = reply.get("experience_keys")?.as_array()?;
+    let found = keys.iter().find(|key| key.get("public_id").and_then(Value::as_uuid) == Some(id))?;
+    let name = found.str_field("name")?.trim();
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// An experience to be named, and where.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExperienceLookup {
+    pub url: String,
+    pub id: Uuid,
+}
+
+/// Starts the worker that asks for the names of experiences; each lookup
+/// is answered on `events` with `Event::ExperienceNamed`, without a name
+/// when the service gave none.
+pub fn spawn_experience_names(events: std::sync::mpsc::Sender<crate::net::Event>) -> std::sync::mpsc::Sender<ExperienceLookup> {
+    let (sender, requests) = std::sync::mpsc::channel::<ExperienceLookup>();
+    thread::spawn(move || {
+        let agent = http_agent(Duration::from_secs(10));
+        for ExperienceLookup { url, id } in requests {
+            let asked = agent
+                .get(&experience_info_url(&url, id))
+                .header("Accept", "application/llsd+xml")
+                .call()
+                .map_err(|e| e.to_string())
+                .and_then(|mut response| response.body_mut().read_to_string().map_err(|e| e.to_string()));
+            let name = match asked {
+                Ok(body) => parse_experience_name(&body, id),
+                Err(e) => {
+                    crate::info!("the experience {id} could not be named: {e}");
+                    None
+                }
+            };
+            if events.send(crate::net::Event::ExperienceNamed { id, name }).is_err() {
+                return;
+            }
+        }
+    });
+    sender
+}
+
 /// Event-queue thread body: asks the seed capability for the queue URL, then
 /// long-polls it until `stop` is set or the session is gone. `emit` returns
 /// false when nobody is listening any more.
@@ -416,6 +475,7 @@ pub fn run(seed_capability: &str, stop: &AtomicBool, mut emit: impl FnMut(CapsEv
                         CapsEvent::Profiles(seed.profiles),
                         CapsEvent::Inventory(seed.inventory),
                         CapsEvent::ChatSessions(seed.chat_sessions),
+                        CapsEvent::Experiences(seed.experiences),
                     ];
                     for event in found {
                         if !emit(event) {
@@ -638,12 +698,45 @@ mod tests {
     }
 
     #[test]
+    fn an_experience_is_asked_for_and_named_as_a_viewer_does() {
+        let realms = uuid(BUILDERS);
+        assert!(seed_request().contains("<string>GetExperienceInfo</string>"));
+        let seed = "<llsd><map><key>EventQueueGet</key><string>http://sim/eq</string>\
+                    <key>GetExperienceInfo</key><string>http://sim/exp/</string></map></llsd>";
+        assert_eq!(parse_seed_reply(seed).unwrap().experiences.as_deref(), Some("http://sim/exp/"));
+        assert_eq!(
+            experience_info_url("http://sim/exp/", realms),
+            format!("http://sim/exp/id/?page_size=1&public_id={realms}")
+        );
+        let reply = |name: &str| {
+            format!(
+                "<llsd><map><key>experience_keys</key><array><map>\
+                 <key>public_id</key><uuid>{realms}</uuid><key>name</key><string>{name}</string>\
+                 <key>properties</key><integer>16</integer></map></array>\
+                 <key>error_ids</key><array /></map></llsd>"
+            )
+        };
+        assert_eq!(
+            parse_experience_name(&reply("Linden Realms"), realms),
+            Some("Linden Realms".to_string())
+        );
+        // No name, another experience's entry, an error and rubbish name nothing.
+        assert_eq!(parse_experience_name(&reply(" "), realms), None);
+        assert_eq!(parse_experience_name(&reply("Linden Realms"), Uuid::from_bytes([9; 16])), None);
+        let unknown =
+            format!("<llsd><map><key>experience_keys</key><array /><key>error_ids</key><array><uuid>{realms}</uuid></array></map></llsd>");
+        assert_eq!(parse_experience_name(&unknown, realms), None);
+        assert_eq!(parse_experience_name("oops", realms), None);
+    }
+
+    #[test]
     fn the_chat_session_service_is_read_from_the_seed() {
         let reply = "<llsd><map><key>EventQueueGet</key><string>http://sim/eq</string>\
                      <key>ChatSessionRequest</key><string>http://sim/chat</string></map></llsd>";
         assert_eq!(parse_seed_reply(reply).unwrap().chat_sessions.as_deref(), Some("http://sim/chat"));
         let without = "<llsd><map><key>EventQueueGet</key><string>http://sim/eq</string></map></llsd>";
         assert_eq!(parse_seed_reply(without).unwrap().chat_sessions, None);
+        assert_eq!(parse_seed_reply(without).unwrap().experiences, None);
         let body = accept_invitation(uuid(BUILDERS));
         let read = xml::parse_llsd(&body).unwrap();
         assert_eq!(read.str_field("method"), Some("accept invitation"));
@@ -691,7 +784,8 @@ mod tests {
             "<llsd><array><string>EventQueueGet</string><string>GetDisplayNames</string>\
              <string>AvatarPickerSearch</string><string>AgentProfile</string><string>FetchInventoryDescendents2</string>\
              <string>FetchInventory2</string><string>InventoryAPIv3</string>\
-             <string>UpdateAvatarAppearance</string><string>ChatSessionRequest</string></array></llsd>"
+             <string>UpdateAvatarAppearance</string><string>ChatSessionRequest</string>\
+             <string>GetExperienceInfo</string></array></llsd>"
         ));
     }
 

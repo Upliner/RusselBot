@@ -48,6 +48,11 @@ pub enum Event {
         query: Uuid,
         reason: String,
     },
+    /// What the grid calls an experience, or that it did not say.
+    ExperienceNamed {
+        id: Uuid,
+        name: Option<String>,
+    },
     /// The answer of the profile service about an avatar.
     Profile {
         id: Uuid,

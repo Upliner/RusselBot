@@ -120,6 +120,16 @@ pub enum SessionEvent {
         from: Uuid,
         name: String,
         lure: Uuid,
+        /// What the offer says.
+        text: String,
+    },
+    /// An avatar offers the bot's avatar friendship; `transaction` is what
+    /// `answer_friendship` takes.
+    FriendshipOffered {
+        from: Uuid,
+        name: String,
+        transaction: Uuid,
+        text: String,
     },
     /// An avatar asks to be teleported to the bot's avatar.
     TeleportRequested {
@@ -177,6 +187,8 @@ pub enum SessionEvent {
         owner_name: String,
         /// The permission bits asked for (`PERMISSION_*` in LSL).
         permissions: i32,
+        /// The experience the request is made for, when it names one.
+        experience: Option<Uuid>,
     },
     /// The answer to `request_object_owner`. A group's object has no
     /// owner, or the group as its owner.
@@ -275,6 +287,9 @@ pub enum SessionEvent {
     },
     /// Where the current simulator takes chat sessions up, if it does.
     ChatSessionsUrl(Option<String>),
+    /// Where the simulator names experiences, or that it has no service
+    /// for that.
+    ExperiencesUrl(Option<String>),
     /// The avatar has left a region for another. `worn` are the objects
     /// the old simulator had described that were on the avatar, the prims
     /// of its attachments: they come along, everything else stays behind.
@@ -972,6 +987,43 @@ impl<N: Net> Session<N> {
         Ok(())
     }
 
+    /// Declines the teleport offer `lure` of the avatar `to`, as a viewer
+    /// does when its user declines.
+    pub fn decline_teleport(&mut self, to: Uuid, lure: Uuid, now: Instant) -> Result<(), String> {
+        self.present()?;
+        let position = self.sim.position.unwrap_or_default();
+        let message = messages::teleport_offer_declined(&self.agent, &self.agent_name, to, position, lure);
+        self.send(message, true, now);
+        Ok(())
+    }
+
+    /// Offers the avatar `to` friendship, with `folder`, the folder for
+    /// calling cards, as a viewer names it. If it agrees, a
+    /// `FriendshipBegun` follows.
+    pub fn offer_friendship(&mut self, to: Uuid, folder: Uuid, text: &str, now: Instant) -> Result<(), String> {
+        self.present()?;
+        let position = self.sim.position.unwrap_or_default();
+        let message = messages::friendship_offered(&self.agent, &self.agent_name, to, position, folder, text);
+        self.send(message, true, now);
+        Ok(())
+    }
+
+    /// Answers the friendship offer `transaction` of the avatar `from`.
+    /// Accepting names `folder`, the folder for calling cards, and makes
+    /// `from` a friend that lets the avatar see when it is online.
+    pub fn answer_friendship(&mut self, from: Uuid, transaction: Uuid, folder: Uuid, accept: bool, now: Instant) -> Result<(), String> {
+        self.present()?;
+        let message = match accept {
+            true => messages::accept_friendship(&self.agent, transaction, folder),
+            false => messages::decline_friendship(&self.agent, transaction),
+        };
+        self.send(message, true, now);
+        if accept {
+            self.friends.accepted(from);
+        }
+        Ok(())
+    }
+
     /// Accepts a teleport offer. Ends like `start_teleport`.
     pub fn accept_teleport(&mut self, lure: Uuid, now: Instant) -> Result<(), String> {
         self.present()?;
@@ -1087,6 +1139,21 @@ impl<N: Net> Session<N> {
             false => messages::IM_INVENTORY_OFFERED,
         };
         let message = messages::inventory_accepted(&self.agent, &self.agent_name, to, position, offered, transaction, folder);
+        self.send(message, true, now);
+        Ok(())
+    }
+
+    /// Turns an inventory offer down, with `trash`, the Trash folder, as
+    /// the place for what was offered: an avatar's offer is declined, an
+    /// object's is accepted into the Trash, as a viewer's Discard does it.
+    pub fn decline_inventory(&mut self, to: Uuid, from_object: bool, transaction: Uuid, trash: Uuid, now: Instant) -> Result<(), String> {
+        self.present()?;
+        let position = self.sim.position.unwrap_or_default();
+        let offered = match from_object {
+            true => messages::IM_TASK_INVENTORY_OFFERED,
+            false => messages::IM_INVENTORY_OFFERED,
+        };
+        let message = messages::inventory_declined(&self.agent, &self.agent_name, to, position, offered, transaction, trash);
         self.send(message, true, now);
         Ok(())
     }
@@ -1878,6 +1945,7 @@ impl<N: Net> Session<N> {
                 self.events.push(SessionEvent::GroupSession { group: session, ok, error });
             }
             CapsEvent::ChatSessions(url) => self.events.push(SessionEvent::ChatSessionsUrl(url)),
+            CapsEvent::Experiences(url) => self.events.push(SessionEvent::ExperiencesUrl(url)),
             CapsEvent::Event(EqEvent::Other(name)) => crate::debug!("event queue: ignoring {name}"),
             CapsEvent::DisplayNames(url) => self.events.push(SessionEvent::DisplayNamesUrl(url)),
             CapsEvent::AvatarSearch(url) => self.events.push(SessionEvent::AvatarSearchUrl(url)),
@@ -2256,12 +2324,14 @@ impl<N: Net> Session<N> {
                 object_name,
                 owner_name,
                 questions,
+                experience,
             } => self.events.push(SessionEvent::PermissionRequest {
                 object,
                 item,
                 object_name,
                 owner_name,
                 permissions: questions,
+                experience,
             }),
             Incoming::ObjectPropertiesFamily {
                 object,
@@ -2377,6 +2447,18 @@ impl<N: Net> Session<N> {
                     from: from_agent,
                     name: from_name,
                     lure: id,
+                    text,
+                };
+                return self.events.push(offer);
+            }
+            // The id is what the answer names: a transaction of the grid's
+            // on Second Life, the offering avatar on OpenSimulator.
+            messages::IM_FRIENDSHIP_OFFERED => {
+                let offer = SessionEvent::FriendshipOffered {
+                    from: from_agent,
+                    name: from_name,
+                    transaction: id,
+                    text,
                 };
                 return self.events.push(offer);
             }
@@ -4248,7 +4330,7 @@ mod tests {
             Uuid::from_bytes([0x93; 16]),
             Uuid::from_bytes([0x94; 16]),
         );
-        let body = wire::script_question(object, item, "Dance Ball", "Jane Doe", 0x14, true);
+        let body = wire::script_question(object, item, "Dance Ball", "Jane Doe", 0x14, Some(Uuid::nil()));
         rig.receive(messages::SCRIPT_QUESTION, &body);
         assert_eq!(
             rig.events(),
@@ -4258,8 +4340,25 @@ mod tests {
                 object_name: "Dance Ball".into(),
                 owner_name: "Jane Doe".into(),
                 permissions: 0x14,
+                experience: None,
             }]
         );
+        // A request made for an experience says which.
+        let realms = Uuid::from_bytes([0x95; 16]);
+        let body = wire::script_question(object, item, "Game Board", "Jane Doe", 0x1034, Some(realms));
+        rig.receive(messages::SCRIPT_QUESTION, &body);
+        assert_eq!(
+            rig.events(),
+            [SessionEvent::PermissionRequest {
+                object,
+                item,
+                object_name: "Game Board".into(),
+                owner_name: "Jane Doe".into(),
+                permissions: 0x1034,
+                experience: Some(realms),
+            }]
+        );
+        assert_eq!(rig.sent().len(), 0);
         rig.receive(
             messages::OBJECT_PROPERTIES_FAMILY,
             &wire::object_properties_family(object, owner, group),
@@ -4746,7 +4845,8 @@ mod tests {
                 SessionEvent::TeleportOffer {
                     from: jane,
                     name: "Sender".into(),
-                    lure
+                    lure,
+                    text: "Join me in Elsewhere".into()
                 },
                 SessionEvent::TeleportRequested {
                     from: jane,
@@ -4758,6 +4858,89 @@ mod tests {
         // Neither is a message for the log, and other offers still are not.
         rig.im(jane, 4, lure, None, "an inventory offer");
         assert_eq!(rig.events(), []);
+    }
+
+    #[test]
+    fn friendship_offers_are_reported_and_not_answered() {
+        let mut rig = Rig::entered();
+        let (jane, transaction) = (Uuid::from_bytes([0x77; 16]), Uuid::from_bytes([0x45; 16]));
+        rig.im(jane, 38, transaction, None, "Will you be my friend?");
+        // One the grid kept while the avatar was offline is an offer too.
+        rig.im(jane, 38, transaction, Some(1_700_000_000), "");
+        let offer = |text: &str| SessionEvent::FriendshipOffered {
+            from: jane,
+            name: "Sender".into(),
+            transaction,
+            text: text.into(),
+        };
+        assert_eq!(rig.events(), [offer("Will you be my friend?"), offer("")]);
+        assert_eq!(rig.sent().len(), 0);
+        assert!(!rig.session.friends().is_friend(jane));
+    }
+
+    #[test]
+    fn answers_and_offers_friendship() {
+        let mut rig = Rig::entered();
+        let (jane, transaction, folder) = (
+            Uuid::from_bytes([0x77; 16]),
+            Uuid::from_bytes([0x45; 16]),
+            Uuid::from_bytes([0x46; 16]),
+        );
+        assert_eq!(rig.session.answer_friendship(jane, transaction, folder, false, rig.now), Ok(()));
+        let sent = rig.sent();
+        let declined = messages::decline_friendship(&rig.agent(), transaction);
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].id, &sent[0].body), (messages::DECLINE_FRIENDSHIP, &declined.body));
+        assert!(!rig.session.friends().is_friend(jane));
+
+        assert_eq!(rig.session.answer_friendship(jane, transaction, folder, true, rig.now), Ok(()));
+        let sent = rig.sent();
+        let accepted = messages::accept_friendship(&rig.agent(), transaction, folder);
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].id, &sent[0].body), (messages::ACCEPT_FRIENDSHIP, &accepted.body));
+        // A friend from then on, one that lets the avatar see it online.
+        assert_eq!(rig.session.friends().status(jane), Some(crate::friends::Status::Offline));
+
+        let john = Uuid::from_bytes([0x78; 16]);
+        assert_eq!(rig.session.offer_friendship(john, folder, "hello", rig.now), Ok(()));
+        let sent = rig.sent();
+        let offer = messages::friendship_offered(&rig.agent(), "Sit Bot", john, [10.0, 20.0, 30.0], folder, "hello");
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].id, &sent[0].body), (messages::IMPROVED_INSTANT_MESSAGE, &offer.body));
+        assert!(sent[0].is_reliable());
+        assert!(!rig.session.friends().is_friend(john));
+    }
+
+    #[test]
+    fn declines_teleport_and_inventory_offers() {
+        let mut rig = Rig::entered();
+        let (jane, id, trash) = (
+            Uuid::from_bytes([0x77; 16]),
+            Uuid::from_bytes([0x44; 16]),
+            Uuid::from_bytes([0x47; 16]),
+        );
+        let at = [10.0, 20.0, 30.0];
+        assert_eq!(rig.session.decline_teleport(jane, id, rig.now), Ok(()));
+        let sent = rig.sent();
+        let expected = messages::teleport_offer_declined(&rig.agent(), "Sit Bot", jane, at, id);
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].id, &sent[0].body), (messages::IMPROVED_INSTANT_MESSAGE, &expected.body));
+        // No teleport is under way after a decline.
+        assert_eq!(rig.session.say(0, 1, "hello", rig.now), Ok(()));
+        rig.sent();
+        for (from_object, offered) in [(false, messages::IM_INVENTORY_OFFERED), (true, messages::IM_TASK_INVENTORY_OFFERED)] {
+            assert_eq!(rig.session.decline_inventory(jane, from_object, id, trash, rig.now), Ok(()));
+            let sent = rig.sent();
+            let expected = messages::inventory_declined(&rig.agent(), "Sit Bot", jane, at, offered, id, trash);
+            assert_eq!(sent.len(), 1);
+            assert_eq!((sent[0].id, &sent[0].body), (messages::IMPROVED_INSTANT_MESSAGE, &expected.body));
+        }
+        // Denying a script is the answer with no permission in it.
+        let (object, item) = (Uuid::from_bytes([0x91; 16]), Uuid::from_bytes([0x92; 16]));
+        assert_eq!(rig.session.grant_permissions(object, item, 0, rig.now), Ok(()));
+        let sent = rig.sent();
+        let expected = messages::script_answer_yes(&rig.agent(), object, item, 0);
+        assert_eq!((sent[0].id, &sent[0].body), (messages::SCRIPT_ANSWER_YES, &expected.body));
     }
 
     #[test]
@@ -6753,10 +6936,18 @@ mod tests {
         rig.receive(messages::ONLINE_NOTIFICATION, &wire::friend_notification(&[ann]));
         assert_eq!(rig.status(ann), Some(Status::Online));
 
-        // Bob's offer is left unanswered.
+        // Bob's offer is reported and not answered: it makes no friend.
         let offer = wire::improved_instant_message(bob, "Bob Poe", 38, object(0x78), None, "Be my friend?");
         rig.receive(messages::IMPROVED_INSTANT_MESSAGE, &offer);
-        assert_eq!(rig.events(), []);
+        assert_eq!(
+            rig.events(),
+            [SessionEvent::FriendshipOffered {
+                from: bob,
+                name: "Bob Poe".into(),
+                transaction: object(0x78),
+                text: "Be my friend?".into(),
+            }]
+        );
         assert!(!rig.session.friends().is_friend(bob));
         rig.ack_all();
         assert_eq!(rig.sent(), []);

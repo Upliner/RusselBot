@@ -22,14 +22,36 @@ pub enum Kind {
     Controls,
     Camera,
     Group,
+    TpRequest,
+    Friend,
+    Experience,
 }
 
 /// The kinds, as an error lists them.
-pub const KINDS: &str = "`tp`, `inventory`, `anim`, `attach`, `controls`, `camera` and `group`";
+pub const KINDS: &str = "`tp`, `inventory`, `anim`, `attach`, `controls`, `camera`, `group`, `tprequest`, `friend` and `experience`";
+
+/// The kinds the config's deprecated `perms` table takes, as its errors
+/// list them.
+pub const CONFIG_KINDS: &str = "`tp`, `inventory`, `anim`, `attach`, `controls`, `camera` and `group`";
 
 impl Kind {
     /// In the order `perms status` prints them.
-    pub const ALL: [Kind; 7] = [
+    pub const ALL: [Kind; 10] = [
+        Kind::Tp,
+        Kind::Inventory,
+        Kind::Anim,
+        Kind::Attach,
+        Kind::Controls,
+        Kind::Camera,
+        Kind::Group,
+        Kind::TpRequest,
+        Kind::Friend,
+        Kind::Experience,
+    ];
+
+    /// The kinds the config's deprecated `perms` table takes: those there
+    /// were when the startup script took its place.
+    pub const CONFIG: [Kind; 7] = [
         Kind::Tp,
         Kind::Inventory,
         Kind::Anim,
@@ -48,11 +70,19 @@ impl Kind {
             Kind::Controls => "controls",
             Kind::Camera => "camera",
             Kind::Group => "group",
+            Kind::TpRequest => "tprequest",
+            Kind::Friend => "friend",
+            Kind::Experience => "experience",
         }
     }
 
     pub fn parse(text: &str) -> Option<Kind> {
         Kind::ALL.into_iter().find(|kind| kind.name() == text)
+    }
+
+    /// A kind as the config's `perms` table names it.
+    pub fn parse_config(text: &str) -> Option<Kind> {
+        Kind::CONFIG.into_iter().find(|kind| kind.name() == text)
     }
 
     fn index(self) -> usize {
@@ -87,6 +117,18 @@ const REFUSED: [(i32, &str); 6] = [
     (0x2_0000, "change the environment"),
 ];
 
+/// The script permissions a viewer warns of: to take money from the avatar,
+/// and privileged access to land. A request with one of them is not taken
+/// as one of an experience, whatever experience it names.
+const CAUTION: i32 = 0x2 | 0x8_0000;
+
+/// Whether a script permission request with these permission bits that
+/// names `experience` is an experience request: it names one and asks for
+/// nothing a viewer warns of. Its other bits are let through as they are.
+pub fn asks_for_experience(mask: i32, experience: Option<Uuid>) -> bool {
+    experience.is_some() && mask & CAUTION == 0
+}
+
 /// The kinds of a script permission request with these permission bits, or
 /// the first permission among them that has no kind and is never granted.
 pub fn script_kinds(mask: i32) -> Result<Vec<Kind>, String> {
@@ -103,6 +145,40 @@ pub fn script_kinds(mask: i32) -> Result<Vec<Kind>, String> {
         .into_iter()
         .filter(|kind| PERMISSIONS.iter().any(|(bit, of, _)| of == kind && mask & bit != 0))
         .collect())
+}
+
+/// Who a command names among the waiting requests: whoever sent one, as
+/// an entry of a rule does, or one request by its number.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Who {
+    Entry(Entry),
+    Number(u64),
+}
+
+impl Who {
+    /// Reads `#` and a number in digits, or what an entry is.
+    pub fn parse(given: &str) -> Result<Who, String> {
+        let given = given.trim();
+        let Some(digits) = given.strip_prefix('#') else {
+            return Entry::parse(given).map(Who::Entry);
+        };
+        let number = match digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            true => digits.parse().ok(),
+            false => None,
+        };
+        number
+            .map(Who::Number)
+            .ok_or_else(|| format!("\"{given}\" is no request's number: `#` is followed by the number in digits, as in `#7`"))
+    }
+}
+
+impl fmt::Display for Who {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Who::Entry(entry) => write!(f, "{entry}"),
+            Who::Number(number) => write!(f, "#{number}"),
+        }
+    }
 }
 
 /// What a script may do with these permission bits: "trigger animations,
@@ -290,8 +366,8 @@ fn listed(entries: &[Entry]) -> String {
 /// The auto-accept rule and the exceptions of every kind.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rules {
-    rules: [Rule; 7],
-    exceptions: [Vec<Entry>; 7],
+    rules: [Rule; 10],
+    exceptions: [Vec<Entry>; 10],
 }
 
 impl Default for Rules {
@@ -323,20 +399,20 @@ impl Rules {
         self.exceptions[kind.index()] = entries;
     }
 
-    /// Whether `kind` is auto-accepted for `sender`.
-    fn covers(&self, kind: Kind, sender: &Sender) -> bool {
+    /// Whether `kind` is auto-accepted for `request`.
+    fn covers(&self, kind: Kind, request: &Request) -> bool {
         let wanted = match self.rule(kind) {
             Rule::All => true,
-            Rule::List(entries) => entries.iter().any(|entry| entry.matches(sender)),
+            Rule::List(entries) => entries.iter().any(|entry| request.matched_by(entry)),
         };
-        wanted && !self.exceptions(kind).iter().any(|entry| entry.matches(sender))
+        wanted && !self.exceptions(kind).iter().any(|entry| request.matched_by(entry))
     }
 
-    /// Whether a request with these kinds from `sender` is accepted without
+    /// Whether `request`, taken to have these kinds, is accepted without
     /// the operator: every kind must be auto-accepted for it. Otherwise the
     /// first kind that is not.
-    pub fn decide(&self, kinds: &[Kind], sender: &Sender) -> Result<(), Kind> {
-        match kinds.iter().find(|kind| !self.covers(**kind, sender)) {
+    pub fn decide(&self, kinds: &[Kind], request: &Request) -> Result<(), Kind> {
+        match kinds.iter().find(|kind| !self.covers(**kind, request)) {
             Some(kind) => Err(*kind),
             None => Ok(()),
         }
@@ -422,8 +498,13 @@ impl Rules {
 /// What a request asks for, with what it takes to answer it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ask {
-    /// A teleport offer; `lure` is what accepting it takes.
-    Tp { lure: Uuid },
+    /// A teleport offer; `lure` is what accepting it takes, `text` what
+    /// the offer says.
+    Tp { lure: Uuid, text: String },
+    /// An avatar asks to be teleported to the bot's avatar, with `text`.
+    TpRequest { text: String },
+    /// An offer of friendship; `transaction` is what the answer names.
+    Friend { transaction: Uuid, text: String },
     Inventory {
         /// Whom the answer goes to: the giver, or the giving object's owner.
         to: Uuid,
@@ -434,8 +515,14 @@ pub enum Ask {
         /// What the offer says is offered.
         text: String,
     },
-    /// A script permission request for the permission bits `mask`.
-    Script { object: Uuid, item: Uuid, mask: i32 },
+    /// A script permission request for the permission bits `mask`. With
+    /// `experience` it is an experience request, of that kind alone.
+    Script {
+        object: Uuid,
+        item: Uuid,
+        mask: i32,
+        experience: Option<Experience>,
+    },
     /// An invitation into `group`; `id` is what the answer names, `fee`
     /// what joining costs as the invitation says, `name` the group's name
     /// once the grid has told it.
@@ -447,28 +534,86 @@ pub enum Ask {
     },
 }
 
-/// A request as the bot read it.
+/// The experience a script asks the avatar to take part in.
 #[derive(Debug, Clone, PartialEq)]
+pub struct Experience {
+    pub id: Uuid,
+    /// Its name, once the grid has told it.
+    pub name: Option<String>,
+}
+
+impl fmt::Display for Experience {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match &self.name {
+            Some(name) => write!(f, "the experience \"{name}\" <{}>", self.id),
+            None => write!(f, "the experience {}", self.id),
+        }
+    }
+}
+
+/// A request as the bot read it. Two are the same request whenever they
+/// began to wait.
+#[derive(Debug, Clone)]
 pub struct Request {
     pub sender: Sender,
     pub ask: Ask,
-    /// Its place among the waiting requests; 0 until it has waited.
+    /// Its place among the waiting requests, which is its number; 0 until
+    /// it has waited.
     seq: u64,
+    /// When it began to wait, in seconds since 1970; 0 until it has.
+    at: u64,
+}
+
+impl PartialEq for Request {
+    fn eq(&self, other: &Request) -> bool {
+        (&self.sender, &self.ask, self.seq) == (&other.sender, &other.ask, other.seq)
+    }
 }
 
 impl Request {
     pub fn new(sender: Sender, ask: Ask) -> Request {
-        Request { sender, ask, seq: 0 }
+        Request {
+            sender,
+            ask,
+            seq: 0,
+            at: 0,
+        }
+    }
+
+    /// The number commands name it by while it waits; 0 until it does.
+    #[cfg(test)]
+    pub fn number(&self) -> u64 {
+        self.seq
     }
 
     pub fn kinds(&self) -> Vec<Kind> {
         match &self.ask {
             Ask::Tp { .. } => vec![Kind::Tp],
+            Ask::TpRequest { .. } => vec![Kind::TpRequest],
+            Ask::Friend { .. } => vec![Kind::Friend],
             Ask::Inventory { .. } => vec![Kind::Inventory],
+            // An experience brings its permissions as one.
+            Ask::Script { experience: Some(_), .. } => vec![Kind::Experience],
             // Requests with other permissions are never made into one.
             Ask::Script { mask, .. } => script_kinds(*mask).unwrap_or_default(),
             Ask::Group { .. } => vec![Kind::Group],
         }
+    }
+
+    /// The experience of an experience request.
+    pub fn experience(&self) -> Option<&Experience> {
+        match &self.ask {
+            Ask::Script { experience, .. } => experience.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Whether `entry` stands for the request: for whoever sent it, or,
+    /// as a UUID, for the experience it is made for. An experience's name
+    /// matches nothing.
+    pub fn matched_by(&self, entry: &Entry) -> bool {
+        let experience = self.experience().map(|experience| experience.id);
+        entry.matches(&self.sender) || matches!(entry, Entry::Id(id) if experience == Some(*id))
     }
 
     /// The group of an invitation, as the log and the lists name it:
@@ -513,7 +658,13 @@ impl Request {
         let sender = &self.sender;
         match &self.ask {
             Ask::Tp { .. } => format!("teleport offer from {sender}"),
+            Ask::TpRequest { .. } => format!("request of {sender} to be teleported here"),
+            Ask::Friend { .. } => format!("friendship offer from {sender}"),
             Ask::Inventory { .. } => format!("inventory offer from {sender} ({})", self.offered().unwrap_or_default()),
+            Ask::Script {
+                experience: Some(experience),
+                ..
+            } => format!("request from {sender} to take part in {experience}"),
             Ask::Script { .. } => format!("permission request ({}) from {sender}", self.kind_names()),
             Ask::Group { .. } => {
                 let fee = self.fee().map(|fee| format!(", which costs L${fee} to join")).unwrap_or_default();
@@ -543,25 +694,95 @@ impl Request {
             let fee = self.fee().map(|fee| format!(", L${fee}")).unwrap_or_default();
             return format!("waiting: group from {}: {group}{fee}", self.sender);
         }
-        let what = self.offered().map(|what| format!(": {what}")).unwrap_or_default();
+        let offered = self.offered();
+        let experience = self.experience().map(Experience::to_string);
+        let what = offered.or(experience).map(|what| format!(": {what}")).unwrap_or_default();
         format!("waiting: {} from {}{what}", self.kind_names(), self.sender)
     }
 
-    /// Teleport offer, inventory offer or script permission request.
+    /// The request as `perms waiting` lists it: eleven fields, or nothing
+    /// for an invitation, which `group invitations` lists.
+    fn listed(&self) -> Option<String> {
+        let unknown = || "?".to_string();
+        let (sort, id, name, owner) = match &self.sender {
+            Sender::Avatar { id, name } => ("avatar", id.to_string(), name.clone(), Default::default()),
+            Sender::Object { id, name, owner } => {
+                let id = id.map_or_else(unknown, |id| id.to_string());
+                let owner: [String; 3] = match owner {
+                    Owner::Avatar { id, name } => [
+                        "avatar".to_string(),
+                        id.map_or_else(unknown, |id| id.to_string()),
+                        name.clone().unwrap_or_else(unknown),
+                    ],
+                    Owner::Group => ["group".to_string(), unknown(), unknown()],
+                    // Named by the request and not confirmed by the simulator.
+                    Owner::Unconfirmed(name) if name.is_empty() => [unknown(), unknown(), unknown()],
+                    Owner::Unconfirmed(name) => [unknown(), unknown(), name.clone()],
+                };
+                ("object", id, name.clone(), owner)
+            }
+            Sender::Inviter { .. } => return None,
+        };
+        let (detail, text) = match &self.ask {
+            Ask::Tp { text, .. } | Ask::TpRequest { text } | Ask::Friend { text, .. } => (String::new(), text.clone()),
+            Ask::Inventory { asset_type, text, .. } => (inventory::type_name(*asset_type).to_string(), text.clone()),
+            Ask::Script {
+                experience: Some(experience),
+                ..
+            } => (experience.id.to_string(), experience.name.clone().unwrap_or_else(unknown)),
+            Ask::Script { .. } => (String::new(), String::new()),
+            Ask::Group { .. } => return None,
+        };
+        let kinds: Vec<&str> = self.kinds().into_iter().map(Kind::name).collect();
+        let [owner_sort, owner_id, owner_name] = owner;
+        let fields = [
+            self.seq.to_string(),
+            self.at.to_string(),
+            kinds.join(","),
+            sort.to_string(),
+            id,
+            name,
+            owner_sort,
+            owner_id,
+            owner_name,
+            detail,
+            text,
+        ];
+        Some(
+            fields
+                .iter()
+                .map(|field| crate::escape::escape(field))
+                .collect::<Vec<_>>()
+                .join("\t"),
+        )
+    }
+
+    /// Teleport offer, inventory offer, script permission request,
+    /// invitation, request to be teleported or friendship offer.
     fn sort(&self) -> u8 {
         match self.ask {
             Ask::Tp { .. } => 0,
             Ask::Inventory { .. } => 1,
             Ask::Script { .. } => 2,
             Ask::Group { .. } => 3,
+            Ask::TpRequest { .. } => 4,
+            Ask::Friend { .. } => 5,
         }
+    }
+
+    /// Whether the web interface shows it among the waiting requests:
+    /// every request but an invitation, which has a list of its own.
+    fn shown(&self) -> bool {
+        !matches!(self.ask, Ask::Group { .. })
     }
 
     /// Whether `newer` takes this request's place: an avatar's newer
     /// teleport offer, a script's newer permission request.
     fn replaced_by(&self, newer: &Request) -> bool {
         match (&self.ask, &newer.ask) {
-            (Ask::Tp { .. }, Ask::Tp { .. }) => match (&self.sender, &newer.sender) {
+            (Ask::Tp { .. }, Ask::Tp { .. })
+            | (Ask::TpRequest { .. }, Ask::TpRequest { .. })
+            | (Ask::Friend { .. }, Ask::Friend { .. }) => match (&self.sender, &newer.sender) {
                 (Sender::Avatar { id: a, .. }, Sender::Avatar { id: b, .. }) => a == b,
                 _ => false,
             },
@@ -583,7 +804,18 @@ impl Request {
 #[derive(Debug, Default)]
 pub struct Waiting {
     requests: Vec<Request>,
+    /// The number given last. It outlives the requests: no number is
+    /// given twice while the bot runs.
     last_seq: u64,
+    /// Whether what the web interface shows of them has changed since it
+    /// was last asked.
+    changed: bool,
+}
+
+/// The time by the wall clock, in seconds since 1970.
+fn unix_now() -> u64 {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    now.map_or(0, |since| since.as_secs())
 }
 
 impl Waiting {
@@ -595,7 +827,9 @@ impl Waiting {
         if request.seq == 0 {
             self.last_seq += 1;
             request.seq = self.last_seq;
+            request.at = unix_now();
         }
+        self.changed |= request.shown();
         let sort = request.sort();
         let at = self.requests.partition_point(|old| old.seq < request.seq);
         self.requests.insert(at, request);
@@ -608,11 +842,47 @@ impl Waiting {
     }
 
     /// Takes out the request of `kind` received last, among those `who`
-    /// stands for when one is named.
-    pub fn take(&mut self, kind: Kind, who: Option<&Entry>) -> Option<Request> {
-        let wanted = |request: &Request| request.kinds().contains(&kind) && who.is_none_or(|who| who.matches(&request.sender));
+    /// stands for when a sender is named, or the one with the number
+    /// `who` gives, if it is of that kind.
+    pub fn take(&mut self, kind: Kind, who: Option<&Who>) -> Option<Request> {
+        let named = |request: &Request| match who {
+            None => true,
+            Some(Who::Entry(entry)) => request.matched_by(entry),
+            Some(Who::Number(number)) => request.seq == *number,
+        };
+        let wanted = |request: &Request| request.kinds().contains(&kind) && named(request);
         let found = self.requests.iter().rposition(wanted)?;
+        self.changed = true;
         Some(self.requests.remove(found))
+    }
+
+    /// A login succeeded: the web interface asks anew what waits.
+    pub fn session_began(&mut self) {
+        self.changed = true;
+    }
+
+    /// Whether what the web interface shows of the waiting requests has
+    /// changed since this was last asked.
+    pub fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// The bot sent `avatar` a teleport offer: what it asked for is
+    /// answered. Returns the request that waited, if one did.
+    pub fn forget_tp_request(&mut self, avatar: Uuid) -> Option<Request> {
+        let asked = |request: &Request| {
+            matches!(request.ask, Ask::TpRequest { .. }) && matches!(request.sender, Sender::Avatar { id, .. } if id == avatar)
+        };
+        let found = self.requests.iter().position(asked)?;
+        self.changed = true;
+        Some(self.requests.remove(found))
+    }
+
+    /// One line for each waiting request but the invitations, in the
+    /// order of their numbers, as `perms waiting` prints them.
+    pub fn listing(&self) -> String {
+        let lines: Vec<String> = self.requests.iter().filter_map(Request::listed).collect();
+        lines.join("\n")
     }
 
     /// The invitations `who` names, oldest first: by the UUID of the group
@@ -664,17 +934,28 @@ impl Waiting {
     /// A script asks anew: what it asked before is no longer open.
     pub fn forget_script(&mut self, object: Uuid, item: Uuid) {
         let asked = |ask: &Ask| matches!(ask, Ask::Script { object: o, item: i, .. } if *o == object && *i == item);
-        self.requests.retain(|request| !asked(&request.ask));
+        self.retain(|request| !asked(&request.ask));
     }
 
     /// The session is over: nothing that waited can be answered any more.
+    /// The numbers go on from where they were.
     pub fn clear(&mut self) {
         self.requests.clear();
+        self.changed = true;
     }
 
     /// The avatar left the region: its scripts stay behind.
     pub fn clear_scripts(&mut self) {
-        self.requests.retain(|request| !matches!(request.ask, Ask::Script { .. }));
+        self.retain(|request| !matches!(request.ask, Ask::Script { .. }));
+    }
+
+    /// Keeps the requests `keep` says to, and notes a change when one of
+    /// those the web interface shows went.
+    fn retain(&mut self, keep: impl Fn(&Request) -> bool) {
+        let before = self.requests.iter().filter(|request| request.shown()).count();
+        self.requests.retain(|request| keep(request));
+        let after = self.requests.iter().filter(|request| request.shown()).count();
+        self.changed |= after != before;
     }
 
     #[cfg(test)]
@@ -724,6 +1005,15 @@ pub(crate) mod tests {
 
     fn entry(text: &str) -> Entry {
         Entry::parse(text).unwrap()
+    }
+
+    /// A request of `sender`, for what the rules make of who sent one.
+    fn asked(sender: &Sender) -> Request {
+        let ask = Ask::Tp {
+            lure: Uuid::nil(),
+            text: String::new(),
+        };
+        Request::new(sender.clone(), ask)
     }
 
     fn rules(kind: Kind, rule: &[&str], exceptions: &[&str]) -> Rules {
@@ -822,7 +1112,27 @@ pub(crate) mod tests {
     #[test]
     fn kinds_have_names_and_an_order() {
         let names: Vec<&str> = Kind::ALL.into_iter().map(Kind::name).collect();
-        assert_eq!(names, ["tp", "inventory", "anim", "attach", "controls", "camera", "group"]);
+        assert_eq!(
+            names,
+            [
+                "tp",
+                "inventory",
+                "anim",
+                "attach",
+                "controls",
+                "camera",
+                "group",
+                "tprequest",
+                "friend",
+                "experience"
+            ]
+        );
+        // The config's table takes the kinds it always took.
+        assert_eq!(Kind::parse_config("group"), Some(Kind::Group));
+        for newer in ["tprequest", "friend", "experience"] {
+            assert!(Kind::parse(newer).is_some() && Kind::parse_config(newer).is_none(), "{newer}");
+            assert!(KINDS.contains(newer) && !CONFIG_KINDS.contains(newer), "{newer}");
+        }
         assert_eq!(Kind::parse("anim"), Some(Kind::Anim));
         assert_eq!(Kind::parse("money"), None);
         assert_eq!(Kind::parse("Anim"), None);
@@ -919,17 +1229,17 @@ pub(crate) mod tests {
     fn a_request_is_accepted_when_every_kind_is() {
         let owned = object_of(janes(Some("Jane Doe")));
         // Nothing by default.
-        assert_eq!(Rules::default().decide(&[Kind::Tp], &avatar("Jane Doe")), Err(Kind::Tp));
+        assert_eq!(Rules::default().decide(&[Kind::Tp], &asked(&avatar("Jane Doe"))), Err(Kind::Tp));
         // A listed avatar, and nobody else.
         let listed = rules(Kind::Tp, &["Jane Doe"], &[]);
-        assert_eq!(listed.decide(&[Kind::Tp], &avatar("Jane Doe")), Ok(()));
-        assert_eq!(listed.decide(&[Kind::Tp], &avatar("John Roe")), Err(Kind::Tp));
-        assert_eq!(listed.decide(&[Kind::Inventory], &avatar("Jane Doe")), Err(Kind::Inventory));
+        assert_eq!(listed.decide(&[Kind::Tp], &asked(&avatar("Jane Doe"))), Ok(()));
+        assert_eq!(listed.decide(&[Kind::Tp], &asked(&avatar("John Roe"))), Err(Kind::Tp));
+        assert_eq!(listed.decide(&[Kind::Inventory], &asked(&avatar("Jane Doe"))), Err(Kind::Inventory));
         // Two kinds: both, or the request waits naming the one missing.
         let mut both = rules(Kind::Anim, &["all"], &[]);
-        assert_eq!(both.decide(&[Kind::Anim, Kind::Controls], &owned), Err(Kind::Controls));
+        assert_eq!(both.decide(&[Kind::Anim, Kind::Controls], &asked(&owned)), Err(Kind::Controls));
         both.set_rule(Kind::Controls, Rule::All);
-        assert_eq!(both.decide(&[Kind::Anim, Kind::Controls], &owned), Ok(()));
+        assert_eq!(both.decide(&[Kind::Anim, Kind::Controls], &asked(&owned)), Ok(()));
     }
 
     #[test]
@@ -942,16 +1252,16 @@ pub(crate) mod tests {
         let owned = object_of(janes(Some("Jane Doe")));
         // Everyone but one object.
         let all = rules(Kind::Anim, &["all"], &[&ball().to_string()]);
-        assert_eq!(all.decide(&[Kind::Anim], &owned), Err(Kind::Anim));
-        assert_eq!(all.decide(&[Kind::Anim], &other), Ok(()));
+        assert_eq!(all.decide(&[Kind::Anim], &asked(&owned)), Err(Kind::Anim));
+        assert_eq!(all.decide(&[Kind::Anim], &asked(&other)), Ok(()));
         // One object of a listed owner.
         let listed = rules(Kind::Anim, &["Jane Doe"], &[&ball().to_string()]);
-        assert_eq!(listed.decide(&[Kind::Anim], &owned), Err(Kind::Anim));
-        assert_eq!(listed.decide(&[Kind::Anim], &other), Ok(()));
+        assert_eq!(listed.decide(&[Kind::Anim], &asked(&owned)), Err(Kind::Anim));
+        assert_eq!(listed.decide(&[Kind::Anim], &asked(&other)), Ok(()));
         // An avatar excepted from everyone.
         let all = rules(Kind::Tp, &["all"], &["Jane Doe"]);
-        assert_eq!(all.decide(&[Kind::Tp], &avatar("Jane Doe")), Err(Kind::Tp));
-        assert_eq!(all.decide(&[Kind::Tp], &avatar("John Roe")), Ok(()));
+        assert_eq!(all.decide(&[Kind::Tp], &asked(&avatar("Jane Doe"))), Err(Kind::Tp));
+        assert_eq!(all.decide(&[Kind::Tp], &asked(&avatar("John Roe"))), Ok(()));
     }
 
     #[test]
@@ -1030,7 +1340,7 @@ pub(crate) mod tests {
              anim: all except 01234567-9abc-defe-dcba-987654321000\n\
              attach: none\n\
              controls: none\n\
-             camera: none\ngroup: none"
+             camera: none\ngroup: none\ntprequest: none\nfriend: none\nexperience: none"
         );
         rules.set_rule(Kind::Tp, Rule::List(vec![entry("Jane Doe"), Entry::Id(ball())]));
         rules.set_exceptions(Kind::Tp, vec![entry("John Roe"), entry("sitbot")]);
@@ -1048,6 +1358,7 @@ pub(crate) mod tests {
             sender,
             Ask::Tp {
                 lure: Uuid::from_bytes([lure; 16]),
+                text: String::new(),
             },
         )
     }
@@ -1060,7 +1371,13 @@ pub(crate) mod tests {
             owner: janes(Some("Jane Doe")),
         };
         let item = Uuid::from_bytes([item; 16]);
-        Request::new(sender, Ask::Script { object, item, mask })
+        let ask = Ask::Script {
+            object,
+            item,
+            mask,
+            experience: None,
+        };
+        Request::new(sender, ask)
     }
 
     fn gift(from: u8, name: &str, transaction: u8) -> Request {
@@ -1162,16 +1479,19 @@ pub(crate) mod tests {
         waiting.push(gift(1, "John Roe", 1));
         // By the object, by the owner, and not by somebody else.
         let first = Entry::Id(Uuid::from_bytes([0xB1; 16]));
-        assert_eq!(waiting.take(Kind::Anim, Some(&entry("John Roe"))), None);
-        assert_eq!(waiting.take(Kind::Anim, Some(&first)), Some(script(0xB1, 1, 0x10)).map(seq(1)));
-        assert_eq!(waiting.take(Kind::Anim, Some(&first)), None);
+        assert_eq!(waiting.take(Kind::Anim, Some(&Who::Entry(entry("John Roe")))), None);
         assert_eq!(
-            waiting.take(Kind::Anim, Some(&entry("jane.doe"))),
+            waiting.take(Kind::Anim, Some(&Who::Entry(first.clone()))),
+            Some(script(0xB1, 1, 0x10)).map(seq(1))
+        );
+        assert_eq!(waiting.take(Kind::Anim, Some(&Who::Entry(first.clone()))), None);
+        assert_eq!(
+            waiting.take(Kind::Anim, Some(&Who::Entry(entry("jane.doe")))),
             Some(script(0xB2, 1, 0x10)).map(seq(2))
         );
-        assert_eq!(waiting.take(Kind::Inventory, Some(&entry("Jane Doe"))), None);
+        assert_eq!(waiting.take(Kind::Inventory, Some(&Who::Entry(entry("Jane Doe")))), None);
         assert_eq!(waiting.len(), 1);
-        assert!(waiting.take(Kind::Inventory, Some(&entry("John Roe"))).is_some());
+        assert!(waiting.take(Kind::Inventory, Some(&Who::Entry(entry("John Roe")))).is_some());
     }
 
     #[test]
@@ -1208,7 +1528,7 @@ pub(crate) mod tests {
         let mut waiting = Waiting::default();
         waiting.push(gift(1, "John Roe", 1));
         waiting.push(gift(2, "Jane Doe", 2));
-        let first = waiting.take(Kind::Inventory, Some(&entry("John Roe"))).unwrap();
+        let first = waiting.take(Kind::Inventory, Some(&Who::Entry(entry("John Roe")))).unwrap();
         assert_eq!(waiting.push(first), None);
         // Jane Doe's is still the one received last.
         assert_eq!(waiting.take(Kind::Inventory, None), Some(gift(2, "Jane Doe", 2)).map(seq(2)));
@@ -1255,5 +1575,448 @@ pub(crate) mod tests {
                 format!("waiting: inventory from Jane Doe <{}>: notecard Rules", jane()),
             ]
         );
+    }
+
+    // ------------------------------------------------- the newer kinds
+
+    fn realms() -> Uuid {
+        Uuid::from_bytes([0xE1; 16])
+    }
+
+    fn asking(from: u8, name: &str, text: &str) -> Request {
+        let sender = Sender::Avatar {
+            id: Uuid::from_bytes([from; 16]),
+            name: name.to_string(),
+        };
+        Request::new(sender, Ask::TpRequest { text: text.to_string() })
+    }
+
+    fn befriending(from: u8, name: &str, text: &str) -> Request {
+        let sender = Sender::Avatar {
+            id: Uuid::from_bytes([from; 16]),
+            name: name.to_string(),
+        };
+        let ask = Ask::Friend {
+            transaction: Uuid::from_bytes([from; 16]),
+            text: text.to_string(),
+        };
+        Request::new(sender, ask)
+    }
+
+    /// An experience request of the script `item` in `object`, which
+    /// `owner` owns.
+    fn experience(object: u8, item: u8, owner: Owner, name: Option<&str>) -> Request {
+        let object = Uuid::from_bytes([object; 16]);
+        let sender = Sender::Object {
+            id: Some(object),
+            name: "Game Board".to_string(),
+            owner,
+        };
+        let ask = Ask::Script {
+            object,
+            item: Uuid::from_bytes([item; 16]),
+            mask: 0x1034,
+            experience: Some(Experience {
+                id: realms(),
+                name: name.map(str::to_string),
+            }),
+        };
+        Request::new(sender, ask)
+    }
+
+    #[test]
+    fn the_newer_requests_have_one_kind_each() {
+        assert_eq!(asking(1, "Jane Doe", "").kinds(), [Kind::TpRequest]);
+        assert_eq!(befriending(1, "Ann Poe", "").kinds(), [Kind::Friend]);
+        // An experience brings its permissions as one kind, whatever they
+        // are: the same bits without one have their own kinds.
+        let asked = experience(0xB1, 1, janes(Some("Jane Doe")), None);
+        assert_eq!(asked.kinds(), [Kind::Experience]);
+        assert_eq!(script(0xB1, 1, 0x34).kinds(), [Kind::Anim, Kind::Attach, Kind::Controls]);
+        assert_eq!(asked.experience().map(|experience| experience.id), Some(realms()));
+        assert_eq!(script(0xB1, 1, 0x34).experience(), None);
+    }
+
+    #[test]
+    fn an_experience_request_names_one_and_asks_for_nothing_a_viewer_warns_of() {
+        // Controls, animations, attaching and the teleport: an experience.
+        assert!(asks_for_experience(0x1034, Some(realms())));
+        // Bits the bot has no kind for are let through with one.
+        assert!(asks_for_experience(0x2_3034, Some(realms())));
+        // To take money, or privileged access to land: not as an experience.
+        assert!(!asks_for_experience(0x1034 | 0x2, Some(realms())));
+        assert!(!asks_for_experience(0x1034 | 0x8_0000, Some(realms())));
+        // A grid without experiences names none.
+        assert!(!asks_for_experience(0x1034, None));
+        // And without one the teleport is refused as it always was.
+        assert!(script_kinds(0x1034).unwrap_err().contains("teleport the avatar"));
+        assert!(script_kinds(0x2).unwrap_err().contains("take money"));
+    }
+
+    #[test]
+    fn entries_stand_for_the_newer_requests_as_the_table_says() {
+        let ann = Uuid::from_bytes([7; 16]);
+        // A friendship offer and a request to be teleported: the avatar.
+        for request in [befriending(7, "Ann Poe", ""), asking(7, "Ann Poe", "")] {
+            assert!(request.matched_by(&entry("Ann Poe")));
+            assert!(request.matched_by(&entry("ann.poe")));
+            assert!(request.matched_by(&Entry::Id(ann)));
+            assert!(!request.matched_by(&entry("Jane Doe")));
+            assert!(!request.matched_by(&Entry::Id(jane())));
+        }
+        // An experience request of an avatar's object: the experience,
+        // the object and the owner by UUID, the owner by name.
+        let object = Uuid::from_bytes([0xB1; 16]);
+        let owned = experience(0xB1, 1, janes(Some("Jane Doe")), Some("Linden Realms"));
+        for id in [realms(), object, jane()] {
+            assert!(owned.matched_by(&Entry::Id(id)), "{id}");
+        }
+        assert!(owned.matched_by(&entry("Jane Doe")));
+        // An experience's name stands for nothing.
+        let named_jane = experience(0xB1, 1, janes(Some("John Roe")), Some("Jane Doe"));
+        assert!(!named_jane.matched_by(&entry("Jane Doe")));
+        assert!(!owned.matched_by(&entry("Linden Realms")));
+        // Of a group's object: the experience and the object only.
+        let groups = experience(0xB1, 1, Owner::Group, None);
+        assert!(groups.matched_by(&Entry::Id(realms())) && groups.matched_by(&Entry::Id(object)));
+        assert!(!groups.matched_by(&Entry::Id(jane())) && !groups.matched_by(&entry("Jane Doe")));
+        // The experience's UUID stands for no other request.
+        assert!(!script(0xB1, 1, 0x10).matched_by(&Entry::Id(realms())));
+
+        // And so the rules decide them.
+        let listed = rules(Kind::Experience, &[&realms().to_string()], &[]);
+        assert_eq!(listed.decide(&[Kind::Experience], &owned), Ok(()));
+        assert_eq!(listed.decide(&[Kind::Experience], &groups), Ok(()));
+        let friends = rules(Kind::Friend, &["Ann Poe"], &[]);
+        assert_eq!(friends.decide(&[Kind::Friend], &befriending(7, "Ann Poe", "")), Ok(()));
+        assert_eq!(friends.decide(&[Kind::Friend], &befriending(8, "John Roe", "")), Err(Kind::Friend));
+        let excepted = rules(Kind::Experience, &["all"], &[&realms().to_string()]);
+        assert_eq!(excepted.decide(&[Kind::Experience], &owned), Err(Kind::Experience));
+    }
+
+    #[test]
+    fn the_newer_requests_say_what_they_are() {
+        let ann = Uuid::from_bytes([7; 16]);
+        assert_eq!(
+            befriending(7, "Ann Poe", "").describe(),
+            format!("friendship offer from Ann Poe <{ann}>")
+        );
+        assert_eq!(befriending(7, "Ann Poe", "").accept_command(), "rslbot ctl accept friend");
+        assert_eq!(
+            asking(7, "Ann Poe", "").describe(),
+            format!("request of Ann Poe <{ann}> to be teleported here")
+        );
+        assert_eq!(asking(7, "Ann Poe", "").accept_command(), "rslbot ctl accept tprequest");
+        let named = experience(0xB1, 1, janes(Some("Jane Doe")), Some("Linden Realms"));
+        assert!(
+            named
+                .describe()
+                .ends_with(&format!("to take part in the experience \"Linden Realms\" <{}>", realms())),
+            "{}",
+            named.describe()
+        );
+        assert_eq!(named.accept_command(), "rslbot ctl accept experience");
+        let unnamed = experience(0xB1, 1, janes(Some("Jane Doe")), None);
+        assert!(unnamed
+            .describe()
+            .ends_with(&format!("to take part in the experience {}", realms())));
+
+        let mut waiting = Waiting::default();
+        waiting.push(befriending(7, "Ann Poe", "hi"));
+        waiting.push(named);
+        waiting.push(asking(7, "Ann Poe", ""));
+        let status = waiting.status();
+        assert_eq!(status[0], format!("waiting: friend from Ann Poe <{ann}>"));
+        assert!(status[1].starts_with("waiting: experience from Game Board <"), "{}", status[1]);
+        assert!(
+            status[1].ends_with(&format!(": the experience \"Linden Realms\" <{}>", realms())),
+            "{}",
+            status[1]
+        );
+        assert_eq!(status[2], format!("waiting: tprequest from Ann Poe <{ann}>"));
+    }
+
+    #[test]
+    fn the_latest_friendship_offer_and_request_to_be_teleported_of_an_avatar_is_kept() {
+        let mut waiting = Waiting::default();
+        waiting.push(befriending(7, "Ann Poe", "first"));
+        waiting.push(befriending(7, "Ann Poe", "second"));
+        waiting.push(befriending(8, "John Roe", ""));
+        waiting.push(asking(7, "Ann Poe", "one"));
+        waiting.push(asking(7, "Ann Poe", "two"));
+        // Neither takes the place of another sort of the same avatar.
+        waiting.push(offer(7, "Ann Poe", 1));
+        assert_eq!(waiting.len(), 4);
+        let taken = waiting.take(Kind::Friend, Some(&Who::Entry(entry("Ann Poe")))).unwrap();
+        assert!(matches!(&taken.ask, Ask::Friend { text, .. } if text == "second"));
+        let taken = waiting.take(Kind::TpRequest, None).unwrap();
+        assert!(matches!(&taken.ask, Ask::TpRequest { text } if text == "two"));
+        assert!(waiting.take(Kind::Tp, None).is_some());
+
+        // An experience request takes the place of what its script asked
+        // before, and is found under its own kind only.
+        waiting.push(script(0xB1, 1, 0x4));
+        waiting.push(experience(0xB1, 1, janes(None), None));
+        assert_eq!(waiting.take(Kind::Controls, None), None);
+        assert_eq!(waiting.take(Kind::Anim, None), None);
+        assert!(waiting.take(Kind::Experience, None).is_some());
+
+        // Each of the two has its own bound of a hundred.
+        let mut waiting = Waiting::default();
+        for avatar in 0..=MAX_WAITING as u8 {
+            // The hundred and first of a sort sends the oldest of that sort away.
+            let last = avatar as usize == MAX_WAITING;
+            let gone = waiting.push(befriending(avatar, "Somebody", ""));
+            assert_eq!(gone.map(|request| request.kinds()), last.then(|| vec![Kind::Friend]), "{avatar}");
+            let gone = waiting.push(asking(avatar, "Somebody", ""));
+            assert_eq!(gone.map(|request| request.kinds()), last.then(|| vec![Kind::TpRequest]), "{avatar}");
+        }
+        assert_eq!(waiting.len(), 2 * MAX_WAITING);
+
+        // What an avatar asked for is answered by an offer sent to it.
+        let mut waiting = Waiting::default();
+        waiting.push(asking(7, "Ann Poe", ""));
+        waiting.push(offer(7, "Ann Poe", 1));
+        assert_eq!(waiting.forget_tp_request(Uuid::from_bytes([8; 16])), None);
+        assert!(waiting.forget_tp_request(Uuid::from_bytes([7; 16])).is_some());
+        assert_eq!(waiting.forget_tp_request(Uuid::from_bytes([7; 16])), None);
+        assert_eq!(waiting.len(), 1);
+    }
+
+    #[test]
+    fn a_number_is_read_after_a_hash() {
+        assert_eq!(Who::parse("#7"), Ok(Who::Number(7)));
+        assert_eq!(Who::parse(" #18446744073709551615 "), Ok(Who::Number(u64::MAX)));
+        assert_eq!(Who::parse("#7").unwrap().to_string(), "#7");
+        // What is no number after the hash is an error, not a name.
+        for bad in ["#", "#x", "#7a", "#-7", "#+7", "# 7", "#18446744073709551616"] {
+            let error = Who::parse(bad).unwrap_err();
+            assert!(error.contains(bad) && error.contains("`#7`"), "{bad}: {error}");
+        }
+        // Everything else is what an entry is.
+        assert_eq!(Who::parse("Jane Doe"), Ok(Who::Entry(entry("Jane Doe"))));
+        assert_eq!(Who::parse(&jane().to_string()), Ok(Who::Entry(Entry::Id(jane()))));
+        assert_eq!(Who::parse("7"), Ok(Who::Entry(entry("7"))));
+        assert!(Who::parse("Jane van Doe").unwrap_err().contains("neither a UUID nor"));
+    }
+
+    #[test]
+    fn waiting_requests_are_numbered_and_taken_by_number() {
+        let mut waiting = Waiting::default();
+        // Unnumbered until it waits.
+        assert_eq!(offer(1, "John Roe", 1).number(), 0);
+        waiting.push(offer(1, "John Roe", 1));
+        waiting.push(gift(1, "John Roe", 1));
+        waiting.push(gift(1, "John Roe", 2));
+        waiting.push(gift(1, "John Roe", 3));
+        // The number names one request among several of one sender...
+        let second = waiting.take(Kind::Inventory, Some(&Who::Number(3))).unwrap();
+        assert_eq!(second.number(), 3);
+        assert!(matches!(second.ask, Ask::Inventory { transaction, .. } if transaction == Uuid::from_bytes([2; 16])));
+        // ...once, and only under its own kind.
+        assert_eq!(waiting.take(Kind::Inventory, Some(&Who::Number(3))), None);
+        assert_eq!(waiting.take(Kind::Anim, Some(&Who::Number(1))), None);
+        assert_eq!(waiting.take(Kind::Inventory, Some(&Who::Number(1))), None);
+        assert_eq!(waiting.take(Kind::Inventory, Some(&Who::Number(12))), None);
+        assert_eq!(waiting.len(), 3);
+        // A request with two kinds is found by its number under each.
+        waiting.push(script(0xB1, 1, 0x10 | 0x4));
+        assert_eq!(
+            waiting.take(Kind::Controls, Some(&Who::Number(5))).map(|request| request.number()),
+            Some(5)
+        );
+        // One put back keeps its number.
+        waiting.push(second);
+        assert_eq!(waiting.take(Kind::Inventory, None).map(|request| request.number()), Some(4));
+        assert_eq!(waiting.take(Kind::Inventory, None).map(|request| request.number()), Some(3));
+
+        // The numbers go on after the session's end: none is given twice.
+        waiting.clear();
+        assert_eq!(waiting.len(), 0);
+        waiting.push(offer(1, "John Roe", 2));
+        assert_eq!(waiting.take(Kind::Tp, Some(&Who::Number(1))), None);
+        assert_eq!(waiting.take(Kind::Tp, None).map(|request| request.number()), Some(6));
+    }
+
+    /// The fields of each line of the listing, unescaped.
+    fn listed(waiting: &Waiting) -> Vec<Vec<String>> {
+        let listing = waiting.listing();
+        listing
+            .lines()
+            .map(|line| line.split('\t').map(crate::escape::unescape).collect())
+            .collect()
+    }
+
+    #[test]
+    fn the_listing_has_eleven_fields_for_every_request_but_an_invitation() {
+        let mut waiting = Waiting::default();
+        assert_eq!(waiting.listing(), "");
+        waiting.push(invitation("Jane Doe", Some(jane()), Some("Builders"), 0));
+        assert_eq!(waiting.listing(), "", "an invitation is listed by `group invitations`");
+        let before = unix_now();
+        waiting.push(Request::new(
+            avatar("Jane Doe"),
+            Ask::Tp {
+                lure: Uuid::nil(),
+                text: "Join me in Ahern".to_string(),
+            },
+        ));
+        waiting.push(script(0xBA, 1, 0x10 | 0x4));
+        waiting.push(gift(0x33, "Jane Doe", 1));
+        waiting.push(experience(0xBA, 2, janes(Some("Jane Doe")), Some("Linden Realms")));
+        waiting.push(experience(0xBA, 3, janes(Some("Jane Doe")), None));
+        waiting.push(befriending(0x33, "Jane Doe", "line one\nline\ttwo"));
+        waiting.push(asking(0x33, "Jane Doe", "may I come over?"));
+        let lines = listed(&waiting);
+        assert_eq!(lines.len(), 7);
+        assert!(lines.iter().all(|fields| fields.len() == 11), "{lines:?}");
+        // The number, the time it began to wait, the kinds.
+        let numbers: Vec<&str> = lines.iter().map(|fields| fields[0].as_str()).collect();
+        assert_eq!(numbers, ["2", "3", "4", "5", "6", "7", "8"]);
+        for fields in &lines {
+            let at: u64 = fields[1].parse().unwrap();
+            assert!(at >= before && at <= unix_now(), "{at}");
+        }
+        let kinds: Vec<&str> = lines.iter().map(|fields| fields[2].as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "tp",
+                "anim,controls",
+                "inventory",
+                "experience",
+                "experience",
+                "friend",
+                "tprequest"
+            ]
+        );
+        // What is asked: the type or the experience, and the text.
+        let asked: Vec<(&str, &str)> = lines.iter().map(|fields| (fields[9].as_str(), fields[10].as_str())).collect();
+        let realms = realms().to_string();
+        assert_eq!(
+            asked,
+            [
+                ("", "Join me in Ahern"),
+                ("", ""),
+                ("notecard", "Rules"),
+                (realms.as_str(), "Linden Realms"),
+                (realms.as_str(), "?"),
+                ("", "line one\nline\ttwo"),
+                ("", "may I come over?"),
+            ]
+        );
+        // A message of two lines stays one line of the listing.
+        assert_eq!(waiting.listing().lines().count(), 7);
+        assert!(waiting.listing().contains("line one\\nline\\ttwo"));
+    }
+
+    #[test]
+    fn the_listing_says_who_sent_a_request_and_who_owns_the_object() {
+        let sender_of = |sender: Sender, inventory: bool| {
+            let ask = match inventory {
+                true => Ask::Inventory {
+                    to: jane(),
+                    from_object: true,
+                    transaction: Uuid::nil(),
+                    asset_type: inventory::ASSET_NOTECARD,
+                    text: "Rules".to_string(),
+                },
+                false => Ask::Script {
+                    object: ball(),
+                    item: Uuid::nil(),
+                    mask: 0x10,
+                    experience: None,
+                },
+            };
+            let mut waiting = Waiting::default();
+            waiting.push(Request::new(sender, ask));
+            listed(&waiting).remove(0)[3..9].to_vec()
+        };
+        let (jane_id, ball_id) = (jane().to_string(), ball().to_string());
+        // An avatar: its UUID and name, and nothing of an owner.
+        let mut waiting = Waiting::default();
+        waiting.push(offer(0x33, "Jane Doe", 1));
+        assert_eq!(listed(&waiting)[0][3..9], ["avatar", jane_id.as_str(), "Jane Doe", "", "", ""]);
+        // An object of an avatar.
+        assert_eq!(
+            sender_of(object_of(janes(Some("Jane Doe"))), false),
+            ["object", ball_id.as_str(), "Dance Ball", "avatar", jane_id.as_str(), "Jane Doe"]
+        );
+        // An inventory offer does not say which object gives.
+        let giving = Sender::Object {
+            id: None,
+            name: "Vendor".to_string(),
+            owner: janes(None),
+        };
+        assert_eq!(sender_of(giving, true), ["object", "?", "Vendor", "avatar", jane_id.as_str(), "?"]);
+        // An object of a group.
+        assert_eq!(
+            sender_of(object_of(Owner::Group), false),
+            ["object", ball_id.as_str(), "Dance Ball", "group", "?", "?"]
+        );
+        // An owner the simulator has not confirmed is named as the request named it.
+        assert_eq!(
+            sender_of(object_of(Owner::Unconfirmed("Jane Doe".to_string())), false),
+            ["object", ball_id.as_str(), "Dance Ball", "?", "?", "Jane Doe"]
+        );
+        assert_eq!(
+            sender_of(object_of(Owner::Unconfirmed(String::new())), false),
+            ["object", ball_id.as_str(), "Dance Ball", "?", "?", "?"]
+        );
+    }
+
+    #[test]
+    fn a_change_of_what_waits_is_noted_and_an_invitation_is_none() {
+        let mut waiting = Waiting::default();
+        assert!(!waiting.take_changed());
+        // An arrival.
+        waiting.push(offer(1, "John Roe", 1));
+        assert!(waiting.take_changed());
+        assert!(!waiting.take_changed(), "asked once, told once");
+        // A newer one in its place.
+        waiting.push(offer(1, "John Roe", 2));
+        assert!(waiting.take_changed());
+        // A take, and a take that finds nothing.
+        assert!(waiting.take(Kind::Tp, None).is_some());
+        assert!(waiting.take_changed());
+        assert_eq!(waiting.take(Kind::Tp, None), None);
+        assert!(!waiting.take_changed());
+        // A script that asks anew, and the region left behind.
+        waiting.push(script(0xB1, 1, 0x10));
+        waiting.take_changed();
+        waiting.forget_script(Uuid::from_bytes([0xB1; 16]), Uuid::from_bytes([1; 16]));
+        assert!(waiting.take_changed());
+        waiting.forget_script(Uuid::from_bytes([0xB1; 16]), Uuid::from_bytes([1; 16]));
+        assert!(!waiting.take_changed());
+        waiting.push(script(0xB1, 1, 0x10));
+        waiting.take_changed();
+        waiting.clear_scripts();
+        assert!(waiting.take_changed());
+        // The bound's forgetting comes with an arrival.
+        for avatar in 0..MAX_WAITING as u8 {
+            waiting.push(befriending(avatar, "Somebody", ""));
+        }
+        waiting.take_changed();
+        assert!(waiting.push(befriending(0xF0, "One More", "")).is_some());
+        assert!(waiting.take_changed());
+        // An offer sent to who asked for one.
+        waiting.push(asking(7, "Ann Poe", ""));
+        waiting.take_changed();
+        waiting.forget_tp_request(Uuid::from_bytes([7; 16]));
+        assert!(waiting.take_changed());
+        // The session's end.
+        waiting.clear();
+        assert!(waiting.take_changed());
+        // An invitation comes, is taken and is forgotten without a note:
+        // the groups have their own.
+        waiting.push(invitation("Jane Doe", Some(jane()), Some("Builders"), 0));
+        assert!(!waiting.take_changed());
+        waiting.push(invitation("John Roe", None, Some("Builders"), 0));
+        assert!(!waiting.take_changed());
+        assert_eq!(waiting.forget_invitations(&[builders()]).len(), 1);
+        assert!(!waiting.take_changed());
+        waiting.push(invitation("Jane Doe", Some(jane()), Some("Builders"), 0));
+        assert!(waiting.take_invitation(builders()).is_some());
+        assert!(!waiting.take_changed());
     }
 }

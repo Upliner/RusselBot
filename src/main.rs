@@ -279,6 +279,11 @@ struct Lookups {
     take_up: Sender<caps::TakeUp>,
     /// The current simulator's chat-session service, if it has one.
     chat_sessions_url: Option<String>,
+    /// The worker that asks what experiences are called.
+    experiences: Sender<caps::ExperienceLookup>,
+    /// The current simulator's service that names experiences, if it has
+    /// one.
+    experience_url: Option<String>,
 }
 
 /// The session as commands see it. A simulator with an avatar search or
@@ -542,6 +547,31 @@ impl Grid for Live<'_> {
     fn accept_inventory(&mut self, to: Uuid, from_object: bool, transaction: Uuid, folder: Uuid, now: Instant) -> Result<(), String> {
         self.session.accept_inventory(to, from_object, transaction, folder, now)
     }
+    fn decline_inventory(&mut self, to: Uuid, from_object: bool, transaction: Uuid, trash: Uuid, now: Instant) -> Result<(), String> {
+        self.session.decline_inventory(to, from_object, transaction, trash, now)
+    }
+    fn decline_teleport(&mut self, to: Uuid, lure: Uuid, now: Instant) -> Result<(), String> {
+        self.session.decline_teleport(to, lure, now)
+    }
+    fn answer_friendship(&mut self, from: Uuid, transaction: Uuid, folder: Uuid, accept: bool, now: Instant) -> Result<(), String> {
+        self.session.answer_friendship(from, transaction, folder, accept, now)
+    }
+    fn offer_friendship(&mut self, to: Uuid, folder: Uuid, text: &str, now: Instant) -> Result<(), String> {
+        self.session.offer_friendship(to, folder, text, now)
+    }
+    fn ask_experience(&mut self, experience: Uuid) -> Result<(), String> {
+        let Some(url) = &self.lookups.experience_url else {
+            return Err("the simulator has no service that names experiences".to_string());
+        };
+        let lookup = caps::ExperienceLookup {
+            url: url.clone(),
+            id: experience,
+        };
+        self.lookups
+            .experiences
+            .send(lookup)
+            .map_err(|_| "the experience lookup is not running".to_string())
+    }
 }
 
 /// The session, if there is one, for commands to act on.
@@ -614,6 +644,8 @@ impl Bot {
                 profile_url: None,
                 take_up: caps::spawn_take_up(),
                 chat_sessions_url: None,
+                experiences: caps::spawn_experience_names(events.clone()),
+                experience_url: None,
             },
             inventory: Inventory {
                 jobs: inventory::spawn(events.clone()),
@@ -775,6 +807,7 @@ impl Bot {
                 self.balance_asked = false;
                 self.commands.groups_session_began();
                 self.commands.dialogs_session_began();
+                self.commands.requests_session_began();
             }
             Outcome::NeedsOperator(failure) => {
                 info!("login needs the operator ({}): {}", failure.reason, failure.message);
@@ -802,6 +835,7 @@ impl Bot {
         self.lookups.search_url = None;
         self.lookups.profile_url = None;
         self.lookups.chat_sessions_url = None;
+        self.lookups.experience_url = None;
         self.inventory.urls = None;
         self.inventory.generation = None;
         self.commands.session_lost();
@@ -1818,6 +1852,11 @@ impl Bot {
                 hub.dialogs_changed();
             }
         }
+        if self.commands.take_requests_changed() {
+            if let Some(hub) = &mut self.web {
+                hub.requests_changed();
+            }
+        }
     }
 
     /// Something from the component connection; an owner's request is
@@ -1980,9 +2019,9 @@ impl Bot {
                 let after = self.follow.failed();
                 self.after_forced(after, "the teleport failed", now);
             }
-            SessionEvent::TeleportOffer { from, name, lure } => {
+            SessionEvent::TeleportOffer { from, name, lure, text } => {
                 let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
-                self.commands.teleport_offer(from, &name, lure, live.as_mut(), now);
+                self.commands.teleport_offer(from, &name, lure, &text, live.as_mut(), now);
                 // One accepted by rule moves the avatar as a command does.
                 self.follow_commands();
             }
@@ -1996,10 +2035,21 @@ impl Bot {
                 object_name,
                 owner_name,
                 permissions,
+                experience,
             } => {
                 let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
                 self.commands
-                    .permission_request(object, item, &object_name, &owner_name, permissions, live.as_mut(), now);
+                    .permission_request(object, item, &object_name, &owner_name, permissions, experience, live.as_mut(), now);
+            }
+            SessionEvent::FriendshipOffered {
+                from,
+                name,
+                transaction,
+                text,
+            } => {
+                let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
+                self.commands
+                    .friendship_offered(from, &name, transaction, &text, live.as_mut(), now);
             }
             SessionEvent::Dialog(received) => self.commands.dialog_received(received),
             SessionEvent::ObjectOwner {
@@ -2118,6 +2168,12 @@ impl Bot {
                     debug!("the simulator has no service for taking chat sessions up");
                 }
                 self.lookups.chat_sessions_url = url;
+            }
+            SessionEvent::ExperiencesUrl(url) => {
+                if url.is_none() {
+                    debug!("the simulator has no service that names experiences");
+                }
+                self.lookups.experience_url = url;
             }
             SessionEvent::FriendshipEnded(id) => info!("{id} ended the friendship with the avatar"),
             SessionEvent::FriendshipBegun(id) => info!("{id} accepted the avatar's offer of friendship"),
@@ -2369,6 +2425,10 @@ impl Bot {
             (Event::Caps { generation, event }, Some(session)) => session.handle_caps(generation, event, now),
             (Event::Names { found, missing }, _) => self.names_resolved(found, missing, now),
             (Event::NamesFailed(ids), _) => self.names_failed(&ids, now),
+            (Event::ExperienceNamed { id, name }, _) => {
+                let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
+                self.commands.experience_named(id, name.as_deref(), live.as_mut(), now);
+            }
             (Event::Profile { result: Ok(profile), .. }, _) => self.commands.profile_received(profile),
             (Event::Profile { id, result: Err(reason) }, _) => self.commands.profile_failed(id, &reason),
             // An answer about another simulator's inventory service is of
@@ -5071,6 +5131,7 @@ mod tests {
             from: Uuid::from_bytes([2; 16]),
             name: "Jane Doe".to_string(),
             lure: Uuid::from_bytes([byte; 16]),
+            text: String::new(),
         }
     }
 
@@ -5083,7 +5144,7 @@ mod tests {
         assert_eq!(
             ok(&mut bot, "perms\tstatus"),
             "tp: Jane Doe\ninventory: none\nanim: all except 01234567-9abc-defe-dcba-987654321000\n\
-             attach: none\ncontrols: none\ncamera: none\ngroup: none"
+             attach: none\ncontrols: none\ncamera: none\ngroup: none\ntprequest: none\nfriend: none\nexperience: none"
         );
         // Without the table nothing is accepted by itself.
         let mut bot = holder("");
@@ -5119,7 +5180,57 @@ mod tests {
         );
         // The session's end takes the offer with it.
         bot.drop_session();
-        assert_eq!(ok(&mut bot, "perms\tstatus").lines().count(), 7);
+        assert_eq!(ok(&mut bot, "perms\tstatus").lines().count(), 10);
+    }
+
+    #[test]
+    fn perms_waiting_and_the_newer_requests_reach_the_commands_from_the_session() {
+        let mut bot = holder("rlv = true\n");
+        assert_eq!(command(&mut bot, "perms\twaiting"), Response::Ok(None));
+        assert!(matches!(bot.apply(janes_offer(1), Instant::now()), Flow::Continue));
+        let ann = Uuid::from_bytes([7; 16]);
+        let offer = SessionEvent::FriendshipOffered {
+            from: ann,
+            name: "Ann Poe".to_string(),
+            transaction: Uuid::from_bytes([8; 16]),
+            text: "Will you be my friend?".to_string(),
+        };
+        assert!(matches!(bot.apply(offer, Instant::now()), Flow::Continue));
+        let asked = SessionEvent::TeleportRequested {
+            from: ann,
+            name: "Ann Poe".to_string(),
+            text: "may I come over?".to_string(),
+        };
+        assert!(matches!(bot.apply(asked, Instant::now()), Flow::Continue));
+        assert!(!bot.reconciler.is_manual());
+        let kinds = |bot: &mut Bot| -> Vec<String> {
+            let listing = ok(bot, "perms\twaiting");
+            listing.lines().map(|line| line.split('\t').nth(2).unwrap().to_string()).collect()
+        };
+        assert_eq!(kinds(&mut bot), ["tp", "friend", "tprequest"]);
+        // The page's own listing is not logged and leaves an override.
+        bot.commands.take_told();
+        commands::take_refusals();
+        ok(&mut bot, "rlv\tmode\toverride");
+        let (reply, answer) = mpsc::channel();
+        let request = Request::decode(b"perms\twaiting").unwrap();
+        bot.control_as(request, reply, true, Interface::Web, Instant::now());
+        assert!(matches!(answer.try_recv(), Ok(Response::Ok(Some(text))) if text.lines().count() == 3));
+        assert_eq!(bot.commands.take_told(), [] as [String; 0]);
+        assert_eq!(commands::take_refusals(), [] as [String; 0]);
+        // Nor is the operator's the exempt command of an override.
+        assert_eq!(kinds(&mut bot).len(), 3);
+        assert!(ok(&mut bot, "rlv\tstatus").contains("rlv: override"));
+        // The session's end takes them all, and the page is told.
+        assert!(bot.commands.take_requests_changed());
+        bot.drop_session();
+        assert!(bot.commands.take_requests_changed());
+        assert_eq!(command(&mut bot, "perms\twaiting"), Response::Ok(None));
+        // `decline` and `addfriend` need the avatar in a region.
+        for line in ["decline\ttp", "decline\tfriend\t#2", "addfriend\tAnn Poe"] {
+            assert_eq!(refused(&mut bot, line), session::NOT_CONNECTED, "{line}");
+        }
+        assert!(!bot.reconciler.is_manual());
     }
 
     #[test]
@@ -5130,7 +5241,8 @@ mod tests {
         // On a simulator that takes everything, as in `apply`.
         let mut grid = commands::tests::FakeGrid::default();
         let (jane, lure) = (Uuid::from_bytes([2; 16]), Uuid::from_bytes([1; 16]));
-        bot.commands.teleport_offer(jane, "Jane Doe", lure, Some(&mut grid), Instant::now());
+        bot.commands
+            .teleport_offer(jane, "Jane Doe", lure, "", Some(&mut grid), Instant::now());
         bot.follow_commands();
         assert_eq!(grid.calls, [commands::tests::Call::AcceptTp(lure)]);
         assert!(bot.reconciler.is_manual());
@@ -5142,7 +5254,7 @@ mod tests {
         // An avatar that is not listed changes nothing.
         let mut grid = commands::tests::FakeGrid::default();
         bot.commands
-            .teleport_offer(Uuid::from_bytes([3; 16]), "John Roe", lure, Some(&mut grid), Instant::now());
+            .teleport_offer(Uuid::from_bytes([3; 16]), "John Roe", lure, "", Some(&mut grid), Instant::now());
         bot.follow_commands();
         assert!(grid.calls.is_empty());
         assert!(!bot.reconciler.is_manual());
@@ -5155,7 +5267,7 @@ mod tests {
         let (ball, script, jane) = (Uuid::from_bytes([7; 16]), Uuid::from_bytes([8; 16]), Uuid::from_bytes([2; 16]));
         let now = Instant::now();
         bot.commands
-            .permission_request(ball, script, "Dance Ball", "Jane Doe", 0x10, Some(&mut grid), now);
+            .permission_request(ball, script, "Dance Ball", "Jane Doe", 0x10, None, Some(&mut grid), now);
         bot.commands.object_owner(ball, jane, Uuid::nil(), Some(&mut grid), now);
         let offer = session::InventoryOffer {
             from: jane,

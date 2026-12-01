@@ -3,7 +3,7 @@
 //! limits on everything. No sockets here: a request is read from any
 //! `Read` and a response is a byte vector, so that all of it can be tested.
 
-use crate::control::{DialogRequest, GroupRequest, Request as Command};
+use crate::control::{DialogRequest, GroupRequest, PermsRequest, Request as Command};
 use std::io::{ErrorKind, Read};
 use std::time::Duration;
 
@@ -270,10 +270,12 @@ Open it by its IP address, or set `password` in the `[web]` table of the bot's c
 
 /// Whether a command may be marked as the page's own: those that keep a
 /// list up to date, `scan avatars`, `friends`, `payees`, `group list`,
-/// `group invitations`, `dialog list` and `dialog list all`.
+/// `group invitations`, `dialog list`, `dialog list all` and `perms
+/// waiting`.
 pub fn may_be_own(command: &Command) -> bool {
     match command {
         Command::Friends | Command::Payees => true,
+        Command::Perms(PermsRequest::Waiting) => true,
         Command::Group(GroupRequest::List | GroupRequest::Invitations) => true,
         Command::Dialog(DialogRequest::List { .. }) => true,
         Command::Scan(args) => args.first().is_some_and(|first| first == "avatars"),
@@ -661,6 +663,26 @@ mod tests {
             text: "hello".into()
         })));
         assert!(!may_be_own(&Command::Group(GroupRequest::Info("Builders".into()))));
+        // Of the `perms` commands the listing only; no answer to a request.
+        assert!(may_be_own(&Command::Perms(PermsRequest::Waiting)));
+        assert!(!may_be_own(&Command::Perms(PermsRequest::Status)));
+        assert!(!may_be_own(&Command::Perms(PermsRequest::Autoaccept {
+            kind: "tp".into(),
+            who: vec!["all".into()],
+        })));
+        assert!(!may_be_own(&Command::Accept {
+            kind: "tp".into(),
+            who: None,
+            pay: None,
+        }));
+        assert!(!may_be_own(&Command::Decline {
+            kind: "tp".into(),
+            who: None,
+        }));
+        assert!(!may_be_own(&Command::AddFriend {
+            to: "Ann Poe".into(),
+            message: String::new(),
+        }));
     }
 
     fn text(response: &Response) -> String {

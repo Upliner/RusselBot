@@ -1176,7 +1176,23 @@ Set the two by hand there.
 `test-rig/friend.py` makes and changes the friendship between `Sit Bot`
 and `Rig Owner`: `make` (with the bot offline) has the first offer and the
 second accept, `end` ends it, `hide` and `show` take away and give back the
-bot's right to see `Rig Owner` online.
+bot's right to see `Rig Owner` online. Three more of its commands talk to
+the running bot, each logging in as `Rig Owner` for up to a minute:
+
+```sh
+test-rig/friend.py offer be my friend   # offers the bot friendship; prints `accepted`, `declined` or `no answer within a minute`
+test-rig/friend.py await                # waits for the bot's `addfriend` and accepts it
+test-rig/friend.py tprequest may I come over?   # asks to be teleported to the bot; prints the offer that comes back, or that none came
+```
+
+`offer` and `tprequest` take the message after them and have one of their
+own without. `Rig Owner` cannot be logged in twice, so these, `listen.py`
+and `asker.py` take turns, and one that was killed leaves the account
+"already logged in" for about a minute. The checks of [Requests on the
+page](#requests-on-the-page) use them together with the asker box of
+[Permission requests](#permission-requests): its `ask` for script
+permissions, its `give` for an object's inventory offer, and `asker.py
+give=N nobox` for an avatar's.
 
 | # | Inject | Expected | Result (2026-11-22, OpenSim feccd9cc53) |
 |---|---|---|---|
@@ -1739,3 +1755,55 @@ the one the dialog gave (OpenSim ignores it and has the avatar say the
 label on the channel, heard in the whole region). Which index a viewer
 sends for a text box was read from the viewers' source and is 0, as the
 bot sends (`design.md` of `add-script-dialogs`, Open Questions).
+
+## Requests on the page
+
+Run on 2026-12-01 with the debug build and `--verbose`, the config of item
+1 plus `socket = true` and a `[web]` table on `127.0.0.1:8765`, the bot
+standing in `Target` five metres from the asker boxes of [Permission
+requests](#permission-requests), and the page in a browser. `ctl` is
+`rslbot ctl` on the run's socket. The second avatar is `Rig Owner`,
+through `friend.py`, `listen.py` and `asker.py`, one at a time. Request
+numbers are those of the run and start at 1 with each start of the bot.
+
+| # | Inject | Expected | Result (2026-12-01, rig) |
+|---|---|---|---|
+| 468 | Before the change: `friend.py offer hello there` | The offer is dropped | `ignoring instant message with dialog 38` in the bot's debug output, as the change set out to end |
+| 469 | The same with the change; `ctl perms waiting`; `ctl accept friend`; `ctl friends` | The offer waits with its message; the helper sees the acceptance; a friend | Pass: `friendship offer from Rig Owner <...aa>: waits; `rslbot ctl accept friend` accepts it`; the line `2 <time> friend avatar <...aa> Rig Owner` with `hello there` as its eleventh field; `sending AcceptFriendship`; the helper prints `accepted`; `friends` lists `Rig Owner` as `online` |
+| 470 | After a restart of the bot with the offer of item 468 never answered | What the grid does with it | OpenSimulator sends the pending offer again at the bot's login, with the text `Will you be my friend?`; it waits as request 1, and the newer offer of item 469 took its place |
+| 471 | `friend.py end`; `friend.py offer be my friend`; `ctl decline friend` | The grid is told; no friend; the helper sees what OpenSimulator passes on | Pass: `declined the friendship offer from Rig Owner <...aa>`; the helper prints `declined` (OpenSimulator sends the offering avatar dialog 40, which a viewer does not show); `friends` prints nothing |
+| 472 | `friend.py tprequest`; `ctl perms waiting`; `ctl accept tprequest '#3'` | The request waits; accepting by number offers the teleport | Pass: `request of Rig Owner <...aa> to be teleported here: waits; `rslbot ctl accept tprequest` accepts it`; the line of request 3 with `may I come over?`; `offered Rig Owner <...aa> a teleport`; the helper prints `teleport offer: "Join me in Target"` |
+| 473 | `ctl perms autoaccept tprequest "Rig Owner"`; `friend.py tprequest` | The bot offers by itself | Pass: the helper prints the offer without a command; nothing waits |
+| 474 | `ctl perms revoke tprequest all`; `friend.py tprequest second`; `ctl decline tprequest` | Nothing is sent | Pass: `declined the request of Rig Owner <...aa> to be teleported here`; nothing waits; the helper prints `no teleport offer within a minute` |
+| 475 | The page opened on IM with `listen.py 240 offer=3`, `ctl say /78 ask 20` and `ctl say /78 give` done | The labels of IM, Dialogs and Inventory marked; a conversation with `Rig Owner`, who never wrote, first in the list and marked | Pass, all three marks and the `!` on the conversation |
+| 476 | The conversation opened | The offer as a line of the conversation with its message, the time, Accept and Decline; "Request teleport" in the title, and no "Add friend" for a friend | Pass: `Rig Owner offers a teleport.`, `Join me, unasked` |
+| 477 | "Decline" in that line | `decline tp` with the number; the line stays without buttons | Pass: the notice `declined the teleport offer from Rig Owner <...aa>`; the line says `The offer was declined.`; the mark of the IM label gone. OpenSimulator does not pass the decline on to the offering avatar, so `listen.py` printed nothing |
+| 478 | `listen.py 150 im=2,14 offer=8` with the conversation shown | The offer's line between the two messages, by itself | Pass: the declined line of item 477, `hello 2`, the new line with its buttons, `hello 14`, in this order |
+| 479 | "Accept" in the new line | The teleport; the line says so | Pass: the notice `arrived in Target`; `The offer was accepted.`, no button; `teleport arrived` in the log |
+| 480 | `ctl decline tp '#5'` for a later offer while the page is open | The line says that it no longer waits | Pass: `declined the teleport offer from Rig Owner <...aa>` |
+| 481 | `friend.py offer`; the conversation at 360 px wide; "Accept" in the row | A row above the messages with the message, the time and two buttons; "Add friend" beside "Request teleport" while not a friend; no sideways scroll; then a friend in the list without a press of Refresh | Pass: `Offers friendship`, `Will you be my friend?`; the scroll width equals the 360 px; after the press the row is gone, `Rig Owner` is in the friend list as `online` and "Add friend" is gone |
+| 482 | `friend.py end`; Refresh of the friend list; `friend.py await`; "Add friend" | `addfriend` with the UUID; the helper accepts; a friend | Pass: the notice `offered <...aa> friendship`; the helper prints `accepted the offer "Will you be my friend?" (ID <the bot's UUID>)`; the log has `<...aa> accepted the avatar's offer of friendship`; the list has `Rig Owner` |
+| 483 | `friend.py tprequest may I come over?` with the conversation shown; "Accept" | The request's line by itself, then the offer | Pass: `Rig Owner asks to be teleported to the avatar.` with the message within a few seconds; after the press `The request was accepted.`, and the helper prints `teleport offer: "Join me in Target"` |
+| 484 | `listen.py 100`, which answers a request with an offer; "Request teleport" | `requesttp` with the UUID; the bot goes when the offer comes | Pass: the notice `asked <...aa> for a teleport`; `teleport offer from Rig Owner <...aa>: accepted, as requested`, `teleport arrived` |
+| 485 | The Dialogs tab with the request of item 475; "Accept" | The row above "No dialog waits." with the number, the box, its owner and what is asked; `accept anim` with the number | Pass: `#1 Asker box`, `owned by Rig Owner`, `The script wants to animate the avatar and to take the avatar's controls.`; the box says `granted: 20` |
+| 486 | `ctl say /78 ask 16` twice, the second while the row of the first is shown; `ctl decline anim '#4'` | The newer request in the older's place; the row gone by itself; the script told | Pass: the row of request 4 in place of 3 within seconds; after the decline the row is gone within two seconds and the box says `granted: 0` |
+| 487 | The Inventory tab with the offer of item 475; "Decline" | The row above the tree with what is offered, the box and its owner; the item in the Trash | Pass: `script 'Asker script'. (Asker box is located at Target <133, 128, 25.550001>)`, `offered by the object Asker box of Rig Owner`; after the press `ctl inventory -n Trash` lists `Trash/Asker script` |
+| 488 | `ctl say /78 give`; `ctl accept inventory` | The item in Scripts | Pass: `Scripts/Asker script` |
+| 489 | `asker.py 50 give=4 nobox`; "Decline" in the row above the conversation's messages | The giver is told; the item in the Trash | Pass: the helper prints `answer 6 from Sit Bot`; a second `Trash/Asker script`, and none in Scripts |
+| 490 | `asker.py 30 give=4 nobox`; `ctl accept inventory '#8'` | The giver is told; the item in Scripts | Pass: `answer 5 from Sit Bot`; a second `Scripts/Asker script` |
+| 491 | In the browser, the answer of `perms waiting` replaced by one with two experience requests (one named `Linden Realms`, one with `?`), a request with four kinds of a group's object, one whose owner has a UUID and no name, one not confirmed, an object named `<b onclick=x>`, a group's inventory offer, and, of one avatar, a teleport offer with the message `<img src=x onerror=alert(1)>`, a notecard and a friendship offer of two lines | Each row as `web-ui` says; markup shown as text | Pass: `The avatar is asked to take part in the experience Linden Realms.` and the UUID for the other; `owned by a group`, `owned by 11111111-...`, `owned by Jane Doe (not confirmed)`; four phrases joined for the four kinds; the highest number on top; a conversation made for the avatar, first in the list, with the notecard's row before the friendship's and the offer's line in the log; no `img` or `b` element was made |
+| 492 | With that built list: "Accept" in the line of an offer the bot does not have | The bot's error in the row | Pass: `no request #21 of kind `tp` waits` under the buttons; when the real list came, the error moved to where messages are |
+
+Not run as one press: a row that is no longer current because a newer
+request took its place between the page's refresh and the press. Its two
+halves were: item 492 for the error in the row, item 486 for the newer row
+taking the older's place. An attempt to hold the page's refresh back for
+one answer did not hold, as the box's second request made the page ask
+twice.
+
+Not covered on this rig: experience requests from a grid (OpenSimulator
+has no experiences; item 491 draws their rows, and unit tests cover what
+the bot does with one); what Second Life does with the item of a declined
+avatar's offer; a friendship offered while the bot was offline on Second
+Life; the offering viewer's notice of a declined teleport offer, which
+OpenSimulator drops.

@@ -64,6 +64,8 @@ pub const SOUND_TRIGGER: MessageId = high(29);
 pub const COARSE_LOCATION_UPDATE: MessageId = medium(6);
 pub const AVATAR_PROPERTIES_REQUEST: MessageId = low(169);
 pub const AVATAR_PROPERTIES_REPLY: MessageId = low(171);
+pub const ACCEPT_FRIENDSHIP: MessageId = low(297);
+pub const DECLINE_FRIENDSHIP: MessageId = low(298);
 pub const TERMINATE_FRIENDSHIP: MessageId = low(300);
 pub const CHANGE_USER_RIGHTS: MessageId = low(321);
 pub const ONLINE_NOTIFICATION: MessageId = low(322);
@@ -179,6 +181,8 @@ pub fn name(id: MessageId) -> String {
         PARCEL_OVERLAY => "ParcelOverlay",
         ONLINE_NOTIFICATION => "OnlineNotification",
         OFFLINE_NOTIFICATION => "OfflineNotification",
+        ACCEPT_FRIENDSHIP => "AcceptFriendship",
+        DECLINE_FRIENDSHIP => "DeclineFriendship",
         TERMINATE_FRIENDSHIP => "TerminateFriendship",
         CHANGE_USER_RIGHTS => "ChangeUserRights",
         AVATAR_PROPERTIES_REQUEST => "AvatarPropertiesRequest",
@@ -428,8 +432,20 @@ pub const IM_TELEPORT_REQUEST: u8 = 26;
 /// Instant-message dialog: an avatar offers an inventory item or folder.
 /// The answer that accepts an offer is the dialog one higher.
 pub const IM_INVENTORY_OFFERED: u8 = 4;
+/// Instant-message dialog: the answer that declines an avatar's inventory
+/// offer.
+pub const IM_INVENTORY_DECLINED: u8 = 6;
 /// Instant-message dialog: an object offers an inventory item or folder.
 pub const IM_TASK_INVENTORY_OFFERED: u8 = 9;
+/// Instant-message dialog: the answer that accepts an object's inventory
+/// offer, into the folder its bucket names.
+pub const IM_TASK_INVENTORY_ACCEPTED: u8 = 10;
+/// Instant-message dialog: the answer that declines a teleport offer.
+pub const IM_TELEPORT_OFFER_DECLINED: u8 = 24;
+/// Instant-message dialog: an offer of friendship. From a viewer `ID` is
+/// the folder for the calling card; as it arrives, `ID` is what the answer
+/// names.
+pub const IM_FRIENDSHIP_OFFERED: u8 = 38;
 /// Instant-message dialog: an invitation to join a group. `AgentID` is the
 /// group, `ID` what the answer names, the bucket the fee and the role.
 pub const IM_GROUP_INVITATION: u8 = 3;
@@ -472,6 +488,55 @@ pub fn inventory_accepted(
     folder: Uuid,
 ) -> Outgoing {
     instant_message_with(agent, from_name, to, position, offered + 1, transaction, "", folder.as_bytes())
+}
+
+/// The answer that declines the teleport offer `lure` of the avatar `to`,
+/// as a viewer sends it: no text and an empty bucket.
+pub fn teleport_offer_declined(agent: &Agent, from_name: &str, to: Uuid, position: Vector3, lure: Uuid) -> Outgoing {
+    instant_message_with(agent, from_name, to, position, IM_TELEPORT_OFFER_DECLINED, lure, "", &[0])
+}
+
+/// The answer that turns down the inventory offer `transaction`, which
+/// came with the dialog `offered`, with the Trash folder as the binary
+/// bucket. An avatar's offer is declined; an object's is, as a viewer's
+/// Discard does it, accepted into the Trash. It goes where
+/// `inventory_accepted` goes.
+pub fn inventory_declined(
+    agent: &Agent,
+    from_name: &str,
+    to: Uuid,
+    position: Vector3,
+    offered: u8,
+    transaction: Uuid,
+    trash: Uuid,
+) -> Outgoing {
+    let dialog = match offered {
+        IM_TASK_INVENTORY_OFFERED => IM_TASK_INVENTORY_ACCEPTED,
+        _ => IM_INVENTORY_DECLINED,
+    };
+    instant_message_with(agent, from_name, to, position, dialog, transaction, "", trash.as_bytes())
+}
+
+/// An offer of friendship to the avatar `to`, as a viewer builds it: the
+/// folder for calling cards as the id, `text` as the message.
+pub fn friendship_offered(agent: &Agent, from_name: &str, to: Uuid, position: Vector3, folder: Uuid, text: &str) -> Outgoing {
+    instant_message_with(agent, from_name, to, position, IM_FRIENDSHIP_OFFERED, folder, text, &[0])
+}
+
+/// AcceptFriendship, Low 297: TransactionID, then one FolderData block
+/// with the folder for the calling card. `transaction` is the `ID` the
+/// offer came with.
+pub fn accept_friendship(agent: &Agent, transaction: Uuid, folder: Uuid) -> Outgoing {
+    Writer::agent(agent)
+        .uuid(transaction)
+        .u8(1) // FolderData block count
+        .uuid(folder)
+        .finish(ACCEPT_FRIENDSHIP, false)
+}
+
+/// DeclineFriendship, Low 298: TransactionID, the `ID` the offer came with.
+pub fn decline_friendship(agent: &Agent, transaction: Uuid) -> Outgoing {
+    Writer::agent(agent).uuid(transaction).finish(DECLINE_FRIENDSHIP, false)
 }
 
 /// ImprovedInstantMessage, Low 254, Zerocoded, to a group: the recipient
@@ -1139,6 +1204,9 @@ pub enum Incoming {
         owner_name: String,
         /// The permission bits asked for.
         questions: i32,
+        /// The experience the request is made for, from the block newer
+        /// simulators add: none without the block or with a null id.
+        experience: Option<Uuid>,
     },
     /// Who owns an object, in answer to RequestObjectPropertiesFamily.
     ObjectPropertiesFamily {
@@ -1451,12 +1519,16 @@ pub fn decode(id: MessageId, body: &[u8]) -> Decoded<Incoming> {
         SCRIPT_QUESTION => {
             let (object, item) = (r.uuid()?, r.uuid()?);
             let (object_name, owner_name) = (text(r.variable1()?), text(r.variable1()?));
+            let questions = r.u32()? as i32;
+            // Without the block there is nothing more to read.
+            let experience = r.uuid().ok().filter(|id| !id.is_nil());
             Incoming::ScriptQuestion {
                 object,
                 item,
                 object_name,
                 owner_name,
-                questions: r.u32()? as i32,
+                questions,
+                experience,
             }
         }
         // ScriptDialog, Low 190: ObjectID, FirstName Variable 1, LastName
@@ -2171,15 +2243,23 @@ pub mod testing {
         body
     }
 
-    /// A ScriptQuestion, with the Experience block newer simulators add.
-    pub fn script_question(object: Uuid, item: Uuid, object_name: &str, owner_name: &str, questions: i32, experience: bool) -> Vec<u8> {
+    /// A ScriptQuestion; `experience` is the Experience block newer
+    /// simulators add, with a null id when the request names none.
+    pub fn script_question(
+        object: Uuid,
+        item: Uuid,
+        object_name: &str,
+        owner_name: &str,
+        questions: i32,
+        experience: Option<Uuid>,
+    ) -> Vec<u8> {
         let mut body = object.as_bytes().to_vec();
         body.extend(item.as_bytes());
         body.extend(string1(object_name));
         body.extend(string1(owner_name));
         body.extend(questions.to_le_bytes());
-        if experience {
-            body.extend([0; 16]);
+        if let Some(experience) = experience {
+            body.extend(experience.as_bytes());
         }
         body
     }
@@ -3620,8 +3700,10 @@ mod tests {
     #[test]
     fn decodes_script_question_with_and_without_the_experience_block() {
         let (object, item) = (Uuid::from_bytes([1; 16]), Uuid::from_bytes([2; 16]));
-        for experience in [false, true] {
-            let body = script_question(object, item, "Dance Ball", "Jane Doe", 0x8010, experience);
+        let realms = Uuid::from_bytes([3; 16]);
+        // Without the block, with a null id, and with an experience.
+        for (block, experience) in [(None, None), (Some(Uuid::nil()), None), (Some(realms), Some(realms))] {
+            let body = script_question(object, item, "Dance Ball", "Jane Doe", 0x8010, block);
             assert_eq!(
                 decode(low(188), &body),
                 Ok(Incoming::ScriptQuestion {
@@ -3630,10 +3712,11 @@ mod tests {
                     object_name: "Dance Ball".into(),
                     owner_name: "Jane Doe".into(),
                     questions: 0x8010,
+                    experience,
                 })
             );
         }
-        let body = script_question(object, item, "Dance Ball", "Jane Doe", 0x10, false);
+        let body = script_question(object, item, "Dance Ball", "Jane Doe", 0x10, None);
         assert_eq!(decode(low(188), &body[..body.len() - 1]), Err(DecodeError));
     }
 
@@ -3825,6 +3908,68 @@ mod tests {
         let msg = request_object_properties_family(&agent(), object);
         assert_eq!((msg.id, msg.zerocoded), (medium(5), true));
         assert_eq!(msg.body, [agent_prefix(), vec![0; 4], vec![0x0B; 16]].concat());
+    }
+
+    #[test]
+    fn friendship_answers_name_the_transaction_and_the_folder() {
+        let (transaction, folder) = (Uuid::from_bytes([0x0D; 16]), Uuid::from_bytes([0x0E; 16]));
+        let accepted = accept_friendship(&agent(), transaction, folder);
+        assert_eq!((accepted.id, accepted.zerocoded), (low(297), false));
+        // TransactionID, the FolderData count, FolderID.
+        assert_eq!(accepted.body, [agent_prefix(), vec![0x0D; 16], vec![1], vec![0x0E; 16]].concat());
+        let declined = decline_friendship(&agent(), transaction);
+        assert_eq!((declined.id, declined.zerocoded), (low(298), false));
+        assert_eq!(declined.body, [agent_prefix(), vec![0x0D; 16]].concat());
+        assert_eq!(
+            (name(low(297)), name(low(298))),
+            ("AcceptFriendship".to_string(), "DeclineFriendship".to_string())
+        );
+    }
+
+    /// The body of an instant message to `[0x0F; 16]` from `[1.0, 2.0,
+    /// 3.0]`, as `Sit Bot`.
+    fn im_body(dialog: u8, id: [u8; 16], text: &str, bucket: &[u8]) -> Vec<u8> {
+        let mut message = text.as_bytes().to_vec();
+        message.push(0);
+        [
+            agent_prefix(),
+            vec![0],         // FromGroup
+            vec![0x0F; 16],  // ToAgentID
+            vec![0; 4 + 16], // ParentEstateID, RegionID
+            [1.0f32, 2.0, 3.0].iter().flat_map(|f| f.to_le_bytes()).collect(),
+            vec![0, dialog], // Offline, Dialog
+            id.to_vec(),     // ID
+            vec![0; 4],      // Timestamp
+            vec![8],
+            b"Sit Bot\0".to_vec(),
+            (message.len() as u16).to_le_bytes().to_vec(),
+            message,
+            (bucket.len() as u16).to_le_bytes().to_vec(),
+            bucket.to_vec(),
+            vec![0; 4], // EstateBlock
+            vec![0],    // MetaData block count
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn declines_and_the_friendship_offer_are_instant_messages_of_their_dialogs() {
+        let (to, id, folder) = (
+            Uuid::from_bytes([0x0F; 16]),
+            Uuid::from_bytes([0x0D; 16]),
+            Uuid::from_bytes([0x0E; 16]),
+        );
+        let at = [1.0, 2.0, 3.0];
+        let lure = teleport_offer_declined(&agent(), "Sit Bot", to, at, id);
+        assert_eq!((lure.id, lure.zerocoded), (low(254), true));
+        assert_eq!(lure.body, im_body(24, [0x0D; 16], "", &[0]));
+        // An avatar's offer is declined; an object's is accepted into the Trash.
+        for (offered, answer) in [(IM_INVENTORY_OFFERED, 6), (IM_TASK_INVENTORY_OFFERED, 10)] {
+            let msg = inventory_declined(&agent(), "Sit Bot", to, at, offered, id, folder);
+            assert_eq!(msg.body, im_body(answer, [0x0D; 16], "", &[0x0E; 16]), "{offered}");
+        }
+        let offer = friendship_offered(&agent(), "Sit Bot", to, at, folder, "Will you be my friend?");
+        assert_eq!(offer.body, im_body(38, [0x0E; 16], "Will you be my friend?", &[0]));
     }
 
     #[test]

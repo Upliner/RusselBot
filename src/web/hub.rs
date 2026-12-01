@@ -115,6 +115,10 @@ const GROUPS_CHANGED: &str = "event: groups\ndata: -\n\n";
 /// nothing, and is not kept.
 const DIALOGS_CHANGED: &str = "event: dialogs\ndata: -\n\n";
 
+/// The event that says a request other than an invitation began or
+/// stopped waiting: it carries nothing, and is not kept.
+const REQUESTS_CHANGED: &str = "event: requests\ndata: -\n\n";
+
 /// A recorded transaction as an event: the twelve fields of its row.
 fn money_event(id: &str, transaction: &Transaction) -> String {
     let fields = transaction.fields();
@@ -203,6 +207,13 @@ impl Hub {
     /// asks for the dialogs again.
     pub fn dialogs_changed(&mut self) {
         let event: Arc<str> = DIALOGS_CHANGED.into();
+        self.publish(&event);
+    }
+
+    /// A request began or stopped waiting: every page is told, so that it
+    /// asks for the waiting requests again.
+    pub fn requests_changed(&mut self) {
+        let event: Arc<str> = REQUESTS_CHANGED.into();
         self.publish(&event);
     }
 
@@ -487,6 +498,23 @@ mod tests {
         let (sender, later) = self::page();
         hub.subscribe(None, sender, "s");
         assert!(!got(&later).contains("event: groups"));
+    }
+
+    #[test]
+    fn a_change_of_the_waiting_requests_is_sent_and_not_kept() {
+        let mut hub = Hub::new(START);
+        let (sender, page) = page();
+        hub.subscribe(None, sender, "s");
+        got(&page);
+        hub.requests_changed();
+        assert_eq!(got(&page), "event: requests\ndata: -\n\n");
+        // Neither of the other two words stands in for it.
+        hub.groups_changed();
+        hub.dialogs_changed();
+        assert!(!got(&page).contains("event: requests"));
+        let (sender, later) = self::page();
+        hub.subscribe(None, sender, "s");
+        assert!(!got(&later).contains("event: requests"));
     }
 
     #[test]

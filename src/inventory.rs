@@ -39,6 +39,8 @@ pub const ASSET_ANIMATION: i32 = 20;
 pub const ASSET_GESTURE: i32 = 21;
 pub const ASSET_LINK: i32 = 24;
 pub const ASSET_LINK_FOLDER: i32 = 25;
+/// The folder type of the Trash, which is the type of no asset.
+pub const FOLDER_TRASH: i32 = 14;
 // Inventory types (llinventorytype.h) of the items the tests make.
 #[cfg(test)]
 const INV_OBJECT: i32 = 6;
@@ -737,6 +739,10 @@ pub enum What {
     /// The folder an item of this asset type is filed in when it is given
     /// to the avatar. Answered with `Outcome::Folder`.
     SystemFolder(i32),
+    /// The folder directly under the top of My Inventory that the grid
+    /// marks with this folder type, such as the Trash; a failure where
+    /// there is none. Answered with `Outcome::Folder`.
+    FolderOfType(i32),
 }
 
 /// One command's work for the worker.
@@ -1037,6 +1043,22 @@ impl Service<'_> {
         Ok(found.map_or(self.root, |folder| folder.id))
     }
 
+    /// The folder directly under the top of My Inventory that has this
+    /// folder type. Unlike `system_folder` it has no other folder to fall
+    /// back on: what is sent to the Trash must not land elsewhere.
+    fn folder_of_type(&self, folder_type: i32) -> Result<Uuid, Failed> {
+        let top = self.folder(self.root, true, false)?;
+        let found = top.folders.iter().find(|folder| folder.folder_type == folder_type);
+        found.map(|folder| folder.id).ok_or_else(|| {
+            let what = match folder_type {
+                FOLDER_TRASH => "Trash".to_string(),
+                ASSET_CALLING_CARD => "Calling Cards".to_string(),
+                other => format!("system folder of type {other}"),
+            };
+            Failed::Reason(format!("the inventory has no {what} folder"))
+        })
+    }
+
     /// The links in the Current Outfit folder.
     fn outfit_links(&self, folder: Uuid) -> Result<Vec<Item>, Failed> {
         let contents = self.folder(folder, false, true)?;
@@ -1246,6 +1268,7 @@ impl Service<'_> {
             What::Wear(item) => Outcome::Outfit(self.wear(item)?),
             What::TakeOff(clothes) => Outcome::Outfit(self.take_off(clothes)?),
             What::SystemFolder(asset_type) => Outcome::Folder(self.system_folder(*asset_type)?),
+            What::FolderOfType(folder_type) => Outcome::Folder(self.folder_of_type(*folder_type)?),
         })
     }
 }
@@ -3142,9 +3165,20 @@ mod grid_tests {
         // A folder that is given goes to the top without a look.
         assert_eq!(folder(ASSET_FOLDER), ROOT);
         assert_eq!(rig.asked(), [] as [&str; 0]);
+        // The Trash and Calling Cards are found by their type, and
+        // nothing stands in for one that is not there.
+        let trash = Uuid::from_u128(0x709);
+        rig.grid().folders.push((trash, ROOT, "Trash".to_string(), FOLDER_TRASH));
+        assert_eq!(rig.run(What::FolderOfType(FOLDER_TRASH)), Ok(Outcome::Folder(trash)));
+        assert_eq!(rig.asked(), ["folders: My Inventory folders"]);
+        match rig.run(What::FolderOfType(ASSET_CALLING_CARD)) {
+            Err(Failed::Reason(reason)) => assert!(reason.contains("no Calling Cards folder"), "{reason}"),
+            other => panic!("unexpected {other:?}"),
+        }
         // A grid that does not answer is the job's failure.
         rig.grid().fail_reads = true;
         assert!(rig.run(What::SystemFolder(ASSET_NOTECARD)).is_err());
+        assert!(rig.run(What::FolderOfType(FOLDER_TRASH)).is_err());
     }
 
     #[test]

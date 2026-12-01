@@ -58,6 +58,7 @@
       friendsBusy: false,
       groups: freshGroups(),  // the Groups tab
       dialogs: freshDialogs(),  // the Dialogs tab
+      requests: freshRequests(),  // what waits for an answer, on three tabs
       inventory: { root: null, attachedOnly: false, attached: null, started: false },
       history: [],            // console lines sent
       historyAt: -1,
@@ -337,6 +338,10 @@
       // A dialog began or stopped waiting: not kept, not replayed.
       refreshDialogs(true);
     });
+    source.addEventListener('requests', function () {
+      // A request began or stopped waiting: not kept, not replayed.
+      refreshRequests();
+    });
     source.addEventListener('money', function (event) {
       if (event.lastEventId) { lastId = event.lastEventId; }
       addTransaction(transaction(fields(event)));
@@ -352,7 +357,7 @@
       // The bot is there now: what waits may have changed meanwhile. Once
       // found again, `refreshOwn` asks already.
       if (first && !wasLost && !groupsState().busy) { refreshGroups(true); }
-      if (first && !wasLost) { refreshDialogs(true); }
+      if (first && !wasLost) { refreshDialogs(true); refreshRequests(); }
     });
     source.onerror = function () {
       // The browser would try again at a pace of its own, and without
@@ -391,6 +396,7 @@
     if (state.payeesAsked && canPay()) { refreshPayees(true); }
     refreshGroups(true);
     refreshDialogs(true);
+    refreshRequests();
   }
 
   // ----------------------------------------------------------------- login
@@ -1191,7 +1197,9 @@
   function ensureConversation(key, kind, id) {
     var conv = state.convs[key];
     if (!conv) {
-      conv = { key: key, kind: kind, id: id, name: '', display: '', messages: [], unread: 0, draft: '', last: 0, opened: 0 };
+      // `past` holds the teleport offers and requests that stopped waiting
+      // since the page was loaded; `asked` says a request made it.
+      conv = { key: key, kind: kind, id: id, name: '', display: '', messages: [], unread: 0, draft: '', last: 0, opened: 0, past: [], asked: false };
       state.convs[key] = conv;
     }
     return conv;
@@ -1241,7 +1249,7 @@
       conv.messages = [];
       conv.unread = 0;
       conv.last = 0;
-      if (!conv.opened && state.conv !== key) { delete state.convs[key]; }
+      if (!conv.opened && !conv.asked && state.conv !== key) { delete state.convs[key]; }
     });
     renderConversations();
     renderConversation();
@@ -1266,18 +1274,38 @@
     var list = $('im-conversations');
     clear(list);
     var convs = Object.keys(state.convs).map(function (key) { return state.convs[key]; });
-    convs.sort(function (a, b) { return (b.last || b.opened) - (a.last || a.opened); });
+    // Those of which a request waits come first; then by the newest of
+    // what each holds, a message or a waiting request.
+    var asking = {};
+    var newest = {};
+    requestsOn('im').forEach(function (request) {
+      var key = 'a:' + request.id;
+      asking[key] = true;
+      newest[key] = Math.max(newest[key] || 0, request.time);
+    });
+    var when = function (conv) { return Math.max(conv.last || conv.opened || 0, newest[conv.key] || 0); };
+    convs.sort(function (a, b) {
+      var first = (asking[b.key] ? 1 : 0) - (asking[a.key] ? 1 : 0);
+      return first !== 0 ? first : when(b) - when(a);
+    });
     var unread = 0;
+    var asks = 0;
     convs.forEach(function (conv) {
       unread += conv.unread;
       var item = el('li', conv.key === state.conv ? 'current' : null);
       item.appendChild(el('span', 'label', conversationTitle(conv)));
+      if (asking[conv.key]) {
+        asks++;
+        var ask = el('span', 'count ask', '!');
+        ask.title = 'A request waits';
+        item.appendChild(ask);
+      }
       if (conv.unread > 0) { item.appendChild(el('span', 'count', String(conv.unread))); }
       item.addEventListener('click', function () { choose(conv.key); });
       list.appendChild(item);
     });
     if (convs.length === 0) { list.appendChild(el('li', 'more', 'None yet.')); }
-    show($('mark-im'), unread > 0);
+    show($('mark-im'), unread > 0 || asks > 0);
   }
 
   function messageNode(rec) {
@@ -1308,14 +1336,36 @@
     clear(log);
     $('im-title').textContent = conv ? conversationTitle(conv) : 'No conversation chosen';
     renderImPay();
+    renderImButtons();
+    renderImRequests();
     var canAnswer = !!conv && (conv.kind === 'avatar' || conv.kind === 'name');
     show($('im-form'), canAnswer);
     show($('im-readonly'), !!conv && !canAnswer);
-    show($('im-close'), !!conv && conv.messages.length === 0);
-    if (!conv) { return; }
-    conv.messages.forEach(function (rec) { log.appendChild(messageNode(rec)); });
+    show($('im-close'), !!conv && conv.messages.length === 0 && !conv.asked);
+    if (!conv) { requestsState().logShown = ''; return; }
+    fillImLog(conv);
     $('im-text').value = conv.draft;
     scrollToEnd(log);
+  }
+
+  // The conversation's messages and, where their time puts them, the
+  // lines of its teleport offers and requests to be teleported: those
+  // that wait, with their buttons, and those that stopped waiting since
+  // the page was loaded, without.
+  function fillImLog(conv) {
+    var log = $('im-log');
+    clear(log);
+    var entries = conv.messages.map(function (rec, at) {
+      return { time: rec.time, at: at, node: function () { return messageNode(rec); } };
+    });
+    var lines = conversationLines(conv);
+    lines.forEach(function (line, at) {
+      entries.push({ time: line.request.time, at: conv.messages.length + at, node: function () { return lineNode(line); } });
+    });
+    // A message and a line of one second stay in the order they came in.
+    entries.sort(function (a, b) { return a.time - b.time || a.at - b.at; });
+    entries.forEach(function (entry) { log.appendChild(entry.node()); });
+    requestsState().logShown = linesShown(conv, lines);
   }
 
   function choose(key) {
@@ -1436,6 +1486,7 @@
     moneyNote.classList.toggle('error', !!note);
     show(moneyNote, moneyText !== '');
     renderInviteFriends();
+    renderImButtons();
   }
 
   function friendsAnswer(result) {
@@ -1474,7 +1525,7 @@
     });
     $('im-close').addEventListener('click', function () {
       var key = state.conv;
-      if (key && state.convs[key] && state.convs[key].messages.length === 0) { delete state.convs[key]; }
+      if (key && state.convs[key] && state.convs[key].messages.length === 0 && !state.convs[key].asked) { delete state.convs[key]; }
       state.conv = null;
       $('im-text').value = '';
       renderConversations();
@@ -1500,6 +1551,18 @@
         renderConversations();
       }
     });
+    // Ask the avatar of the conversation for a teleport, or offer it
+    // friendship: each a command with its UUID and without a message.
+    $('im-tp').addEventListener('click', function () {
+      var conv = state.conv ? state.convs[state.conv] : null;
+      if (!conv || conv.kind !== 'avatar') { return; }
+      act($('im-tp'), 'im-tp', 'Teleport request to ' + conversationTitle(conv), ['requesttp', conv.id], false);
+    });
+    $('im-friend').addEventListener('click', function () {
+      var conv = state.conv ? state.convs[state.conv] : null;
+      if (!conv || conv.kind !== 'avatar') { return; }
+      act($('im-friend'), 'im-friend', 'Friendship offer to ' + conversationTitle(conv), ['addfriend', conv.id], false);
+    });
     // Pay in an avatar's conversation: the Money tab, with that avatar as
     // the payee by its UUID and nothing sent.
     $('im-pay').addEventListener('click', function () {
@@ -1512,6 +1575,383 @@
       state.focusAmount = true;
       window.location.hash = '#money';
     });
+  }
+
+  // -------------------------------------------------- requests that wait
+
+  // What waits for an answer besides invitations and dialogs: the lines
+  // of `perms waiting`. `acting` holds the command of a row that is under
+  // way or its error; `outcomes` what became of a request this page
+  // answered; `known` the requests of the list before. All three go by a
+  // request's key, its number and the time it arrived: a bot that was
+  // started anew counts from 1 again.
+  function freshRequests() {
+    return { list: null, error: '', busy: false, again: false, acting: {}, outcomes: {}, known: {}, logShown: '' };
+  }
+
+  function requestsState() {
+    if (!state.requests) { state.requests = freshRequests(); }
+    return state.requests;
+  }
+
+  // A request as a line of `perms waiting` gives it: number, time, kinds,
+  // `avatar` or `object`, the sender's UUID and name, then of an object's
+  // owner what it is, its UUID and its name, the type of what is offered
+  // or the experience's UUID, and the message or the name.
+  function requestOf(f) {
+    return {
+      number: f[0] || '',
+      key: (f[0] || '') + '@' + (f[1] || ''),
+      time: parseInt(f[1], 10) || 0,
+      kinds: (f[2] || '').split(',').filter(function (kind) { return kind !== ''; }),
+      sender: f[3] || '',
+      id: (f[4] || '').toLowerCase(),
+      name: f[5] || '',
+      ownerSort: f[6] || '',
+      ownerId: f[7] || '',
+      ownerName: f[8] || '',
+      detail: f[9] || '',
+      text: f[10] || ''
+    };
+  }
+
+  var SCRIPT_KINDS = ['anim', 'attach', 'controls', 'camera', 'experience'];
+
+  // The tab a request is shown on: what an avatar offers or asks in its
+  // conversation, what an object offers above the inventory, what a
+  // script asks among the dialogs.
+  function placeOf(request) {
+    var kind = request.kinds[0] || '';
+    if (SCRIPT_KINDS.indexOf(kind) >= 0) { return 'dialogs'; }
+    if (kind === 'inventory' && request.sender === 'object') { return 'inventory'; }
+    if (request.sender === 'avatar' && ['tp', 'tprequest', 'friend', 'inventory'].indexOf(kind) >= 0) { return 'im'; }
+    return '';
+  }
+
+  function requestsOn(place) {
+    return (requestsState().list || []).filter(function (request) { return placeOf(request) === place; });
+  }
+
+  // A teleport offer and a request to be teleported are lines among the
+  // messages of their conversation, as a viewer shows them.
+  function isLine(request) {
+    return placeOf(request) === 'im' && (request.kinds[0] === 'tp' || request.kinds[0] === 'tprequest');
+  }
+
+  function loadRequests() {
+    var requests = requestsState();
+    requests.busy = true;
+    return run(['perms', 'waiting'], true).then(function (result) {
+      if (state.requests !== requests) { return; }
+      requests.busy = false;
+      if (result.ok) {
+        requests.error = '';
+        settleRequests(listing(result.text).map(requestOf));
+      } else {
+        requests.error = result.text;
+      }
+      renderRequests();
+      if (requests.again) {
+        requests.again = false;
+        refreshRequests();
+      }
+    });
+  }
+
+  // Asks for the waiting requests, always as the page's own. While they
+  // are being asked for, another ask is made once they are answered.
+  function refreshRequests() {
+    if (!$('login').hidden) { return; }
+    var requests = requestsState();
+    if (requests.busy) { requests.again = true; return; }
+    loadRequests();
+  }
+
+  // Takes a new list in: an avatar of whom something waits has a
+  // conversation; a teleport offer or request that stopped waiting stays
+  // in its conversation as a line; what the page keeps for a row goes
+  // with the row.
+  function settleRequests(list) {
+    var requests = requestsState();
+    var waiting = {};
+    list.forEach(function (request) { waiting[request.key] = request; });
+    list.forEach(function (request) {
+      if (placeOf(request) !== 'im') { return; }
+      var conv = ensureConversation('a:' + request.id, 'avatar', request.id);
+      if (!conv.name && !unknown(request.name)) { conv.name = request.name; }
+      conv.asked = true;
+    });
+    Object.keys(requests.known).forEach(function (key) {
+      var was = requests.known[key];
+      if (waiting[key] || !isLine(was)) { return; }
+      var conv = state.convs['a:' + was.id];
+      if (conv && !conv.past.some(function (past) { return past.key === key; })) { conv.past.push(was); }
+    });
+    // One that waits again, as after an acceptance that failed, is no
+    // line of the past.
+    Object.keys(state.convs).forEach(function (key) {
+      var conv = state.convs[key];
+      conv.past = conv.past.filter(function (past) { return !waiting[past.key]; });
+    });
+    Object.keys(requests.acting).forEach(function (key) {
+      var acting = requests.acting[key];
+      if (waiting[key] || acting.kind === 'wait') { return; }
+      if (acting.kind === 'error') { notify('request:' + key, acting.what, acting.text, true); }
+      delete requests.acting[key];
+    });
+    requests.known = waiting;
+    requests.list = list;
+  }
+
+  // Accept or Decline of a request's row: the command with the first of
+  // the request's kinds and its number. The row says that it is under
+  // way, then shows its error; the requests are asked for again.
+  function answerRequest(request, verb) {
+    var requests = requestsState();
+    var key = request.key;
+    var now = requests.acting[key];
+    if (now && now.kind === 'wait') { return; }
+    var what = (verb === 'accept' ? 'Accept: ' : 'Decline: ') + requestTitle(request);
+    dismiss('request:' + key);
+    requests.acting[key] = { kind: 'wait', text: verb === 'accept' ? acceptingText(request) : 'Declining…', what: what };
+    renderRequests();
+    run([verb, request.kinds[0], '#' + request.number], false).then(function (result) {
+      if (state.requests !== requests) { return; }
+      if (result.ok) {
+        delete requests.acting[key];
+        requests.outcomes[key] = verb === 'accept' ? 'accepted' : 'declined';
+        notify('request:' + key, what, result.text || 'done', false);
+        // A new friend is in the friend list without a press of its button.
+        if (verb === 'accept' && request.kinds[0] === 'friend') { refreshFriends(true); }
+      } else {
+        requests.acting[key] = { kind: 'error', text: result.text, what: what };
+      }
+      renderRequests();
+      refreshRequests();
+    });
+  }
+
+  function acceptingText(request) {
+    var kind = request.kinds[0];
+    if (kind === 'tp') { return 'Teleporting…'; }
+    if (kind === 'tprequest') { return 'Offering a teleport…'; }
+    return 'Accepting…';
+  }
+
+  function senderLabel(request) {
+    return unknown(request.name) ? (unknown(request.id) ? 'someone unknown' : request.id) : request.name;
+  }
+
+  // What a request is, in a few words, for a message of the page.
+  function requestTitle(request) {
+    var kind = request.kinds[0];
+    var from = senderLabel(request);
+    if (kind === 'tp') { return 'teleport offer of ' + from; }
+    if (kind === 'tprequest') { return 'request of ' + from + ' to be teleported'; }
+    if (kind === 'friend') { return 'friendship offer of ' + from; }
+    if (kind === 'inventory') { return offeredLabel(request) + ' offered by ' + from; }
+    return 'request ' + request.number + ' of ' + from;
+  }
+
+  // What an inventory offer offers: `notecard Rules`.
+  function offeredLabel(request) {
+    return ((request.detail || 'item') + ' ' + request.text).trim();
+  }
+
+  // The owner of an object: by name, by UUID where the list gives no
+  // name, as a group, and marked where the simulator did not confirm it.
+  function ownerLabel(request) {
+    if (request.ownerSort === 'group') { return 'a group'; }
+    var name = unknown(request.ownerName) ? (unknown(request.ownerId) ? '' : request.ownerId) : request.ownerName;
+    if (name === '') { return 'an unknown owner'; }
+    return request.ownerSort === 'avatar' ? name : name + ' (not confirmed)';
+  }
+
+  // Accept and Decline, off while a command of the row is under way, and
+  // below them what the command says.
+  function requestActs(request, into) {
+    var requests = requestsState();
+    var acting = requests.acting[request.key];
+    var busy = !!acting && acting.kind === 'wait';
+    var acts = el('div', 'acts');
+    [['Accept', 'accept'], ['Decline', 'decline']].forEach(function (pair) {
+      var button = rowButton(pair[0], function () { answerRequest(request, pair[1]); });
+      button.disabled = busy;
+      acts.appendChild(button);
+    });
+    into.appendChild(acts);
+    if (acting) {
+      var result = el('p', 'result ' + acting.kind, acting.text);
+      result.setAttribute('role', acting.kind === 'error' ? 'alert' : 'status');
+      into.appendChild(result);
+    }
+  }
+
+  // A row above a conversation's messages or above the inventory: what
+  // is offered, by whom or with what message, when, and the two buttons.
+  function requestRow(request, title, more) {
+    var row = el('li', 'request');
+    var who = el('div', 'who');
+    who.appendChild(el('div', 'title', title));
+    if (request.kinds[0] === 'friend' && request.text !== '') { who.appendChild(el('div', 'said', request.text)); }
+    var when = el('div', 'more', more.concat([timeLabel(request.time)]).join(' · '));
+    when.title = new Date(request.time * 1000).toLocaleString();
+    who.appendChild(when);
+    row.appendChild(who);
+    requestActs(request, row);
+    return row;
+  }
+
+  // The teleport offers and requests to be teleported of a conversation:
+  // those that wait and those that stopped waiting since the page was
+  // loaded, each with what became of it.
+  function conversationLines(conv) {
+    if (conv.kind !== 'avatar') { return []; }
+    var requests = requestsState();
+    var lines = requestsOn('im').filter(function (request) {
+      return isLine(request) && request.id === conv.id;
+    }).map(function (request) { return { request: request, outcome: '' }; });
+    conv.past.forEach(function (request) {
+      var acting = requests.acting[request.key];
+      var outcome = requests.outcomes[request.key] || (acting && acting.kind === 'wait' ? 'wait' : 'gone');
+      lines.push({ request: request, outcome: outcome });
+    });
+    return lines;
+  }
+
+  // What the lines of a conversation show, to tell whether they changed.
+  function linesShown(conv, lines) {
+    var requests = requestsState();
+    return conv.key + '|' + lines.map(function (line) {
+      var acting = requests.acting[line.request.key];
+      return line.request.key + ':' + line.outcome + ':' + (acting ? acting.kind + acting.text : '');
+    }).join('|');
+  }
+
+  // A teleport offer or a request to be teleported as a line of its
+  // conversation, set apart from the messages.
+  function lineNode(line) {
+    var request = line.request;
+    var past = line.outcome !== '';
+    var node = el('div', 'msg ask' + (past ? ' past' : ''));
+    var bubble = el('div', 'bubble');
+    var tag = el('span', 'tag', timeLabel(request.time));
+    tag.title = new Date(request.time * 1000).toLocaleString();
+    bubble.appendChild(tag);
+    var offer = request.kinds[0] === 'tp';
+    bubble.appendChild(el('div', 'what', senderLabel(request) + (offer ? ' offers a teleport.' : ' asks to be teleported to the avatar.')));
+    if (request.text !== '') { bubble.appendChild(el('div', 'said', request.text)); }
+    if (!past) {
+      requestActs(request, bubble);
+    } else {
+      var what = offer ? 'The offer' : 'The request';
+      var said = line.outcome === 'accepted' ? what + ' was accepted.'
+        : line.outcome === 'declined' ? what + ' was declined.'
+        : line.outcome === 'wait' ? requestsState().acting[request.key].text
+        : what + ' no longer waits.';
+      bubble.appendChild(el('div', 'outcome', said));
+    }
+    node.appendChild(bubble);
+    return node;
+  }
+
+  // The rows above the messages of the conversation shown: its friendship
+  // offers and inventory offers, oldest first; and the error of the list
+  // in their place.
+  function renderImRequests() {
+    var requests = requestsState();
+    var conv = state.conv ? state.convs[state.conv] : null;
+    var list = $('im-requests');
+    clear(list);
+    var error = $('im-requests-error');
+    var failed = requests.error !== '' && !!conv && conv.kind === 'avatar';
+    error.textContent = failed ? 'The waiting requests could not be read: ' + requests.error : '';
+    show(error, failed);
+    var rows = !conv || conv.kind !== 'avatar' || failed ? [] : requestsOn('im').filter(function (request) {
+      return !isLine(request) && request.id === conv.id;
+    });
+    rows.forEach(function (request) {
+      var title = request.kinds[0] === 'friend' ? 'Offers friendship' : 'Offers the ' + offeredLabel(request);
+      list.appendChild(requestRow(request, title, []));
+    });
+    show(list, rows.length > 0);
+  }
+
+  // The offers of objects, above the tree and above the attached view.
+  function renderInventoryOffers() {
+    var requests = requestsState();
+    var offers = requests.error !== '' ? [] : requestsOn('inventory');
+    var list = $('inventory-offers');
+    clear(list);
+    offers.forEach(function (request) {
+      list.appendChild(requestRow(request, offeredLabel(request), ['offered by the object ' + senderLabel(request) + ' of ' + ownerLabel(request)]));
+    });
+    show($('inventory-offers-box'), offers.length > 0);
+    var error = $('inventory-offers-error');
+    error.textContent = requests.error !== '' ? 'The waiting offers could not be read: ' + requests.error : '';
+    show(error, requests.error !== '');
+    show($('mark-inventory'), requestsOn('inventory').length > 0);
+  }
+
+  // What a script asks for, in words: a phrase for each kind, or the
+  // experience by its name, by its UUID where the list gives no name.
+  function askedText(request) {
+    if (request.kinds[0] === 'experience') {
+      return 'The avatar is asked to take part in the experience ' + (unknown(request.text) ? request.detail : request.text) + '.';
+    }
+    var phrases = {
+      anim: 'to animate the avatar',
+      attach: 'to attach its object to the avatar',
+      controls: 'to take the avatar\'s controls',
+      camera: 'to track or control the camera'
+    };
+    var wants = request.kinds.map(function (kind) { return phrases[kind] || kind; });
+    var last = wants.pop();
+    return 'The script wants ' + (wants.length > 0 ? wants.join(', ') + ' and ' : '') + last + '.';
+  }
+
+  // The permission requests and experience requests, above the dialogs
+  // that wait, the one with the highest number on top.
+  function renderDialogRequests() {
+    var requests = requestsState();
+    var list = $('dialogs-requests');
+    clear(list);
+    var rows = requests.error !== '' ? [] : requestsOn('dialogs');
+    rows.slice().reverse().forEach(function (request) {
+      var row = el('li', 'request');
+      row.appendChild(el('div', 'title', '#' + request.number + ' ' + senderLabel(request)));
+      var more = el('div', 'more', 'owned by ' + ownerLabel(request) + ' · ' + timeLabel(request.time));
+      more.title = new Date(request.time * 1000).toLocaleString();
+      row.appendChild(more);
+      row.appendChild(el('div', 'text', askedText(request)));
+      requestActs(request, row);
+      list.appendChild(row);
+    });
+    var error = $('dialogs-requests-error');
+    error.textContent = requests.error !== '' ? 'The waiting requests could not be read: ' + requests.error : '';
+    show(error, requests.error !== '');
+  }
+
+  // Shows the waiting requests where each belongs, and the marks.
+  function renderRequests() {
+    renderConversations();
+    renderImRequests();
+    var conv = state.conv ? state.convs[state.conv] : null;
+    show($('im-close'), !!conv && conv.messages.length === 0 && !conv.asked);
+    // The log is drawn again only when its lines changed, and stays
+    // where the operator reads it unless that is its end.
+    if (conv) {
+      var lines = conversationLines(conv);
+      if (linesShown(conv, lines) !== requestsState().logShown) {
+        var log = $('im-log');
+        var end = atEnd(log);
+        var top = log.scrollTop;
+        fillImLog(conv);
+        if (end) { scrollToEnd(log); } else { log.scrollTop = top; }
+      }
+    }
+    renderInventoryOffers();
+    renderDialogs();
   }
 
   // ---------------------------------------------------------------- groups
@@ -2308,7 +2748,8 @@
     show(closedNote, closed.length === 0);
     show($('dialogs-closed'), dialogs.history && dialogs.all);
 
-    show($('mark-dialogs'), waiting.length > 0);
+    renderDialogRequests();
+    show($('mark-dialogs'), waiting.length > 0 || requestsOn('dialogs').length > 0);
     if (typing) {
       var box = list.querySelector('input[data-dialog="' + typing + '"]');
       if (box) {
@@ -2712,6 +3153,17 @@
   function renderImPay() {
     var conv = state.conv ? state.convs[state.conv] : null;
     show($('im-pay'), canPay() && !!conv && conv.kind === 'avatar');
+  }
+
+  // The buttons that ask an avatar for a teleport and offer it
+  // friendship: for a conversation with an avatar whose UUID is known,
+  // the second not for one the friend list has.
+  function renderImButtons() {
+    var conv = state.conv ? state.convs[state.conv] : null;
+    var avatar = !!conv && conv.kind === 'avatar';
+    var friend = avatar && (state.friends || []).some(function (known) { return known.id.toLowerCase() === conv.id; });
+    show($('im-tp'), avatar);
+    show($('im-friend'), avatar && !friend);
   }
 
   function renderPayControls() {
@@ -3236,6 +3688,7 @@
     renderInvitations();
     renderDialogs();
     renderInventory();
+    renderInventoryOffers();
     renderTransactions();
     renderPayees();
     renderDescription();

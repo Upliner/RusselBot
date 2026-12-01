@@ -1,7 +1,7 @@
 //! The single TOML config file: model, defaults and validation.
 
 use crate::payments::{Interface, PaymentsConfig, MAX_AMOUNT};
-use crate::perms::{Entry, Kind, Rule, Rules, KINDS};
+use crate::perms::{Entry, Kind, Rule, Rules, CONFIG_KINDS};
 use crate::startup::{self, Line};
 use md5::{Digest, Md5};
 use serde::Deserialize;
@@ -558,12 +558,18 @@ fn perms(value: Option<toml::Value>) -> Result<Rules, ConfigError> {
             return err(format!("`perms` has no key `{name}`; its keys are `autoaccept` and `except`"));
         }
         let toml::Value::Table(kinds) = value else {
-            return err(format!("`perms.{name}` must be a table whose keys are kinds of request: {KINDS}"));
+            return err(format!(
+                "`perms.{name}` must be a table whose keys are kinds of request: {CONFIG_KINDS}"
+            ));
         };
         for (kind_name, value) in kinds {
             let key = format!("perms.{name}.{kind_name}");
-            let Some(kind) = Kind::parse(kind_name) else {
-                return err(format!("`{key}` is no kind of request; the kinds are {KINDS}"));
+            // The table is deprecated and takes the kinds it always took;
+            // the newer ones are set with `perms` commands.
+            let Some(kind) = Kind::parse_config(kind_name) else {
+                return err(format!(
+                    "`{key}` is no kind of request this table takes; its kinds are {CONFIG_KINDS}"
+                ));
             };
             match (name.as_str(), value) {
                 ("autoaccept", toml::Value::String(all)) if all == "all" => rules.set_rule(kind, Rule::All),
@@ -2011,6 +2017,20 @@ mod tests {
             "{unknown}"
         );
         assert!(rejected("[perms.except]\nmoney = []\n").contains("`perms.except.money` is no kind"));
+        // The kinds that came after the startup script took the table's
+        // place are set with `perms` commands, not here.
+        for newer in ["tprequest", "friend", "experience"] {
+            let message = rejected(&format!("[perms.autoaccept]\n{newer} = \"all\"\n"));
+            assert!(
+                message.contains(&format!("`perms.autoaccept.{newer}` is no kind of request")),
+                "{message}"
+            );
+            assert!(
+                message.contains("`camera` and `group`") && !message.contains("`friend`,"),
+                "{message}"
+            );
+            assert!(rejected(&format!("[perms.except]\n{newer} = []\n")).contains(&format!("`perms.except.{newer}`")));
+        }
 
         let malformed = rejected("[perms.autoaccept]\ntp = [\"Jane van Doe\"]\n");
         assert!(malformed.contains("`perms.autoaccept.tp`"), "{malformed}");

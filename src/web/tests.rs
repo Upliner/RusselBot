@@ -64,6 +64,12 @@ fn main_loop(incoming: &Receiver<Event>) {
                     Request::Dialog(crate::control::DialogRequest::List { all }) => {
                         Response::Ok(Some(format!("dialog list all: {all} own: {own}")))
                     }
+                    Request::Perms(crate::control::PermsRequest::Waiting) => Response::Ok(Some(format!("perms waiting own: {own}"))),
+                    // A request was declined: the word that what waits changed.
+                    Request::Decline { .. } => {
+                        hub.requests_changed();
+                        Response::Ok(None)
+                    }
                     // A dialog was closed: the word that the dialogs changed.
                     Request::Dialog(crate::control::DialogRequest::Ignore(_)) => {
                         hub.dialogs_changed();
@@ -700,7 +706,13 @@ fn only_the_two_listings_are_taken_as_the_pages_own() {
     assert_eq!(own("group\tinvitations"), "ok\tgroup invitations own: true\n");
     assert_eq!(own("dialog\tlist"), "ok\tdialog list all: false own: true\n");
     assert_eq!(own("dialog\tlist\tall"), "ok\tdialog list all: true own: true\n");
+    assert_eq!(own("perms\twaiting"), "ok\tperms waiting own: true\n");
     for line in [
+        "perms\tstatus",
+        "perms\tautoaccept\ttp\tall",
+        "accept\ttp",
+        "decline\ttp",
+        "addfriend\tAnn Poe",
         "say\thello",
         "scan\t20",
         "status",
@@ -716,7 +728,7 @@ fn only_the_two_listings_are_taken_as_the_pages_own() {
             "{line}: {answer}"
         );
         assert!(
-            answer.contains("`group invitations`, `dialog list` and `dialog list all`"),
+            answer.contains("`group invitations`, `dialog list`, `dialog list all` and `perms waiting`"),
             "{answer}"
         );
     }
@@ -787,6 +799,19 @@ fn group_messages_and_the_word_that_the_groups_changed_reach_the_page() {
     let mut later = server.stream("/api/events", &[]);
     assert_eq!(later.event(), "event: reset\ndata: -\n");
     assert!(later.event().starts_with("event: group\n"));
+    assert!(later.event().starts_with("event: status\n"));
+}
+
+#[test]
+fn the_word_that_the_waiting_requests_changed_reaches_the_page_and_is_not_kept() {
+    let server = serving(None);
+    let mut page = server.stream("/api/events", &[]);
+    assert_eq!(page.opening(), [] as [&str; 0]);
+    assert_eq!(body(&server.post("/api/command", &[], "decline\ttp")), "ok\n");
+    assert_eq!(page.event(), "event: requests\ndata: -\n");
+    // A page that opens later does not get the word.
+    let mut later = server.stream("/api/events", &[]);
+    assert_eq!(later.event(), "event: reset\ndata: -\n");
     assert!(later.event().starts_with("event: status\n"));
 }
 

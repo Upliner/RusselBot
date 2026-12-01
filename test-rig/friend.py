@@ -10,8 +10,17 @@ commands. Stands in for doing the same with a viewer.
   hide   logs in as `Rig Owner` and takes away the bot's right to see when
          `Rig Owner` is online.
   show   logs in as `Rig Owner` and gives that right back.
+  offer [MESSAGE]
+         logs in as `Rig Owner`, offers the running bot friendship and
+         prints what comes back within a minute: an acceptance, a decline
+         (OpenSimulator passes one on; a viewer would not show it) or nothing.
+  await  logs in as `Rig Owner`, waits a minute for a friendship offer from
+         `Sit Bot` (the bot's `addfriend`) and accepts it.
+  tprequest [MESSAGE]
+         logs in as `Rig Owner`, asks to be teleported to the bot's avatar
+         and prints whether a teleport offer came back within a minute.
 
-Usage: friend.py make | end | hide | show"""
+Usage: friend.py make | end | hide | show | await | offer [MESSAGE] | tprequest [MESSAGE]"""
 import hashlib, re, socket, struct, sys, time, urllib.request, uuid
 
 LOGIN = "http://127.0.0.1:9000/"
@@ -113,20 +122,46 @@ class Avatar:
             if mid == ("H", 1):
                 self.send(b"\x02", payload[:1], reliable=False)
 
-    def offer_friendship(self, to):
-        """ImprovedInstantMessage with dialog 38, FriendshipOffered."""
+    def im(self, to, dialog, text, im_id=None):
+        """ImprovedInstantMessage, Low 254, with this dialog."""
         name = self.name.encode() + b"\0"
-        text = b"Will you be my friend?\0"
+        text = text.encode() + b"\0"
         im = self.agent + self.session + bytes([0]) + to.bytes + struct.pack("<I", 0) + bytes(16) + bytes(12)
-        im += bytes([0, 38]) + self.agent + struct.pack("<I", 0) + bytes([len(name)]) + name
+        im += bytes([0, dialog]) + (self.agent if im_id is None else im_id) + struct.pack("<I", 0) + bytes([len(name)]) + name
         im += struct.pack("<H", len(text)) + text + struct.pack("<H", 0) + struct.pack("<I", 0) + bytes([0])
         self.send(low(254), im)
+
+    def offer_friendship(self, to, text="Will you be my friend?"):
+        """ImprovedInstantMessage with dialog 38, FriendshipOffered."""
+        self.im(to, 38, text)
         self.idle(2)
+
+    def wait_im(self, dialogs, sender, seconds):
+        """Waits for an instant message from `sender` with one of these
+        dialogs: its dialog, its ID and its text, or None in time."""
+        deadline = time.time() + seconds
+        while time.time() < deadline:
+            mid, payload = self.receive()
+            if mid == ("H", 1):
+                self.send(b"\x02", payload[:1], reliable=False)
+            if mid != ("L", 254) or len(payload) < 106:
+                continue
+            # AgentID, SessionID, FromGroup, ToAgentID, ParentEstateID,
+            # RegionID, Position, Offline, Dialog, ID, Timestamp, name, text.
+            dialog, im_id = payload[82], payload[83:99]
+            at = 104 + payload[103]
+            size = struct.unpack("<H", payload[at:at + 2])[0]
+            text = payload[at + 2:at + 2 + size].rstrip(b"\0").decode("utf-8", "replace")
+            if payload[:16] == sender.bytes and dialog in dialogs:
+                return dialog, im_id, text
+        return None
 
     def accept_friendship(self, offered_by):
         """AcceptFriendship, Low 297: OpenSimulator takes the transaction
-        id for the avatar that made the offer."""
-        self.send(low(297), self.agent + self.session + offered_by.bytes + bytes([0]))
+        id for the avatar that made the offer. `offered_by` is that
+        avatar's UUID, or the 16 bytes of the offer's ID."""
+        transaction = offered_by if isinstance(offered_by, bytes) else offered_by.bytes
+        self.send(low(297), self.agent + self.session + transaction + bytes([0]))
         self.idle(2)
 
     def end_friendship(self, other):
@@ -144,9 +179,45 @@ class Avatar:
         self.idle(1)
 
 
-if len(sys.argv) != 2 or sys.argv[1] not in ("make", "end", "hide", "show"):
+WORDY = ("offer", "tprequest")
+if len(sys.argv) < 2 or sys.argv[1] not in ("make", "end", "hide", "show", "await") + WORDY:
+    sys.exit(__doc__)
+if len(sys.argv) > 2 and sys.argv[1] not in WORDY:
     sys.exit(__doc__)
 what = sys.argv[1]
+BOT_ID = uuid.UUID("7e570000-0000-4000-8000-0000000000b0")
+if what == "offer":
+    owner = Avatar(*OWNER)
+    text = " ".join(sys.argv[2:]) or "Will you be my friend?"
+    owner.offer_friendship(BOT_ID, text)
+    print("offered Sit Bot friendship with \"%s\"; waiting a minute for an answer" % text, flush=True)
+    # 39 is FriendshipAccepted; 40 the decline OpenSimulator passes on.
+    got = owner.wait_im((39, 40), BOT_ID, 60)
+    print("no answer within a minute" if got is None else "accepted" if got[0] == 39 else "declined")
+    owner.logout()
+    sys.exit(0)
+if what == "await":
+    owner = Avatar(*OWNER)
+    print("waiting a minute for a friendship offer from Sit Bot", flush=True)
+    got = owner.wait_im((38,), BOT_ID, 60)
+    if got is None:
+        print("no offer within a minute")
+    else:
+        # The offer's ID is what the answer names (here the bot's UUID).
+        owner.accept_friendship(got[1])
+        print("accepted the offer \"%s\" (ID %s)" % (got[2], uuid.UUID(bytes=got[1])))
+    owner.logout()
+    sys.exit(0)
+if what == "tprequest":
+    owner = Avatar(*OWNER)
+    text = " ".join(sys.argv[2:]) or "may I come over?"
+    # 26 is TeleportRequest; its ID is null, as a viewer's is.
+    owner.im(BOT_ID, 26, text, bytes(16))
+    print("asked Sit Bot for a teleport with \"%s\"; waiting a minute for an offer" % text, flush=True)
+    got = owner.wait_im((22,), BOT_ID, 60)
+    print("no teleport offer within a minute" if got is None else "teleport offer: \"%s\"" % got[2])
+    owner.logout()
+    sys.exit(0)
 if what == "make":
     # The owner's UUID is the rig's own; a login tells it.
     owner = Avatar(*OWNER)
@@ -166,7 +237,7 @@ if what == "make":
     check.logout()
 else:
     owner = Avatar(*OWNER)
-    bot_id = uuid.UUID("7e570000-0000-4000-8000-0000000000b0")
+    bot_id = BOT_ID
     if what == "end":
         owner.end_friendship(bot_id)
     else:

@@ -23,10 +23,10 @@
     <nav id="tabs" aria-label="Tabs">
       <a href="#world" data-tab="world">World</a>
       <a href="#chat" data-tab="chat">Local chat<span class="mark" id="mark-chat" hidden title="New lines"></span></a>
-      <a href="#im" data-tab="im">IM<span class="mark" id="mark-im" hidden title="New messages"></span></a>
+      <a href="#im" data-tab="im">IM<span class="mark" id="mark-im" hidden title="New messages or a request that waits"></span></a>
       <a href="#groups" data-tab="groups">Groups<span class="mark" id="mark-groups" hidden title="New messages"></span></a>
-      <a href="#dialogs" data-tab="dialogs">Dialogs<span class="mark" id="mark-dialogs" hidden title="A dialog waits"></span></a>
-      <a href="#inventory" data-tab="inventory">Inventory</a>
+      <a href="#dialogs" data-tab="dialogs">Dialogs<span class="mark" id="mark-dialogs" hidden title="A dialog or a request waits"></span></a>
+      <a href="#inventory" data-tab="inventory">Inventory<span class="mark" id="mark-inventory" hidden title="An offer waits"></span></a>
       <a href="#money" data-tab="money" id="tab-link-money" hidden>Money</a>
       <a href="#console" data-tab="console">Console</a>
       <a href="#settings" data-tab="settings">Settings</a>
@@ -116,7 +116,13 @@
           <ul id="im-friends" class="picks"></ul>
         </div>
         <div class="im-main panel">
-          <h2><span id="im-title">No conversation chosen</span> <button id="im-pay" type="button" class="small" hidden>Pay</button></h2>
+          <h2><span id="im-title">No conversation chosen</span>
+            <button id="im-tp" type="button" class="small" hidden>Request teleport</button>
+            <button id="im-friend" type="button" class="small" hidden>Add friend</button>
+            <button id="im-pay" type="button" class="small" hidden>Pay</button>
+          </h2>
+          <p id="im-requests-error" class="result error" role="alert" hidden></p>
+          <ul id="im-requests" class="rows requests" aria-label="Offers of this avatar that wait" hidden></ul>
           <div id="im-log" class="log" tabindex="0" aria-label="Conversation"></div>
           <p id="im-readonly" class="made" hidden>This conversation cannot be answered.</p>
           <form id="im-form" class="send" hidden>
@@ -182,6 +188,8 @@
           <label class="switch"><input id="dialogs-history" type="checkbox"> Show answered</label>
           <button id="dialogs-refresh" type="button" class="small">Refresh</button>
         </h2>
+        <p id="dialogs-requests-error" class="result error" role="alert" hidden></p>
+        <ul id="dialogs-requests" class="dialog-rows" aria-label="Permission requests that wait"></ul>
         <p id="dialogs-note" class="made" hidden></p>
         <p id="dialogs-error" class="result error" role="alert" hidden></p>
         <ul id="dialogs-list" class="dialog-rows" aria-label="Dialogs that wait"></ul>
@@ -200,6 +208,11 @@
           <label class="switch"><input id="inventory-attached" type="checkbox"> Attached only</label>
           <button id="inventory-refresh" type="button" class="small">Refresh</button>
         </h2>
+        <p id="inventory-offers-error" class="result error" role="alert" hidden></p>
+        <div id="inventory-offers-box" class="offers" hidden>
+          <h3>Offered by objects</h3>
+          <ul id="inventory-offers" class="rows requests" aria-label="Offers of objects that wait"></ul>
+        </div>
         <p id="inventory-note" class="made" hidden></p>
         <ul id="inventory-tree" class="tree"></ul>
       </div>
