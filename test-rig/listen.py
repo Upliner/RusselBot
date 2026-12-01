@@ -11,11 +11,18 @@ what is attached to it, which animations it plays and which sounds it
 triggers. Stands in for watching with a viewer. Start it while the bot is
 seated in Target, then use `rslbot ctl`.
 
-Usage: listen.py [SECONDS] [prim] [offer=N] [im=T1,T2,...] [at=X,Y,Z]   (default: 30 seconds)
+Usage: listen.py [SECONDS] [prim] [wear] [bare] [offer=N] [im=T1,T2,...] [at=X,Y,Z]   (default: 30 seconds)
 
   prim      rez a box near the bot with the library script DefaultWithTouch,
             which says "Touched." when clicked, and print its UUID; the box
             goes to the trash at the end
+  wear      rez a box named `Hat` with the child prim `Feather`, which holds
+            that script, wear it on the head and print both UUIDs, so that
+            the bot sees an avatar with an attachment that has a part; the
+            hat is taken off at the end and stays in the inventory
+  bare      at the end, take off whatever this avatar wears: a hat left on
+            by a run with `wear` that was killed is rezzed again at every
+            login, and `rezprim.py` then takes it for the prim it made
   offer=N   after N seconds, offer the bot a teleport it did not ask for
   at=X,Y,Z  log in at that place in Target instead of 124, 128, 25
   im=T,...  T seconds after listening starts, send the bot the instant
@@ -39,6 +46,8 @@ LOGIN = "http://127.0.0.1:9000/"
 ARGS = sys.argv[1:]
 SECONDS = float(next((a for a in ARGS if a.replace(".", "").isdigit()), 30.0))
 PRIM = "prim" in ARGS
+WEAR = "wear" in ARGS
+BARE = "bare" in ARGS
 OFFER_AFTER = next((float(a[6:]) for a in ARGS if a.startswith("offer=")), None)
 AT = next((a[3:].split(",") for a in ARGS if a.startswith("at=")), ["124", "128", "25"])
 IM_AT = sorted(float(t) for a in ARGS if a.startswith("im=") for t in a[3:].split(",") if t)
@@ -247,6 +256,54 @@ if PRIM:
     send(low(304), rez)
     print("touch prim", prim[1], flush=True)
 
+hat = None
+if WEAR:
+    idle(3)  # what is in the region is described first
+    made = set()
+
+    def box(up, name):
+        """A small box beside this avatar, `up` metres above its feet, named."""
+        where = struct.pack("<3f", position[0], position[1] + 1.5, position[2] - 0.5 + up)
+        add = agent + session + bytes(16)
+        add += bytes([9, 3]) + struct.pack("<I", 0)
+        add += bytes([16, 1]) + struct.pack("<HH", 0, 0) + bytes([100, 100]) + bytes(9) + struct.pack("<HHH", 0, 0, 0)
+        add += bytes([1]) + where + where + bytes(16) + bytes([0])
+        add += struct.pack("<3f", 0.2, 0.2, 0.2) + bytes(12) + bytes([0])
+        send(b"\xff\x01", add)
+        found, deadline = None, time.time() + 10
+        while time.time() < deadline and not found:
+            mid, payload = receive()
+            if mid == ("H", 12) and payload[10] >= 1 and payload[36] == 9:
+                local = struct.unpack("<I", payload[11:15])[0]
+                found = (local, uuid.UUID(bytes=payload[16:32])) if local not in made else None
+        if not found:
+            sys.exit("no ObjectUpdate for the new prim")
+        made.add(found[0])
+        named = name.encode() + b"\0"
+        send(low(107), agent + session + bytes([1]) + struct.pack("<I", found[0]) + bytes([len(named)]) + named)  # ObjectName
+        idle(1)
+        return found
+
+    hat, feather = box(0.0, "Hat"), box(0.3, "Feather")
+    # ObjectLink (Low 115): the first prim named becomes the root.
+    send(low(115), agent + session + bytes([2]) + struct.pack("<II", hat[0], feather[0]))
+    idle(1)
+    # RezScript, as for `prim`, into the child.
+    script_name, description = b"Touch\0", b"\0"
+    rez = agent + session + bytes(16) + struct.pack("<I", feather[0]) + bytes([1])
+    rez += TOUCH_SCRIPT.bytes + feather[1].bytes + agent + agent + bytes(16)
+    rez += struct.pack("<5I", *([0x7FFFFFFF] * 5)) + bytes([0]) + bytes(16)
+    rez += bytes([10, 10]) + struct.pack("<I", 0) + bytes([0]) + struct.pack("<i", 0)
+    rez += bytes([len(script_name)]) + script_name + bytes([len(description)]) + description
+    rez += struct.pack("<iI", 0, 0) + bytes([0])
+    send(low(304), rez)
+    idle(4)  # compiling takes a moment
+    # ObjectAttach (Low 112): AttachmentPoint 2 is the skull; then the
+    # root's local id and a rotation.
+    send(low(112), agent + session + bytes([2]) + bytes([1]) + struct.pack("<I", hat[0]) + struct.pack("<3f", 0.0, 0.0, 0.0))
+    idle(2)
+    print("wearing Hat %s with the child Feather %s" % (hat[1], feather[1]), flush=True)
+
 print("listening", flush=True)
 started, bot_seen, bot_on_ground = time.time(), None, None
 # The bot avatar's local id and this avatar's own; the attachments
@@ -338,5 +395,15 @@ if prim:
     derez = agent + session + bytes(16) + bytes([6]) + bytes(16) + uuid.uuid4().bytes + bytes([1, 0])
     send(low(291), derez + bytes([1]) + struct.pack("<I", prim[0]))
     idle(1)
+if hat or BARE:
+    # DetachAttachmentIntoInv (Low 397), for everything on this avatar: the
+    # hat of this run, and with `bare` what an earlier run left on.
+    mine = [item for item, point, parent in worn.values() if own_local is not None and parent == own_local]
+    for item in mine:
+        send(low(397), agent + uuid.UUID(item).bytes)
+    # OpenSimulator saves what the avatar wears a few seconds after it
+    # changes, and not at all when the avatar has gone by then.
+    idle(8 if mine else 1)
+    print("took off %d attachment(s)" % len(mine), flush=True)
 send(low(252), agent + session)
 time.sleep(1)

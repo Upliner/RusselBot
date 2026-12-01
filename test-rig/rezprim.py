@@ -14,8 +14,12 @@ For `rslbot ctl scan` the prim can be given what a scan lists:
                its UUID is printed on a second line, after `child`
   childtouch   the script goes into the child prim instead (needs child=)
   east=N       how many metres east of the avatar the prim goes (default 6)
+  rename=NAME  after `wait` seconds the prim is given this name instead, so
+               that one object speaks under two names; the UUID is printed
+               before the wait
+  wait=N       how long to wait before the renaming (default 20)
 
-Usage: rezprim.py [REGION] [name=NAME] [desc=TEXT] [touch] [child=NAME] [childtouch] [east=N]"""
+Usage: rezprim.py [REGION] [name=NAME] [desc=TEXT] [touch] [child=NAME] [childtouch] [east=N] [rename=NAME] [wait=N]"""
 import hashlib, re, socket, struct, sys, time, urllib.request, uuid
 
 FIRST, LAST, PASSWORD = "Rig", "Owner", "rigowner"
@@ -237,8 +241,14 @@ if CHILD is not None:
 if TOUCH or CHILD_TOUCH:
     put_script(child if CHILD_TOUCH else prim, upload_script())
 idle(1)
+print(prim[1], "%.1f %.1f %.1f" % place, flush=True)
+if child is not None:
+    print("child", child[1], flush=True)
+RENAME = option("rename")
+if RENAME is not None:
+    idle(float(option("wait") or 20))
+    send(low(107), agent + session + bytes([1]) + struct.pack("<I", prim[0]) + text1(RENAME))  # ObjectName
+    idle(1)
+    print("renamed to", RENAME, flush=True)
 send(low(252), agent + session)
 time.sleep(1)
-print(prim[1], "%.1f %.1f %.1f" % place)
-if child is not None:
-    print("child", child[1])

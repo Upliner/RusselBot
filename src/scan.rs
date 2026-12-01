@@ -28,6 +28,10 @@ pub struct Sighting {
     pub attachment: bool,
     /// It is not the root of its linkset.
     pub child: bool,
+    /// What it is directly a part of: its linkset's root for a child prim,
+    /// the wearer for the root of what an avatar wears; nothing for a root
+    /// prim in the world.
+    pub parent: Option<Uuid>,
     /// What it is called and whose it is, once the simulator has said.
     pub properties: Option<Properties>,
 }
@@ -68,6 +72,9 @@ pub struct Query {
     pub attachments: bool,
     /// Also list the child prims of linksets.
     pub children: bool,
+    /// List only the prims directly under this object or avatar: its child
+    /// prims, or the roots of what it wears.
+    pub of: Option<Uuid>,
     /// Write each prim's position into its line.
     pub position: bool,
 }
@@ -148,6 +155,14 @@ impl Query {
                 "-a" | "--attachments" => query.attachments = true,
                 "-c" | "--children" => query.children = true,
                 "--position" => query.position = true,
+                "--of" => {
+                    let given = value("the UUID of an object or an avatar")?;
+                    let of = Uuid::parse_str(given.trim())
+                        .map_err(|_| format!("`--of` takes the UUID of an object or an avatar, not `{given}`"))?;
+                    if query.of.replace(of).is_some() {
+                        return Err("`scan` takes one `--of`".to_string());
+                    }
+                }
                 option if option.starts_with('-') => return Err(format!("`scan` has no option `{option}`")),
                 given => match distance.replace(given) {
                     None => {}
@@ -163,12 +178,15 @@ impl Query {
 
     /// Whether `sighting` is within `distance` metres and meets the flag
     /// filters and the switches: what can be told without its properties,
-    /// and so what the simulator is asked for the properties of.
+    /// and so what the simulator is asked for the properties of. With
+    /// `--of` the prims directly under the named thing are what is
+    /// reached, whatever the switches say.
     pub fn reachable(&self, sighting: &Sighting, distance: f32) -> bool {
-        sighting.distance <= distance
-            && sighting.flags & self.flags == self.flags
-            && (self.attachments || !sighting.attachment)
-            && (self.children || !sighting.child)
+        let placed = match self.of {
+            Some(of) => sighting.parent == Some(of),
+            None => (self.attachments || !sighting.attachment) && (self.children || !sighting.child),
+        };
+        sighting.distance <= distance && sighting.flags & self.flags == self.flags && placed
     }
 
     /// Whether an object with these properties meets the filters on its
@@ -342,6 +360,7 @@ mod tests {
             flags: 0,
             attachment: false,
             child: false,
+            parent: None,
             properties,
         }
     }
@@ -569,6 +588,81 @@ mod tests {
         assert!(with(true, false).reachable(&hat, 10.0) && !with(true, false).reachable(&strap, 10.0));
         assert!(with(false, true).reachable(&cushion, 10.0) && !with(false, true).reachable(&strap, 10.0));
         assert!(with(true, true).reachable(&strap, 10.0));
+    }
+
+    #[test]
+    fn of_takes_one_uuid_and_goes_anywhere() {
+        let chair = id(7);
+        let text = chair.to_string();
+        assert_eq!(parse(&["--of", &text]).unwrap().of, Some(chair));
+        // Among the other arguments, in any place, and in any letter case.
+        let query = parse(&["-t", "--of", &text.to_uppercase(), "20", "--position"]).unwrap();
+        assert_eq!(
+            (query.of, query.distance, query.flags, query.position),
+            (Some(chair), Some(20.0), FLAG_TOUCH, true)
+        );
+        // Not a UUID, no value, and twice.
+        let error = parse(&["--of", "chair"]).unwrap_err();
+        assert!(
+            error.contains("`--of` takes the UUID of an object or an avatar") && error.contains("chair"),
+            "{error}"
+        );
+        let error = parse(&["20", "--of"]).unwrap_err();
+        assert!(error.contains("`--of` takes the UUID"), "{error}");
+        assert!(parse(&["--of", &text, "--of", &id(8).to_string()])
+            .unwrap_err()
+            .contains("one `--of`"));
+        // `scan avatars` has no filters, this one neither.
+        assert!(command(&["avatars", "--of", &text]).unwrap_err().contains("`--of`"));
+        // After `objects` it is the object scan's.
+        assert_eq!(
+            command(&["objects", "--of", &text]),
+            Ok(Command::Objects(parse(&["--of", &text]).unwrap()))
+        );
+    }
+
+    #[test]
+    fn of_reaches_what_is_directly_under_the_named_thing() {
+        let (chair, avatar, collar) = (id(7), id(8), id(9));
+        let under = |parent: Uuid, attachment: bool, child: bool| Sighting {
+            parent: Some(parent),
+            attachment,
+            child,
+            ..sighting(1, 3.0, None)
+        };
+        let cushion = under(chair, false, true);
+        let worn = under(avatar, true, false);
+        let ring = under(collar, true, true);
+        let root = sighting(2, 3.0, None);
+        let of = |thing: Uuid, words: &[&str]| Query {
+            of: Some(thing),
+            ..parse(words).unwrap()
+        };
+        // A linkset's child prims, without `-c`; not the root, and nothing
+        // of another object or avatar.
+        assert!(of(chair, &[]).reachable(&cushion, 10.0));
+        assert!(!of(chair, &[]).reachable(&root, 10.0));
+        assert!(!of(chair, &[]).reachable(&worn, 10.0) && !of(chair, &[]).reachable(&ring, 10.0));
+        // What an avatar wears, without `-a`: the roots, not their parts.
+        assert!(of(avatar, &[]).reachable(&worn, 10.0));
+        assert!(!of(avatar, &[]).reachable(&ring, 10.0) && !of(avatar, &[]).reachable(&cushion, 10.0));
+        // The parts of an attachment.
+        assert!(of(collar, &[]).reachable(&ring, 10.0));
+        // The switches change nothing of it.
+        for words in [&["-a"][..], &["-c"], &["-a", "-c"]] {
+            assert!(of(chair, words).reachable(&cushion, 10.0) && !of(chair, words).reachable(&root, 10.0));
+            assert!(of(avatar, words).reachable(&worn, 10.0) && !of(avatar, words).reachable(&ring, 10.0));
+        }
+        // The distance and the flag filters have to be met as well.
+        assert!(!of(chair, &[]).reachable(&cushion, 2.0));
+        assert!(!of(chair, &["-t"]).reachable(&cushion, 10.0));
+        let button = Sighting {
+            flags: FLAG_SCRIPTED | FLAG_TOUCH,
+            ..cushion.clone()
+        };
+        assert!(of(chair, &["-t"]).reachable(&button, 10.0));
+        // A UUID nothing is under reaches nothing.
+        assert!(![&cushion, &worn, &ring, &root].iter().any(|s| of(id(0x77), &[]).reachable(s, 10.0)));
     }
 
     #[test]

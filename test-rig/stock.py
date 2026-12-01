@@ -1,12 +1,16 @@
 #!/usr/bin/env python3
 """Rig helper: stocks the bot account's inventory for the inventory commands.
 Logs in as `Sit Bot` (so the bot has to be offline), makes the folder
-`Bot gear` at the top of My Inventory and puts four items into it:
+`Bot gear` at the top of My Inventory and puts five items into it:
 
-  Radio   an object: a box it rezzes at its feet and takes
-  Watch   another one
-  Dance   an animation: a copy of the library's `tpose2`
-  Bell    a sound: OpenSim's own click sound, uploaded as a new asset
+  Radio          an object: a box it rezzes at its feet and takes, with two
+                 child prims, `Volume up`, whose script says `Volume up.`
+                 for all to hear and `volume: up` to its owner when it is
+                 touched, and `Case`
+  Watch          another one, of one prim
+  Dance          an animation: a copy of the library's `tpose2`
+  Bell           a sound: OpenSim's own click sound, uploaded as a new asset
+  Rig landmark   a landmark of where the helper stands in REGION
 
 and prints what it made. Stands in for doing the same with a viewer. A
 `Bot gear` folder from an earlier run is deleted first, so the items get new
@@ -21,6 +25,15 @@ REGION = sys.argv[1] if len(sys.argv) > 1 else "Target"
 LIBRARY_OWNER = uuid.UUID("11111111-1111-0000-0000-000100bba000")
 LIBRARY_ANIMATION = uuid.UUID("43534bdd-d00c-a9d1-874f-b83543352d54")  # library item tpose2
 FOLDER = "Bot gear"
+SCRIPT = """default
+{
+    touch_start(integer count)
+    {
+        llSay(0, "Volume up.");
+        llOwnerSay("volume: up");
+    }
+}
+"""
 SOUND_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "opensim/bin/assets/SoundsAssetSet/OSSndClick.ogg")
 
 
@@ -161,40 +174,103 @@ idle(1)
 taken = set()
 
 
-def make_object(name):
-    """Rezzes a small box at the avatar's feet, names it and takes it into
-    the folder."""
+def leave(why):
+    send(low(252), agent + session)
+    time.sleep(1)
+    sys.exit(why)
+
+
+def rez(name, up):
+    """Rezzes a small box at the avatar's feet, `up` metres higher, names
+    it and returns its local id and UUID."""
     # ObjectAdd, as rezprim.py does it.
-    where = struct.pack("<3f", position[0] + 2.0, position[1], position[2] - 0.5)
+    where = struct.pack("<3f", position[0] + 2.0, position[1], position[2] - 0.5 + up)
     add = agent + session + bytes(16)
     add += bytes([9, 3]) + struct.pack("<I", 0)
     add += bytes([16, 1]) + struct.pack("<HH", 0, 0) + bytes([100, 100]) + bytes(9) + struct.pack("<HHH", 0, 0, 0)
     add += bytes([1]) + where + where + bytes(16) + bytes([0])
     add += struct.pack("<3f", 0.2, 0.2, 0.2) + bytes(12) + bytes([0])
     send(b"\xff\x01", add)
-    local, deadline = None, time.time() + 10
-    while time.time() < deadline and local is None:
+    prim, deadline = None, time.time() + 10
+    while time.time() < deadline and prim is None:
         mid, payload = receive()
         # OwnerID is not in the update: the new prim is the first one
         # described after the request that was not taken before.
         if mid == ("H", 12) and payload[10] >= 1 and payload[36] == 9:
             found = struct.unpack("<I", payload[11:15])[0]
-            local = found if found not in taken else None
-    if local is None:
-        send(low(252), agent + session)
-        time.sleep(1)
-        sys.exit("no ObjectUpdate for the new prim")
-    taken.add(local)
-    # ObjectName (Low 107), then DeRezObject (Low 291) with destination 4:
-    # take into the agent's inventory, into the folder named.
-    send(low(107), agent + session + bytes([1]) + struct.pack("<I", local) + text1(name))
+            prim = (found, uuid.UUID(bytes=payload[16:32])) if found not in taken else None
+    if prim is None:
+        leave("no ObjectUpdate for the new prim")
+    taken.add(prim[0])
+    # ObjectName (Low 107).
+    send(low(107), agent + session + bytes([1]) + struct.pack("<I", prim[0]) + text1(name))
     idle(1)
+    return prim
+
+
+def upload_script():
+    """Makes an inventory item of SCRIPT, as rezprim.py does: AssetUploadRequest
+    (Low 333) with the source in the packet, then CreateInventoryItem (Low
+    305) naming the same transaction. The item goes into the Trash, so that
+    it is not among what the inventory commands list. Returns its id."""
+    source, transaction = SCRIPT.encode(), uuid.uuid4()
+    send(low(333), transaction.bytes + struct.pack("<b", 10) + bytes([0, 0]) + struct.pack("<H", len(source)) + source)
+    uploaded, deadline = False, time.time() + 15
+    while time.time() < deadline and not uploaded:
+        mid, payload = receive()
+        if mid == ("L", 334):  # AssetUploadComplete: UUID, Type, Success
+            uploaded = bool(payload[17])
+    if not uploaded:
+        leave("the simulator did not take the script")
+    into = trash[0] if trash else root
+    create = struct.pack("<I", 7) + into.bytes + transaction.bytes + struct.pack("<I", 0x7FFFFFFF)
+    create += struct.pack("<bb", 10, 10) + bytes([0]) + text1("Touch script") + text1("says Volume up.")
+    send(low(305), agent + session + create)
+    item, deadline = None, time.time() + 10
+    while time.time() < deadline and item is None:
+        mid, payload = receive()
+        if mid == ("L", 267) and payload[33] >= 1:  # AgentID, SimApproved, TransactionID, count, ItemID
+            item = uuid.UUID(bytes=payload[34:50])
+    if item is None:
+        leave("the simulator did not make the script item")
+    return item
+
+
+def put_script(prim, item):
+    """RezScript (Low 304): the simulator copies the script item into the
+    prim and starts it."""
+    script_name, description = b"Touch script\0", b"\0"
+    message = agent + session + bytes(16) + struct.pack("<I", prim[0]) + bytes([1])
+    message += item.bytes + prim[1].bytes + agent + agent + bytes(16)
+    message += struct.pack("<5I", *([0x7FFFFFFF] * 5)) + bytes([0]) + bytes(16)
+    message += bytes([10, 10]) + struct.pack("<I", 0) + bytes([0]) + struct.pack("<i", 0)
+    message += bytes([len(script_name)]) + script_name + bytes([len(description)]) + description
+    message += struct.pack("<iI", 0, 0) + bytes([0])
+    send(low(304), message)
+    idle(5)  # compiling takes a moment
+
+
+def make_object(name, parts=(), scripted=None):
+    """Rezzes a box named `name`, with a child prim for each of `parts`,
+    the one named `scripted` holding the touch script, and takes it into
+    the folder."""
+    prim = rez(name, 0.0)
+    children = [rez(part, 0.3 * (n + 1)) for n, part in enumerate(parts)]
+    if children:
+        # ObjectLink (Low 115): the first prim named becomes the root.
+        link = bytes([1 + len(children)]) + struct.pack("<I", prim[0]) + b"".join(struct.pack("<I", c[0]) for c in children)
+        send(low(115), agent + session + link)
+        idle(1)
+    if scripted is not None:
+        put_script(children[parts.index(scripted)], upload_script())
+    # DeRezObject (Low 291) with destination 4: take into the agent's
+    # inventory, into the folder named.
     derez = agent + session + bytes(16) + bytes([4]) + folder.bytes + uuid.uuid4().bytes + bytes([1, 0])
-    send(low(291), derez + bytes([1]) + struct.pack("<I", local))
+    send(low(291), derez + bytes([1]) + struct.pack("<I", prim[0]))
     idle(2)
 
 
-make_object("Radio")
+make_object("Radio", ("Volume up", "Case"), "Volume up")
 make_object("Watch")
 
 # CopyInventoryItem (Low 269): the library's animation under a new name.
@@ -240,6 +316,15 @@ create += struct.pack("<bb", 1, 1) + bytes([0]) + text1("Bell") + text1("clicks"
 send(low(305), agent + session + create)
 idle(2)
 
+# CreateInventoryItem without a transaction, asset type 3 and inventory
+# type 3: OpenSimulator makes a landmark of where the avatar stands
+# (InventoryAccessModule.cs, GenerateLandmark).
+create = struct.pack("<I", 3) + folder.bytes + bytes(16) + struct.pack("<I", perms)
+create += struct.pack("<bb", 3, 3) + bytes([0]) + text1("Rig landmark") + text1("where stock.py stood")
+send(low(305), agent + session + create)
+idle(2)
+
 send(low(252), agent + session)
 time.sleep(1)
-print("stocked %s/ (%s) with Radio, Watch, Dance and Bell" % (FOLDER, folder))
+print("stocked %s/ (%s) with Radio, Watch, Dance, Bell and Rig landmark, a landmark of %.0f, %.0f, %.0f in %s"
+      % (FOLDER, folder, position[0], position[1], position[2], REGION))

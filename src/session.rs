@@ -985,6 +985,22 @@ impl<N: Net> Session<N> {
         Ok(())
     }
 
+    /// Asks the simulator for a teleport to where the landmark with this
+    /// asset points, which the simulator reads itself. Ends like
+    /// `start_teleport`. A nil asset would ask to go home: the caller
+    /// gives none.
+    pub fn teleport_landmark(&mut self, asset: Uuid, now: Instant) -> Result<(), String> {
+        self.present()?;
+        self.send(messages::teleport_landmark_request(&self.agent, asset), true, now);
+        self.teleport = Some(Teleport {
+            region: String::new(),
+            position: [0.0; 3],
+            phase: TeleportPhase::Requested,
+            deadline: now + TELEPORT_LIMIT,
+        });
+        Ok(())
+    }
+
     /// Asks the simulator who owns `object`; an `ObjectOwner` follows if
     /// it knows the object.
     pub fn request_object_owner(&mut self, object: Uuid, now: Instant) -> Result<(), String> {
@@ -1360,6 +1376,10 @@ impl<N: Net> Session<N> {
                 flags,
                 attachment: wearer.is_some(),
                 child: lineage.get(1).is_some_and(|parent| !self.is_avatar(*parent)),
+                parent: lineage.get(1).and_then(|parent| match sim.own_local == Some(*parent) {
+                    true => Some(self.agent.agent_id),
+                    false => sim.local_ids.get(parent).copied(),
+                }),
                 properties: self.known(*local_id).cloned(),
             })
         });
@@ -4706,6 +4726,7 @@ mod tests {
         assert_eq!(rig.session.request_teleport(other_object(), "", now), refused);
         assert_eq!(rig.session.offer_teleport(other_object(), "", now), refused);
         assert_eq!(rig.session.accept_teleport(other_object(), now), refused);
+        assert_eq!(rig.session.teleport_landmark(other_object(), now), refused);
         assert_eq!(rig.session.touch(other_object(), now), Err(NOT_CONNECTED.to_string()));
         let handshake = [messages::USE_CIRCUIT_CODE, messages::COMPLETE_AGENT_MOVEMENT];
         assert_eq!(rig.sent_all().iter().map(|p| p.id).collect::<Vec<_>>(), handshake);
@@ -4781,6 +4802,64 @@ mod tests {
         rig.session.accept_teleport(Uuid::from_bytes([0x44; 16]), rig.now).unwrap();
         rig.ack_all();
         // Kept alive meanwhile, so that only the teleport's own limit ends it.
+        for _ in 0..6 {
+            rig.advance(secs(10));
+            rig.receive(messages::START_PING_CHECK, &[1, 0, 0, 0, 0]);
+            rig.ack_all();
+        }
+        assert_eq!(rig.events(), [SessionEvent::TeleportFailed("no answer within 60 s".into())]);
+    }
+
+    #[test]
+    fn landmark_teleport_is_followed_to_the_other_simulator() {
+        let mut rig = Rig::entered();
+        let asset = Uuid::from_bytes([0x55; 16]);
+        assert_eq!(rig.session.teleport_landmark(asset, rig.now), Ok(()));
+        let sent = rig.sent();
+        let expected = messages::teleport_landmark_request(&rig.agent(), asset);
+        assert_eq!((sent[0].id, &sent[0].body), (messages::TELEPORT_LANDMARK_REQUEST, &expected.body));
+        assert!(sent[0].is_reliable());
+        // A teleport is under way: nothing else is said meanwhile.
+        assert_eq!(rig.session.say(0, 1, "hello", rig.now), Err(NOT_CONNECTED.to_string()));
+
+        rig.session.handle_caps(1, finish(), rig.now);
+        rig.enter("Elsewhere", HOME_HANDLE + 256);
+        assert_eq!(
+            rig.events(),
+            [
+                SessionEvent::RegionLeft { worn: vec![] },
+                SessionEvent::RegionEntered("Elsewhere".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn landmark_teleport_inside_the_region_ends_where_the_simulator_says() {
+        let mut rig = Rig::entered();
+        rig.session.teleport_landmark(Uuid::from_bytes([0x55; 16]), rig.now).unwrap();
+        rig.sent();
+        rig.receive(messages::TELEPORT_LOCAL, &wire::teleport_local([40.0, 200.0, 22.0]));
+        assert_eq!(rig.events(), [SessionEvent::TeleportArrived]);
+        assert_eq!(rig.session.position(), Some([40.0, 200.0, 22.0]));
+        // The session goes on where it was.
+        assert_eq!(rig.session.say(0, 1, "hello", rig.now), Ok(()));
+    }
+
+    #[test]
+    fn landmark_teleport_fails_with_the_grids_reason_or_after_sixty_seconds() {
+        let mut rig = Rig::entered();
+        rig.session.teleport_landmark(Uuid::from_bytes([0x55; 16]), rig.now).unwrap();
+        rig.receive(
+            messages::TELEPORT_FAILED,
+            &wire::teleport_failed("Could not find the landmark asset data"),
+        );
+        assert_eq!(
+            rig.events(),
+            [SessionEvent::TeleportFailed("Could not find the landmark asset data".into())]
+        );
+
+        rig.session.teleport_landmark(Uuid::from_bytes([0x55; 16]), rig.now).unwrap();
+        rig.ack_all();
         for _ in 0..6 {
             rig.advance(secs(10));
             rig.receive(messages::START_PING_CHECK, &[1, 0, 0, 0, 0]);
@@ -6330,6 +6409,17 @@ mod tests {
         assert_eq!(seen(&rig, strap), (4.0, true, true, 0));
         assert_eq!(seen(&rig, radio), (0.0, true, false, FLAG_TOUCH));
         assert_eq!(seen(&rig, far), (30.0, false, false, 0));
+        // What each is directly a part of: a child prim of its linkset's
+        // root, what an avatar wears of the avatar, the bot's own
+        // included, a part of an attachment of the attachment's root, and
+        // a root prim in the world of nothing.
+        let parent = |rig: &Rig, object: Uuid| rig.sighting(object).unwrap().parent;
+        assert_eq!(parent(&rig, bench()), None);
+        assert_eq!(parent(&rig, far), None);
+        assert_eq!(parent(&rig, cushion), Some(bench()));
+        assert_eq!(parent(&rig, hat), Some(jane));
+        assert_eq!(parent(&rig, strap), Some(hat));
+        assert_eq!(parent(&rig, radio), Some(rig.agent().agent_id));
         // No avatars, the bot's own included, no trees, and nothing
         // whose place is not known.
         let mut all: Vec<Uuid> = rig.session.sightings().iter().map(|sighting| sighting.object).collect();

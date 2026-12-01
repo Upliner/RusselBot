@@ -85,6 +85,13 @@
         <ul id="nearby-list" class="chips"></ul>
       </div>
       <div class="panel chat">
+        <div id="chat-filters" class="filters" role="group" aria-label="Which lines are shown">
+          <span class="filter"><label title="What avatars say, your own lines among them"><input type="checkbox" data-kind="avatar" checked> avatar</label><select data-kind="avatar" aria-label="Which avatar"><option value="">everyone</option></select></span>
+          <span class="filter"><label title="What objects say for all to hear"><input type="checkbox" data-kind="obj-nearby" checked> obj-nearby</label><select data-kind="obj-nearby" aria-label="Which object, of those that speak nearby"><option value="">everyone</option></select></span>
+          <span class="filter"><label title="Instant messages of objects"><input type="checkbox" data-kind="obj-im" checked> obj-im</label><select data-kind="obj-im" aria-label="Which object, of those that send instant messages"><option value="">everyone</option></select></span>
+          <span class="filter"><label title="What objects say to their owner"><input type="checkbox" data-kind="obj-owner" checked> obj-owner</label><select data-kind="obj-owner" aria-label="Which object, of those that speak to their owner"><option value="">everyone</option></select></span>
+        </div>
+        <p id="chat-hidden" class="made" role="status" hidden></p>
         <div id="chat-log" class="log" tabindex="0" aria-label="Local chat"></div>
         <button id="chat-new" type="button" class="new" hidden>New lines ↓</button>
         <form id="chat-form" class="send">

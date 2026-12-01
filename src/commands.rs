@@ -271,6 +271,9 @@ pub trait Grid {
     fn offer_teleport(&mut self, to: Uuid, message: &str, now: Instant) -> Result<(), String>;
     /// Ends like `teleport`.
     fn accept_teleport(&mut self, lure: Uuid, now: Instant) -> Result<(), String>;
+    /// Asks for a teleport to where the landmark with this asset points.
+    /// Ends like `teleport`.
+    fn teleport_landmark(&mut self, asset: Uuid, now: Instant) -> Result<(), String>;
     fn touch(&mut self, object: Uuid, now: Instant) -> Result<Touch, String>;
     /// Hands the inventory worker a job, to be answered through
     /// `Commands::inventory_answer` with the same `id`. Refuses where the
@@ -501,6 +504,10 @@ enum Then {
     Sound {
         given: String,
     },
+    /// Teleport to where the landmark found points.
+    Landmark {
+        given: String,
+    },
     /// Detach what is on the point, now that the items' names are known.
     DetachPoint {
         point: u8,
@@ -534,7 +541,8 @@ impl Then {
                 | Then::Wear { given }
                 | Then::Detach { given }
                 | Then::Anim { given, .. }
-                | Then::Sound { given },
+                | Then::Sound { given }
+                | Then::Landmark { given },
             ) => format!("the grid did not answer the lookup of \"{given}\" within {limit} s"),
         }
     }
@@ -929,6 +937,10 @@ impl Commands {
             Request::SendTp { to, message } => {
                 check_length(&message, MAX_OFFER_TEXT).and_then(|()| self.with_avatar(&to, After::SendTp(message), &reply, grid, now))
             }
+            Request::Tplm(landmark) => {
+                let then = Then::Landmark { given: landmark.clone() };
+                self.find(&landmark, then, command, &reply, grid, now)
+            }
             Request::Touch(object) => self.touch(&object, &reply, grid, now),
             Request::Scan(args) => self.scan(&args, &reply, grid, now),
             Request::Friends => self.friends(&reply, grid, now),
@@ -1217,7 +1229,7 @@ impl Commands {
     /// `scan`: lists the objects around the avatar once the simulator
     /// has described and named them (see `scans_due`).
     fn scan<G: Grid>(&mut self, args: &[String], reply: &Sender<Response>, grid: Option<&mut G>, now: Instant) -> Result<Done, String> {
-        let query = match scan::Command::parse(args)? {
+        let mut query = match scan::Command::parse(args)? {
             scan::Command::Objects(query) => query,
             scan::Command::Avatars(distance) => return self.scan_avatars(distance, args, reply, grid, now),
         };
@@ -1225,6 +1237,24 @@ impl Commands {
         let limits = self.limits(&*grid);
         if let (Some(_), Some(refusal)) = (&query.owner, limits.names_hidden()) {
             return Err(self.refused(refusal));
+        }
+        if let Some(of) = query.of {
+            let own = grid.own_id();
+            if of == own {
+                // What the bot's own avatar wears is never hidden.
+            } else if grid.avatars().iter().any(|seen| seen.id == of) {
+                // What a hidden avatar wears would tell where it is.
+                if let Some(refusal) = limits.hidden_by(of) {
+                    return Err(self.refused(refusal));
+                }
+            } else if grid.thing(of).placement == Placement::Unknown {
+                // Where no object has this UUID, an inventory item that is
+                // attached to the avatar stands for the root prim of its
+                // attachment, as it does for `touch`.
+                if let Some(root) = grid.attachment_prims(of).first() {
+                    query.of = Some(*root);
+                }
+            }
         }
         // The object scan reaches no further than the avatar sees.
         let vision = limits.vision();
@@ -1902,6 +1932,18 @@ impl Commands {
                 };
                 crate::info!("control: {text}");
                 Ok(Done::Answer(Some(text)))
+            }
+            (Then::Landmark { .. }, Outcome::Found(item)) => {
+                // A nil asset would ask the simulator to take the avatar
+                // home: `asset_of` gives none.
+                let landmark = asset_of(&item, inventory::ASSET_LANDMARK, "a landmark")?;
+                let allowed = self.limits(&*grid).landmark(grid.sitting());
+                allowed.map_err(|refusal| self.refused(refusal))?;
+                grid.teleport_landmark(landmark, now)?;
+                self.went_manual = true;
+                crate::info!("{}: teleporting to the landmark {}", self.origin.tag(), item.show());
+                self.park_teleport(reply);
+                Ok(Done::Parked)
             }
             (Then::Sound { .. }, Outcome::Found(item)) => {
                 let sound = asset_of(&item, inventory::ASSET_SOUND, "a sound")?;
@@ -3231,6 +3273,7 @@ pub(crate) mod tests {
         RequestTp(Uuid, String),
         OfferTp(Uuid, String),
         AcceptTp(Uuid),
+        Landmark(Uuid),
         Touch(Uuid),
         /// An attach of this item to this point; 0 is the simulator's choice.
         Attach(Item, u8),
@@ -3480,6 +3523,11 @@ pub(crate) mod tests {
         fn accept_teleport(&mut self, lure: Uuid, _: Instant) -> Result<(), String> {
             self.check()?;
             self.calls.push(Call::AcceptTp(lure));
+            Ok(())
+        }
+        fn teleport_landmark(&mut self, asset: Uuid, _: Instant) -> Result<(), String> {
+            self.check()?;
+            self.calls.push(Call::Landmark(asset));
             Ok(())
         }
         fn touch(&mut self, object: Uuid, _: Instant) -> Result<Touch, String> {
@@ -5254,7 +5302,9 @@ pub(crate) mod tests {
 
     // ------------------------------------------------------- the inventory
 
-    use crate::inventory::{Ref, ASSET_ANIMATION, ASSET_BODY_PART, ASSET_CLOTHING, ASSET_NOTECARD, ASSET_OBJECT, ASSET_SOUND};
+    use crate::inventory::{
+        Ref, ASSET_ANIMATION, ASSET_BODY_PART, ASSET_CLOTHING, ASSET_LANDMARK, ASSET_NOTECARD, ASSET_OBJECT, ASSET_SOUND,
+    };
 
     /// An inventory item of the tests: its id and its asset's follow from
     /// its name.
@@ -5294,6 +5344,10 @@ pub(crate) mod tests {
 
     fn bell() -> Item {
         item("Bell", ASSET_SOUND, 0)
+    }
+
+    fn club() -> Item {
+        item("Club entrance", ASSET_LANDMARK, 0)
     }
 
     fn shirt() -> Item {
@@ -6649,6 +6703,130 @@ pub(crate) mod tests {
         assert_eq!(rig.calls(), [Call::AcceptTp(Uuid::from_bytes([0x71; 16]))]);
     }
 
+    // ---------------------------------------------------------- landmarks
+
+    impl Rig {
+        fn tplm(&mut self, landmark: &str) -> Request {
+            let _ = self;
+            Request::Tplm(landmark.to_string())
+        }
+    }
+
+    #[test]
+    fn tplm_teleports_by_the_landmarks_asset_and_waits_for_the_arrival() {
+        let mut rig = Rig::new();
+        // By its path: looked up as every item is, with 50 s for the grid.
+        let answer = rig.command(Request::Tplm("Landmarks/Club entrance".into()));
+        not_answered(&answer);
+        assert_eq!(rig.grid.jobs[0].1, rig.now + inventory::LIMIT);
+        let (id, what) = rig.job();
+        assert_eq!(what, What::Find(path(&["Landmarks", "Club entrance"])));
+        assert_eq!(rig.calls(), [], "nothing is asked of the simulator before the landmark is found");
+        assert!(!rig.commands.take_manual());
+        rig.answer(id, Ok(Outcome::Found(club())));
+        assert_eq!(rig.calls(), [Call::Landmark(club().asset_id)]);
+        assert!(rig.commands.take_manual());
+        not_answered(&answer);
+        rig.commands.arrived("Blue Lagoon");
+        assert_eq!(ok(&answer), Some("arrived in Blue Lagoon".to_string()));
+        // It is no place for `last_cmd`: the bot does not know where it led.
+        assert_eq!(rig.commands.last_tp(), None);
+
+        // By its UUID.
+        let request = rig.tplm(&club().id.to_string());
+        let answer = rig.command(request);
+        let (id, what) = rig.job();
+        assert_eq!(what, What::Find(Ref::Id(club().id)));
+        // A link was followed by the lookup: what comes back is the landmark.
+        rig.answer(id, Ok(Outcome::Found(club())));
+        assert_eq!(rig.calls(), [Call::Landmark(club().asset_id)]);
+        // The grid's failure is the command's error; later ones are nobody's.
+        assert!(rig.commands.teleport_failed("Could not find the landmark asset data"));
+        assert_eq!(error(&answer), "Could not find the landmark asset data");
+        assert!(!rig.commands.teleport_failed("no answer within 60 s"));
+    }
+
+    #[test]
+    fn tplm_refuses_what_is_no_landmark_and_what_is_not_found() {
+        let mut rig = Rig::new();
+        // Not a landmark: named with its type, and nothing is sent.
+        let request = rig.tplm("Objects/Radio");
+        let reason = error(&rig.with_item(request, &radio()));
+        assert!(
+            reason.contains("\"Radio\"") && reason.contains("is an object, not a landmark"),
+            "{reason}"
+        );
+        // A landmark without its asset would send the avatar home.
+        let hollow = Item {
+            asset_id: Uuid::nil(),
+            ..club()
+        };
+        let request = rig.tplm("Landmarks/Club entrance");
+        let reason = error(&rig.with_item(request, &hollow));
+        assert!(reason.contains("does not give the bot the landmark itself"), "{reason}");
+        // Not found: the lookup's own reason.
+        let answer = rig.command(Request::Tplm("Landmarks/Nowhere".into()));
+        let (id, _) = rig.job();
+        rig.answer(id, Err(Failed::Reason("\"Nowhere\" was not found in \"Landmarks\"".into())));
+        assert!(error(&answer).contains("\"Nowhere\" was not found"));
+        // The grid's silence.
+        let answer = rig.command(Request::Tplm("Landmarks/Club entrance".into()));
+        let (id, _) = rig.job();
+        rig.answer(id, Err(Failed::TimedOut));
+        assert!(error(&answer).contains("did not answer the lookup of \"Landmarks/Club entrance\" within 50 s"));
+        // None of them moved the avatar or changed the mode.
+        assert_eq!(rig.calls(), []);
+        assert!(!rig.commands.take_manual());
+        // Between logins nothing is looked up.
+        rig.grid.offline = true;
+        let reason = error(&rig.command(Request::Tplm("Landmarks/Club entrance".into())));
+        assert_eq!(reason, NOT_CONNECTED);
+        assert!(rig.grid.jobs.is_empty());
+        assert!(!rig.commands.take_manual());
+    }
+
+    #[test]
+    fn landmark_teleports_are_held_by_tplm_and_a_seated_unsit() {
+        let mut rig = Rig::new();
+        rig.hold(&["tplm"]);
+        let request = rig.tplm("Landmarks/Club entrance");
+        let reason = held_back(&rig.with_item(request, &club()), "tplm");
+        assert!(reason.contains("Collar"), "{reason}");
+        assert_eq!(rig.calls(), []);
+        assert!(!rig.commands.take_manual());
+        // It does not hold a teleport by coordinates.
+        not_answered(&rig.tp(&["128", "128", "25", "Elsewhere"]));
+        assert_eq!(rig.calls(), [Call::Teleport("Elsewhere".into(), [128.0, 128.0, 25.0])]);
+        // What is not found is answered with that, restriction or not.
+        let answer = rig.command(Request::Tplm("Landmarks/Nowhere".into()));
+        let (id, _) = rig.job();
+        rig.answer(id, Err(Failed::Reason("\"Nowhere\" was not found in \"Landmarks\"".into())));
+        assert!(error(&answer).contains("was not found"));
+        // An override lets one through.
+        let answer = rig.exempt(Request::Tplm("Landmarks/Club entrance".into()));
+        let (id, _) = rig.job();
+        rig.answer(id, Ok(Outcome::Found(club())));
+        not_answered(&answer);
+        assert_eq!(rig.calls(), [Call::Landmark(club().asset_id)]);
+        // What holds coordinates does not hold a landmark.
+        rig.lift_all();
+        rig.hold(&["tploc", "tplocal"]);
+        let request = rig.tplm("Landmarks/Club entrance");
+        not_answered(&rig.with_item(request, &club()));
+        assert_eq!(rig.calls(), [Call::Landmark(club().asset_id)]);
+        // Seated and held.
+        rig.lift_all();
+        rig.hold(&["unsit"]);
+        rig.grid.sitting = Sitting::Object;
+        let request = rig.tplm("Landmarks/Club entrance");
+        held_back(&rig.with_item(request, &club()), "unsit");
+        assert_eq!(rig.calls(), []);
+        rig.grid.sitting = Sitting::No;
+        let request = rig.tplm("Landmarks/Club entrance");
+        not_answered(&rig.with_item(request, &club()));
+        assert_eq!(rig.calls(), [Call::Landmark(club().asset_id)]);
+    }
+
     #[test]
     fn touching_is_held_by_what_the_object_is() {
         let (door, lever, button) = (other_object(), Uuid::from_bytes([0x61; 16]), Uuid::from_bytes([0x62; 16]));
@@ -7211,7 +7389,7 @@ pub(crate) mod tests {
 
     // ------------------------------------------------------------- scan
 
-    use crate::udp::messages::{Properties, FLAG_SCRIPTED};
+    use crate::udp::messages::{Properties, FLAG_SCRIPTED, FLAG_TOUCH};
 
     /// A prim at this distance; with a name it is named, as its owner's.
     fn seen(n: u8, distance: f32, named: Option<(&str, Uuid)>) -> Sighting {
@@ -7224,6 +7402,7 @@ pub(crate) mod tests {
             flags: 0,
             attachment: false,
             child: false,
+            parent: None,
             properties: named.map(|(name, owner)| Properties {
                 object,
                 owner,
@@ -7436,6 +7615,182 @@ pub(crate) mod tests {
         assert_eq!(asked(&mut rig, &["10", "-a"]), [1, 3, 4]);
         assert_eq!(asked(&mut rig, &["10", "-c", "-n", "cushion"]), [1, 3, 5]);
         assert_eq!(asked(&mut rig, &["1"]), Vec::<u32>::new());
+    }
+
+    /// Around the avatar: a vendor of John's with the child prims `Buy`,
+    /// which handles touches, and `Frame`; Jane, 4 metres away, wearing a
+    /// hat and a collar that has a ring; John beside her with a watch; and
+    /// the bot's own radio with its two parts.
+    fn parts(own: Uuid) -> Vec<Sighting> {
+        let part = |n: u8, distance: f32, name: &str, owner: Uuid, parent: Uuid, attachment: bool, child: bool| Sighting {
+            parent: Some(parent),
+            attachment,
+            child,
+            ..seen(n, distance, Some((name, owner)))
+        };
+        vec![
+            seen(10, 3.0, Some(("Vendor", john()))),
+            Sighting {
+                flags: FLAG_SCRIPTED | FLAG_TOUCH,
+                ..part(11, 3.0, "Buy", john(), object_id(10), false, true)
+            },
+            part(12, 3.0, "Frame", john(), object_id(10), false, true),
+            part(20, 4.0, "Hat", jane(), jane(), true, false),
+            part(21, 4.0, "Collar", jane(), jane(), true, false),
+            part(22, 4.0, "Ring", jane(), object_id(21), true, true),
+            part(30, 4.5, "Watch", john(), john(), true, false),
+            part(40, 0.0, "Radio", own, own, true, false),
+            part(41, 0.0, "Volume up", own, object_id(40), true, true),
+            part(42, 0.0, "Case", own, object_id(40), true, true),
+            seen(50, 5.0, Some(("Lamp", jane()))),
+        ]
+    }
+
+    impl Rig {
+        /// Among `parts()`, with Jane and John in the region and every
+        /// owner named.
+        fn among_parts() -> Rig {
+            let mut rig = Rig::new();
+            rig.grid.sightings = parts(rig.grid.own);
+            let here = |id: Uuid, east: f32| Seen {
+                id,
+                position: [100.0 + east, 100.0],
+                height: Some(25.0),
+                hidden: false,
+            };
+            rig.grid.avatars = vec![here(jane(), 4.0), here(john(), 4.5)];
+            rig.grid.things = vec![(object_id(10), Thing::unknown(object_id(10)))];
+            rig.grid.things[0].1.placement = Placement::InWorld;
+            let own = rig.grid.own;
+            let answer = rig.scan_for(&["-a", "-c"]);
+            rig.look();
+            rig.commands.take_name_lookups();
+            rig.named_by_the_grid(
+                &[names_of(jane(), "Jane Doe"), names_of(john(), "John Roe"), names_of(own, "Sit Bot")],
+                &[],
+            );
+            rig.now += Duration::from_millis(250);
+            rig.look();
+            assert_eq!(listed(&answer).len(), 11);
+            rig.calls();
+            rig
+        }
+
+        /// The names `scan` lists for these arguments.
+        fn listing_of(&mut self, args: &[&str]) -> Vec<String> {
+            let answer = self.scan_for(args);
+            self.look();
+            listed(&answer)
+        }
+    }
+
+    #[test]
+    fn scan_of_lists_what_is_directly_under_one_thing() {
+        let mut rig = Rig::among_parts();
+        let (vendor, collar, own) = (object_id(10).to_string(), object_id(21).to_string(), rig.grid.own.to_string());
+        // The child prims of a linkset, and not its root.
+        assert_eq!(rig.listing_of(&["--of", &vendor]), ["Buy", "Frame"]);
+        // What one avatar wears: the roots, not their parts, and nothing
+        // of the avatar beside her.
+        assert_eq!(rig.listing_of(&["--of", &jane().to_string()]), ["Hat", "Collar"]);
+        // The parts of an attachment.
+        assert_eq!(rig.listing_of(&["--of", &collar]), ["Ring"]);
+        // The bot's own avatar.
+        assert_eq!(rig.listing_of(&["--of", &own]), ["Radio"]);
+        // A single prim, a child prim, and a UUID of nothing here.
+        for nothing in [object_id(50), object_id(11), object_id(0x99)] {
+            assert_eq!(rig.listing_of(&["--of", &nothing.to_string()]), Vec::<String>::new());
+        }
+        // With another filter, and with `-a` and `-c`, which change nothing.
+        assert_eq!(rig.listing_of(&["-t", "--of", &vendor]), ["Buy"]);
+        assert_eq!(rig.listing_of(&["-a", "-c", "--of", &vendor]), ["Buy", "Frame"]);
+        // Beyond the distance nothing; within it, the parts.
+        assert_eq!(rig.listing_of(&["2", "--of", &vendor]), Vec::<String>::new());
+        assert_eq!(rig.listing_of(&["5", "--of", &vendor]), ["Buy", "Frame"]);
+        // The flags say what each is.
+        let answer = rig.scan_for(&["--of", &collar]);
+        rig.look();
+        assert_eq!(lines(&answer)[0][2], "attachment,child");
+        let answer = rig.scan_for(&["--position", "--of", &vendor]);
+        rig.look();
+        let fields = lines(&answer);
+        assert_eq!((fields[0].len(), fields[0][3].as_str()), (8, "scripted,touch,child"));
+    }
+
+    #[test]
+    fn scan_of_asks_for_the_properties_of_what_it_lists_only() {
+        let mut rig = Rig::new();
+        rig.grid.sightings = parts(rig.grid.own)
+            .into_iter()
+            .map(|s| Sighting { properties: None, ..s })
+            .collect();
+        let vendor = object_id(10).to_string();
+        let asked = |rig: &mut Rig, args: &[&str]| -> Vec<u32> {
+            let _answer = rig.scan_for(args);
+            rig.look();
+            rig.commands.fail_scans("done");
+            match &rig.calls()[..] {
+                [Call::Reach(_), Call::Properties(ids)] => ids.clone(),
+                [Call::Reach(_)] => Vec::new(),
+                other => panic!("unexpected calls: {other:?}"),
+            }
+        };
+        assert_eq!(asked(&mut rig, &["--of", &vendor]), [11, 12]);
+        assert_eq!(asked(&mut rig, &["-t", "--of", &vendor]), [11]);
+        assert_eq!(asked(&mut rig, &["--of", &object_id(0x99).to_string()]), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn scan_of_takes_the_inventory_item_of_an_attachment() {
+        let mut rig = Rig::among_parts();
+        let (item, loose) = (Uuid::from_bytes([0x64; 16]), Uuid::from_bytes([0x65; 16]));
+        rig.grid.worn = vec![(object_id(40), item), (object_id(41), item), (object_id(42), item)];
+        let answer = rig.scan_for(&["--of", &item.to_string()]);
+        rig.look();
+        let fields = lines(&answer);
+        let named: Vec<&str> = fields.iter().map(|line| line[5].as_str()).collect();
+        assert_eq!(named, ["Volume up", "Case"]);
+        assert!(
+            fields.iter().all(|line| line[1] == "0.0" && line[2].ends_with("attachment,child")),
+            "{fields:?}"
+        );
+        // An item that is not attached is a UUID of nothing here.
+        assert_eq!(rig.listing_of(&["--of", &loose.to_string()]), Vec::<String>::new());
+        // An object of that UUID is the object, whatever is attached.
+        rig.grid.worn.push((object_id(40), object_id(10)));
+        assert_eq!(rig.listing_of(&["--of", &object_id(10).to_string()]), ["Buy", "Frame"]);
+    }
+
+    #[test]
+    fn scan_of_a_hidden_avatar_is_refused() {
+        let mut rig = Rig::among_parts();
+        rig.hold(&["shownames", &format!("shownames:{}", jane())]);
+        // John is hidden: what he wears would tell where he is.
+        let reason = held_back(&rig.scan_for(&["--of", &john().to_string()]), "shownames");
+        assert!(reason.contains("Collar"), "{reason}");
+        assert_eq!(rig.calls(), [], "the simulator is asked nothing");
+        // Jane is an exception: hers are listed, as hers.
+        let answer = rig.scan_for(&["--of", &jane().to_string()]);
+        rig.look();
+        let fields = lines(&answer);
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0][3..6], [jane().to_string(), "Jane Doe".into(), "Hat".into()]);
+        // An object's parts are listed, apart from the owner; and what
+        // the bot's own avatar wears as its own.
+        let answer = rig.scan_for(&["--of", &object_id(10).to_string()]);
+        rig.look();
+        assert_eq!(lines(&answer)[0][3..6], ["?".to_string(), "?".into(), "Buy".into()]);
+        let own = rig.grid.own;
+        let answer = rig.scan_for(&["--of", &own.to_string()]);
+        rig.look();
+        assert_eq!(lines(&answer)[0][3..6], [own.to_string(), "Sit Bot".into(), "Radio".into()]);
+        // Name tags hide as names do.
+        let mut rig = Rig::among_parts();
+        rig.hold(&["shownametags"]);
+        held_back(&rig.scan_for(&["--of", &jane().to_string()]), "shownametags");
+        // Without RLV everyone's are listed.
+        rig.grid.rlv_off = true;
+        assert_eq!(rig.listing_of(&["--of", &jane().to_string()]), ["Hat", "Collar"]);
     }
 
     #[test]

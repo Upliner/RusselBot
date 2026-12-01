@@ -234,6 +234,7 @@ const ENFORCED: &[&str] = &[
     "interact",
     "tploc",
     "tplocal",
+    "tplm",
     "tplure",
     "tplure_sec",
     "tprequest",
@@ -297,7 +298,6 @@ const KEPT: &[&str] = &[
     "recvemote_sec",
     "recvemotefrom",
     "sendgesture",
-    "tplm",
     "standtp",
     "viewnote",
     "viewscript",
@@ -939,6 +939,13 @@ impl<'a> Limits<'a> {
         }
     }
 
+    /// A teleport to a landmark: held by `tplm`, and by `unsit` while the
+    /// avatar sits, and not by what holds a teleport by coordinates.
+    pub fn landmark(&self, sitting: Sitting) -> Result<(), Refusal> {
+        Limits::ok(self.in_force("tplm"))?;
+        self.stand(sitting)
+    }
+
     /// What `@tpto` is held to: not `tplocal`.
     pub fn forced_teleport(&self, sitting: Sitting) -> Result<(), Refusal> {
         Limits::ok(self.in_force("tploc"))?;
@@ -1054,6 +1061,13 @@ impl<'a> Limits<'a> {
     pub fn hides(&self, avatar: Uuid) -> bool {
         let avatar = Target::Id(avatar);
         self.against("shownames", avatar).is_some() || self.against("shownametags", avatar).is_some()
+    }
+
+    /// The restriction that hides who `avatar` is, if one does: `scan --of`
+    /// naming that avatar is refused under it.
+    pub fn hidden_by(&self, avatar: Uuid) -> Option<Refusal> {
+        let avatar = Target::Id(avatar);
+        self.against("shownames", avatar).or_else(|| self.against("shownametags", avatar))
     }
 
     /// A restriction that hides names at all: `scan -o` is refused under it.
@@ -2666,7 +2680,7 @@ mod tests {
         all.sort_unstable();
         all.dedup();
         assert_eq!(all.len(), count, "a behaviour is listed twice");
-        assert_eq!((ENFORCED.len(), KEPT.len()), (57, 60));
+        assert_eq!((ENFORCED.len(), KEPT.len()), (58, 59));
         for behaviour in [
             "sendchat",
             "unsit",
@@ -2679,7 +2693,9 @@ mod tests {
         ] {
             assert_eq!(effect(behaviour), Some(Effect::Enforced), "{behaviour}");
         }
-        for behaviour in ["showloc", "recvchat", "standtp", "fly", "allowidle", "tplm"] {
+        // `tplm` holds the `tplm` command.
+        assert_eq!(effect("tplm"), Some(Effect::Enforced));
+        for behaviour in ["showloc", "recvchat", "standtp", "fly", "allowidle"] {
             assert_eq!(effect(behaviour), Some(Effect::Kept), "{behaviour}");
         }
         for behaviour in ["notify", "frobnicate", "clear", "getstatus", "Detach", ""] {
@@ -3241,6 +3257,32 @@ mod tests {
         assert_eq!(rule(limits(&store).teleport(Sitting::Object, None)), "unsit");
         assert_eq!(rule(limits(&store).forced_teleport(Sitting::Ground)), "unsit");
         assert!(limits(&store).teleport(Sitting::No, None).is_ok());
+    }
+
+    #[test]
+    fn landmark_teleports_are_held_by_tplm_and_a_seated_unsit() {
+        let store = collared(&["tplm"]);
+        let refusal = limits(&store).landmark(Sitting::No).unwrap_err();
+        assert_eq!(
+            (refusal.rule.as_str(), refusal.holder.contains("Collar")),
+            ("tplm", true),
+            "{refusal:?}"
+        );
+        // It holds landmarks only: teleports by coordinates go through.
+        assert!(limits(&store).teleport(Sitting::No, None).is_ok());
+        assert!(limits(&store).teleport(Sitting::No, Some(1.0)).is_ok());
+        assert!(limits(&store).forced_teleport(Sitting::No).is_ok());
+        // And what holds coordinates does not hold a landmark.
+        let store = collared(&["tploc", "tplocal"]);
+        assert!(limits(&store).landmark(Sitting::No).is_ok());
+        // Seated and held.
+        let store = collared(&["unsit"]);
+        assert_eq!(rule(limits(&store).landmark(Sitting::Object)), "unsit");
+        assert_eq!(rule(limits(&store).landmark(Sitting::Ground)), "unsit");
+        assert!(limits(&store).landmark(Sitting::No).is_ok());
+        // The operator's own restriction holds it as an object's does.
+        let store = holding(&[(Who::Operator, "tplm")]);
+        assert_eq!(limits(&store).landmark(Sitting::No).unwrap_err().holder, "the operator");
     }
 
     #[test]

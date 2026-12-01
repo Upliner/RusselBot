@@ -468,6 +468,9 @@ impl Grid for Live<'_> {
     fn accept_teleport(&mut self, lure: Uuid, now: Instant) -> Result<(), String> {
         self.session.accept_teleport(lure, now)
     }
+    fn teleport_landmark(&mut self, asset: Uuid, now: Instant) -> Result<(), String> {
+        self.session.teleport_landmark(asset, now)
+    }
     fn touch(&mut self, object: Uuid, now: Instant) -> Result<Touch, String> {
         self.session.touch(object, now)
     }
@@ -3517,6 +3520,7 @@ mod tests {
             flags: 0,
             attachment: false,
             child: false,
+            parent: None,
             properties: Some(udp::messages::Properties {
                 object: sign,
                 owner: Uuid::nil(),
@@ -3579,6 +3583,7 @@ mod tests {
             flags: 0,
             attachment: false,
             child: false,
+            parent: None,
             properties: Some(udp::messages::Properties {
                 object: sign,
                 owner: Uuid::from_bytes([1; 16]),

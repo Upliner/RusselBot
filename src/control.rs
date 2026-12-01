@@ -41,6 +41,7 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl stand | unsit
        rslbot ctl sit UUID | ground
        rslbot ctl tp X Y [Z] [REGION...]
+       rslbot ctl tplm LANDMARK
        rslbot ctl requesttp AVATAR [MESSAGE...]
        rslbot ctl accept KIND [WHO]
        rslbot ctl accept group [WHO] [--pay SUM]
@@ -97,9 +98,11 @@ Sends a command to a running bot that has `socket = true` in its config.
 so `/1 hello` goes to channel 1. `im` sends an instant message. AVATAR is
 one argument: \"First Last\", first.last, a single word or a UUID.
 
-`stand`, `sit`, `tp`, `requesttp` and `accept tp` move the avatar, and the
-bot then leaves it where it is until `persist` or `home`. `tp` without
-REGION stays in the current region, and without Z keeps the current height.
+`stand`, `sit`, `tp`, `tplm`, `requesttp` and `accept tp` move the avatar,
+and the bot then leaves it where it is until `persist` or `home`. `tp`
+without REGION stays in the current region, and without Z keeps the current
+height. `tplm` teleports to where a landmark of the inventory points;
+LANDMARK is one argument, a path or a UUID as ITEM is.
 `requesttp` asks AVATAR to teleport the bot to them; `sendtp` offers AVATAR
 a teleport to the bot. `touch` clicks an object; the UUID of an inventory
 item that is attached to the avatar clicks that attachment. `status` shows
@@ -117,8 +120,11 @@ far until the avatar leaves the region. FILTERs: `-n TEXT` (`--name`) and
 `-s` (`--scripted`), `-t` (`--touch`), `-p` (`--physical`), `--temporary`
 and `--phantom` for prims the simulator flags so; `-a` (`--attachments`) to
 list what avatars wear as well, and `-c` (`--children`) the child prims of
-linksets; `--position` to add each object's position in the region, X,Y,Z
-in whole metres, as a field after the distance. `scan avatars` lists the
+linksets; `--of UUID` for the prims directly under one thing only, the
+child prims of an object or what an avatar wears, with the UUID of an
+attached inventory item standing for that attachment; `--position` to add
+each object's position in the region, X,Y,Z in whole metres, as a field
+after the distance. `scan avatars` lists the
 other avatars in the region, or those within DISTANCE: UUID, distance,
 position, name and display name.
 
@@ -294,6 +300,8 @@ pub enum Request {
         to: String,
         message: String,
     },
+    /// A landmark of the inventory, as a path or a UUID, still to be read.
+    Tplm(String),
     /// A UUID, still to be read.
     Touch(String),
     /// `[objects] [DISTANCE] [FILTER...]` or `avatars [DISTANCE]`, still
@@ -367,6 +375,7 @@ impl Request {
             Request::Autoreply(_) => "autoreply",
             Request::Xmpp(_) => "xmpp",
             Request::SendTp { .. } => "sendtp",
+            Request::Tplm(_) => "tplm",
             Request::Touch(_) => "touch",
             Request::Scan(_) => "scan",
             Request::Friends => "friends",
@@ -683,6 +692,10 @@ impl Request {
             "tp" => {
                 at_least(2)?;
                 Ok(Request::Tp(fields))
+            }
+            "tplm" => {
+                arguments(1)?;
+                Ok(Request::Tplm(fields.remove(0)))
             }
             "requesttp" => {
                 at_least(1)?;
@@ -1630,6 +1643,43 @@ mod tests {
             Request::decode(b"scan\tavatars\tchat"),
             Ok(Request::Scan(strings(&["avatars", "chat"])))
         );
+        // `--of` and its UUID are passed on like every filter, and the
+        // usage says what it is.
+        assert_eq!(
+            Request::decode(b"scan\t-t\t--of\t0c1b2f6e-0000-4000-8000-000000000001"),
+            Ok(Request::Scan(strings(&["-t", "--of", "0c1b2f6e-0000-4000-8000-000000000001"])))
+        );
+        assert!(CTL_USAGE.contains("`--of UUID` for the prims directly under one thing only"));
+    }
+
+    #[test]
+    fn tplm_takes_one_landmark() {
+        // A path with a space is one field, from `ctl` and from a line.
+        assert_eq!(
+            Request::decode(b"tplm\tLandmarks/Club entrance"),
+            Ok(Request::Tplm("Landmarks/Club entrance".into()))
+        );
+        assert_eq!(
+            request_line(&strings(&["tplm", "Landmarks/Club entrance"])),
+            "tplm\tLandmarks/Club entrance\n"
+        );
+        let typed = request_line(&split("tplm \"Landmarks/Club entrance\"").unwrap());
+        assert_eq!(
+            Request::decode(typed.as_bytes()),
+            Ok(Request::Tplm("Landmarks/Club entrance".into()))
+        );
+        let uuid = "0c1b2f6e-0000-4000-8000-000000000001";
+        assert_eq!(Request::decode(format!("tplm\t{uuid}").as_bytes()), Ok(Request::Tplm(uuid.into())));
+        // None, and more than one.
+        let none = Request::decode(b"tplm").unwrap_err();
+        assert!(none.contains("`tplm` takes 1 argument, not 0"), "{none}");
+        let two = Request::decode(b"tplm\tLandmarks\tClub").unwrap_err();
+        assert!(two.contains("`tplm` takes 1 argument, not 2"), "{two}");
+        assert_eq!(Request::Tplm("x".into()).name(), "tplm");
+        // `rslbot ctl` and `help` list it with the commands that move.
+        assert!(CTL_USAGE.contains("rslbot ctl tplm LANDMARK\n"));
+        assert!(help().contains("tplm LANDMARK"));
+        assert!(CTL_USAGE.contains("`stand`, `sit`, `tp`, `tplm`, `requesttp` and `accept tp` move the avatar"));
     }
 
     #[test]

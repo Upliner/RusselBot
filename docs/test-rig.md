@@ -437,6 +437,40 @@ attachment; no scan was run against such objects.) Also not covered: an avatar's
 teleported to the bot (unit tests only). A ground sit as seen by others
 is covered by item 57.
 
+### Landmarks: `tplm`
+
+Run on 2026-12-01 with the debug build against OpenSim feccd9cc53, with
+the config of [Parts of one thing](#parts-of-one-thing-scan---of) and no
+seat. `stock.py` had put `Rig landmark`, a landmark of 120, 120, 25 in
+`Target`, into `Bot gear`.
+
+| # | Inject | Expected | Result (2026-12-01, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 423 | `ctl inventory "Bot gear"` | A line for `Bot gear/Rig landmark` with the type `landmark` | Pass |
+| 424 | In `Target` at 128, 128: `ctl persist`, then `ctl tplm "Bot gear/Rig landmark"`, `ctl status` | `arrived in Target`, on the same simulator; `position: 120, 120, ...`; `mode: manual`; in the log the landmark by name and UUID, the switch to manual mode and the outcome | Pass, answered in 0.2 s. The log: `control: teleporting to the landmark "Rig landmark" <uuid>`, `placement: manual; ...`, `teleport arrived`. OpenSimulator answers a landmark inside the avatar's own region with `TeleportLocal`, as it answers a `tp` there |
+| 425 | `ctl tp 128 128 25 Home`, five seconds later `ctl tplm "Bot gear/Rig landmark"`; three times in a row | `arrived in Target` without a new login each time | Pass, each within a second; the log ends with `connected, in region "Target"` |
+| 426 | `ctl tplm <uuid>` with the UUID item 423 printed for the landmark | As item 425 | Pass |
+| 427 | In `Home`: `ctl persist`, `ctl tplm "Bot gear/Rig landmark"`, `ctl status`; five seconds later `ctl home` | `mode: manual` in `Target`; then the bot teleports back to `Home` by itself, `mode: holding` | Pass: back at 128, 128 in `Home` ten seconds after `home` |
+| 428 | `ctl tplm "Bot gear/Radio"`; `ctl tplm "Bot gear/Nowhere"`; `ctl tplm`; `ctl tplm Bot gear` | Status 1 each, and the avatar stays: the radio is an object, not a landmark; no item `Nowhere` in `Bot gear`; `tplm` takes 1 argument | Pass, all four; the mode stays `holding` |
+| 429 | `ctl rlv mode on`, `ctl rlv cmd @tplm=n`, `ctl tplm <uuid>`; `ctl tp 100 100 26` | The first refused naming `tplm` and the operator; the `tp` carried out | Pass, both |
+| 430 | `ctl rlv cmd @tplm=y`, `@tploc=n` and `@tplocal=n`; `ctl tp 110 110 26`; `ctl tplm <uuid>` | The `tp` refused naming `tploc`; the landmark teleport carried out | Pass: `arrived in Target` |
+| 431 | `ctl sit ground`, `ctl rlv cmd @unsit=n`, `ctl tplm <uuid>`; `ctl rlv mode override`, `ctl tplm <uuid>` | Refused naming `unsit`; under the override carried out, and `rlv: on again; \`tplm\` was exempt` in the log | Pass, both |
+
+Found on this run: a `tplm` given in the same second as the arrival of a
+teleport out of the landmark's own region, `ctl tp 128 128 25 Home` from
+`Target` and at once `ctl tplm` back into `Target`, lost the session once
+out of two tries (`simulator handshake timed out`). OpenSimulator was still
+ending the first teleport (`Found presence Sit Bot unexpectedly still child
+in Home`, 25 seconds later) and did not complete the second. Five plain
+`tp` hops between the two regions without a pause all arrived: `tp` asks
+the map for the region first, which gives the simulator its time, and
+`tplm` asks nothing. With five seconds between the hops (item 425) every
+landmark teleport arrived. A viewer's user is not that fast; a script that
+chains teleports should wait for a moment after an arrival.
+
+Not covered on this rig: a link to a landmark (unit tests of the inventory
+lookup), a landmark whose region is gone, and Second Life.
+
 ## Optional region, seat and start
 
 These configs leave out `region`/`position` or the seat. `listen.py` prints
@@ -520,14 +554,19 @@ seat and in which form, and the positions in its terse updates.
 `test-rig/stock.py` gives the bot account something to work with. It logs
 in as `Sit Bot`, so the bot has to be stopped while it runs, makes the
 folder `Bot gear` at the top of My Inventory (a `Bot gear` from an earlier
-run goes to the Trash and is deleted first) and puts four items into it:
+run goes to the Trash and is deleted first) and puts five items into it:
 the objects `Radio` and `Watch` (boxes it rezzes and takes), the animation
-`Dance` (a copy of the library's `tpose2`) and the sound `Bell` (OpenSim's
-click sound, uploaded as a new asset). The account also has what OpenSim
-gives every new one, among it `Clothing/Default Shirt`.
+`Dance` (a copy of the library's `tpose2`), the sound `Bell` (OpenSim's
+click sound, uploaded as a new asset) and the landmark `Rig landmark` of
+where the helper stands, which is 120, 120 in `Target` unless a region is
+named. `Radio` is a linkset of three prims since 2026-12-01: its child
+prims are `Volume up`, whose script says `Volume up.` for all to hear and
+`volume: up` to its owner when it is touched, and `Case`; the script's own inventory item goes to the Trash. The account
+also has what OpenSim gives every new one, among it
+`Clothing/Default Shirt`.
 
 ```sh
-test-rig/stock.py                 # prints: stocked Bot gear/ (<uuid>) with Radio, Watch, Dance and Bell
+test-rig/stock.py                 # prints: stocked Bot gear/ (<uuid>) with Radio, Watch, Dance, Bell and Rig landmark, ...
 ```
 
 `listen.py` prints, besides what is described above,
@@ -1026,6 +1065,28 @@ simulator describes at all; a region with more objects than fit one
 know and objects owned by a group (unit tests only; the rig has groups
 now, see [Groups](#groups), but no helper deeds an object to one).
 
+### Parts of one thing: `scan --of`
+
+Run on 2026-12-01 with the debug build against OpenSim feccd9cc53. The
+config is that of item 1 with `socket = true` and a `[web]` table, without
+`scan_distance`. Rezzed beside the bot:
+`rezprim.py Target name=Vendor child=Buy childtouch east=4` (`<vendor>`,
+child `<buy>`), and the inventory stocked anew with `stock.py`, whose
+`Radio` has the child prims `Volume up` and `Case` now.
+
+| # | Inject | Expected | Result (2026-12-01, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 417 | `ctl scan`, then `ctl scan --of <vendor>` | The vendor as one line; then one line, for `<buy>`: its own UUID and name, the vendor's distance, `child` in its flags, and no line for the vendor | Pass: `<buy> 1.8 scripted,touch,child ... Rig Owner Buy`; the log has `scan --of <vendor>: 1 listed within 32 m` |
+| 418 | `ctl scan -t --of <vendor>`; `ctl scan --position --of <vendor>` | The line of `<buy>` both times, the second with eight fields and the vendor's position as the third | Pass: `128,128,26` |
+| 419 | `ctl scan --of <buy>` | Nothing, status 0 | Pass |
+| 420 | `ctl scan --of chair`; `ctl scan 20 --of`; `ctl scan avatars --of <vendor>` | Status 1 each: `--of` takes the UUID of an object or an avatar; `scan avatars` has no option `--of`. A `scan refused` line in the log each | Pass, all three |
+| 421 | `ctl attach "Bot gear/Radio" "left hand"`; `ctl scan --of <item>` with the UUID `inventory -a` prints for `Radio`; `ctl scan --of <the bot's own UUID>`; `ctl scan --of <item of Watch>`, which is not attached | `Volume up` and `Case`, each `0.0` and `attachment,child` at the end of its flags, `Volume up` with `scripted,touch` in front; then the radio's root prim with `attachment`; then nothing, status 0 | Pass, all three |
+| 422 | `ctl touch <Volume up>`, the prim's own UUID from item 421 | Status 0; the script of the child prim hears the touch | Pass: `chat [say] Volume up <uuid>, owner Sit Bot (Sit Bot): Volume up.` The line carries the child prim's name and UUID, not the radio's |
+
+Not covered on this rig: `--of` for another avatar's UUID and its refusal
+under `shownames` (unit tests; the page's check is in
+[Web interface](#web-interface)).
+
 ## Teleports next door
 
 Run on 2026-11-21 with the debug build and `--verbose`, the config of item
@@ -1300,6 +1361,97 @@ The checks of the change on the same machine:
 |---|---|---|---|
 | 281 | `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test`, `openspec validate add-web-interface --strict` | All clean | Pass: 1117 tests passed, 1 ignored; the two control-socket tests that fail on macOS pass here |
 | 282 | Resident memory (`ps -o rss`, debug build) of the bot seated in `Target` 185 s after its start, with `[web]` and two pages open (Firefox and the phone of item 280), and without `[web]` | About the same | 12,276 KB and 11,580 KB |
+
+### Third run: rows that open, landmarks and the chat filters
+
+Run on 2026-12-01 with the debug build on Linux, against OpenSim
+feccd9cc53, in the browser pane of the Claude desktop app (Chromium), at
+its own width and at 360 by 740, dark and light. The bot's config is that
+of item 1 with `socket = true` and
+
+```toml
+[web]
+listen = "127.0.0.1:8091"
+```
+
+and, for items 458 and 459, a `password` as well. What stood in `Target`:
+the `Vendor` of item 417 with its child `Buy`, the two asker boxes, the
+hostile prim of the first run, and `stock.py`'s inventory with the
+three-prim `Radio` and `Rig landmark`. The helpers got what the run
+needed:
+
+* `listen.py wear` rezzes a box `Hat` with the child prim `Feather`, which
+  holds the touch script, and wears it, so that the bot sees another
+  avatar with an attachment that has a part; `at=X,Y,Z` puts that avatar
+  where the row says. `listen.py bare` takes off whatever that avatar
+  wears. A hat left on by a run that was killed is rezzed again at every
+  login of `Rig Owner`, and `rezprim.py` then takes it for the prim it
+  made and names and scripts the hat instead: that happened once on this
+  run, and `listen.py 4 bare`, twice, put it right.
+* `rezprim.py ... rename=NAME wait=N` gives its prim another name after N
+  seconds, so that one object speaks under two names.
+* The script of the radio's `Volume up` says `Volume up.` for all to hear
+  and `volume: up` to its owner, a line of each kind from one touch.
+
+World tab, with `listen.py 1500 wear at=126,131,25` running:
+
+| # | Do | Expected | Result (2026-12-01, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 432 | "Scan objects", then "▸ Parts" on `Vendor`; on `Garden Seat`, a single prim | `Buy` under the vendor with its flags and a "Touch" button; `Garden Seat has no parts.`; a `scan --of <uuid>` line in the bot's log for each | Pass: `Buy`, `scripted, touch, child`, "Touch" |
+| 433 | "Touch" on `Buy` | One touch of the child prim: `touched <buy>` in the log, `Buy: Touched.` on the Local chat tab, whose label is marked | Pass |
+| 434 | "Scan avatars", "▸ Attachments" on `Rig Owner`; "▸ Parts" on its `Hat`; "Touch" on `Feather` | `Hat` with the flag `attachment` and a control of its own; `Feather` with `scripted, touch, attachment, child`, "Touch" and no control; `Feather: Touched.` | Pass, all three |
+| 435 | Look at the Inventory tab and come back; press "▾ Parts" of `Vendor`; press it again | The rows still open with the same parts and nothing sent meanwhile; closing sends nothing; opening again sends a new `scan --of` | Pass: the count of `scan --of` lines in the log stayed at 11 through the first two |
+| 436 | "Scan objects" again with rows open | Every row closed | Pass |
+| 437 | `ctl rlv mode on`, `ctl rlv cmd @shownames=n`, then close and open the row of `Rig Owner`, listed before | The error naming `shownames` in the row, no parts | Pass |
+| 438 | "Scan avatars" under `shownames`; then `ctl rlv cmd @shownames:<Rig Owner>=add` and "Scan avatars" again, "▸ Attachments" | `Someone (hidden)` with "Teleport" alone; then `Rig Owner` with the control, which shows `Hat` | Pass, both |
+| 439 | `listen.py 60 wear at=200,200,25`, "Scan avatars", "▸ Attachments" | `Rig Owner` at 101.3 m; `Nothing that Rig Owner wears is known.` | Pass |
+| 440 | `rezprim.py name=Markup "child=<img src=x onerror=alert(2)>" childtouch`, "Scan objects", "▸ Parts" on `Markup` | The child's name letter by letter, no image element on the page, nothing run | Pass |
+
+Inventory tab:
+
+| # | Do | Expected | Result |
+|---|---|---|---|
+| 441 | Open `Bot gear` with `Radio` attached and `Watch` not | `Radio` with "▸ Parts", "Detach" and "Touch"; `Watch` with "Attach" alone; `Rig landmark` with "Teleport" | Pass |
+| 442 | "▸ Parts" on `Radio`; "Touch" on `Volume up` | `Volume up` with "Touch" and `Case` without; `scan --of <the radio's inventory UUID>` and then `touched <prim>` in the log, and no `inventory` line after it | Pass |
+| 443 | "Touch" on `Radio` itself; then "Detach" | The folder is listed again and `Radio` is still open with its parts, with no second `scan --of`; after "Detach" it is closed and has "Attach" alone | Pass, both |
+| 444 | `ctl attach` both, tick "Attached only", "▸ Parts" on each | The radio's two parts; `Watch has no parts.` | Pass |
+| 445 | "Teleport" on `Rig landmark`, pressed twice at once | One `tplm`: `teleporting to the landmark "Rig landmark" <uuid>` once in the log; `arrived in Target` under the tabs; the status panel at 120, 120; no `inventory` line after it | Pass |
+| 446 | `ctl rlv cmd @tplm=n`, "Teleport" | The error naming `tplm`, which stays; the avatar stays | Pass |
+
+Local chat and IM tabs:
+
+| # | Do | Expected | Result |
+|---|---|---|---|
+| 447 | `ctl say hello from the bot`, `ctl say /78 im locked`, `ctl say /79 im second box here`, touch `Volume up` | In this order: `Sit Bot: hello from the bot`, `Asker box [im]: locked`, `Asker box 2 [im]: second box here`, `Volume up: Volume up.`, `Volume up [owner]: volume: up`; no conversation on the IM tab | Pass: "None yet." on the IM tab |
+| 448 | The lists of the four filters | `avatar`: Sit Bot; `obj-nearby`: `Buy of Rig Owner`, `Feather of Rig Owner`, `Volume up of Sit Bot`; `obj-im`: the two boxes; `obj-owner`: `Volume up of Sit Bot` | Pass. The radio had been attached twice, and each attaching gave `Volume up` a new UUID: two entries, `Volume up of Sit Bot · 3ea8dd01` and `· ea21736f` |
+| 449 | Untick `obj-owner`; then `obj-nearby` too, show the World tab, touch `Volume up` | The owner lines gone and `2 lines are hidden by the filters.`; then no mark on any tab for the two hidden lines, and the count up by two | Pass |
+| 450 | On the World tab: `ctl say /78 im while away` | The Local chat tab's label marked, the IM tab's not | Pass |
+| 451 | Choose `Asker box 2 of Rig Owner` in the list of `obj-im`; tick both filters again | Of the instant messages only that box's; then every line back where it stood | Pass |
+| 452 | Untick `avatar`, type a line into the box and press Enter | The avatar says it, the box is emptied, the line is not shown and the count goes up | Pass |
+| 453 | Load the page again with `avatar` off and a speaker chosen | `avatar` still off, every list at `everyone`, the kept instant messages of the boxes among the chat lines in the order they happened, no tab marked | Pass |
+| 454 | Scrolled back with `obj-im` off: `ctl say /78 im ...`; then touch a prim | The hidden line does not move the view and raises no notice, the count goes up; the line that is shown raises "New lines" and does not move the view | Pass, both |
+| 455 | `rezprim.py name=Twin touch`, twice, and `rezprim.py "name=Door (closed)" touch "rename=Door (open)" wait=10`, touched before and after the renaming | Two entries `Twin of Rig Owner · <start of the UUID>`, and choosing one shows that one's line; one entry `Door (open) of Rig Owner`, and choosing it shows `Door (closed): Touched.` and `Door (open): Touched.` | Pass |
+| 456 | `talk.py`; choose `Rig Owner` in the list of `avatar` | Its four lines and no line of `Sit Bot`; the objects' lines as before; on the IM tab one conversation, `Rig Owner`, with its instant message | Pass |
+| 457 | Choose `Door (open) of Rig Owner`, then `ctl say line N` 1040 times | The page holds 1000 lines, none of the door; the door is still chosen and still in its list, and the speakers without a line left are gone from theirs | Pass |
+| 458 | With a `password`: log in, leave `obj-owner` off, choose `Twin`, "Log out"; log in again | The login box and nothing of the bot behind it: no line, every list with `everyone` alone; after the login `obj-owner` still off and every list at `everyone` | Pass |
+| 459 | Tick and untick the four filters while watching what the page sends; again with the browser's storage made to refuse (`Storage.prototype.setItem` and `getItem` throwing) | Nothing sent but the page's own `scan avatars chat`; the filters work without storage and the console stays empty | Pass, both |
+| 460 | The three tabs at 360 by 740, dark and light, with rows open | No sideways scrolling; the four filters two to a row; the parts under their rows | Pass: `scrollWidth` 360 on each |
+
+| 461 | With the page's `EventSource` wrapped so that events can be handed to its own handlers: an `owner` line of `Collar`, an `im` event of kind `object` from it, a `say` of Jane Doe; an `im` event of kind `object` named `Vendor` without a UUID; one with the offline flag and yesterday's time; an `im` event of kind `im` without an avatar's UUID; one of kind `object` whose name and text are markup | `Collar [owner]: ready`, `Collar [im]: locked`, `Jane Doe: hi` in this order; `Vendor [im]: sold` on the Local chat tab; the stored one with yesterday's date and `stored while offline`; `The grid` as the one conversation of the IM tab; the markup letter by letter and no image element | Pass, all of them |
+| 462 | `web.py --password ... events` while `ctl say /78 im nine fields` and `ctl say plain chat` are given | The object's message as an `im` event of kind `object` with its nine fields, as before this change | Pass: `im [..-2] <time> \| object \| \| \| \| <uuid> \| Asker box \| 0 \| nine fields` |
+
+The speaker lists wrote an object as `Name (Owner)` on this run, which
+gave `Collar (JD (Jane Doe))` for an owner with a display name (item 461);
+they write `Name of Owner` since, and the rows above say it that way.
+
+Not covered on this rig: an object's instant message that the grid itself
+stored while the avatar was offline (item 461 hands the page such an
+event); a link to a landmark on the Inventory tab; the
+avatar teleported away while a row is being read (the error is shown by
+the path item 437 shows); a real private window, for which item 459 stood
+in; a second browser open at the same time. Firefox and a phone were not
+used on this run.
+
 
 ## Payments
 

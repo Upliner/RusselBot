@@ -28,6 +28,7 @@ pub const OBJECT_DEGRAB: MessageId = low(119);
 pub const REQUEST_MULTIPLE_OBJECTS: MessageId = medium(3);
 pub const OBJECT_UPDATE_COMPRESSED: MessageId = high(13);
 pub const TELEPORT_LOCATION_REQUEST: MessageId = low(63);
+pub const TELEPORT_LANDMARK_REQUEST: MessageId = low(65);
 pub const TELEPORT_LOCAL: MessageId = low(64);
 pub const TELEPORT_PROGRESS: MessageId = low(66);
 pub const TELEPORT_START: MessageId = low(73);
@@ -134,6 +135,7 @@ pub fn name(id: MessageId) -> String {
         REQUEST_MULTIPLE_OBJECTS => "RequestMultipleObjects",
         OBJECT_UPDATE_COMPRESSED => "ObjectUpdateCompressed",
         TELEPORT_LOCATION_REQUEST => "TeleportLocationRequest",
+        TELEPORT_LANDMARK_REQUEST => "TeleportLandmarkRequest",
         TELEPORT_LOCAL => "TeleportLocal",
         TELEPORT_PROGRESS => "TeleportProgress",
         TELEPORT_START => "TeleportStart",
@@ -645,6 +647,14 @@ pub fn teleport_lure_request(agent: &Agent, lure: Uuid) -> Outgoing {
         .uuid(lure)
         .u32(TELEPORT_VIA_LURE)
         .finish(TELEPORT_LURE_REQUEST, false)
+}
+
+/// TeleportLandmarkRequest, Low 65, Zerocoded: one Info block of AgentID,
+/// SessionID and LandmarkID, the landmark's asset, which the simulator
+/// reads itself. A nil LandmarkID asks to go home, so the caller gives
+/// none.
+pub fn teleport_landmark_request(agent: &Agent, landmark: Uuid) -> Outgoing {
+    Writer::agent(agent).uuid(landmark).finish(TELEPORT_LANDMARK_REQUEST, true)
 }
 
 /// ObjectGrab, Low 117, Zerocoded: LocalID U32, GrabOffset, then
@@ -2828,6 +2838,13 @@ mod tests {
         let msg = teleport_lure_request(&agent(), Uuid::from_bytes([0x44; 16]));
         assert_eq!((msg.id, msg.zerocoded), (low(71), false));
         assert_eq!(msg.body, [agent_prefix(), vec![0x44; 16], vec![4, 0, 0, 0]].concat());
+
+        // message_template.msg: TeleportLandmarkRequest Low 65 NotTrusted
+        // Zerocoded, Info Single { AgentID, SessionID, LandmarkID }.
+        let msg = teleport_landmark_request(&agent(), Uuid::from_bytes([0x55; 16]));
+        assert_eq!((msg.id, msg.zerocoded), (low(65), true));
+        assert_eq!(msg.body, [agent_prefix(), vec![0x55; 16]].concat());
+        assert_eq!(name(low(65)), "TeleportLandmarkRequest");
     }
 
     #[test]

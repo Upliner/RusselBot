@@ -755,6 +755,7 @@ target/release/rslbot ctl rlv cmd @versionnum=5     # an RLV command, by hand
 | `sit UUID` | Sit on that object. Answers when the simulator has confirmed, or after 15 s with an error |
 | `sit ground` | Sit on the ground |
 | `tp X Y [Z] [REGION...]` | Teleport. Without `REGION`, inside the current region; without `Z`, at the current height. Answers on arrival or with the reason it failed |
+| `tplm LANDMARK` | Teleport to where a landmark of the inventory points. `LANDMARK` is one argument, a path or a UUID as the [inventory](#inventory) commands take an item. Answers on arrival or with the reason it failed |
 | `requesttp AVATAR [MESSAGE...]` | Ask the avatar to teleport the bot to them; when they agree, the bot goes |
 | `accept KIND [WHO]` | Accept a request that waits: `accept tp` a teleport offer (and go), `accept inventory` an inventory offer, `accept anim`, `attach`, `controls` or `camera` a script's request for permissions. Without `WHO`, the one that came last. See [Permission requests](#permission-requests) |
 | `accepttp [AVATAR]` | The older name of `accept tp [AVATAR]`; deprecated |
@@ -817,8 +818,8 @@ for a leading `/1`, which it would otherwise turn into a path.
 A bot that holds a place, because the config has `persist` or a `persist`
 or `home` command was given, returns to the region and the seat it holds
 whenever it finds the avatar elsewhere. `stand`, `unsit`, `sit`, `tp`,
-`requesttp` and `accept tp` switch that off, and so does a teleport offer
-the bot accepts by itself. From then on the bot is in
+`tplm`, `requesttp` and `accept tp` switch that off, and so does a teleport
+offer the bot accepts by itself. From then on the bot is in
 manual mode, as it is without a `persist` in the startup script once the
 avatar has got to the configured place: it stays logged in, and logs in again after a
 kick or an outage (at the avatar's last location), but it no longer
@@ -828,6 +829,21 @@ held last. Manual mode ends with the bot process too; a restarted bot
 starts from its config and startup script. `sendtp`, `touch`, `scan`, `friends`, `profile`, the talking commands and
 the inventory commands (`inventory`, `attach`, `wear`, `detach`, `anim`,
 `sound`) leave the mode alone.
+
+`tplm` teleports to a landmark of the avatar's inventory:
+
+```sh
+rslbot ctl tplm "Landmarks/Club entrance"   # by its path
+rslbot ctl tplm <uuid>                      # by the UUID `inventory` prints for it
+```
+
+The simulator reads the landmark and takes the avatar where it points, in
+the region the avatar is in or in another; the bot does not learn the
+place beforehand, so `tplm` does not count for the `last_cmd` of
+[`persist`](#holding-a-place) as `tp` does. A link to a landmark stands for
+the landmark. An item that is not a landmark is refused with its type, and
+a teleport the grid refuses, to a region that is gone for instance, fails
+with the grid's reason and leaves the avatar where it was.
 
 A sit, stand or teleport that a scripted object forces through [RLV](#rlv)
 counts as the command it is carried out as: it switches holding off too.
@@ -1026,6 +1042,7 @@ rslbot ctl scan --pay               # what takes money
 rslbot ctl scan 96 -o "Jane Doe"    # Jane Doe's objects within 96 m
 rslbot ctl scan -a -c -o <uuid>     # an avatar's or a group's, worn ones and child prims too
 rslbot ctl scan --position 20       # within 20 m, each with where it is
+rslbot ctl scan --of <uuid>         # the child prims of one object, or what one avatar wears
 ```
 
 `scan [objects] [DISTANCE] [FILTER...]` lists the objects around the avatar
@@ -1071,6 +1088,26 @@ linksets, each with its own name. Without them a linkset is one line, for
 its root prim, and nothing worn is listed. Avatars, trees and grass are
 never listed. Filters and switches combine in any order, and a prim has to
 meet all the filters.
+
+`--of UUID` lists the prims directly under one thing, and nothing else:
+
+```sh
+rslbot ctl scan --of <object>       # the child prims of that linkset
+rslbot ctl scan -t --of <object>    # those of them that handle touches
+rslbot ctl scan --of <avatar>       # what that avatar wears: the root prim of each attachment
+rslbot ctl scan --of <attachment>   # the child prims of one of those
+rslbot ctl scan --of <item>         # the child prims of an attachment of the bot's avatar,
+                                    # by the UUID `inventory -a` prints for it
+```
+
+The thing itself is not listed, and `-a` and `-c` change nothing of such a
+listing. The distance and every other filter apply as always, so what an
+avatar wears is listed only as far as the bot looks for objects. An object
+of one prim, a child prim, and a UUID of nothing the simulator has
+described give an empty listing. The UUID of an inventory item stands for
+its attachment as it does for [`touch`](#touching-objects): when no object
+in the region has that UUID and the item is attached to the bot's avatar.
+What is not a UUID, and a second `--of`, are refused.
 
 `--position` adds a field to every line, between the distance and the
 flags: where the object is in the region, as `X,Y,Z` in whole metres, which
@@ -1128,7 +1165,10 @@ a viewer's area search and sight, and to nothing else:
   name are `?` for an object of an avatar those restrictions hide; an
   exception (`shownames:UUID`, `shownametags:UUID`) shows that avatar, and
   the bot's own avatar and groups are always shown. `-o` is refused while
-  any of the three is held, whoever it names.
+  any of the three is held, whoever it names. `--of` is refused when it
+  names an avatar those restrictions hide, so that what an avatar wears
+  does not tell where it is; for an object, for the bot's own avatar and
+  for an avatar an exception names it lists as always.
 * `camdrawmax:DISTANCE` is a fog the avatar cannot see through: nothing
   farther away is listed, the bot does not look farther for objects on
   account of a larger `DISTANCE`, and the operator log says the scan was cut
@@ -1727,12 +1767,13 @@ These restrictions have an effect:
 | `startim`, `startimto:UUID` | `im` is refused to an avatar the bot has not exchanged an instant message with since the login |
 | `recvim`, `recvim_sec`, `recvimfrom:UUID` | An instant message from an avatar, from everyone but those `recvim:UUID` names or from the one avatar, is hidden: it is recorded, and passed to the XMPP owners, as `(blocked by RLV: recvim)`, and the sender gets the answer RLV viewers send, "The Resident you messaged is currently prevented from reading your instant messages at the moment, please try again later.", in place of any [autoreply](#autoreplies). A message stored while the avatar was offline is hidden too, but not answered. Messages from objects are not hidden. A line of group chat is hidden the same way, without an answer, unless an exception names the group or is `recvim:allgroups`, or names the speaker (and no `recvimfrom:UUID` does); `recvimfrom:GROUP` and `recvimfrom:allgroups` hide a group's lines. Group notices are never hidden |
 | `setgroup` | [`group activate`](#groups) is refused. The avatar's groups are still read, invitations accepted, joins made and groups left |
-| `unsit` | While the avatar sits: `stand`, `sit` (which leaves the seat), `tp` and `accept tp` are refused |
+| `unsit` | While the avatar sits: `stand`, `sit` (which leaves the seat), `tp`, `tplm` and `accept tp` are refused |
 | `sit` | `sit UUID` and `sit ground` are refused |
 | `sittp`, `sittp:DISTANCE` | `sit UUID` is refused when the object is farther than 1.5 m, or the distance given, from the avatar |
 | `interact` | `sit UUID` and every `touch` are refused |
 | `tploc` | `tp` is refused |
 | `tplocal`, `tplocal:DISTANCE` | `tp` inside the region the avatar is in is refused, unless every holder gives a distance and the destination is within the smallest |
+| `tplm` | `tplm` is refused. It does not hold `tp`, and `tploc` and `tplocal` do not hold `tplm` |
 | `tplure`, `tplure_sec` | Teleport offers are dropped as they arrive, also the answer to a `requesttp`, and one that waits cannot be accepted; `tplure:UUID` names avatars whose offers are still taken |
 | `accepttp`, `accepttp:UUID` | The bot accepts teleport offers by itself, from anyone or from that avatar, whatever the `perms` rules say |
 | `tprequest`, `tprequest_sec` | A request to be teleported to the avatar is dropped; `tprequest:UUID` names exceptions |
@@ -1743,7 +1784,7 @@ These restrictions have an effect:
 | `addoutfit`, `addoutfit:KIND`, `remoutfit`, `remoutfit:KIND` | No clothing, or none of that kind, can be put on, or taken off |
 | `acceptpermission`, `denypermission` | A script's request to attach or to take controls is granted by itself, or dropped, whatever the `perms` rules say |
 | `showinv` | `inventory` is refused; items can still be named in other commands |
-| `shownames`, `shownames_sec`, `shownametags` | [`scan avatars`](#scanning-for-avatars) writes `?` for the UUID and names of the avatars they hide, and [`scan`](#scanning-for-objects) for such an owner; `scan -o` is refused. `shownames:UUID` and `shownametags:UUID` are exceptions, each to its own restriction |
+| `shownames`, `shownames_sec`, `shownametags` | [`scan avatars`](#scanning-for-avatars) writes `?` for the UUID and names of the avatars they hide, and [`scan`](#scanning-for-objects) for such an owner; `scan -o` is refused, and so is `scan --of` naming an avatar they hide. `shownames:UUID` and `shownametags:UUID` are exceptions, each to its own restriction |
 | `shownearby` | `scan avatars` is refused |
 | `showminimap` | `scan avatars` writes `?` for every position |
 | `camdrawmax:DISTANCE`, `camdrawalphamax:ALPHA` | `scan` lists nothing farther than the smallest `camdrawmax`, unless the largest `camdrawalphamax` held is below 0.99 |
@@ -1782,7 +1823,7 @@ effect: `rlv status` marks them `(no effect)`. They are about what a viewer
 shows its user, or about things the bot does not do: `recvchat`,
 `recvemote` and their variants, `showloc`, the world map, hovertext
 and the other camera restrictions, `fly`, `edit`, `rez`, `share`, `sendgesture`,
-`tplm`, `standtp`, `defaultwear`, `setdebug`, `setenv`, and
+`standtp`, `defaultwear`, `setdebug`, `setenv`, and
 everything about the shared `#RLV` folder. Apart from what `recvim` hides,
 the message log, `status`, `friends` and `profile` are yours and are never
 censored; the name restrictions hide names from the two scans only. A restriction the API does not have,
@@ -2872,6 +2913,19 @@ the name if you like, each with "Teleport", "Sit" and "Touch", and "Pay"
 for an object that takes money (see the Money tab). A list stays as it is
 until you scan again, and says when it was made.
 
+A row opens. "▸ Parts" on an object shows its child prims, each with its
+name, description and flags; "▸ Attachments" on an avatar shows what that
+avatar wears, and an attachment shown there has "▸ Parts" of its own. A
+part that handles touches (the flag `touch`) has "Touch", which clicks
+that very prim: the button of a vendor, one lock of a cuff. Opening a row
+is a [`scan --of`](#scanning-for-objects) of yours, with a line in the
+bot's log, and it is sent when you open the row and not otherwise: an
+opened row shows what it was told until you close it or scan again. What
+an avatar wears is known only as far as the bot looks for objects, 32 m or
+`scan_distance` or what a larger scan made it, so the row of a far avatar
+says that nothing it wears is known; scan the objects with a larger
+distance first. An avatar whose name RLV hides has no "Attachments".
+
 **Local chat.** The same status, the avatars within chat range (kept up to
 date every 15 seconds while you look at the tab), and local chat as it is
 heard, one line each as the [XMPP gateway](#xmpp-gateway) writes them.
@@ -2879,16 +2933,49 @@ What you type is said as a viewer's chat bar would say it: `/shout`,
 `/whisper`, `/7 text` and `//` work. The avatar's own lines appear when
 the simulator delivers them back.
 
-**IM.** One conversation for each avatar and each object the bot has
+The instant messages of objects are here too, among the chat and in order
+with it, as a viewer shows them and as the gateway's objects mode `local`
+writes them:
+
+```
+15:58  Collar [owner]: ready
+15:58  Collar [im]: locked
+15:59  Jane Doe: hi
+```
+
+Above the log are four filters, one for each kind of line:
+
+| Filter | Lines |
+|---|---|
+| `avatar` | what avatars say, your own lines among them |
+| `obj-nearby` | what objects say for all to hear: said, whispered, shouted, to the region or to the avatar alone |
+| `obj-im` | the instant messages of objects |
+| `obj-owner` | what objects say to their owner (`llOwnerSay`) |
+
+Unticking a filter hides its lines; ticking it shows them again where they
+stood. The list beside each narrows it to one speaker, of those that have
+lines of that kind: an avatar by name, an object by its name and its
+owner's. Objects are told apart by their UUID, so two collars of one name
+are two entries (with the start of the UUID where even the owner is the
+same), and an object that renames itself stays one. An attachment gets a
+new UUID whenever it is attached again, so a collar that was taken off and
+put on is a new entry. While lines are hidden the tab says how many, and a hidden line
+neither moves the view nor marks the tab as having new lines. The filters
+are the page's own: nothing is sent to the bot, and another browser shows
+what it showed.
+
+**IM.** One conversation for each avatar the bot has
 exchanged instant messages with, the newest first, with a count of the
 messages you have not seen. Messages the bot sent, from here or with
 `rslbot ctl im` or by its [autoreply](#autoreplies), are in the
 conversation too. To write to someone new, type a name (`Jane Doe`,
 `jane.doe`, one word) or a UUID into the box and press "Open"; the name is
 looked up when the first message is sent. The friend list shows who is
-online, and a click on a friend opens the conversation. Objects cannot be
-answered. A conversation with an avatar has "Pay", which shows the Money
-tab with that avatar as the payee.
+online, and a click on a friend opens the conversation. An object's
+instant messages are not here: they are lines of the Local chat tab, as an
+object cannot be answered. (Until 2026-12-01 each object had a
+conversation of its own on this tab.) A conversation with an avatar has
+"Pay", which shows the Money tab with that avatar as the payee.
 
 **Groups.** On top, the invitations that wait, each with its group, the
 inviter, the fee, "Accept" and "Reject"; one with a fee is confirmed in
@@ -2920,7 +3007,13 @@ dialog waits.
 so a large inventory costs nothing until you look into it. An object has
 "Attach", and once attached "Detach" and "Touch"; clothing has "Wear" and
 "Take off", a body part "Wear". "Attached only" shows what the avatar
-wears now, in place of the tree.
+wears now, in place of the tree. An attached object also has "▸ Parts",
+which shows the child prims of the attachment as the World tab shows an
+object's, with "Touch" on those that handle touches: the buttons of a HUD.
+It stays open, with what it showed, while the object stays attached. A
+landmark has "Teleport", which is [`tplm`](#moving-and-staying-put): the
+avatar goes where the landmark points and the bot leaves it there. A link
+to a landmark has no button; use `tplm` with its path in the Console.
 
 **Money.** There only while the web interface may pay: with a
 `[payments]` table whose `perms` lists `web` (see [Payments](#payments));
@@ -2959,8 +3052,10 @@ lines. Everything the tabs have no button for is here: `persist` and
 `profile`, `quit`.
 
 **Settings.** The theme of the page: as the browser asks for (the
-default), light, or dark. The choice is kept in that browser. With a
-password, the button to log out.
+default), light, or dark. The choice is kept in that browser, as is which
+filters of the Local chat tab are off; whom a filter is narrowed to is
+not, and is everyone again when the page is loaded. With a password, the
+button to log out.
 
 What a button did, or why it could not, is shown under the tabs on every
 tab; an error stays until you dismiss it.
@@ -2969,7 +3064,10 @@ tab; an error stays until you dismiss it.
 
 The bot keeps the newest 500 lines of local chat, the newest 500
 instant messages and the newest 500 group messages in memory, from the moment it starts, so that a page you
-open later, or open again, has them. A page that lost its connection gets
+open later, or open again, has them. The instant messages of objects count
+among the instant messages there, though the page shows them on the Local
+chat tab, so that tab can reach back further for the one kind than for the
+other. A page that lost its connection gets
 what it missed when it is back, and says meanwhile that it cannot reach
 the bot. Nothing of this is written to disk for the page: after a restart
 of the bot the IM tab is empty. `log_chat` and `log_im` are the record

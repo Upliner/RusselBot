@@ -28,6 +28,11 @@
   var MAX_CHAT_LINES = 1000;
   var MAX_TRANSACTIONS = 1000;
   var OTHER_AMOUNT = 'other';
+  // The kinds of lines on the Local chat tab, each with a filter: what
+  // avatars say, what objects say for all to hear, the instant messages
+  // of objects, and what objects say to their owner.
+  var CHAT_KINDS = ['avatar', 'obj-nearby', 'obj-im', 'obj-owner'];
+  var CHAT_OFF = 'chat-off';
   var UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
   var NUMBER = /^-?(\d+\.?\d*|\.\d+)$/;
 
@@ -39,8 +44,11 @@
       session: 'open',        // 'open' (no password) or 'in' (logged in)
       lost: false,
       status: null,           // the status text's lines as an object
-      chat: [],               // records of local chat
+      chat: [],               // records of local chat, and of objects' instant messages
       chatFollow: true,       // the chat view is at its end
+      chatFilters: freshChatFilters(),
+      chatSpeakers: freshSpeakers(),  // by kind: who has lines, by key: {label, count}
+      chatHidden: 0,          // how many of the lines the filters hide
       convs: {},              // conversations by key
       conv: null,             // the key of the one shown
       pendingSent: null,      // a first message sent by name: {key, text}
@@ -312,7 +320,10 @@
     });
     source.addEventListener('im', function (event) {
       if (event.lastEventId) { lastId = event.lastEventId; }
-      addIm(record(fields(event)));
+      var rec = record(fields(event));
+      // An object's instant message is a line of local chat, as a viewer
+      // shows it; an object has no conversation.
+      if (rec.kind === 'object') { rec.im = true; addChat(rec); } else { addIm(rec); }
     });
     source.addEventListener('group', function (event) {
       if (event.lastEventId) { lastId = event.lastEventId; }
@@ -662,6 +673,97 @@
     return display.toLowerCase() === legacy.toLowerCase() || display.toLowerCase() === first.toLowerCase();
   }
 
+  // ------------------------------------------------------ rows that open
+
+  // What a row that opens holds: whether it is open, what the bot said its
+  // parts are, and whether that is being read. The inventory keeps one on
+  // each entry, because its tree is built anew after every answer.
+  function freshParts() {
+    return { open: false, lines: null, error: '', loading: false };
+  }
+
+  // The row of a part, from a line of `scan --of`: UUID, distance, flags,
+  // owner's UUID, owner's name, name, description. A part that handles
+  // touches can be touched; one that an avatar wears opens to its own parts.
+  function partNode(f) {
+    var id = f[0];
+    var flags = !f[2] || f[2] === '-' ? [] : f[2].split(',');
+    var name = unknown(f[5]) ? '(name unknown)' : f[5];
+    var description = unknown(f[6]) ? '' : f[6];
+    var row = el('li');
+    var who = el('div', 'who');
+    who.appendChild(el('div', 'title', name));
+    if (description !== '') { who.appendChild(el('div', null, description)); }
+    who.appendChild(el('div', 'more', flags.length ? flags.join(', ') : 'no flags'));
+    row.appendChild(who);
+    var acts = el('div', 'acts');
+    var inside = null;
+    if (flags.indexOf('attachment') >= 0 && flags.indexOf('child') < 0) {
+      inside = opener(id, 'Parts', name + ' has no parts.', freshParts(), null);
+      acts.appendChild(inside.button);
+    }
+    if (flags.indexOf('touch') >= 0) {
+      acts.appendChild(rowButton('Touch', function (button) {
+        act(button, 'part-touch:' + id, 'Touch ' + name, ['touch', id], false);
+      }));
+    }
+    row.appendChild(acts);
+    if (inside) { row.appendChild(inside.area); }
+    return row;
+  }
+
+  // The control that opens a row to its parts and closes it, and the place
+  // the parts are shown in: `scan --of` with the UUID of the object, the
+  // avatar or the attached inventory item. It is the operator's command,
+  // sent when the row is opened and never by the page itself. `again`
+  // draws what holds the row anew, where that is not this place alone.
+  function opener(id, label, none, parts, again) {
+    var button = el('button', 'twist-button');
+    button.type = 'button';
+    var area = el('div', 'parts');
+    function draw() {
+      button.textContent = (parts.open ? '▾ ' : '▸ ') + label;
+      button.setAttribute('aria-expanded', parts.open ? 'true' : 'false');
+      clear(area);
+      show(area, parts.open);
+      if (!parts.open) { return; }
+      if (parts.loading) { area.appendChild(el('p', 'note', 'Reading…')); return; }
+      if (parts.error) {
+        var error = el('p', 'error', parts.error);
+        error.setAttribute('role', 'alert');
+        area.appendChild(error);
+        return;
+      }
+      if (!parts.lines || parts.lines.length === 0) { area.appendChild(el('p', 'note', none)); return; }
+      var list = el('ul');
+      parts.lines.forEach(function (f) { list.appendChild(partNode(f)); });
+      area.appendChild(list);
+    }
+    function changed() { if (again) { again(); } else { draw(); } }
+    button.addEventListener('click', function (event) {
+      event.stopPropagation();
+      if (parts.open) {
+        parts.open = false;
+        changed();
+        return;
+      }
+      parts.open = true;
+      // One that is still being read is not asked for twice.
+      if (parts.loading) { changed(); return; }
+      parts.loading = true;
+      parts.error = '';
+      changed();
+      run(['scan', '--of', id], false).then(function (result) {
+        parts.loading = false;
+        if (result.ok) { parts.lines = listing(result.text); parts.error = ''; }
+        else { parts.lines = null; parts.error = result.text; }
+        changed();
+      });
+    });
+    draw();
+    return { button: button, area: area };
+  }
+
   function renderAvatars(lines) {
     var list = $('avatars-list');
     clear(list);
@@ -682,13 +784,18 @@
           act(button, 'av-tp:' + id + position, 'Teleport to ' + label, to, false);
         }));
       }
+      var worn = null;
       if (UUID.test(id)) {
         acts.appendChild(rowButton('IM', function () {
           openAvatar(id, unknown(f[3]) ? '' : f[3], unknown(f[4]) ? '' : f[4]);
           window.location.hash = '#im';
         }));
+        // What the avatar wears, as far as the object scan reaches.
+        worn = opener(id, 'Attachments', 'Nothing that ' + label + ' wears is known.', freshParts(), null);
+        acts.appendChild(worn.button);
       }
       row.appendChild(acts);
+      if (worn) { row.appendChild(worn.area); }
       list.appendChild(row);
     });
   }
@@ -732,8 +839,12 @@
         show(area, canPay());
         acts.appendChild(pay);
       }
+      // Its child prims.
+      var inside = opener(id, 'Parts', name + ' has no parts.', freshParts(), null);
+      acts.appendChild(inside.button);
       row.appendChild(acts);
       if (area) { row.appendChild(area); }
+      row.appendChild(inside.area);
       list.appendChild(row);
     });
   }
@@ -752,10 +863,12 @@
     return sameName(legacy, display) ? legacy : display + ' (' + legacy + ')';
   }
 
-  // A line of local chat, put together as that contact puts it together.
+  // A line of local chat, put together as that contact puts it together;
+  // an object's instant message as the gateway's objects mode `local` does.
   function chatLine(rec) {
     var name = speaker(rec);
     var text = rec.text;
+    if (rec.im) { return { text: name + ' [im]: ' + text, emote: false, other: true }; }
     if (text.slice(0, 3) === '/me' && (text[3] === ' ' || text[3] === '\'')) {
       return { text: name + text.slice(3), emote: true };
     }
@@ -776,17 +889,166 @@
     var node = el('div', 'line' + (line.emote ? ' emote' : '') + (line.other ? ' other' : ''));
     node.appendChild(timeNode(rec.time));
     node.appendChild(document.createTextNode(line.text));
+    if (rec.im && rec.offline) { node.appendChild(el('span', 'tag', 'stored while offline')); }
     return node;
+  }
+
+  // The kind of a line, which is what its filter goes by.
+  function lineKind(rec) {
+    if (rec.im) { return 'obj-im'; }
+    if (rec.kind === 'owner') { return 'obj-owner'; }
+    return rec.objectName !== '' || rec.objectId !== '' ? 'obj-nearby' : 'avatar';
+  }
+
+  // Who a line is of, among the lines of its kind: the avatar's UUID or
+  // the object's, and the name where the line carries no UUID.
+  function speakerKey(rec, kind) {
+    if (kind === 'avatar') { return rec.avatarId ? 'u:' + rec.avatarId : 'n:' + speaker(rec); }
+    return rec.objectId ? 'u:' + rec.objectId : 'n:' + rec.objectName.trim();
+  }
+
+  // The speaker as its list names it: an avatar as the tab does, an object
+  // with its owner's name where the line gives one, as the World tab
+  // writes whose an object is.
+  function speakerLabel(rec, kind) {
+    if (kind === 'avatar') { return speaker(rec); }
+    var owner = avatarLabel(rec.avatarName.trim(), rec.displayName.trim());
+    return speaker(rec) + (owner ? ' of ' + owner : '');
+  }
+
+  function freshSpeakers() {
+    var speakers = {};
+    CHAT_KINDS.forEach(function (kind) { speakers[kind] = {}; });
+    return speakers;
+  }
+
+  // The filters: each kind on or off, and narrowed to one speaker or not.
+  // Which kinds are off is kept in this browser, as the theme is; who is
+  // chosen is not.
+  function freshChatFilters() {
+    var off = [];
+    try { off = (window.localStorage.getItem(CHAT_OFF) || '').split(','); } catch (e) { /* no storage: all on */ }
+    var filters = {};
+    CHAT_KINDS.forEach(function (kind) { filters[kind] = { on: off.indexOf(kind) < 0, who: '', label: '' }; });
+    return filters;
+  }
+
+  function keepChatFilters() {
+    var off = CHAT_KINDS.filter(function (kind) { return !state.chatFilters[kind].on; });
+    try { window.localStorage.setItem(CHAT_OFF, off.join(',')); } catch (e) { /* not kept, then */ }
+  }
+
+  // Whether the filters show a line.
+  function shown(rec) {
+    var filter = state.chatFilters[rec.lineKind];
+    return filter.on && (filter.who === '' || filter.who === rec.who);
+  }
+
+  // A line more, or a line less, of a speaker. Returns whether the list of
+  // its kind has to be drawn anew.
+  function countSpeaker(rec, by) {
+    var speakers = state.chatSpeakers[rec.lineKind];
+    var entry = speakers[rec.who];
+    if (by > 0) {
+      var label = speakerLabel(rec, rec.lineKind);
+      if (!entry) { speakers[rec.who] = { label: label, count: 1 }; return true; }
+      entry.count++;
+      // The names of the newest line.
+      if (entry.label === label) { return false; }
+      entry.label = label;
+      return true;
+    }
+    if (!entry) { return false; }
+    entry.count--;
+    // The speaker that is chosen stays in its list without a line.
+    if (entry.count > 0 || state.chatFilters[rec.lineKind].who === rec.who) { return false; }
+    delete speakers[rec.who];
+    return true;
+  }
+
+  function renderHidden() {
+    var note = $('chat-hidden');
+    var count = state.chatHidden;
+    note.textContent = count === 0 ? '' : count + (count === 1 ? ' line is' : ' lines are') + ' hidden by the filters.';
+    show(note, count > 0);
+  }
+
+  // The list of one kind: everyone, and who has lines of it, by name. Two
+  // that would read the same are told apart by the start of their UUID.
+  function renderSpeakers(kind) {
+    var select = $('chat-filters').querySelector('select[data-kind="' + kind + '"]');
+    var filter = state.chatFilters[kind];
+    var speakers = state.chatSpeakers[kind];
+    var keys = Object.keys(speakers);
+    var times = {};
+    keys.forEach(function (key) { times[speakers[key].label] = (times[speakers[key].label] || 0) + 1; });
+    var entries = keys.map(function (key) {
+      var label = speakers[key].label;
+      if (times[label] > 1 && key.slice(0, 2) === 'u:') { label += ' · ' + key.slice(2, 10); }
+      return { key: key, label: label };
+    });
+    entries.sort(function (a, b) { return a.label.localeCompare(b.label, undefined, { sensitivity: 'base' }) || (a.key < b.key ? -1 : 1); });
+    clear(select);
+    var everyone = el('option', null, 'everyone');
+    everyone.value = '';
+    select.appendChild(everyone);
+    entries.forEach(function (entry) {
+      var option = el('option', null, entry.label);
+      option.value = entry.key;
+      select.appendChild(option);
+    });
+    select.value = filter.who;
+    select.disabled = !filter.on;
+  }
+
+  function renderFilters() {
+    CHAT_KINDS.forEach(function (kind) {
+      $('chat-filters').querySelector('input[data-kind="' + kind + '"]').checked = state.chatFilters[kind].on;
+      renderSpeakers(kind);
+    });
+    renderHidden();
+  }
+
+  // The filters changed: every line is shown or hidden as they say now,
+  // where it stands. Nothing is asked of the bot.
+  function applyFilters() {
+    var log = $('chat-log');
+    var hidden = 0;
+    state.chat.forEach(function (rec, i) {
+      var node = log.children[i];
+      if (!node) { return; }
+      node.hidden = !shown(rec);
+      if (node.hidden) { hidden++; }
+    });
+    state.chatHidden = hidden;
+    renderHidden();
+    if (state.tab === 'chat' && state.chatFollow) { scrollToEnd(log); }
   }
 
   function addChat(rec) {
     var log = $('chat-log');
+    rec.lineKind = lineKind(rec);
+    rec.who = speakerKey(rec, rec.lineKind);
+    var lists = {};
+    if (countSpeaker(rec, 1)) { lists[rec.lineKind] = true; }
+    var node = chatNode(rec);
+    var visible = shown(rec);
+    node.hidden = !visible;
+    if (!visible) { state.chatHidden++; }
     state.chat.push(rec);
-    log.appendChild(chatNode(rec));
+    log.appendChild(node);
     while (state.chat.length > MAX_CHAT_LINES) {
-      state.chat.shift();
-      if (log.firstChild) { log.removeChild(log.firstChild); }
+      var gone = state.chat.shift();
+      if (countSpeaker(gone, -1)) { lists[gone.lineKind] = true; }
+      if (log.firstChild) {
+        if (log.firstChild.hidden) { state.chatHidden--; }
+        log.removeChild(log.firstChild);
+      }
     }
+    Object.keys(lists).forEach(renderSpeakers);
+    renderHidden();
+    // A line the filters hide moves nothing and marks nothing.
+    if (!visible) { return; }
     if (state.tab === 'chat') {
       if (state.chatFollow) { scrollToEnd(log); }
       else if (!replaying) { show($('chat-new'), true); }
@@ -798,7 +1060,23 @@
   function renderChat() {
     var log = $('chat-log');
     clear(log);
-    state.chat.forEach(function (rec) { log.appendChild(chatNode(rec)); });
+    state.chatSpeakers = freshSpeakers();
+    state.chatHidden = 0;
+    state.chat.forEach(function (rec) {
+      countSpeaker(rec, 1);
+      var node = chatNode(rec);
+      node.hidden = !shown(rec);
+      if (node.hidden) { state.chatHidden++; }
+      log.appendChild(node);
+    });
+    // Who is chosen stays in the list while the page holds no line of it.
+    CHAT_KINDS.forEach(function (kind) {
+      var filter = state.chatFilters[kind];
+      if (filter.who !== '' && !state.chatSpeakers[kind][filter.who]) {
+        state.chatSpeakers[kind][filter.who] = { label: filter.label, count: 0 };
+      }
+    });
+    renderFilters();
     show($('chat-new'), false);
   }
 
@@ -845,6 +1123,25 @@
 
   function wireChat() {
     var log = $('chat-log');
+    $('chat-filters').addEventListener('change', function (event) {
+      var kind = event.target.getAttribute('data-kind');
+      var filter = state.chatFilters[kind];
+      if (!filter) { return; }
+      if (event.target.type === 'checkbox') {
+        filter.on = event.target.checked;
+        keepChatFilters();
+      } else {
+        filter.who = event.target.value;
+        var speakers = state.chatSpeakers[kind];
+        filter.label = filter.who !== '' && speakers[filter.who] ? speakers[filter.who].label : '';
+        // Who was chosen before and has no line left goes from the list.
+        Object.keys(speakers).forEach(function (key) {
+          if (speakers[key].count === 0 && key !== filter.who) { delete speakers[key]; }
+        });
+      }
+      renderSpeakers(kind);
+      applyFilters();
+    });
     log.addEventListener('scroll', function () {
       if (state.tab !== 'chat') { return; }
       state.chatFollow = atEnd(log);
@@ -884,19 +1181,17 @@
 
   // -------------------------------------------------------------------- IM
 
-  // The conversation a message belongs to: an avatar's, an object's, or the
-  // grid's for what carries neither's UUID.
+  // The conversation a message belongs to: an avatar's, or the grid's for
+  // what carries no avatar's UUID. The instant messages of objects are
+  // lines of the Local chat tab and never get here.
   function conversationOf(rec) {
-    if (rec.kind === 'object') {
-      return rec.objectId ? { key: 'o:' + rec.objectId, kind: 'object', id: rec.objectId } : { key: 'grid', kind: 'grid', id: '' };
-    }
     return rec.avatarId ? { key: 'a:' + rec.avatarId, kind: 'avatar', id: rec.avatarId } : { key: 'grid', kind: 'grid', id: '' };
   }
 
   function ensureConversation(key, kind, id) {
     var conv = state.convs[key];
     if (!conv) {
-      conv = { key: key, kind: kind, id: id, name: '', display: '', objectName: '', messages: [], unread: 0, draft: '', last: 0, opened: 0 };
+      conv = { key: key, kind: kind, id: id, name: '', display: '', messages: [], unread: 0, draft: '', last: 0, opened: 0 };
       state.convs[key] = conv;
     }
     return conv;
@@ -904,7 +1199,6 @@
 
   function conversationTitle(conv) {
     if (conv.kind === 'grid') { return 'The grid'; }
-    if (conv.kind === 'object') { return conv.objectName || '(object)'; }
     if (conv.kind === 'name') { return conv.name; }
     return avatarLabel(conv.name, conv.display) || conv.id;
   }
@@ -917,8 +1211,6 @@
     if (conv.kind === 'avatar') {
       if (rec.avatarName) { conv.name = rec.avatarName; }
       if (rec.displayName) { conv.display = rec.displayName; }
-    } else if (conv.kind === 'object' && rec.objectName) {
-      conv.objectName = rec.objectName;
     }
     conv.messages.push(rec);
     conv.last = Math.max(conv.last, rec.time);
@@ -980,7 +1272,6 @@
       unread += conv.unread;
       var item = el('li', conv.key === state.conv ? 'current' : null);
       item.appendChild(el('span', 'label', conversationTitle(conv)));
-      if (conv.kind === 'object') { item.appendChild(el('span', 'more', 'object')); }
       if (conv.unread > 0) { item.appendChild(el('span', 'count', String(conv.unread))); }
       item.addEventListener('click', function () { choose(conv.key); });
       list.appendChild(item);
@@ -2199,7 +2490,8 @@
         open: false,
         children: null,
         loading: false,
-        error: ''
+        error: '',
+        parts: freshParts()   // of an attached object: its child prims
       };
     });
     // Folders first, each kind in the order of the answer.
@@ -2235,17 +2527,36 @@
           }
         });
       });
+      keepParts(old, entries);
       if (node) { node.children = entries; node.error = ''; } else { inventory.root = entries; inventory.rootError = ''; }
       renderInventory();
       reopen.forEach(loadFolder);
     });
   }
 
+  // An entry that was open to its parts stays so, with the parts it
+  // showed, while the new listing gives it as attached; they are not
+  // asked for again.
+  function keepParts(old, entries) {
+    (old || []).forEach(function (was) {
+      if (!was.parts.open && !was.parts.loading) { return; }
+      entries.forEach(function (entry) {
+        if (entry.id === was.id && opensToParts(entry)) { entry.parts = was.parts; }
+      });
+    });
+  }
+
+  function opensToParts(entry) {
+    return entry.type === 'object' && entry.attached;
+  }
+
   function loadAttached() {
     var inventory = state.inventory;
     return run(['inventory', '-a'], false).then(function (result) {
       if (result.ok) {
-        inventory.attached = inventoryEntries(result.text, null);
+        var entries = inventoryEntries(result.text, null);
+        keepParts(inventory.attached, entries);
+        inventory.attached = entries;
         inventory.attachedError = '';
       } else {
         inventory.attached = null;
@@ -2266,11 +2577,14 @@
     }
     if (entry.type === 'clothing' || entry.type === 'link') { return [['Wear', 'wear'], ['Take off', 'detach']]; }
     if (entry.type === 'bodypart') { return [['Wear', 'wear']]; }
+    // Where the landmark points; a link to one is a link like any other.
+    if (entry.type === 'landmark') { return [['Teleport', 'tplm']]; }
     return [];
   }
 
   function entryNode(entry, withPath) {
     var item = el('li');
+    var inside = null;
     var row = el('div', 'entry' + (entry.type === 'folder' ? ' folder' : ''));
     if (entry.type === 'folder') {
       row.appendChild(el('span', 'twist', entry.open ? '▾' : '▸'));
@@ -2299,11 +2613,18 @@
       row.appendChild(el('span', 'more', entry.type + (entry.point ? ' · ' + entry.point : '')));
       if (entry.attached) { row.appendChild(el('span', 'attached', 'attached')); }
       var buttons = el('span', 'acts');
+      // An attached object opens to the child prims of the attachment.
+      if (opensToParts(entry)) {
+        inside = opener(entry.id, 'Parts', entry.name + ' has no parts.', entry.parts, renderInventory);
+        buttons.appendChild(inside.button);
+      }
       inventoryActions(entry).forEach(function (action) {
         buttons.appendChild(rowButton(action[0], function (button) {
           var key = 'inv:' + entry.id;
           act(button, key, action[0] + ' ' + entry.name, [action[1], entry.id], false).then(function (result) {
             if (!result || !result.ok) { return; }
+            // A teleport changes nothing of the inventory.
+            if (action[1] === 'tplm') { return; }
             // The entry shows what is attached now.
             if (state.inventory.attachedOnly) { loadAttached(); } else { loadFolder(entry.parent); }
           });
@@ -2312,6 +2633,7 @@
       row.appendChild(buttons);
     }
     item.appendChild(row);
+    if (inside) { item.appendChild(inside.area); }
     if (entry.type === 'folder' && entry.open) {
       var inside = el('ul');
       if (entry.error) { inside.appendChild(el('li', 'error', entry.error)); }

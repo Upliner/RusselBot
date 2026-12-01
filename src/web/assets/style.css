@@ -344,6 +344,15 @@ ul { list-style: none; margin: 0; padding: 0; }
 .log .other { color: var(--muted); }
 .log .day { text-align: center; color: var(--muted); font-size: .8rem; margin: .3rem 0; }
 
+.log .line .tag { color: var(--muted); font-size: .75rem; margin-left: .4rem; }
+
+/* The filters of the Local chat tab: a switch and a list for each kind of
+   line, each pair kept together. */
+.filters { display: flex; flex-wrap: wrap; gap: .3rem .8rem; margin-bottom: .4rem; font-size: .85rem; }
+.filters .filter { display: inline-flex; align-items: center; gap: .3rem; flex: 1 1 9.5rem; min-width: 0; }
+.filters label { display: inline-flex; align-items: center; gap: .2rem; white-space: nowrap; }
+.filters select { flex: 1 1 3rem; min-width: 3rem; max-width: 12rem; padding: .15rem .3rem; font-size: .85rem; }
+
 .chat { position: relative; }
 .new {
   position: absolute;
@@ -507,6 +516,35 @@ ul { list-style: none; margin: 0; padding: 0; }
 .tree .more { color: var(--muted); font-size: .85rem; }
 .tree .attached { color: var(--online); font-weight: 600; font-size: .85rem; }
 .tree .acts { display: flex; flex-wrap: wrap; gap: .3rem; }
+
+/* -------------------------------------------------------- rows that open */
+
+/* The parts of a row that was opened: under the row, set in from it. */
+.parts {
+  flex: 1 1 100%;
+  min-width: 0;
+  margin: .1rem 0 .2rem .5rem;
+  border-left: 2px solid var(--line);
+  padding-left: .6rem;
+}
+.parts ul { margin-left: 0; border-left: 0; padding-left: 0; }
+.parts ul li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .2rem .6rem;
+  padding: .25rem 0;
+  border-top: 1px dashed var(--line);
+}
+.parts ul li:first-child { border-top: 0; }
+.parts .who { flex: 1 1 10rem; min-width: 0; overflow-wrap: anywhere; }
+.parts .title { font-weight: 600; }
+.parts .more { color: var(--muted); font-size: .85rem; }
+.parts .acts { display: flex; flex-wrap: wrap; gap: .3rem; }
+.parts .note, .parts .error { font-size: .85rem; margin: .2rem 0; }
+.parts .note { color: var(--muted); }
+/* In the inventory's tree the parts stand under the entry's name. */
+.tree .parts { margin-left: 1.2rem; }
 
 /* ---------------------------------------------------------------- money */
 
