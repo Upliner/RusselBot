@@ -1453,6 +1453,33 @@ in; a second browser open at the same time. Firefox and a phone were not
 used on this run.
 
 
+### The web improvements on Second Life
+
+From the log of a run on Second Life by the operator on 2026-12-01,
+`test/an/log_neweb.txt`: the debug build with `--verbose`, the bot as
+`AnnaNovykova99` in Porten Hill, RLV off, without a password on the page,
+everything done from the page. The avatar wore 20 attachments, among them
+three HUDs, a collar, cuffs and a relay. What the page showed is the
+operator's word, "everything works fine"; what the bot did is read from
+the log.
+
+| # | Do | Expected | Result (2026-12-01, Second Life) |
+|---|---|---|---|
+| 463 | Inventory tab: "Teleport" on the landmark `Albatraz Prison`, which points into another region | The avatar arrives there without a new login; nothing of the inventory is listed again | Pass: `teleporting to the landmark "Albatraz Prison" <uuid>`, `TeleportStart`, three `TeleportProgress` (`sending_landmark`, `resolving`, `Sending to destination.`), and `connected, in region "Obsidian Sands"` one second after the request. No `inventory` line followed |
+| 464 | "Teleport" on `Albatraz2`, a landmark in the region the avatar is in now | The avatar is moved inside the region, on the same simulator | Pass, in one second. Second Life answers a landmark in the avatar's own region with `TeleportStart`, one `TeleportProgress` (`sending_landmark`) and `TeleportLocal`, as OpenSimulator does without the first two: `teleport arrived` |
+| 465 | "Attached only", then "▸ Parts" on a HUD (`HUD Bottom Right`) and "Touch" on one of its parts | The HUD's child prims; one touch of the part | Pass: `scanning for objects within 32 m`, the first scan of the stay, and four seconds later `scan --of <item>: 2 listed`; `ObjectGrab` and `ObjectDeGrab`, `touched <prim>` |
+| 466 | "▸ Parts" on an attachment of the right upper arm, and on a HUD of 203 child prims (`HUD Bottom Left`); "Touch" on two of its parts, twice each | The parts of each; the touches | Pass: `4 listed`; then `203 listed` in the second its one `ObjectSelect` went out, which is the largest selection a scan has made so far; four `touched <prim>` lines |
+| 467 | The Local chat tab with what the avatar's attachments say to their owner, 17 lines of a cuff, a collar, a relay HUD and an object named `RLV`: `obj-owner` off and on, and one of them chosen from its list | The lines hidden and shown again; only the chosen object's lines | Pass by the operator's word. The log has the 17 `chat [owner]` lines and nothing the filters would send |
+
+Not tried on Second Life: the rows of the World tab (an object's parts,
+another avatar's attachments, `scan --of` under `shownames`); an object's
+instant message on the Local chat tab, as none arrived in the run; the
+filters `avatar`, `obj-nearby` and `obj-im`, for the same reason; `tplm`
+under the restriction `tplm`; a landmark whose region is gone. A touch of
+a HUD's part brought no line of chat, so that the script heard it is the
+operator's word as well.
+
+
 ## Payments
 
 Run on 2026-11-24 with the debug build on Linux, against the rig with the
