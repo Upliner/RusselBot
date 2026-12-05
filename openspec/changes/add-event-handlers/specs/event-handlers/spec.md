@@ -1,0 +1,397 @@
+# Spec Delta
+
+## Purpose
+
+Lets the operator say what the bot does by itself when an event fires: a handler names an event, a filter, a pause, a rate limit and an action, and the `handler` command sets all of it while the bot runs or from the startup script.
+
+## ADDED Requirements
+
+### Requirement: Handler command
+The control socket SHALL accept the command `handler`. Its first argument SHALL be the word `list` or a handler's name followed by one of the forms this capability gives. A command with no form, an unknown form or arguments its form does not take SHALL be answered with an error that names what the form takes, and SHALL change nothing. Every form that changes something SHALL answer with success and a text that gives what it changed.
+
+#### Scenario: Unknown form
+- **WHEN** `rslbot ctl handler greet start` is run
+- **THEN** the command exits with status 1 with a text that lists the forms of `handler`
+
+#### Scenario: No form
+- **WHEN** `rslbot ctl handler greet` is run
+- **THEN** the command exits with status 1 and nothing is changed
+
+### Requirement: Where the handler command works
+The `handler` command SHALL be carried out whether or not the bot is in a region. It SHALL NOT be refused by any RLV restriction and SHALL NOT be the command that `rlv mode override` exempts. It SHALL be accepted through every interface that takes commands. Every change SHALL be written to the operator log. Nothing of a handler SHALL be saved: a restarted bot has the handlers its startup script and its config make.
+
+#### Scenario: Between logins
+- **WHEN** the bot is between logins and `rslbot ctl handler greet disable` is run
+- **THEN** the command exits with status 0
+
+#### Scenario: Through XMPP
+- **WHEN** an owner sends `handler greet disable` to the control contact
+- **THEN** the handler is disabled and the owner receives the command's answer
+
+#### Scenario: Override kept
+- **WHEN** `rlv mode override` is in force and `rslbot ctl handler list` is run
+- **THEN** the override is still in force after it
+
+#### Scenario: Not saved
+- **WHEN** `rslbot ctl handler greet rate limit 10` is run and the bot is restarted with the same config
+- **THEN** the handler `greet` is as the startup script makes it
+
+### Requirement: Making and naming a handler
+`handler NAME event EVENT` SHALL make the handler NAME, disabled, when there is none, and set its event. Every other form SHALL be answered with an error for a NAME that names no handler, `pause on` excepted (see "Pause helper"). A name SHALL be 1 to 32 letters, digits, `_` and `-`, or two such words joined by one `:`, and SHALL NOT be `list`.
+
+#### Scenario: Made by its event
+- **WHEN** `rslbot ctl handler greet event im:avatar` is run and there is no handler `greet`
+- **THEN** there is a disabled handler `greet` for `im:avatar`
+
+#### Scenario: No such handler
+- **WHEN** `rslbot ctl handler greet enable` is run and there is no handler `greet`
+- **THEN** the command exits with status 1 with a text that names `greet` and `handler greet event`
+
+#### Scenario: Bad name
+- **WHEN** `rslbot ctl handler "my handler" event im` is run
+- **THEN** the command exits with status 1 with a text that says what a name is made of
+
+### Requirement: Event of a handler
+`handler NAME event EVENT` SHALL set the event the handler is for. EVENT SHALL be an event name of `bot-events`, a family's name included. A handler SHALL be handed the events its name stands for and no other.
+
+#### Scenario: Event changed
+- **WHEN** the disabled handler `greet` is for `im` and `rslbot ctl handler greet event im:avatar` is run
+- **THEN** `greet` is for `im:avatar`
+
+### Requirement: Parameters
+`handler NAME param add PARAM [TYPE]` SHALL give the handler a parameter. TYPE SHALL be `string`, `int`, `bool`, `duration`, `uuid` or `any`, and `any` when it is left out. `handler NAME param set PARAM VALUE...` SHALL set its value: the arguments joined with single spaces, read as the parameter's type. A value that does not read as the type, a parameter that exists already on `add`, and one that does not exist on `set` SHALL be answered with an error.
+
+#### Scenario: Text of several words
+- **WHEN** `handler greet param add message string` and `handler greet param set message back in  an hour` are run
+- **THEN** the value of `message` is `back in an hour`
+
+#### Scenario: Wrong type
+- **WHEN** the parameter `count` has the type `int` and `handler greet param set count many` is run
+- **THEN** the command is answered with an error naming `int`, and the value is unchanged
+
+### Requirement: Values in a command
+In a filter test, a pause key and an action, an argument that is `$ev`, `$ev.` with a path of fields, or `$params.` with a parameter's name SHALL stand for that value. An argument that starts with `$` and a letter and is none of these SHALL be an error. A value SHALL be put in as one argument, with its type, and SHALL NOT be read again as text: not split into arguments, and not read for a channel, an option or a name.
+
+#### Scenario: Text with spaces
+- **WHEN** the parameter `message` is `back in an hour` and the action `im $ev.sender $params.message` is carried out
+- **THEN** the recipient receives the one message `back in an hour`
+
+#### Scenario: Text that looks like an option
+- **WHEN** the parameter `message` is `--type regular hello` and the action `im $ev.sender $params.message` is carried out
+- **THEN** the recipient receives `--type regular hello` as an automatic response
+
+#### Scenario: Unknown root
+- **WHEN** `handler greet action im $event.sender hello` is run
+- **THEN** the command is answered with an error naming `$event.sender`
+
+### Requirement: Types of values in a command
+A value's type SHALL be the type the command's argument asks for, or a member of it. A value of the type `any` SHALL fit no argument that asks for a type. A handler whose values do not fit SHALL be refused by `enable` (see "Enabling a handler").
+
+#### Scenario: UUID is not an avatar
+- **WHEN** the handler `greet` for `im:avatar` has the action `im $ev.sender.uuid hello` and `handler greet enable` is run
+- **THEN** the command is answered with an error naming `uuid` and `Avatar`, and `greet` stays disabled
+
+#### Scenario: Sender of the family
+- **WHEN** the handler `greet` is for `im`, has the action `im $ev.sender hello`, and `handler greet enable` is run
+- **THEN** the command is answered with an error naming `Sender` and `Avatar`
+
+#### Scenario: Narrowed by the event
+- **WHEN** the handler `greet` is for `im:avatar`, has the action `im $ev.sender hello`, and is enabled
+- **THEN** `enable` succeeds
+
+#### Scenario: Parameter without a type
+- **WHEN** the parameter `message` was added without a type and the action is `im $ev.sender $params.message`
+- **THEN** `enable` is answered with an error saying that `message` needs the type `string`
+
+### Requirement: Filter
+A handler SHALL have a filter: a set of tests, numbered from 1 in the order they were added. `handler NAME filter add LEFT OP RIGHT` SHALL add a test, `handler NAME filter remove N` SHALL remove test N, and `handler NAME filter clear` SHALL remove them all. A handler SHALL act on an event only when every test holds, and a handler with no test SHALL act on every event it is handed.
+
+#### Scenario: Two tests
+- **WHEN** `greet` for `im:avatar` has the tests `$ev.offline == false` and `$ev.sender != jane.doe`, and Jane Doe and John Roe each send the avatar `hi`
+- **THEN** `greet` acts on John Roe's message only
+
+#### Scenario: Cleared
+- **WHEN** `handler greet filter clear` is run on the disabled handler and it is enabled again
+- **THEN** `greet` acts on every `im:avatar` event
+
+#### Scenario: Removed by number
+- **WHEN** `greet` has two tests and `handler greet filter remove 1` is run
+- **THEN** the test that was second is test 1
+
+### Requirement: Filter tests
+OP SHALL be `==` or `!=`, with the equality `bot-events` gives. LEFT SHALL be a value of a scalar type other than `any`, of an enum, or an `Avatar`, an `Object` or a `Group`. RIGHT SHALL be a value of the same type, or written out and read as LEFT's type. An `Avatar` SHALL be written as a UUID or a name, an `Object` and a `Group` as a UUID. A test that does not fit this SHALL be refused by `enable`.
+
+#### Scenario: Read as the left side's type
+- **WHEN** `greet` for `im` has the test `$ev.offline == false`
+- **THEN** `false` is read as a `bool`, and the test holds for a message that was not stored
+
+#### Scenario: Value on the right
+- **WHEN** `greet` for `im` has the parameter `word` of the type `string` and the test `$ev.text == $params.word`
+- **THEN** the test holds for a message whose text is the value of `word`
+
+#### Scenario: Sender against a name
+- **WHEN** `greet` for `im` has the test `$ev.sender == "Jane Doe"` and is enabled
+- **THEN** `enable` is answered with an error saying that a `Sender` is compared through `$ev.sender.Avatar` or `$ev.sender.person`
+
+#### Scenario: Operator of a later change
+- **WHEN** `handler greet filter add $ev.text contains help` is run
+- **THEN** the command is answered with an error naming `==` and `!=`
+
+### Requirement: A test on an absent value
+A test that reads an absent value SHALL NOT hold, whatever its operator. The handler SHALL NOT act on the event, and nothing SHALL be written to the operator log for it.
+
+#### Scenario: Not equal and absent
+- **WHEN** `greet` for `im` has the test `$ev.sender.person != jane.doe` and an object with no known owner sends the avatar an instant message
+- **THEN** `greet` does not act on it
+
+### Requirement: Pause
+`handler NAME pause period DURATION` SHALL set the handler's pause, `0` for none, which is what a new handler has. `handler NAME pause key VALUE...` SHALL set the pause key: one or more values of the types a filter test takes on its left. While a pause is running the handler SHALL NOT act. Without a key the handler has one pause. With a key it has one for each key it met, two keys being the same when their values are equal one by one.
+
+#### Scenario: One pause for the handler
+- **WHEN** `greet` has the pause `10m` and no key, acts on Jane Doe's message, and John Roe sends a message a minute later
+- **THEN** `greet` does not act on John Roe's message
+
+#### Scenario: A pause for each key
+- **WHEN** `greet` has the pause `10m` and the key `$ev.sender`, acts on Jane Doe's message, and John Roe sends a message a minute later
+- **THEN** `greet` acts on John Roe's message, and not on a second one of Jane Doe's
+
+#### Scenario: Pause zero
+- **WHEN** `greet` has the pause `0` and Jane Doe sends three messages in a row
+- **THEN** `greet` acts on each of them
+
+### Requirement: When a pause runs
+A pause SHALL start when an action of the handler has succeeded (see "Carrying out an action") and when `pause start` names it. It SHALL be running while less time than the current pause period has passed since it started, so that a change of the period applies at once to every pause. An event the handler did not act on SHALL NOT start or extend a pause.
+
+#### Scenario: Refused action
+- **WHEN** `greet` has the pause `10m`, its action is refused for Jane Doe's first message, and she sends a second one a minute later
+- **THEN** `greet` acts on the second message
+
+#### Scenario: Shorter period
+- **WHEN** `greet` acted on Jane Doe's message 40 minutes ago with the pause `2h`, `handler greet pause period 30m` is run, and Jane Doe sends a message
+- **THEN** `greet` acts on it
+
+#### Scenario: Messages within the pause
+- **WHEN** `greet` has the pause `2h` and the key `$ev.sender`, and Jane Doe sends a message every 30 minutes for three hours
+- **THEN** `greet` acts on the first message and on the first one sent two hours or more after it, and on no other
+
+### Requirement: Pause commands
+`handler NAME pause start KEY...` SHALL start, or start again, the pause of the key KEY names; it SHALL take as many KEY values as the pause key has, of the same types, and none for a handler without a key. Written out, an `Avatar` SHALL be a UUID. `handler NAME pause reset` SHALL forget every pause of the handler and answer with how many were running.
+
+#### Scenario: Started by command
+- **WHEN** `greet` has the pause `2h` and the key `$ev.sender`, `handler greet pause start <Jane Doe's UUID>` is run, and Jane Doe sends a message ten minutes later
+- **THEN** `greet` does not act on it
+
+#### Scenario: Wrong number of values
+- **WHEN** `greet` has the key `$ev.sender` and `handler greet pause start` is run with no value
+- **THEN** the command is answered with an error saying that the key has one value, an `Avatar`
+
+#### Scenario: Reset
+- **WHEN** two avatars are in their pause and `handler greet pause reset` is run
+- **THEN** the answer says that 2 pauses were forgotten, and `greet` acts on the next message of either
+
+### Requirement: How long pauses are kept
+A handler's pauses SHALL be kept across lost sessions and logins and while the handler is disabled. They SHALL be forgotten when the bot stops, on `pause reset`, when the handler is deleted, and when its pause key is set anew.
+
+#### Scenario: Kept over a relogin
+- **WHEN** `greet` acted on Jane Doe's message, the session is lost and the bot logs in again, and Jane Doe sends a message within the pause
+- **THEN** `greet` does not act on it
+
+#### Scenario: Kept while disabled
+- **WHEN** `greet` acted on Jane Doe's message, is disabled and enabled again, and Jane Doe sends a message within the pause
+- **THEN** `greet` does not act on it
+
+### Requirement: Dependent handlers
+A handler named `A:B` SHALL depend on the handler `A`. It SHALL be made only when `A` exists, and `A` SHALL NOT itself be a dependent handler. It SHALL keep an `enable` of its own and SHALL act only while it and `A` are both enabled. `handler A delete` SHALL delete every `A:B` with it. A handler's family SHALL be the handler it depends on, or itself when it depends on none, and every handler that depends on that one.
+
+#### Scenario: Disabled with its handler
+- **WHEN** `greet` and `greet:seen` are enabled and `handler greet disable` is run
+- **THEN** neither acts on an event, and after `handler greet enable` both do again
+
+#### Scenario: Its own switch
+- **WHEN** `greet` is enabled and `handler greet:seen disable` is run
+- **THEN** `greet` acts on its events and `greet:seen` does not
+
+#### Scenario: No handler to depend on
+- **WHEN** there is no handler `greet` and `rslbot ctl handler greet:seen event sent:im` is run
+- **THEN** the command exits with status 1 with a text that names `greet`
+
+#### Scenario: Deleted with its handler
+- **WHEN** `handler greet delete` is run
+- **THEN** `greet:seen` no longer exists
+
+### Requirement: Pause helper
+`handler A pause on EVENT KEY...` SHALL make a dependent handler for EVENT, enabled, whose action is `handler A pause start KEY...`, so that an event other than `A`'s own starts `A`'s pause. It SHALL name the handler `A:pause`, or `A:pause2`, `A:pause3` and so on when that name is taken, and say the name in its answer. What it made SHALL be a handler like any other.
+
+#### Scenario: Pause started by another event
+- **WHEN** `greet` for `im:avatar` has the pause `2h` and the key `$ev.sender`, `handler greet pause on sent:im $ev.to` was run, the operator runs `rslbot ctl im "Jane Doe" one moment`, and Jane Doe sends a message ten minutes later
+- **THEN** `greet` does not act on Jane Doe's message
+
+#### Scenario: What it made
+- **WHEN** `handler greet pause on sent:im $ev.to` is run on the disabled handler `greet`
+- **THEN** the answer names `greet:pause`, and `handler greet:pause show` gives the event `sent:im` and the action `handler greet pause start $ev.to`
+
+### Requirement: Rate limit
+Every handler SHALL have a rate limit: a period and a number of firings. `handler NAME rate period DURATION` SHALL set the period, longer than `0`, and `handler NAME rate limit NUMBER` the number, 1 or more. A new handler SHALL have `1m` and `50`. A firing SHALL count when its action starts to be carried out. The first firing SHALL start a period, and the first firing after a period has ended SHALL start the next.
+
+#### Scenario: Defaults
+- **WHEN** the handler `greet` is made and `handler greet show` is run
+- **THEN** the answer gives the rate limit as 50 in `1m`
+
+#### Scenario: Turned away is not counted
+- **WHEN** `greet` has the limit 2, and three events arrive within the period of which the filter turns two away
+- **THEN** `greet` acts on the third and stays enabled
+
+### Requirement: Reaching the rate limit
+When a firing would be one more than the limit within a period, the bot SHALL NOT carry it out and SHALL disable the handler instead, drop the firings that wait, and write a line to the operator log naming the handler and the limit. The handler SHALL stay disabled until `enable`, which SHALL start the count again. A dependent handler SHALL have a limit of its own and SHALL be disabled alone.
+
+#### Scenario: One too many
+- **WHEN** `greet` has the limit 50 in `1m` and 51 avatars each send the avatar a first message within a minute
+- **THEN** `greet` acts on 50 of them, is disabled, and the operator log names `greet` and its limit
+
+#### Scenario: After the period
+- **WHEN** `greet` has the limit 50 in `1m`, acts 50 times within a minute, and an event arrives two minutes after the first
+- **THEN** `greet` acts on it and stays enabled
+
+#### Scenario: Dependent handler alone
+- **WHEN** `greet:pause` reaches its limit
+- **THEN** `greet:pause` is disabled and `greet` goes on acting
+
+### Requirement: Action
+`handler NAME action COMMAND...` SHALL set what the handler does. With several arguments they SHALL be the words of one command. With one argument it SHALL be read as the startup script is read (see `startup-script`, "Script lines" and "Arguments of a command"): one command per line. The word `try` in front of a command SHALL mark it as one whose refusal does not stop the action.
+
+#### Scenario: One command
+- **WHEN** `handler greet action im $ev.sender $params.message` is run
+- **THEN** the action is the one command `im` with two values
+
+#### Scenario: Several commands
+- **WHEN** the startup script has `handler greet action "` followed by the lines `try im $ev.sender hello`, `im $ev.sender $params.message` and `"`
+- **THEN** the action has two commands, the first marked with `try`
+
+### Requirement: Commands an action may use
+An action SHALL use only `im` (see `message-send`) and the forms `pause start` and `pause reset` of `handler` on a handler of its own family. Any other command, `handler` on another family and any other form of `handler` SHALL be answered with an error when the action is set. A handler for a `sent` event whose action uses `im` SHALL be refused by `enable`, since each message it sent would fire it again.
+
+#### Scenario: Not for an action
+- **WHEN** `handler greet action say hello` is run
+- **THEN** the command is answered with an error naming `say` and the commands an action may use
+
+#### Scenario: Another family
+- **WHEN** `handler greet action handler other pause reset` is run
+- **THEN** the command is answered with an error saying that an action reaches its own family only
+
+#### Scenario: Its own family
+- **WHEN** `handler greet:seen action handler greet pause start $ev.to` is run
+- **THEN** the action is accepted
+
+#### Scenario: A message for every message
+- **WHEN** the handler `echo` is for `sent:im`, has the action `im $ev.to again`, and `handler echo enable` is run
+- **THEN** the command is answered with an error saying that a handler for `sent` sends no instant message
+
+### Requirement: Carrying out an action
+The commands of an action SHALL be carried out in order, one at a time, each starting when the one before it has been answered. A refused command that is not marked with `try` SHALL end the action, and the action SHALL then have failed. An action that was carried out to its end SHALL have succeeded. A handler SHALL carry out one action at a time: further firings SHALL wait their turn, in the order their events arrived.
+
+#### Scenario: Refused command
+- **WHEN** an action has the commands `im $ev.sender hello` and `im $ev.sender again`, and the first is refused
+- **THEN** the second is not carried out, the action has failed, and no pause starts
+
+#### Scenario: Refused under try
+- **WHEN** the first command is `try im $ev.sender hello` and is refused, and the second goes out
+- **THEN** the action has succeeded and the pause starts
+
+### Requirement: Whose commands an action's are
+A command of an action SHALL be carried out as the control socket carries out the same command, as the handler's and not the operator's. RLV restrictions SHALL apply to it as to what the bot does by itself. It SHALL NOT be the command that `rlv mode override` exempts and SHALL leave the override in place. It SHALL NOT change the placement mode.
+
+#### Scenario: Held back by RLV
+- **WHEN** a collar holds `sendim`, and `greet` fires with the action `im $ev.sender hello` for Jane Doe's message
+- **THEN** Jane Doe receives nothing, and the operator log names `greet`, Jane Doe, `sendim` and the collar
+
+#### Scenario: Override not used up
+- **WHEN** `rlv mode override` is in force and a handler's action sends an instant message
+- **THEN** the message is held to the restrictions, and the override is still in force for the operator's next command
+
+### Requirement: An absent value in a firing
+When the pause key or a command of an action reads an absent value, the firing SHALL be given up: the bot SHALL send nothing in the value's place, SHALL count the action as failed, and SHALL write a line to the operator log naming the handler and the value. The handler SHALL stay enabled.
+
+#### Scenario: Name not known
+- **WHEN** `greet` has the action `im $ev.sender $ev.sender.display_name`, and an avatar whose display name the bot does not know sends a message
+- **THEN** no instant message goes out, and the operator log names `greet` and `$ev.sender.display_name`
+
+### Requirement: Enabling a handler
+`handler NAME enable` SHALL be answered with an error, and leave the handler disabled, unless: the handler has an action; every parameter has a value; every field its tests, pause key and action name exists on its event; every test and every command of the action fits its types; and, for every enabled handler of its family, the values of each `pause start` fit the pause key of the handler it names. `enable` on an enabled handler SHALL succeed and say that nothing changed.
+
+#### Scenario: Parameter without a value
+- **WHEN** `greet` has the parameter `message` with no value and `handler greet enable` is run
+- **THEN** the command is answered with an error naming `message` and `param set`
+
+#### Scenario: No action
+- **WHEN** `greet` has an event and no action and `handler greet enable` is run
+- **THEN** the command is answered with an error naming `action`
+
+#### Scenario: Family checked
+- **WHEN** `greet` has the pause key `$ev.sender` and `$ev.text`, `greet:pause` has the action `handler greet pause start $ev.to`, and `handler greet enable` is run
+- **THEN** the command is answered with an error naming `greet:pause` and the two values of the key
+
+### Requirement: Changing a handler
+The forms `event`, `action`, `param add`, `filter add`, `filter remove`, `filter clear`, `pause key` and `pause on` SHALL be answered with an error for an enabled handler, the error naming `disable`. The forms `param set`, `pause period`, `rate period` and `rate limit` SHALL work on an enabled handler and apply at once.
+
+#### Scenario: Filter of an enabled handler
+- **WHEN** `greet` is enabled and `handler greet filter clear` is run
+- **THEN** the command is answered with an error naming `handler greet disable`, and the filter is unchanged
+
+#### Scenario: Value of an enabled handler
+- **WHEN** `greet` is enabled and `handler greet param set message Away` is run
+- **THEN** the next action of `greet` uses `Away`
+
+### Requirement: Disabling and deleting
+`handler NAME disable` SHALL stop the handler from acting, drop the firings that wait, and keep everything else: its parameters and their values, its filter, its pauses and its rate limit. A firing being carried out SHALL end after the command it is carrying out. `disable` on a disabled handler SHALL succeed and say that nothing changed. `handler NAME delete` SHALL remove the handler and its dependent handlers, enabled or not.
+
+#### Scenario: Disable keeps the values
+- **WHEN** `greet` is disabled and enabled again
+- **THEN** its parameter values, its filter and its pause period are as before
+
+#### Scenario: Delete
+- **WHEN** `handler greet delete` is run and `handler greet show` after it
+- **THEN** the second command exits with status 1 with a text that names `greet`
+
+### Requirement: When a handler acts
+For an event a handler is handed, the bot SHALL read the filter when the event arrives, and SHALL let a firing that passed it wait its turn. When the turn comes it SHALL look at the pause, then at the rate limit, and then carry out the action. A firing that the filter or a running pause turns away SHALL start no pause and SHALL NOT count towards the rate limit.
+
+#### Scenario: Two messages close together
+- **WHEN** `greet` has the pause `2h` and the key `$ev.sender`, and Jane Doe sends two messages before the action for the first has been answered
+- **THEN** `greet` acts on the first only
+
+#### Scenario: Order of handlers
+- **WHEN** two enabled handlers are for `im:avatar` and an avatar sends a message
+- **THEN** both act on it, in the order the handlers were made
+
+### Requirement: What an action causes
+An event that a command of an action causes SHALL be handed to no handler, `sent` events excepted. A `sent` event of an action's command SHALL carry `by` as `handler`.
+
+#### Scenario: A handler's own message
+- **WHEN** `greet` answers Jane Doe with an instant message and `greet:pause` is for `sent:im`
+- **THEN** `greet:pause` is handed the `sent:im` event of that answer
+
+### Requirement: Showing handlers
+`handler list` SHALL answer with one line for each handler, in the order they were made: its name, its event, and whether it is enabled, disabled, or disabled by its rate limit. `handler NAME show` SHALL answer with all of the handler: its state, event, parameters with their types and values, numbered tests, pause period, pause key and how many pauses are running, rate limit, and action. Neither SHALL change anything.
+
+#### Scenario: List
+- **WHEN** the handlers `greet` and `greet:pause` exist and `rslbot ctl handler list` is run
+- **THEN** the answer has two lines, `greet` first
+
+#### Scenario: No handlers
+- **WHEN** no handler exists and `rslbot ctl handler list` is run
+- **THEN** the command exits with status 0 and says that there are none
+
+#### Scenario: Disabled by the rate limit
+- **WHEN** `greet` was disabled by its rate limit and `handler greet show` is run
+- **THEN** the answer says so and gives the limit
+
+### Requirement: Handlers appear in the operator log
+The bot SHALL write to the operator log a line starting with `handler` and the handler's name for: every action it starts, with the event's type; every command of an action that is refused, with the command, the values put into it and the reason; every firing given up; and a handler disabled by its rate limit. It SHALL write no line for an event that a filter or a pause turned away.
+
+#### Scenario: Action carried out
+- **WHEN** `greet` acts on Jane Doe's `im:avatar` event
+- **THEN** the operator log has a line with `greet` and `im:avatar`
+
+#### Scenario: Turned away
+- **WHEN** an event of `greet` is turned away by its filter
+- **THEN** the operator log has no line for it

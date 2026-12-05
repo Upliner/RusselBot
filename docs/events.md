@@ -1,0 +1,686 @@
+# Events of the event system
+
+This is a design document for the event system sketched in
+`event_system.md`. Nothing here is implemented. It lists the events a
+handler could be made for: their names, what each carries, when it would
+fire, and what in today's code it comes from. The value types are in
+`docs/objects.md`.
+
+Each event is marked:
+
+- **raised**: the bot already reads this from the grid and acts on it, so
+  the event needs only a place to be handed to the handlers;
+- **inside**: the session knows it and tells nobody, so it needs a new
+  `SessionEvent` or a new line in the bot;
+- **new**: nothing in the bot tracks it yet.
+
+## Names
+
+An event's name is a path of words joined with `:`, from the family to the
+most specific type. A handler made for a name gets that event and every
+event below it: `handler x event request` gets `request:tp`, and
+`handler x event im` gets `im:avatar`, `im:object` and `im:system`.
+
+```
+im            avatar | object | system
+chat          say | shout | whisper | owner | region | direct | debug
+group         chat | notice
+request       tp | tprequest | friend | inventory | group | script | experience
+dialog        buttons | text
+dialog_closed answered | ignored
+money         received | spent | paid | failed | unconfirmed
+sent          im | chat | group
+session       login | lost | logout
+region        entered | left
+teleport      arrived | failed
+sit           seated | stood | failed
+attachment    attached | detached
+friend        begun | ended | online | offline
+alert
+```
+
+What the bot itself sends is under `sent`, not under `im` and `chat`, and a
+closed dialog is not under `dialog`. Otherwise a handler made for `im` would
+be handed the instant messages its own action sends, and one made for
+`dialog` would fire again when the dialog is answered.
+
+## What every event has
+
+| Field | Type | Notes |
+|---|---|---|
+| `type` | `string` | The full name, such as `request:tp` |
+| `time` | `time` | When the bot learned of it |
+
+## What a handler sees
+
+These rules are decided. They say what an event stands for, and each
+matches something the bot already does for the operator.
+
+1. **What the avatar's user would see.** An event fires after RLV has had
+   its say. An instant message that `recvim` blocks is recorded today as
+   `(blocked by RLV: ...)` and answered with the RLV reply
+   (`Bot::im_received`); it would fire no `im` event at all.
+2. **What the simulator has confirmed.** A `request` fires once the bot
+   knows who is behind it or has given up asking, as the auto-accept rules
+   wait today (`commands::Undecided`). An owner the request only claims is
+   never in `sender.person`.
+3. **At once, where nothing has to be confirmed.** `im` and `chat` fire when
+   the message arrives, not when its names are settled up to five seconds
+   later. `sender.name` is there, since the message carries it;
+   `sender.display_name` is null unless the bot knows it already.
+   `docs/objects.md` says what a later change is to do about it.
+4. **Live only, unless asked.** A message stored while the avatar was
+   offline carries `offline = true`. Today's autoreply does not answer one.
+5. **Not the handlers' own doing.** What a handler's action causes fires no
+   event to any handler, except the `sent` events, which say so in `by`.
+
+## Messages
+
+### `im`: an instant message to the avatar
+
+| Type | Fires for | Viewer | Status |
+|---|---|---|---|
+| `im:avatar` | A plain instant message of an avatar | `IM_NOTHING_SPECIAL` (0) | raised |
+| `im:object` | An instant message of a script (`llInstantMessage`) | `IM_FROM_TASK` (19) | raised |
+| `im:system` | A plain instant message with no sender | `IM_NOTHING_SPECIAL` (0), nil agent | raised |
+
+| Field | Type | Notes |
+|---|---|---|
+| `sender` | `Sender` | Narrowed by the subtype: an `Avatar` on `im:avatar`, an `Object` on `im:object` (its `uuid` may be absent, its `owner` is what the grid names), a `System` on `im:system` |
+| `text` | `string` | |
+| `offline` | `bool` | Stored while the avatar was offline |
+| `sent_at` | `time?` | When a stored message was sent |
+
+In the code: `SessionEvent::InstantMessage` with `session::Message`
+(`kind` is `im` or `object`), `Bot::im_received`.
+
+No `im` event fires for the instant-message traffic the bot does not record:
+typing notices (41, 42), another viewer's or bot's automatic response
+(`IM_DO_NOT_DISTURB_AUTO_RESPONSE`, 20), and the offers and session lines
+that are events of their own below. Leaving 20 out is what stops two bots
+from answering each other forever.
+
+### `chat`: local chat the avatar heard
+
+| Type | Fires for | Viewer | Status |
+|---|---|---|---|
+| `chat:whisper` | | `CHAT_TYPE_WHISPER` (0) | raised |
+| `chat:say` | | `CHAT_TYPE_NORMAL` (1) | raised |
+| `chat:shout` | | `CHAT_TYPE_SHOUT` (2) | raised |
+| `chat:debug` | A script's error or debug line | `CHAT_TYPE_DEBUG_MSG` (6) | raised |
+| `chat:region` | Region-wide chat of a script | `CHAT_TYPE_REGION` (7) | raised |
+| `chat:owner` | `llOwnerSay` of an object the avatar owns | `CHAT_TYPE_OWNER` (8) | raised |
+| `chat:direct` | `llRegionSayTo` the avatar | `CHAT_TYPE_DIRECT` (9) | raised |
+
+| Field | Type | Notes |
+|---|---|---|
+| `sender` | `Sender` | `CHAT_SOURCE_AGENT`, `CHAT_SOURCE_OBJECT` or anything else as `System`. An object's `owner` is the one the simulator gives |
+| `text` | `string` | |
+| `own` | `bool` | The avatar itself said it; the session does not filter those out today |
+
+In the code: `SessionEvent::Chat`, `session::chat_kind`. Typing notices and
+chat marked not audible are dropped in the session and fire nothing.
+
+`chat:owner` is also where RLV commands arrive. The bot hands a line that
+starts with `@` to RLV as well as recording it (`Bot::rlv_heard`), and a
+handler would see it as chat like any other.
+
+### `group`: group chat and notices
+
+| Type | Fires for | Viewer | Status |
+|---|---|---|---|
+| `group:chat` | A line of a group's chat session, or of a conference | `IM_SESSION_SEND` (17) | raised |
+| `group:notice` | A group notice | `IM_GROUP_NOTICE` (32) | raised |
+
+| Field | Type | Notes |
+|---|---|---|
+| `group` | `Group` | For a conference, the session's id with no name |
+| `sender` | `Avatar?` | Absent where a notice does not give the sender's UUID |
+| `text` | `string` | |
+| `subject` | `string?` | A notice's subject |
+| `attachment` | `string?` | The name of the item attached to a notice |
+| `offline` | `bool` | A notice stored while the avatar was offline |
+
+In the code: `SessionEvent::GroupChat`, `SessionEvent::GroupNotice`,
+`grouplog::GroupMessage`.
+
+### `sent`: what the bot sent
+
+| Type | Fires for | Status |
+|---|---|---|
+| `sent:im` | An instant message the bot sent an avatar | raised (`commands::SentIm`, the `im_out` and `im_auto` records) |
+| `sent:chat` | Local chat the bot said | inside |
+| `sent:group` | A line the bot said in a group's chat | raised (`grouplog::Kind::ChatOut`) |
+
+| Field | Type | Notes |
+|---|---|---|
+| `to` | `Avatar \| Group ?` | Narrowed by the subtype: an `Avatar` on `sent:im`, a `Group` on `sent:group`, absent on `sent:chat` |
+| `text` | `string` | |
+| `auto` | `bool` | Sent as an automatic response (IM dialog 20) |
+| `by` | `SentBy` | `operator`, `handler`, `rlv`, `bot` |
+
+`sent:im` is what lets a handler keep today's rule that the operator's own
+`im` to an avatar starts that avatar's autoreply pause again (see "Dependent
+handlers").
+
+Decided: an `im` that a handler's action sends is automatic by default, so
+its `auto` is true and it goes out with IM dialog 20. The `--type` option
+of `im` overrides that, and lets the operator send an automatic message by
+hand. Its values:
+
+| `--type` | The message goes out as |
+|---|---|
+| `autoresponse` | An automatic response, IM dialog 20 (`IM_DO_NOT_DISTURB_AUTO_RESPONSE`) |
+| `regular` | A plain instant message, IM dialog 0 (`IM_NOTHING_SPECIAL`) |
+| `default` | `autoresponse` in a handler's action, `regular` anywhere else. An `im` with no `--type` is the same |
+
+## Requests
+
+### `request`: something asks the avatar for an answer
+
+| Type | Fires for | Viewer | Status |
+|---|---|---|---|
+| `request:tp` | A teleport offer | `IM_LURE_USER` (22) | raised |
+| `request:tprequest` | An avatar asks to be teleported to the bot | `IM_TELEPORT_REQUEST` (26) | raised |
+| `request:friend` | A friendship offer | `IM_FRIENDSHIP_OFFERED` (38) | raised |
+| `request:inventory` | An inventory offer of an avatar or an object | `IM_INVENTORY_OFFERED` (4), `IM_TASK_INVENTORY_OFFERED` (9) | raised |
+| `request:group` | An invitation into a group | `IM_GROUP_INVITATION` (3) | raised |
+| `request:script` | A script asks for permissions | `ScriptQuestion` | raised |
+| `request:experience` | A script asks the avatar into an experience | `ScriptQuestion` naming an experience | raised |
+
+The event is a `Request` (see `docs/objects.md`) with the fields every event
+has. It can be passed to `accept` and `decline` as it is. Its `sender` is
+narrowed on the subtypes as `docs/objects.md` says.
+
+In the code: `SessionEvent::TeleportOffer`, `TeleportRequested`,
+`FriendshipOffered`, `InventoryOffer`, `GroupInvitation`,
+`PermissionRequest`; `perms::Request`; `perms::Waiting`.
+
+A request gets its number only when it begins to wait, so the event fires
+after the request has joined the waiting ones, and a handler's `accept`
+takes it out again. A script that asks for a permission the bot never grants
+(to take money, among others) is turned down before it becomes a request and
+fires nothing.
+
+### `dialog`: a script shows a dialog
+
+| Type | Fires for | Viewer | Status |
+|---|---|---|---|
+| `dialog:buttons` | `llDialog` | `ScriptDialog` | raised |
+| `dialog:text` | `llTextBox` | `ScriptDialog` with the one button `!!llTextBox!!` | raised |
+
+The event is a `Dialog`. In the code: `SessionEvent::Dialog`,
+`dialogs::Event::Began`, `module::Change::DialogBegan`.
+
+### `dialog_closed`: a dialog was answered or ignored
+
+| Type | Fires for | Status |
+|---|---|---|
+| `dialog_closed:answered` | | raised |
+| `dialog_closed:ignored` | | raised |
+
+| Field | Type | Notes |
+|---|---|---|
+| `dialog` | `Dialog` | |
+| `answer` | `string?` | What was sent |
+
+In the code: `dialogs::Event::Closed`, `dialogs::Closing`. A dialog that is
+replaced by a newer one, dropped for the bound or lost with the session
+closes without an event, as it does for the modules today.
+
+## Money
+
+### `money`: a transaction of the avatar
+
+| Type | Fires for | Status |
+|---|---|---|
+| `money:received` | The avatar was paid | raised |
+| `money:spent` | The avatar paid, and not by the bot's `pay` | raised |
+| `money:paid` | The bot's payment, confirmed | raised |
+| `money:failed` | A transaction the grid reports as failed | raised |
+| `money:unconfirmed` | The bot's payment, neither confirmed nor refused in time | raised |
+
+The event is a `Transaction`. In the code: `SessionEvent::Money`,
+`txlog::Transaction`, `Module::transaction`.
+
+Decided: a `money` event fires at once, as rule 3 of "What a handler
+sees" has it. `party.name` is null unless the bot knows the name already,
+as `display_name` is, and a later change is to make it a `lazy<string>`
+too (see `docs/objects.md`, "Avatar"). This is unlike the modules, which a
+transaction reaches only when its names are settled.
+
+## The avatar and its session
+
+All of these are known to the bot today and steer the reconciler; none is
+handed to a module.
+
+| Type | Fires for | Fields | Status |
+|---|---|---|---|
+| `session:login` | The avatar is in a region after a login | `region: string` | raised (`RegionEntered` after a login) |
+| `session:lost` | The session ended by itself | `reason: string` | raised (`Lost`) |
+| `session:logout` | The logout was confirmed | | raised (`LoggedOut`) |
+| `region:entered` | The avatar arrived in a region | `region: string` | raised (`RegionEntered`) |
+| `region:left` | The avatar left a region for another | | raised (`RegionLeft`) |
+| `teleport:arrived` | A teleport inside the region finished | | raised (`TeleportArrived`) |
+| `teleport:failed` | | `reason: string` | raised (`TeleportFailed`) |
+| `sit:seated` | The simulator confirmed a sit | `object: uuid`, `requested: uuid?` | raised (`Seated`) |
+| `sit:stood` | The avatar is no longer seated on an object | | raised (`Standing`) |
+| `sit:failed` | | `reason: string` | raised (`SitFailed`) |
+| `attachment:attached` | An object of the inventory shows on the avatar | `item: uuid`, `point: int` | raised (`Attached`) |
+| `attachment:detached` | | `item: uuid`, `point: int` | raised (`Detached`) |
+| `friend:begun` | An avatar accepted the bot's offer of friendship | `avatar: Avatar` | raised (`FriendshipBegun`) |
+| `friend:ended` | A friend ended the friendship | `avatar: Avatar` | raised (`FriendshipEnded`) |
+| `friend:online` | A friend came online | `avatar: Avatar` | inside (`Friends::online`) |
+| `friend:offline` | | `avatar: Avatar` | inside (`Friends::offline`) |
+| `alert` | Text the simulator sent for the user to read, such as that the region restarts | `text: string` | raised (`Alert`) |
+
+## Candidates nothing raises yet
+
+| Type | What it would be | Status |
+|---|---|---|
+| `avatar:arrived`, `avatar:left` | An avatar came into, or left, the region or a distance | new: `scan avatars` reads `surroundings::Seen` on demand, nothing watches it |
+| `object:gone` | An object the simulator had described is gone | inside (`ObjectGone`, used by RLV only) |
+| `request_closed` | A waiting request was accepted, declined, replaced or dropped | inside (`module::Change::Requests` says only that the list changed) |
+| `rlv:restricted`, `rlv:released` | A restriction was set or lifted | inside (`rlv::Restrictions`) |
+| `placed` | The config placement was reached, which is when the rest of the startup script runs | inside (`startup::Script::release`) |
+| `timer` | A period ran out | new |
+
+## Filters
+
+A filter says which events of its name a handler acts on. Without one,
+`handler accept_tp event request:tp` accepts everyone's offers.
+
+### Decided
+
+- A filter is a set of tests, and a handler fires only when every one of
+  them holds. A handler with no test fires for every event of its name.
+- `handler NAME filter add TEST` adds a test, and
+  `handler NAME filter clear` removes them all. These are the words `list`
+  uses (see `docs/objects.md`, "Lists").
+- A test is one comparison. There is no `or` and there are no parentheses.
+  What would be an alternative is a list on the right of `in`, or a second
+  handler.
+- `in` is plain membership: the value on the left equals one of the list's
+  elements, by the equality of `docs/objects.md`. Nothing stands for
+  anything else. With a list of avatars, `$ev.sender in LIST` holds only
+  when the sender is one of those avatars. An object of theirs is tested
+  with `$ev.sender.person in LIST`.
+- A list has a type, set with `list NAME type TYPE`.
+- The bot keeps lists of its own beside those the operator makes: its
+  friends, `$friends`, and the groups the avatar is in, `$groups` (see
+  `docs/objects.md`, "Lists the bot keeps").
+- Numbers can be compared, and text can be tested for what it contains.
+- An expression with `||`, `&&` and parentheses
+  (`handler NAME filter expression ...`) is left to a later change.
+
+```
+list trusted type Avatar
+list trusted add "Jane Doe" 11111111-2222-3333-4444-555555555555
+list harmless type RequestKind
+list harmless add anim controls
+
+handler tp event request:tp
+handler tp filter add $ev.sender in trusted           # the avatar itself
+
+handler scripts event request:script
+handler scripts filter add $ev.permissions in harmless
+handler scripts filter add $ev.sender.person in trusted   # the owner of the object
+
+handler friends_tp event request:tp
+handler friends_tp filter add $ev.sender in $friends      # a list the bot keeps
+
+handler thanks event money:received
+handler thanks filter add $ev.amount >= 100
+handler thanks filter add $ev.party in $friends
+
+handler help event im:avatar
+handler help filter add $ev.text starts "!help"
+handler help filter add $ev.sender in $friends
+```
+
+### Operators
+
+| Operator | Left | Right | Holds when |
+|---|---|---|---|
+| `in` | a value of type `T` | a list of `T` | The value equals one of the elements |
+| `not in` | a value of type `T` | a list of `T` | The value equals none of them |
+| `in` | a `list<T>` | a list of `T` | Every one of the left is in the list |
+| `not in` | a `list<T>` | a list of `T` | None of the left is in the list |
+| `==`, `!=` | a value of type `T` | a literal, or a `$` value of type `T` | The two are equal, or are not |
+| `<`, `<=`, `>`, `>=` | a number of type `T` | a literal, or a `$` value of type `T` | The left is smaller, not greater, greater, or not smaller |
+| `contains`, `starts`, `ends` | a `string` | a literal, or a `$` value of type `string` | The text on the right is in the left one, at its start, or at its end |
+| `not contains`, `not starts`, `not ends` | a `string` | the same | It is not |
+
+A list on the right is one the operator made with `list`, written by its
+name, or one the bot keeps, written with `$`.
+
+With a list on the left, `not in` is not the opposite of `in`: it is the
+reading under which `$ev.permissions not in dangerous` is safe.
+
+A number is an `int`, a `float`, an `amount`, a `duration`, a `channel` or
+a `time` (see `docs/objects.md`, "Order and text"). The right side has the
+left side's type, so `$ev.amount >= 100` reads an `amount` and
+`$ev.sender.distance < 10` a `float`.
+
+The first change needs `==` alone, for `$ev.offline == false`.
+
+A test on text chooses among messages, not among senders.
+`filter add $ev.text == "!home"` by itself lets everyone who can message
+the avatar fire the handler, so a handler that acts on a text wants a test
+on the sender beside it, as `help` has above. What the text can do is
+bounded all the same. It decides only whether the action runs, and where
+the action hands it on it stays a `string` that no command reads again
+(see `docs/objects.md`, "Literals and `$` values").
+
+### Also decided
+
+- **The left side's type reads the right side.** A literal on the right is
+  read as a parameter of the left side's type would read it, so
+  `$ev.fee == 0` reads an `amount`. A `$` value on the right must have the
+  left side's type.
+- **Absent fails closed.** A test that reads an absent field does not hold,
+  whatever its operator, `not in` and `!=` included. The handler does not
+  fire and nothing is written to the operator log, since such events can be
+  frequent. This is stricter than today: under `perms autoaccept KIND all`
+  with exceptions, an object with no confirmed avatar owner is accepted,
+  and `$ev.sender.person not in LIST` would not let it through.
+- **The filter comes before the pause.** An event the filter turns away
+  neither uses a pause nor starts one, and does not count towards the
+  rate limit (see "Rate limit").
+
+  ```
+  event --> name matches? --> every test holds? --> pause free? --> action --> pause starts
+              no: skip          no or absent: skip    no: skip
+  ```
+
+- **The pause is looked at when the firing's turn comes.** One firing of
+  a handler runs at a time, so a firing may wait. It looks at its pause
+  when it is about to run, not when its event arrived. Of two instant
+  messages of one avatar that arrive close together, the second finds the
+  pause that the first answer started and is skipped. Today's autoreply
+  answers once in the same way: it sends the answer and starts the pause
+  in one step (`Bot::im_received`). The filter is still read when the
+  event arrives.
+
+- **Checked at `enable`.** Every field a test names exists on the handler's
+  event type or a subtype of it, the two sides agree in type, the operator
+  fits that type, and the list has a type.
+- **A handler's structure changes only while it is disabled.** Its
+  structure is `event`, `filter`, `action`, `param add` and `pause key`.
+  Events arrive between commands, so an enabled handler would act on
+  everyone between a `filter clear` and the `filter add` that follows it.
+  Its values (`param set`, `pause period`, `rate`) and the lists stay open
+  to change at any time, since each such command is one step.
+- **`handler NAME filter remove N`**, with the tests numbered where the
+  handler is shown.
+- **The words of the text tests** are `contains`, `starts` and `ends`.
+- **Text is compared letter for letter**, as `==` compares it.
+- **A `time` is compared with another `$` value only.** It has no literal.
+- **An `int` and a `float` are not compared with each other.** A literal
+  reads as the left side's type, so this bears on two `$` values only.
+- **A list the bot does not know fails closed.** Before the grid has
+  listed the groups, a test on `$groups` does not hold, `not in` included
+  (see `docs/objects.md`).
+- **An empty literal on the right of a text test is refused** when the
+  test is added, since every text contains it.
+
+## Dependent handlers
+
+A handler can depend on another. This is how an event other than a
+handler's own starts its pause: the operator's `im` to an avatar, for
+today's autoreply.
+
+### Decided
+
+- A handler whose name is `A:B` depends on the handler `A`, and is enabled
+  and disabled with it.
+- `handler A pause start KEY...` starts `A`'s pause for a key, and a
+  dependent handler's action can run it.
+- `handler A pause on EVENT KEY...` is a helper that sets such a handler up.
+  It does what the three lines below it do.
+
+```
+handler autoreply pause on sent:im $ev.to
+
+handler autoreply:pause event sent:im
+handler autoreply:pause action "handler autoreply pause start $ev.to"
+handler autoreply:pause enable
+```
+
+### Also decided
+
+- **A dependent handler keeps an `enable` of its own.** It runs only while
+  it and the handler it depends on are both enabled. Disabling `A` stops
+  the family, and enabling `A` brings back those that were enabled.
+- **`handler A delete` deletes every `A:B`**, and `A:B` cannot be made
+  before `A` exists.
+- **Enabling `A` checks the family.** A `pause start` is checked against
+  `A`'s `pause key`, which can change while `A` is disabled.
+- **State commands are apart from the rest.** `pause start` and
+  `pause reset` change a handler's state and may be in an action. The
+  commands that change its values (`param set`, `pause period`, `rate`) or
+  its structure (see "Filters"), and `pause on`, may not.
+- **An action runs `handler` commands on its own family only.** This takes
+  the place of refusing `handler` in every action (question 3).
+- **The helper expands once.** What it made is a handler like any other: it
+  can be shown, filtered, disabled and deleted. The first is named
+  `A:pause`, a second one for another event `A:pause2`, and the command's
+  answer says the name.
+
+The handler's own answer is a `sent:im` too, with `by` as `handler`, so the
+dependent handler starts the pause for it as well. That does no harm, and a
+test such as `$ev.by == operator` narrows it.
+
+## Rate limit
+
+### Decided
+
+- Every handler has a rate limit: so many firings within a period.
+- `handler NAME rate period DURATION` and `handler NAME rate limit NUMBER`
+  set the two.
+- The defaults are `1m` and `50`. A handler where more events are expected
+  is given its own.
+- A handler that reaches its limit is disabled, and stays so until the
+  operator enables it.
+
+```
+handler autoreply rate period 1m
+handler autoreply rate limit 50
+```
+
+### Also decided
+
+- **A firing counts when its action runs.** An event that the filter or a
+  pause turns away does not count.
+- **Both are values.** They can be changed while the handler is enabled,
+  and not from an action (see "Dependent handlers").
+- **A dependent handler has a limit of its own.** One that reaches it is
+  disabled alone. The handler it depends on goes on, and takes its family
+  with it when it is the one disabled.
+- **The firing over the limit does not run.** With the default, the
+  fifty-first firing within a minute disables the handler instead.
+- **The operator is told.** A line in the operator log names the handler
+  and the limit, and where the handler is shown it says why it is off.
+  `autoreply status` says so too.
+- **Enabling starts the count again.**
+
+- **A period starts with a firing.** The first firing starts a period, and
+  the firings are counted until it ends. The next firing after that starts
+  a new period. The bot keeps one moment and one count for a handler, and
+  no list of past firings. The price is that close to twice the limit can
+  run in a short time, where the end of one period meets the start of the
+  next.
+- **The limit bounds how many firings run, not how many wait.** One firing
+  of a handler runs at a time (question 7), so firings can wait, and those
+  that wait have no bound of their own.
+
+## The `autoreply` short form
+
+### Decided
+
+- The `autoreply` command stays. It is a short form that sets up a handler
+  named `autoreply` and runs `handler` commands on it.
+- It sets the handler up once, when there is none of that name. After that
+  the handler is one like any other, and the operator may change it:
+  `handler autoreply filter add $ev.sender not in quiet`. A form of
+  `autoreply` that no longer fits the handler fails with the handler's own
+  error.
+
+### Also decided
+
+What it sets up:
+
+```
+handler autoreply event im:avatar
+handler autoreply param add message string
+handler autoreply filter add $ev.offline == false
+handler autoreply pause period 1h
+handler autoreply pause key $ev.sender
+handler autoreply pause on sent:im $ev.to
+handler autoreply action im $ev.sender $params.message
+```
+
+| Form | Handler command |
+|---|---|
+| `autoreply message TEXT...` | Sets the handler up if there is none, then `param set message TEXT` and `enable` |
+| `autoreply pause DURATION` | `pause period DURATION` |
+| `autoreply refresh` | `pause reset` |
+| `autoreply on`, `autoreply off` | `enable`, `disable` |
+| `autoreply status` | Reads the handler's state |
+
+The spec `im-autoreply` keeps its meaning this way, and asks the following
+of the handler commands:
+
+- `disable` forgets nothing: `autoreply off` keeps the text, the pause and
+  every avatar's pause.
+- `pause period` and `param set` work on an enabled handler:
+  `autoreply pause 30m` works while autoreply is on.
+- `enable` refuses a handler with a parameter that has no value, as
+  `autoreply on` is refused while there is no text.
+- The short form keeps checks of its own (a text that is blank or longer
+  than 1023 bytes) and its own answers.
+
+The deprecated `[autoreply]` table of the config goes the same way as the
+command.
+
+## What the features to be replaced do today
+
+A handler that takes the place of a feature has to be able to say what the
+feature does now. This is the list to check the design against.
+
+### Autoreply (`im-autoreply`)
+
+| Today | Needs from the event system |
+|---|---|
+| Answers `im` of avatars only | `im:avatar`, where `sender` is an `Avatar` and can be passed to `im` |
+| Does not answer a stored message | `filter add $ev.offline == false` |
+| Does not answer a message RLV blocks; the RLV reply goes out in its place | Rule 1 above |
+| Sends with IM dialog 20 | `im` from a handler is automatic by default |
+| One answer per avatar per pause, also when two messages arrive close together | `pause period`, `pause key $ev.sender`, with the pause looked at when the firing's turn comes |
+| The pause starts only once the answer has gone out; an answer RLV holds back starts none | The pause starts when the action succeeded, not when the handler matched |
+| The operator's `im` to an avatar, and an owner's message through XMPP, start that avatar's pause again | `handler NAME pause on sent:im $ev.to`, which sets up a dependent handler |
+| `autoreply refresh` forgets every pause | `handler NAME pause reset` |
+| `sendim` and `sendimto` hold the answer back; `startim` does not; `rlv mode override` exempts nothing | A handler's action is held to RLV as the bot's own doing |
+| The setting commands run before the first login | `handler` commands are setting commands of the startup script |
+
+### Auto-accept (`perms autoaccept`)
+
+The first change leaves auto-accept as it is (question 8). This is the
+list to check a later change against.
+
+| Today | Needs from the event system |
+|---|---|
+| A rule per kind: nobody, a list, or everyone | No handler; a handler with `filter add $ev.sender.person in LIST`; a handler with no test |
+| Exceptions to "everyone" | `filter add $ev.sender.person not in LIST` |
+| An avatar stands for its objects | `$ev.sender.person`. `$ev.sender in LIST` is the avatar itself and no object of it |
+| A UUID stands for an object, an experience or the group of an invitation too | `$ev.sender.uuid in LIST`, `$ev.experience in LIST`, `$ev.group in LIST`, each in a handler of its own until `filter expression` exists |
+| An unconfirmed owner matches nothing | Rule 2 above; `claimed_owner` is a `string` apart from `owner`; an absent `sender.person` fails closed |
+| A script that asks for several kinds is accepted only when every kind is | `filter add $ev.permissions in LIST`: every one of them is in the list |
+| An invitation with a fee is never accepted by itself and waits for `accept group --pay` | `fee`, and either the same rule for a handler's `accept` or a handler's own right to pay (see below) |
+| An invitation whose inviter's UUID was not found can still match a rule by the inviter's name | `inviter_name`; `docs/objects.md` leaves `sender` absent then, which is stricter than today |
+| What is not accepted waits for the operator | The event fires for a waiting request, and a handler that does not act leaves it waiting |
+
+A matrix of kinds takes more handlers than `perms` takes rules. "`anim` from
+everyone, `attach` from everyone but one avatar" is two handlers: one for
+the requests whose permissions are all in a list that holds `anim`, and one
+for those in a list that holds `anim` and `attach`, with the avatar in a
+`not in` test. This bears on question 8.
+
+The lists the bot keeps add what `perms` cannot say today: "accept
+teleports from friends" is `filter add $ev.sender in $friends`.
+
+## The questions, as settled
+
+These were the open questions of this document. Each is decided now, and
+none is left open. What waits for a later change is under "The changes".
+
+1. **What filters can test.** The rules are under "Filters": comparisons
+   of numbers, tests on text, and the lists the bot keeps itself,
+   `$friends` and `$groups`. A test on text makes an instant message a
+   trigger for an action, and question 3 says what such an action may do.
+   When several handlers answer one request, they run in the order they
+   were made, and an answer to a request already answered is a quiet
+   refusal.
+2. **Pauses.** An event other than the handler's own starts its pause
+   through a dependent handler, which `pause on` sets up (see "Dependent
+   handlers"). A pause starts only when the action has succeeded. A
+   firing that waited looks at its pause when its turn comes (see
+   "Filters").
+   `pause reset` forgets them all. The pauses are kept across lost
+   sessions and across `disable`, and are not saved, as today.
+3. **Who a handler acts as.** Anyone who can cause an event can trigger an
+   action. A handler acts under an origin of its own beside `Operator`,
+   `Rlv` and `Bot` (`commands::Origin`), held to RLV as `Bot` is and never
+   the exempt command of `rlv mode override`. It has an interface of its
+   own for payments (`payments::Interface`), which may pay only when the
+   config's `[payments]` names it, once an action may pay at all. `quit`
+   and `rlv cmd` are refused in an action, and `handler` commands in an
+   action are held to the rule of "Dependent handlers".
+4. **Loops and floods.** Rule 5 keeps handlers from triggering each other.
+   Every handler has a rate limit, and one that reaches it is disabled
+   (see "Rate limit"). The limit bounds the firings that run, and those
+   that wait have no bound.
+5. **Typed arguments.** `$` values are never read again as text (see
+   `docs/objects.md`). Every command an action may use has a signature,
+   and an action is checked against it at `enable`. The bot has no
+   signatures today: `control::Request` carries its arguments as strings
+   "still to be read".
+6. **Answering a request.** `accept $ev` and `decline $ev` take no kind,
+   since the request knows what it is. The generic handler of the sketch
+   then needs no `try`.
+7. **Actions of several commands.** An action runs one command at a time
+   and waits for each answer, as the startup script does
+   (`startup::Script`). It stops at the first refused command, unless that
+   command has `try` before it. One firing of a handler runs at a time.
+   An action has succeeded, and its pause starts, when it ran to its end.
+   A command with `try` that was refused does not count against it.
+8. **The old commands.** The design is built in several changes, and the
+   first replaces only autoreply.
+   `perms autoaccept` stays as it is, and the `request` events, `accept
+   $ev` and whatever else the auto-accept table above asks for wait for a
+   later change. The `autoreply` command stays as a short form (see "The
+   `autoreply` short form").
+9. **How far the language goes.** Event, filter, pause and a list of
+   commands, and nothing with control flow. Whatever needs more is better
+   served by handing the events to a program outside the bot, in the
+   names and fields of this document.
+
+## The changes
+
+Decided: the design is built in several changes, and the first builds
+autoreply only. That one needs the `handler` commands, the `im` and
+`sent` events, `==`, the `--type` option of `im`, dependent handlers, the
+rate limit and the `autoreply` short form. It needs none of the lists the
+bot keeps and no `request` event. What exactly it holds is for its
+proposal to say.
+
+Decided to wait for later changes:
+
+- the `request` events, `accept $ev` and the replacement of
+  `perms autoaccept` (question 8);
+- `handler NAME filter expression ...`;
+- a test that a field is present or absent. Since a test on an absent
+  field never holds, no operator of "Filters" can say it;
+- text compared without regard to case, and patterns;
+- explicit casts, and `lazy<string>` for the names that come after a
+  lookup (`docs/objects.md`).

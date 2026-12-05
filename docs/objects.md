@@ -1,0 +1,485 @@
+# Objects of the event system
+
+This is a design document for the event system sketched in
+`event_system.md`. Nothing here is implemented. It lists the value types a
+handler can meet in `$ev` and `$params`: their fields, the type of each
+field, and where the value comes from in today's code. `docs/events.md`
+lists the events that carry them.
+
+The types follow what the bot already keeps, not the handler examples of
+the sketch. Where the bot's own types disagree with each other (three
+different "owner of an object" types, for one), this document picks one
+shape and says which code it stands for.
+
+## Type rules
+
+### Scalars
+
+| Type | Values | Written as a literal | In the code |
+|---|---|---|---|
+| `string` | Any text | A word, or `"quoted text"` | `String` |
+| `int` | A whole number of 64 bits | `7`, `-3` | the various integer types |
+| `float` | A number | `0.5` | `f32` |
+| `bool` | `true`, `false` | `true`, `false` | `bool` |
+| `uuid` | A UUID | `01234567-89ab-...` | `uuid::Uuid` |
+| `duration` | A span of time of at most 365 days | `90s`, `1h30m`, `0` | `autoreply::parse_duration` |
+| `time` | A moment, in seconds since 1970 | not written | `u64` in `Record`, `Transaction` |
+| `amount` | A sum of L$, 0 to 2147483647 | `250` | `payments::MAX_AMOUNT` |
+| `channel` | A chat channel, 32 bits with a sign | `0`, `-5` | `i32` in `Dialog` |
+| an enum | One of a closed set of names; each set is a type with a name of its own (see "Enums") | `say` | the `name()` of a `Kind` enum |
+| `list<T>` | Values of one type, in order | not written; a list with a name is made with `list` (see "Lists") | `Vec<T>` |
+| `any` | A value of any type; the default of a handler parameter | | |
+
+### Enums
+
+Decided: every closed set of names is a type with a name of its own. A list
+and a handler parameter can be given that type, as in
+`list harmless type RequestKind`. A literal is the bare name and is read by
+the type, so a name outside the set is refused: by `add` on a list of that
+type, and in a filter when the handler is checked.
+
+| Enum | Names | Type of | In the code |
+|---|---|---|---|
+| `EntityKind` | `avatar`, `object`, `group`, `system` | The `kind` of a union such as `Sender` | `session::Source`, `perms::Owner` |
+| `Placement` | `hud`, `worn`, `worn_by`, `in_world` | `Object.placement` | `session::Placement` |
+| `ItemType` | `notecard`, `object`, `folder`, ... | `Item.type` | `inventory::type_name` |
+| `RequestKind` | `tp`, `tprequest`, `friend`, `inventory`, `group`, `anim`, `attach`, `controls`, `camera`, `experience`, `multiple` | `Request.kind`, and the elements of `kinds` and `permissions` | `perms::Kind`, which has no `multiple` |
+| `DialogKind` | `buttons`, `text` | `Dialog.kind` | `dialogs::Kind` |
+| `TransactionKind` | `paid`, `unconfirmed`, `failed`, `received`, `spent` | `Transaction.kind` | `txlog::Kind` |
+| `SentBy` | `operator`, `handler`, `rlv`, `bot` | `by` of the `sent` events | Nothing yet; `commands::Origin` is the nearest |
+
+The names of the types are decided as the table gives them.
+
+### Optional fields
+
+A field written `T?` may be absent, and then reads as null. Much of what
+the grid tells is absent
+some of the time: an inventory offer of an object does not say which object
+gives, a display name is known only after a lookup, an owner is known only
+once the simulator has confirmed it.
+
+Decided: a filter test that reads an absent field does not hold, whatever
+its operator, and nothing is written to the operator log (see
+`docs/events.md`, "Filters").
+
+Decided: a firing whose action reads an absent field is given up, with
+a line in the operator log that names the handler and the field. It does not
+send an empty argument and does not stop the handler.
+
+### Unions and subtypes
+
+`A | B` is a value that is one of the two. A union has a `kind` field, an
+`EntityKind`, that says which, and the fields its members share can be read
+without knowing which.
+
+Decided: a field that only some members have reads as null on the others.
+`$ev.sender.owner` is the owner when the sender is an `Object` and null
+otherwise. A field that no member has is refused when the handler is
+checked.
+
+Decided: a member's name in a path narrows the union to that member.
+`$ev.sender.Object` is the sender when it is an `Object` and null
+otherwise, and its type is `Object?`. So `$ev.sender.Object.uuid` is a UUID
+only for an object.
+
+An event type is a subtype of every prefix of its name: a `request:tp` is a
+`request`. A member of a union is a subtype of the union: an `Avatar` is a
+`Sender`. A value of a subtype can go wherever the supertype is asked for,
+and not the other way round.
+
+Decided: a subtype may give a field a narrower type than its supertype
+does. `sender` is a `Sender` on `im` and an `Avatar` on `im:avatar`. A
+handler is checked against the event it is made for, so
+`im $ev.sender hello` is accepted in a handler for `im:avatar` and refused
+at `enable` in one for `im`. `docs/events.md` gives the narrowed types with
+each event.
+
+### Equality
+
+Filters test for equality with `in`, `not in`, `==` and `!=` (see
+`docs/events.md`, "Filters"). Two values are equal when they are of one type
+and the same.
+
+Decided: a value of a union equals a value of one of its members only when
+it is that member, and equal to it. A `Sender` equals an `Avatar` only when
+the sender is an avatar and the same one. An object never equals its owner,
+and an object named like an avatar equals no avatar. Whoever answers for an
+object is reached by a field, `$ev.sender.person`, not by the comparison.
+
+Decided for the types that follow:
+
+| Type | Equal when |
+|---|---|
+| `Avatar` | The UUIDs are the same. An avatar written by name (see "Lists") equals the avatar whose `name` is the same as `names::full_name` reads both |
+| `Object` | The UUIDs are the same. An object with no `uuid` equals nothing |
+| `Group`, `Experience` | The UUIDs are the same |
+| `string` | The texts are the same, letter for letter |
+
+### Order and text
+
+Decided: a filter compares numbers with `<`, `<=`, `>` and `>=`, and tests
+a `string` for what it contains, starts with and ends with (see
+`docs/events.md`, "Filters").
+
+Decided for the types that have an order:
+
+| Type | The smaller one is |
+|---|---|
+| `int`, `float`, `amount`, `channel` | The lesser number |
+| `duration` | The shorter span |
+| `time` | The earlier moment. It has no literal, so it is compared with another `$` value only |
+
+The two sides have one type. A literal reads as the left side's type, so
+`$ev.sender.distance < 10` compares two `float`s. Two `$` values of
+different types are refused when the handler is checked, an `int` against
+a `float` included, until there are casts.
+
+No other type has an order: not a `string`, a `uuid`, a `bool` or an enum.
+
+Decided for text: `contains`, `starts` and `ends` take a `string` on both
+sides and compare letter for letter, as `==` does. An empty literal on
+the right is refused, since every text contains it. They are for no other
+type. A name is tested as text through its field,
+`$ev.sender.name starts "Jane "`, not on the `Avatar`.
+
+### Literals and `$` values
+
+An argument written out in a command is an untyped word. The parameter reads
+it in its own way, as today: an `AVATAR` parameter takes `First Last`,
+`first.last`, a single word or a UUID, and looks the name up.
+
+A `$` value has a type. It is put in after the command has been split into
+arguments, always as one argument, and is never read again as text. Its type
+must be the parameter's type or a subtype of it. So `im $ev.sender.uuid hi`
+is refused when the handler is enabled: `uuid` is not `Avatar`.
+
+This is a safety rule as much as a typing rule. `say` reads a literal the
+way a viewer's chat bar does, so `/1 hello` goes to channel 1. If
+`say $ev.text` read its argument that way, whoever sends the bot `/1 ...`
+could make it speak on a channel that scripts listen to. A `string` value is
+said as it is.
+
+Decided: explicit casts (`avatar($x)`, `$x as Avatar`) wait for a later
+change. Until then a handler passes on only what an event already has in
+the right type, which covers the autoreply of the first change.
+
+### `$me`
+
+Decided: beside `$ev` and `$params` there is `$me`, the bot's own avatar,
+of the type `Avatar`. It serves tests such as `$ev.sender != $me` and
+`$ev.sender.owner == $me`. It is known from the first login on.
+
+## Lists
+
+A list with a name holds values for the filters to test against: the avatars
+a handler trusts, the permissions it grants.
+
+Decided:
+
+- `list NAME type TYPE` sets what the list holds.
+- `list NAME add VALUE...` adds to it, and `list NAME clear` empties it.
+  `handler NAME filter` uses the same words.
+
+```
+list trusted type Avatar
+list trusted add "Jane Doe" 11111111-2222-3333-4444-555555555555
+```
+
+Also decided:
+
+- **Types a list may have.** Those that can be written as a literal: the
+  scalars of the table above that have one, the enums, and `Avatar`,
+  `Object`, `Group` and `Experience`. An `Avatar` is written as a UUID or a
+  name, the other three as a UUID. A list cannot hold a `Request`, a
+  `Dialog` or a
+  `Transaction`.
+- **A value is read when it is added.** A word that does not read as the
+  list's type is refused by `add`.
+- **A name is not looked up.** `list` commands are setting commands of the
+  startup script and run before the first login, when no name can be asked
+  for. An avatar added by name is kept as that name and compared as
+  `perms::Entry::Name` is today.
+- **`any` is the default and cannot be filtered on.** A list with no type
+  takes any word, as a handler parameter does. A handler whose filter names
+  such a list is refused at `enable`.
+- **The type is fixed while the list has elements.**
+- **Not saved.** The startup script sets the lists up, as it sets up the
+  `perms` rules today.
+- **Open to change at any time.** Each `list` command is one step, so a
+  handler never sees a list half changed.
+
+`remove`, a way to show a list and a way to delete it are to be expected and
+are not designed here.
+
+### Lists the bot keeps
+
+Decided: beside the lists the operator makes, the bot keeps lists of its
+own for the right side of `in` and `not in`: its friends, and the groups
+the avatar is in.
+
+| List | Type | Holds | In the code |
+|---|---|---|---|
+| `$friends` | `Avatar` | The avatar's friends: those the login named, as the grid's notices have changed them since | `friends::Friends` (`is_friend`) |
+| `$groups` | `Group` | The groups the avatar is in, as the grid last listed them | `groups::Groups` (`get`, `known`) |
+
+```
+handler friends_tp filter add $ev.sender in $friends
+handler deeded filter add $ev.sender.owner in $groups   # an object of one of the avatar's groups
+```
+
+Also decided:
+
+- **Written with `$`, as `$me` is.** A name with `$` is the bot's, and a
+  bare name is a list the operator made. The two cannot clash, now or when
+  the bot gets more lists. `list` commands take a bare name, so they
+  cannot change these.
+- **Read when the event arrives.** The test sees the list as the grid last
+  told it. A `friend:begun` event already finds its avatar in `$friends`,
+  and a `friend:ended` no longer does.
+- **A list the bot does not know reads as null.** That is `$groups` after
+  a login until the grid has listed the groups (`Groups::known`), and
+  both lists while there is no session. A test on such a list does not
+  hold, `not in` included, as with an absent field.
+- **Compared by UUID.** Both lists hold UUIDs, so no name is looked up and
+  none is compared.
+- **For filters only.** No command takes a list as an argument yet.
+
+More such lists are to be expected, the friends that are online among
+them, and are not designed here.
+
+## Who and what
+
+### Avatar
+
+An avatar other than the bot's own, or the bot's own where an event says so.
+
+| Field | Type | Notes |
+|---|---|---|
+| `uuid` | `uuid` | |
+| `name` | `string?` | The legacy name, `First Last`. Present at once where the grid's message carries it (instant messages, chat, offers), otherwise after a lookup |
+| `display_name` | `string?` | Present only after a name lookup has answered |
+
+In the code: `session::Source::Avatar`, `perms::Sender::Avatar`,
+`names::Names` (`legacy`, `display`), the `avatar_name`, `display_name` and
+`avatar_uuid` columns of `msglog::Record`.
+
+A name is what the grid says, and two avatars never share a legacy name, but
+a filter that compares names should compare them as `names::full_name` does:
+lower case, `Resident` for a missing last name.
+
+Decided: an event fires at once and does not wait for the name lookup,
+which answers up to five seconds later (`msglog::NAME_WAIT`). So
+`display_name` is null unless the bot knows the name already. A later
+change is to make the field a `lazy<string>`, which can serve a handler
+that waits for the name as well as one that does not.
+
+Decided: the same holds for `name` where the grid's message does not carry
+it, as with the `party` of a transaction. It is null unless the bot knows
+it already, and becomes a `lazy<string>` in that later change.
+
+### Object
+
+A scripted object: a prim or linkset in the region, or an attachment.
+
+| Field | Type | Notes |
+|---|---|---|
+| `uuid` | `uuid?` | Absent where the grid does not say which object it was: an object's inventory offer, some instant messages of objects |
+| `name` | `string` | |
+| `owner` | `Avatar \| Group ?` | Present only when the simulator has said who owns the object |
+| `claimed_owner` | `string?` | The owner's name as the request itself gives it, when the simulator has not confirmed it. For the log; it matches nothing |
+| `placement` | `Placement?` | `hud`, `worn`, `worn_by`, `in_world`; absent when the simulator has not described the object |
+| `distance` | `float?` | Metres from the avatar, when the simulator has described the object |
+
+In the code: `session::Source::Object` (`id`, `name`, `owner`),
+`perms::Sender::Object` with `perms::Owner` (`Avatar`, `Group`,
+`Unconfirmed`), `dialogs::Dialog` (`object`, `object_name`, `owner`,
+`owner_id`), `session::Thing` (`placement`, `distance`),
+`messages::Properties`.
+
+`owner` and `claimed_owner` are apart on purpose. A script permission
+request names its owner in text the sender controls; `perms` keeps that as
+`Owner::Unconfirmed` and lets no rule match it. A handler must not be able
+to trust it by mistake either.
+
+### Group
+
+| Field | Type | Notes |
+|---|---|---|
+| `uuid` | `uuid` | |
+| `name` | `string?` | Present for the avatar's own groups, and for another once the grid has told it |
+
+In the code: `messages::Membership`, `grouplog::GroupMessage` (`group`,
+`group_name`), `perms::Ask::Group`.
+
+### System
+
+The grid itself: a message with no avatar and no object behind it.
+
+| Field | Type | Notes |
+|---|---|---|
+| `name` | `string` | What the message gives as its sender |
+
+In the code: `session::Source::System`.
+
+### Sender
+
+`Avatar | Object | System`: whoever an event comes from.
+
+| Field | Type | Notes |
+|---|---|---|
+| `kind` | `EntityKind` | `avatar`, `object`, `system` |
+| `name` | `string?` | The member's name |
+| `uuid` | `uuid?` | The member's UUID; absent for `system` |
+| `person` | `Avatar?` | The avatar that answers for the sender: the avatar itself, or the confirmed avatar owner of an object. Absent for a group's object, an object with no confirmed owner, and `system` |
+
+`person` is what `perms` means by "an avatar stands for its objects too"
+(`perms::Entry::matches`). A filter on `$ev.sender.person` covers a person
+and everything that person owns, and covers nothing unconfirmed. A filter on
+`$ev.sender` itself covers the person and no object (see "Equality").
+
+Decided: the field is named `person` and not `avatar`, so that it cannot be
+mistaken for the member `$ev.sender.Avatar`, which is the sender when it is
+an avatar and never the owner of an object.
+
+### Location
+
+| Field | Type | Notes |
+|---|---|---|
+| `region` | `string` | Grids compare region names without regard to case |
+| `x`, `y`, `z` | `float` | Metres inside the region |
+
+In the code: `surroundings::Location`. As text it is `Region/X/Y/Z`, the
+form `persist` takes.
+
+### Item
+
+Something of the inventory, as far as an event tells of it.
+
+| Field | Type | Notes |
+|---|---|---|
+| `uuid` | `uuid?` | The item or folder as it lies in the inventory. An avatar's offer says it; an object's does not |
+| `name` | `string` | |
+| `type` | `ItemType` | The asset type as `inventory` lists it: `notecard`, `object`, `folder`, ... (`inventory::type_name`) |
+
+In the code: `perms::Ask::Inventory` (`item`, `text`, `asset_type`),
+`session::InventoryOffer`, `inventory::Item`.
+
+### Experience
+
+| Field | Type | Notes |
+|---|---|---|
+| `uuid` | `uuid` | |
+| `name` | `string?` | Present once the grid has told it |
+
+In the code: `perms::Experience`.
+
+## What waits for an answer
+
+### Request
+
+Something an avatar or an object asks of the avatar and a viewer answers
+with a dialog. `request` events carry one, and it is the value `accept` and
+`decline` take.
+
+| Field | Type | Notes |
+|---|---|---|
+| `number` | `int` | The number `perms waiting` lists it by; `accept KIND #7` names it. Given when the request begins to wait |
+| `kind` | `RequestKind` | The kind as `perms` names it: `tp`, `tprequest`, `friend`, `inventory`, `group`, `anim`, `attach`, `controls`, `camera`, `experience`. `multiple` for a script that asks for several permissions at once |
+| `kinds` | `list<RequestKind>` | Every kind of the request: one, except for such a script. Never holds `multiple` |
+| `sender` | `Sender` | |
+| `text` | `string?` | What the offer or request says, where it says anything |
+| `time` | `time` | When it began to wait |
+
+Fields of the subtypes:
+
+| Type | Field | Type | Notes |
+|---|---|---|---|
+| `request:tp` | | | A teleport offer. `sender` is an `Avatar` |
+| `request:tprequest` | | | An avatar asks to be teleported to the bot. `sender` is an `Avatar` |
+| `request:friend` | | | A friendship offer. `sender` is an `Avatar` |
+| `request:inventory` | `item` | `Item` | `sender` is an `Avatar`, or an `Object` without a `uuid` |
+| `request:group` | `group` | `Group` | An invitation |
+| | `fee` | `amount` | What joining costs, as the invitation says; `0` for none |
+| | `inviter_name` | `string` | The invitation names the inviter by name only |
+| `request:script` | `permissions` | `list<RequestKind>` | `anim`, `attach`, `controls`, `camera`: the same as `kinds`. `sender` is an `Object` |
+| `request:experience` | `experience` | `Experience` | `sender` is an `Object` |
+
+What the notes say of `sender` are narrowings in the sense of "Unions and
+subtypes": on `request:tp` it has the type `Avatar`.
+
+In the code: `perms::Request` (`sender`, `ask`, `seq`, `at`), `perms::Ask`,
+`perms::Kind`.
+
+Three points of the code shape this type:
+
+- A group invitation names its inviter by name, and the bot looks the UUID
+  up (`perms::Sender::Inviter`). When that lookup finds nobody, `sender` is
+  absent and only `inviter_name` is left. `Avatar.uuid` stays mandatory.
+- A script permission request with several permissions is one request, and
+  accepting it grants all of them (`perms::Request::kinds`). That is why
+  there is one `request:script` with a list, not a subtype per permission.
+  `kind` is there for the test of one value, `$ev.kind == anim` or
+  `$ev.kind in LIST`. `multiple` names no kind: it says nothing of which
+  permissions are asked for, so a list that holds it lets every combination
+  through. A handler that means to answer such a request tests `kinds` or
+  `permissions`.
+- The lure of a teleport offer, the transaction of a friendship or inventory
+  offer, and the invitation's id are what the answer has to name. They stay
+  inside the request and are not fields: a handler answers a request by
+  passing the request, not its parts.
+
+### Dialog
+
+A dialog a script has shown the avatar.
+
+| Field | Type | Notes |
+|---|---|---|
+| `number` | `int` | The number `dialog list` shows; `dialog answer 7 ...` names it |
+| `object` | `Object` | The object that sent it. `owner` is present when the dialog gives the owner's UUID; `claimed_owner` is the owner's name as the dialog gives it |
+| `text` | `string` | |
+| `channel` | `channel` | Where the answer is said |
+| `kind` | `DialogKind` | `buttons`, `text` |
+| `buttons` | `list<string>` | The labels, in the dialog's order; empty for a text box |
+
+In the code: `dialogs::Dialog`, `dialogs::Kind`, `surroundings::Received`.
+
+## What happened to the money
+
+### Transaction
+
+| Field | Type | Notes |
+|---|---|---|
+| `kind` | `TransactionKind` | `paid`, `unconfirmed`, `failed`, `received`, `spent` |
+| `amount` | `amount` | |
+| `balance` | `int?` | The balance the grid reported with it |
+| `party` | `Avatar \| Group ?` | Who paid or was paid: for a payment to an object, its owner. Its `name` is null unless the bot knows it already (see "Avatar") |
+| `object` | `Object?` | For a payment of the bot to an object |
+| `text` | `string` | The description the grid gave |
+| `code` | `int` | The grid's number for the kind of transaction |
+| `time` | `time` | When the bot learned the outcome |
+
+In the code: `txlog::Transaction`, `txlog::Kind`,
+`messages::TransactionInfo`.
+
+## Types the bot has and no event carries yet
+
+These exist in the code and would become objects once an event or a command
+result needs them. They are listed so that later additions use the same
+names.
+
+| Type | Code | What it is |
+|---|---|---|
+| `Profile` | `profile::Profile` | An avatar's profile: `online`, `born`, `partner`, `about` |
+| `GroupProfile` | `messages::Profile` | A group's profile: `charter`, `fee`, `open`, `members`, `founder` |
+| `Seen` | `surroundings::Seen` | Another avatar in the region: `position`, `height`, `hidden` |
+| `Sighting` | `surroundings::Sighting` | A prim as `scan` lists it: `distance`, `flags`, `parent`, `properties` |
+| `Seat` | `session::Sat`, `session::Seat` | What the avatar sits on |
+| `Restriction` | `rlv::Rule`, `rlv::Who` | An RLV restriction and its holder |
+
+## Open questions
+
+None is left here, and nothing in this document is only proposed any
+more. Not designed, and said so where it comes up: `remove`, showing and
+deleting a list, and further lists of the bot's own. Casts and
+`lazy<string>` wait for later changes. `docs/events.md` lists what is
+still open there.
