@@ -8,7 +8,10 @@ comes from. The value types are in `docs/objects.md`.
 The change `add-event-handlers` has built the first part of it. What that
 part does is specified in `openspec/specs/bot-events` and
 `openspec/specs/event-handlers`, and the README says how it is used under
-"Event handlers". Everything else here is design, for later changes.
+"Event handlers". The change `add-pluggable-handlers` has added handlers
+written in Rust, specified in `openspec/specs/bot-handlers`, and the first
+event that is for them only. Everything else here is design, for later
+changes.
 
 Built:
 
@@ -16,7 +19,11 @@ Built:
   fields their tables give, the families `im` and `sent` that stand for
   them, and `type` and `time` on each. `by` of `sent:im` is `operator` or
   `handler`.
-- Of "What a handler sees": rules 1, 3, 4 and 5, for these events.
+- The `state` event, for handlers written in Rust only: the `handler`
+  command does not accept its name, and no filter can read what it
+  carries (see "The avatar and its session").
+- Of "What a handler sees": rules 1, 3, 4 and 5, for these events. Of the
+  exceptions to rule 5, `by` of `sent:im` and that `state` always fires.
 - The `--type` option of `im`, with its three values.
 - Of "Filters": tests with `==` and `!=`; `filter add`, `filter remove N`
   and `filter clear`; a written right side read as the left side's type;
@@ -32,7 +39,7 @@ Built:
   actions of several commands with `try` (7).
 
 Not built: every other event of this document, `sent:chat` and
-`sent:group` among them; lists, `in` and `not in`, `$friends` and
+`sent:group` among them; `state` for the `handler` command; lists, `in` and `not in`, `$friends` and
 `$groups`; the comparisons of numbers and the tests on text; `accept $ev`
 and `decline $ev`; any command but `im` and the two `handler` forms in an
 action; an interface of its own for a handler's payments; and what "The
@@ -74,6 +81,7 @@ teleport      arrived | failed
 sit           seated | stood | failed
 attachment    attached | detached
 friend        begun | ended | online | offline
+state
 alert
 ```
 
@@ -110,7 +118,15 @@ matches something the bot already does for the operator.
 4. **Live only, unless asked.** A message stored while the avatar was
    offline carries `offline = true`. Today's autoreply does not answer one.
 5. **Not the handlers' own doing.** What a handler's action causes fires no
-   event to any handler, except the `sent` events, which say so in `by`.
+   event to any handler, with these exceptions:
+   - The `sent` events fire, and say whose doing it was in `by`. So will
+     the event for a movement command that was carried out, once there
+     is one (see "The changes").
+   - `state` always fires. It says what is, not what was done, and a
+     handler that holds the avatar somewhere has to see where its own
+     command left it.
+   - An event that a handler written in Rust raises goes to every handler
+     that wants it. A scripted handler raises none.
 
 ## Messages
 
@@ -311,6 +327,48 @@ handed to a module.
 | `friend:online` | A friend came online | `avatar: Avatar` | inside (`Friends::online`) |
 | `friend:offline` | | `avatar: Avatar` | inside (`Friends::offline`) |
 | `alert` | Text the simulator sent for the user to read, such as that the region restarts | `text: string` | raised (`Alert`) |
+
+### `state`: where the avatar is and how it sits
+
+| Type | Fires for | Status |
+|---|---|---|
+| `state` | The avatar's state is not what it was when the bot last looked | raised (`Bot::service_session`), for handlers written in Rust |
+
+| Field | Type | Notes |
+|---|---|---|
+| `state` | `AvatarState?` | The state as it is. Null while there is no session, and from a login until the avatar has entered a region |
+| `old` | `AvatarState?` | The state as it was at the last look. Null in the event of a login |
+
+In the code: `events::StateChange`, with `events::AvatarState` made from
+`Session::region`, `position`, `raw_position`, `sitting` and `seat_name`.
+
+Decided:
+
+- **One look for each pass of the main loop.** The bot looks at the state
+  each time it has taken in what the simulators sent, and fires when any
+  field differs from the last look: the region, the position, the
+  position the simulator reported, whether and how the avatar sits, the
+  seat or its name. Several updates of the simulator before a look are
+  one event. The comparison is exact; there is no threshold.
+- **A state that comes to be or ceases to be is a change.** A login fires
+  with `old` null, and a lost session with `state` null.
+- **Whatever changed it.** The simulator, a command of the operator, a
+  forced RLV command, a command of a handler, or a step the bot takes by
+  itself (rule 5 of "What a handler sees" does not hold it back).
+- **It fires on every change of position.** While the avatar moves, or
+  its seat carries it, that is several events a second. A scripted
+  handler made for `state` would reach the rate limit of 50 in a minute
+  at once, so opening the event to the `handler` command needs a rate
+  limit of its own for it, or a threshold, beside the types below.
+- **Not for the `handler` command yet.** A filter on it needs `float`, a
+  `Vector`, the enum `Sitting` and the record `AvatarState` in the table
+  of types, and comparisons of numbers to be of any use.
+  `handler x event state` is refused with the list of the events.
+
+`state` says the same as `session:login`, `session:lost`,
+`region:entered`, `sit:seated` and `sit:stood` taken together, as what is
+and not as what happened. Those stay in the table for a handler that
+wants the one occurrence and not every change of position.
 
 ## Candidates nothing raises yet
 
@@ -712,10 +770,31 @@ rate limit and the `autoreply` short form. It needs none of the lists the
 bot keeps and no `request` event. What exactly it holds is for its
 proposal to say.
 
+Decided: after it, three changes make what the bot does by itself in
+Rust into handlers.
+
+1. `add-pluggable-handlers`, which is built: a handler written in Rust
+   plugs into the bot as the scripted handlers do, which become the first
+   such handler, in a crate of their own (`russel-handlers`); and the
+   `state` event, which nothing subscribes to yet.
+2. The placement as a handler: `persist`, `home` and the steps that put
+   the avatar back, subscribed to `state`. It adds what a handler needs
+   for that: a deadline the main loop wakes for, a way to ask whether RLV
+   would hold a step back, a step exempt from restrictions, an event for
+   a movement command that was carried out, with `by` as `sent` has, and
+   events a handler raises itself, `placed` among them.
+3. Auto-accept as a handler: `perms autoaccept` subscribed to typed
+   `request` events, which fire where the rules are asked today
+   (`Commands::decide`).
+
+Login, its backoff and the fatal exit stay in the bot itself.
+
 Decided to wait for later changes:
 
-- the `request` events, `accept $ev` and the replacement of
-  `perms autoaccept` (question 8);
+- the `request` events for the `handler` command, `accept $ev` and the
+  replacement of the `perms autoaccept` command by scripted handlers
+  (question 8);
+- `state` for the `handler` command (see "The avatar and its session");
 - `handler NAME filter expression ...`;
 - a test that a field is present or absent. Since a test on an absent
   field never holds, no operator of "Filters" can say it;

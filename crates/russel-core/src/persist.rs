@@ -5,6 +5,7 @@
 use russel_protocol::session::{Net, Session, NOT_CONNECTED};
 use russel_protocol::surroundings::same_region;
 pub use russel_protocol::surroundings::{coordinate, Location, Sitting};
+use russel_protocol::udp::messages::Vector3;
 use std::collections::VecDeque;
 use std::fmt;
 use uuid::Uuid;
@@ -61,6 +62,22 @@ pub trait World {
     fn sitting(&self) -> Sitting;
     /// The current region's name, if `object` has been learned in it.
     fn region_of(&self, object: Uuid) -> Option<String>;
+    /// The position the simulator last reported for the avatar: in the
+    /// region while it stands, relative to its seat while it sits on an
+    /// object. As told here, the avatar stands where it is.
+    fn reported(&self) -> Option<Vector3> {
+        Some(self.here().position)
+    }
+    /// Whether the simulator has said where the avatar's seat is, so that
+    /// the position of a seated avatar is worked out from it.
+    fn seat_placed(&self) -> bool {
+        true
+    }
+    /// The name of the object the avatar sits on; empty until the
+    /// simulator has told it.
+    fn seat_name(&self) -> String {
+        String::new()
+    }
 }
 
 impl fmt::Display for SitState {
@@ -287,6 +304,18 @@ impl<N: Net> World for Session<N> {
 
     fn region_of(&self, object: Uuid) -> Option<String> {
         Session::region_of(self, object)
+    }
+
+    fn reported(&self) -> Option<Vector3> {
+        self.raw_position()
+    }
+
+    fn seat_placed(&self) -> bool {
+        self.seat_frame_known()
+    }
+
+    fn seat_name(&self) -> String {
+        Session::seat_name(self).unwrap_or_default().to_string()
     }
 }
 

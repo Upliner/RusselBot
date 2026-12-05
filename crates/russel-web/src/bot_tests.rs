@@ -82,7 +82,8 @@ impl Rig {
         let pays = config.payments.as_ref().is_some_and(|payments| payments.may(Interface::Web));
         let web = Web::quick(&table, events.clone(), pays);
         let address = web.server().address();
-        let mut bot = Bot::new(config, Logs::none(), events, vec![Box::new(web)]);
+        let handlers = russel_handlers::all(&config);
+        let mut bot = Bot::new(config, Logs::none(), events, vec![Box::new(web)], handlers);
         if grid {
             bot.set_grid(FakeGrid::default());
         }

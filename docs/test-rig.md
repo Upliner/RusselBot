@@ -2005,3 +2005,35 @@ produce; a handler whose action waits for a name lookup; the rate limit of
 50 with 51 avatars; an owner's message through the XMPP gateway starting a
 pause (all unit-tested). Nothing of this has been tried on Second Life,
 and no viewer was at hand to show an answer as automatic.
+
+## Handlers that plug in
+
+Run on 2026-12-06 after the scripted handlers and autoreply became the
+first handler behind the handler interface, in the crate `russel-handlers`
+(`add-pluggable-handlers`). An operator is to notice nothing of it, so the
+items of [Event handlers](#event-handlers), which hold those of
+[Autoreplies](#autoreplies), were run again with the debug build and
+compared with their recorded results; `ctl` is `rslbot ctl` on the run's
+own socket, and the other avatar is `test-rig/listen.py`, or
+`test-rig/talk.py` for item 538.
+
+| # | Inject | Expected | Result (2026-12-06, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 542 | Items 520 to 527, with their config: the `[autoreply]` table with a pause of `2m`, `persist = "cfg"`, `rlv = true` and an IM log | The answers and the operator log lines those items record | Pass, each as recorded: the two handlers the table makes; `hello 3` and `hello 128` answered and `hello 8` not, with `handler autoreply: acting on im:avatar` and `handler autoreply:pause: acting on sent:im` for each answer; `forgot the pause of 1 avatar`; the operator's `im` starts the pause through `autoreply:pause`; `autoreply: off`; the RLV viewers' reply under `recvim` with no `handler` line; `handler autoreply: im Rig Owner <uuid> Hello, I'm bot. ... refused: sendim, held by the operator`; and `avatars in their pause: 1` |
+| 543 | Items 528 to 537, with their config and script | The same | Pass, each as recorded: the ten setting commands on lines 2 to 11 before `logging in`; `show` and `list`; one answer within the pause of `30s`; `filter clear` refused on the enabled handler; `removed test 2`, `forgot 1 pause` and no answer; two answers and then `handler greet: disabled by its rate limit of 2 in 1m; ...`; `im --type autoresponse` shown as an `autoresponse`; the README's commands of "Event handlers" and of "Autoreplies" with their answers; the unquoted `$nothing` refused with status 1. `pause reset` says `forgot 0 pauses` when it is run more than 30 seconds after the answer of item 530, as it was the first time through |
+| 544 | Item 538: `talk.py`, with `greet` and `autoreply` both enabled | Both answer its IM, in the order they were made, and both pauses start | Pass: `im_auto` rows `hello` and `New autoreply from the bot` after the `im` row. `handler greet:pause` and `handler autoreply:pause` act twice each, once for each of the two answers; item 538 records one for `greet:pause`. See item 548 |
+| 545 | Items 539 and 540 | Exit status 2 with the line and `action`, and no login; the README's script enables the handler before the login, and the first IM is answered and the second not | Pass: ``rslbot: d.toml: `startup`: line 2: the handler `greet` has no action; `handler greet action COMMAND...` sets one``, status 2; 18 `startup:` lines, `greet im:avatar enabled`, one `autoresponse` with `Hello! Jane Doe looks after this bot.` |
+| 546 | `ctl handler x event state`; `ctl handler list` | Refused with status 1 and the list of the events, `state` not among them; no handler is made | Pass: `` `state` is no event; the events are `im`, `im:avatar`, `im:object`, `im:system`, `sent`, `sent:im` ``, the text `request:tp` gets but for the name; the log has `control: handler refused: ...`; the list is as before |
+| 547 | `cargo build -p russel-bot --no-default-features`; start it with a config whose script is `autoreply message Away`; `ctl handler list`; `ctl autoreply status`; `listen.py 8 im=2`; then the default build with the same config | Both builds give the same answers, and the IM is answered with `Away` | Pass, the same from both: `autoreply im:avatar enabled` and `autoreply:pause sent:im enabled`; `autoreply: on`, `message: Away`, `pause: 1h`, `avatars in their pause: 0`; `autoresponse Sit Bot ...: Away`. The build without modules answers `ctl xmpp status` with `there is no XMPP gateway: the config has no `[xmpp]` table` |
+| 548 | The build of the commit before this change (`0a59869`) and the new one, each through the same steps: the config of item 528, items 530 and 532, the settings of 533, items 535 and 536, and item 538; what `ctl` and the helper print, and the `handler` lines of the log without their times, compared | Nothing differs | Pass: the two outputs are identical, the six lines of item 538 among them (`greet`, `greet:pause`, `autoreply`, `greet:pause`, `autoreply:pause`, `autoreply:pause`). So `greet:pause` acting twice in item 544 is what the bot did before this change too, and the `once` of item 538 was a slip of that record |
+| 549 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-pluggable-handlers --strict` | All pass, and the default build runs the tests of before and the new ones | Pass: 1736 tests in the default build (1704 before the change, 32 new), 94 of them in `russel-handlers`; 106, 115 and 117 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy` |
+
+Not covered on this rig: the `state` event. Nothing an operator can run
+subscribes to it yet, so the rig has no way to show that it fires; it is
+unit-tested with a handler that records what it is handed and a stand-in
+for the avatar's surroundings, and `Session::raw_position` with the
+session's own tests. Neither is a handler written in Rust other than the
+scripted ones, of which there is none yet, nor `handler` and `autoreply`
+through the XMPP gateway and the page's Console, which the tests of
+`russel-xmpp` and `russel-web` run with the handlers of `russel-handlers`.
+Nothing of this has been tried on Second Life.

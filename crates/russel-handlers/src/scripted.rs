@@ -1,22 +1,31 @@
-//! Event handlers: what the operator has the bot do by itself when an
-//! event fires. A handler names an event, a filter, a pause, a rate limit
-//! and an action; this module keeps them, checks them when they are
-//! enabled, reads the filters when an event arrives, and says which
-//! command of an action is to be carried out next. Nothing here talks to
-//! the grid: the bot carries the commands out and answers them.
+//! The scripted handlers: what the operator has the bot do by itself
+//! when an event fires. A handler of the operator's names an event, a
+//! filter, a pause, a rate limit and an action; this module keeps them,
+//! checks them when they are enabled, reads the filters when an event
+//! arrives, and says which command of an action is to be carried out
+//! next. The `autoreply` command is a short form for one of them. To the
+//! bot they are one handler (`russel_core::handler::Handler`). Nothing
+//! here talks to the grid: the bot carries the commands out and answers
+//! them.
 
-use crate::autoreply::{format_duration, parse_duration};
-use crate::control::{HandlerForm, HandlerRequest, ImType, Request, Response};
-use crate::events::{self, Event, EventDef, Key, Type, Value};
-use crate::startup;
+use russel_core::autoreply::{self, format_duration, parse_duration};
+use russel_core::commands::Origin;
+use russel_core::config::Config;
+use russel_core::control::{AutoreplyRequest, HandlerForm, HandlerRequest, ImType, Request, Response};
+use russel_core::events::{self, Event, EventDef, Key, Record, Type, Value};
+use russel_core::handler::Job;
+use russel_core::startup;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 /// The rate limit of a new handler: so many firings within the period.
 pub const DEFAULT_RATE_LIMIT: u64 = 50;
 pub const DEFAULT_RATE_PERIOD: Duration = Duration::from_secs(60);
+
+/// The handler the `autoreply` command sets up and steers.
+const AUTOREPLY: &str = "autoreply";
 
 /// The longest word of a handler's name.
 const MAX_NAME: usize = 32;
@@ -86,7 +95,7 @@ impl Word {
     }
 
     /// The value this stands for at a firing.
-    fn get(&self, event: &Event, params: &[Param]) -> Value {
+    fn get(&self, event: &Record, params: &[Param]) -> Value {
         match self {
             Word::Ev(path) => event.at(path),
             Word::Param(name) => {
@@ -205,9 +214,16 @@ struct Flight {
     attempt: bool,
 }
 
+/// An event that fired, as the handlers keep it: its full name, and the
+/// record their filters, pause keys and actions read.
+struct Fired {
+    name: &'static str,
+    record: Record,
+}
+
 /// The firing a handler is carrying out.
 struct Running {
-    event: Event,
+    event: Fired,
     /// The values of the pause key for this event.
     keys: Vec<Key>,
     /// The command of the action that comes next.
@@ -237,7 +253,7 @@ struct Handler {
     rate: Option<(Instant, u64)>,
     action: Vec<Step>,
     /// The events whose firings wait their turn.
-    waiting: VecDeque<Event>,
+    waiting: VecDeque<Fired>,
     running: Option<Running>,
 }
 
@@ -347,15 +363,6 @@ fn check_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A command the bot is to carry out as a handler's, and where its
-/// answer goes.
-pub struct Job {
-    /// The handler whose action the command belongs to.
-    pub handler: String,
-    pub request: Request,
-    pub reply: Sender<Response>,
-}
-
 /// What `autoreply status` reads of a handler.
 #[derive(Debug, Clone, PartialEq)]
 pub struct State {
@@ -376,6 +383,22 @@ pub struct Handlers {
 }
 
 impl Handlers {
+    /// The handlers of a bot with this config: none, but for what the
+    /// deprecated `[autoreply]` table makes, which is the `autoreply`
+    /// command run twice, in front of the head of the startup script.
+    pub fn from_config(config: &Config) -> Handlers {
+        let mut handlers = Handlers::default();
+        if let Some(auto) = &config.autoreply {
+            let pause = AutoreplyRequest::Pause(format_duration(auto.pause));
+            for request in [pause, AutoreplyRequest::Message(auto.message.clone())] {
+                if let Err(reason) = handlers.autoreply(request, Instant::now()) {
+                    russel_core::info!("the config's `[autoreply]` table was not carried out: {reason}");
+                }
+            }
+        }
+        handlers
+    }
+
     fn find(&self, name: &str) -> Result<usize, String> {
         let found = self.list.iter().position(|handler| handler.name == name);
         found.ok_or_else(|| format!("there is no handler `{name}`; `handler {name} event EVENT` makes one"))
@@ -459,18 +482,6 @@ impl Handlers {
                 }
             }
         }
-    }
-
-    /// Whether a command changes anything, for the operator log.
-    pub fn changes(request: &HandlerRequest) -> bool {
-        !matches!(
-            request,
-            HandlerRequest::List
-                | HandlerRequest::On {
-                    form: HandlerForm::Show,
-                    ..
-                }
-        )
     }
 
     fn event_named(event: &str) -> Result<&'static EventDef, String> {
@@ -1052,25 +1063,31 @@ impl Handlers {
     /// An event fired: the handlers it is for read their filters, in the
     /// order they were made, and a firing waits for each one it passed.
     pub fn fire(&mut self, event: &Event) {
+        // An event without a record is none a handler can be made for.
+        let Some(record) = event.record() else {
+            return;
+        };
+        let name = event.name();
         for index in 0..self.list.len() {
             if !self.active(index) {
                 continue;
             }
             let handler = &mut self.list[index];
-            if !events::covers(handler.event.name, event.name) {
+            if !events::covers(handler.event.name, name) {
                 continue;
             }
             let holds = |check: &Check| {
-                let left = check.left.get(event, &handler.params);
+                let left = check.left.get(&record, &handler.params);
                 let right = match &check.right {
                     Ok(value) => value.clone(),
-                    Err(word) => word.get(event, &handler.params),
+                    Err(word) => word.get(&record, &handler.params),
                 };
                 // An absent value holds under no operator.
                 events::equal(&left, &right) == Some(check.equal)
             };
             if handler.checks.iter().all(holds) {
-                handler.waiting.push_back(event.clone());
+                let record = record.clone();
+                handler.waiting.push_back(Fired { name, record });
             }
         }
     }
@@ -1119,14 +1136,14 @@ impl Handlers {
 
     /// The turn of a firing has come: the pause, then the rate limit,
     /// and then the action starts.
-    fn begin(&mut self, index: usize, event: Event, now: Instant) {
+    fn begin(&mut self, index: usize, event: Fired, now: Instant) {
         if !self.active(index) {
             return;
         }
         let handler = &mut self.list[index];
         let mut keys = Vec::new();
         for word in &handler.key {
-            match events::key(&word.get(&event, &handler.params)) {
+            match events::key(&word.get(&event.record, &handler.params)) {
                 Some(key) => keys.push(key),
                 None => {
                     let line = format!("handler {}: gave up on {}: `{word}` is absent", handler.name, event.name);
@@ -1178,7 +1195,7 @@ impl Handlers {
             handler.start_pause(keys, now);
             return None;
         };
-        let event = running.event.clone();
+        let event = running.event.record.clone();
         let absent = |word: &Word| format!("`{word}` is absent");
         match &step.command {
             Command::Im { kind, to, text } => {
@@ -1287,6 +1304,161 @@ impl Handlers {
                 .push(format!("handler {}: gave up on {}: {why}", handler.name, running.event.name));
         }
         None
+    }
+}
+
+/// The `autoreply` command: a short form for `handler` commands on the
+/// handler `autoreply`, with its own checks and answers.
+impl Handlers {
+    /// A `handler` command on the handler `autoreply`.
+    fn autoreply_handler(&mut self, form: HandlerForm, now: Instant) -> Result<String, String> {
+        let name = AUTOREPLY.to_string();
+        self.command(HandlerRequest::On { name, form }, now)
+    }
+
+    /// Makes the handler `autoreply` as the `autoreply` command means it,
+    /// disabled, when there is none. One that exists stays as it is.
+    fn autoreply_set_up(&mut self, now: Instant) -> Result<(), String> {
+        if self.exists(AUTOREPLY) {
+            return Ok(());
+        }
+        let words = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<String>>();
+        let forms = [
+            HandlerForm::Event("im:avatar".to_string()),
+            HandlerForm::ParamAdd {
+                param: "message".to_string(),
+                ty: Some("string".to_string()),
+            },
+            HandlerForm::FilterAdd {
+                left: "$ev.offline".to_string(),
+                equal: true,
+                right: "false".to_string(),
+            },
+            HandlerForm::PausePeriod(format_duration(autoreply::DEFAULT_PAUSE)),
+            HandlerForm::PauseKey(words(&["$ev.sender"])),
+            HandlerForm::PauseOn {
+                event: "sent:im".to_string(),
+                keys: words(&["$ev.to"]),
+            },
+            HandlerForm::Action(words(&["im", "$ev.sender", "$params.message"])),
+        ];
+        for form in forms {
+            self.autoreply_handler(form, now)?;
+        }
+        Ok(())
+    }
+
+    /// Carries out an `autoreply` command; returns its answer.
+    pub fn autoreply(&mut self, request: AutoreplyRequest, now: Instant) -> Result<String, String> {
+        // A form that is refused for what it says changes nothing.
+        match &request {
+            AutoreplyRequest::Status => return Ok(self.autoreply_status(now)),
+            AutoreplyRequest::Message(text) => autoreply::check_message(text)?,
+            AutoreplyRequest::Pause(text) => {
+                parse_duration(text)?;
+            }
+            _ => {}
+        }
+        self.autoreply_set_up(now)?;
+        let was_on = self.state(AUTOREPLY, now).is_some_and(|state| state.enabled);
+        match request {
+            AutoreplyRequest::Status => Ok(self.autoreply_status(now)),
+            AutoreplyRequest::Message(text) => {
+                let (param, value) = ("message".to_string(), text.clone());
+                self.autoreply_handler(HandlerForm::ParamSet { param, value }, now)?;
+                self.autoreply_handler(HandlerForm::Enable, now)?;
+                Ok(format!("autoreply: on, message: {text}"))
+            }
+            AutoreplyRequest::Pause(text) => {
+                let pause = parse_duration(&text)?;
+                self.autoreply_handler(HandlerForm::PausePeriod(text), now)?;
+                Ok(format!("autoreply pause: {}", format_duration(pause)))
+            }
+            AutoreplyRequest::Refresh => {
+                let paused = self.state(AUTOREPLY, now).map_or(0, |state| state.paused);
+                self.autoreply_handler(HandlerForm::PauseReset, now)?;
+                Ok(match paused {
+                    1 => "autoreply: forgot the pause of 1 avatar".to_string(),
+                    count => format!("autoreply: forgot the pauses of {count} avatars"),
+                })
+            }
+            AutoreplyRequest::On => {
+                if self.param(AUTOREPLY, "message") == Some(None) {
+                    return Err("there is no autoreply text; `autoreply message TEXT` sets one and switches autoreply on".to_string());
+                }
+                self.autoreply_handler(HandlerForm::Enable, now)?;
+                Ok(match was_on {
+                    true => "autoreply: already on; nothing changed".to_string(),
+                    false => "autoreply: on".to_string(),
+                })
+            }
+            AutoreplyRequest::Off => {
+                self.autoreply_handler(HandlerForm::Disable, now)?;
+                Ok(match was_on {
+                    true => "autoreply: off".to_string(),
+                    false => "autoreply: already off; nothing changed".to_string(),
+                })
+            }
+        }
+    }
+
+    /// What `autoreply status` answers: the handler `autoreply` as the
+    /// autoreply setting. Without the handler autoreply is off, with no
+    /// text and a pause of one hour.
+    fn autoreply_status(&self, now: Instant) -> String {
+        let Some(state) = self.state(AUTOREPLY, now) else {
+            let pause = format_duration(autoreply::DEFAULT_PAUSE);
+            return format!("autoreply: off\nmessage: (none)\npause: {pause}\navatars in their pause: 0");
+        };
+        let on = match (state.enabled, &state.limited) {
+            (true, _) => "on".to_string(),
+            (false, Some(limit)) => {
+                format!("off, switched off by its rate limit of {limit}; `autoreply on` switches it on again")
+            }
+            (false, None) => "off".to_string(),
+        };
+        let text = match self.param(AUTOREPLY, "message") {
+            Some(Some(value)) => value.show(),
+            _ => "(none)".to_string(),
+        };
+        format!(
+            "autoreply: {on}\nmessage: {text}\npause: {}\navatars in their pause: {}",
+            format_duration(state.pause),
+            state.paused
+        )
+    }
+}
+
+/// The scripted handlers as the bot has them: one handler, which wants
+/// what any of the operator's handlers that act is made for, and answers
+/// the `handler` and `autoreply` commands.
+impl russel_core::handler::Handler for Handlers {
+    fn name(&self) -> &'static str {
+        "scripted"
+    }
+
+    fn wants(&self, event: &str) -> bool {
+        (0..self.list.len()).any(|index| self.active(index) && events::covers(self.list[index].event.name, event))
+    }
+
+    fn fire(&mut self, event: &Event, _now: Instant) {
+        Handlers::fire(self, event);
+    }
+
+    fn next(&mut self, now: Instant) -> Option<Job> {
+        Handlers::next(self, now)
+    }
+
+    fn command(&mut self, request: &Request, _origin: Origin, now: Instant) -> Option<Result<String, String>> {
+        match request {
+            Request::Handler(request) => Some(Handlers::command(self, request.clone(), now)),
+            Request::Autoreply(request) => Some(self.autoreply(request.clone(), now)),
+            _ => None,
+        }
+    }
+
+    fn take_log(&mut self) -> Vec<String> {
+        Handlers::take_log(self)
     }
 }
 

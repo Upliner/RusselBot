@@ -1,9 +1,10 @@
 //! The bot: what it holds of its avatar's session and placement, the
 //! commands it carries out and the socket they come over, permission
-//! requests, autoreply, payments, RLV and the logs. The modules that put
-//! it within the operator's reach in ways of their own plug into
-//! `module`; reading a config file and putting the parts together is
-//! left to the program.
+//! requests, the events it fires, payments, RLV and the logs. The
+//! modules that put it within the operator's reach in ways of their own
+//! plug into `module`, and what acts on its events plugs into `handler`;
+//! reading a config file and putting the parts together is left to the
+//! program.
 
 pub mod autoreply;
 pub mod avatars;
@@ -18,7 +19,7 @@ pub mod events;
 pub mod friends;
 pub mod grouplog;
 pub mod groups;
-pub mod handlers;
+pub mod handler;
 pub mod module;
 pub mod msglog;
 pub mod payments;

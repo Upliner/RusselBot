@@ -17,6 +17,7 @@ xmpp = ["dep:russel-xmpp"]
 
 [dependencies]
 russel-core.workspace = true
+russel-handlers.workspace = true
 russel-protocol.workspace = true
 russel-web = { workspace = true, optional = true }
 russel-xmpp = { workspace = true, optional = true }

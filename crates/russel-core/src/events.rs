@@ -1,13 +1,17 @@
-//! The events the bot hands to event handlers, and the values they carry:
-//! the types, the table of the events with their fields, how a path such
-//! as `$ev.sender.person.uuid` is checked against the table and walked
-//! over a value, the written forms of values, and equality. Nothing here
-//! talks to the grid.
+//! The events the bot hands to its handlers, and the values they carry.
+//! A handler written in Rust gets an event as typed values (`Event`). For
+//! the handlers the operator scripts there is, beside that, what a filter
+//! reads: the types, the table of the events with their fields, how a
+//! path such as `$ev.sender.person.uuid` is checked against the table and
+//! walked over a value, the written forms of values, and equality.
+//! Nothing here talks to the grid.
 
 use crate::autoreply::{format_duration, parse_duration};
-use crate::commands::{whom, SentIm};
+use crate::commands::{self, whom};
 use russel_protocol::names::{full_name, Names};
 use russel_protocol::session::{Message, Source};
+use russel_protocol::surroundings::Sitting;
+use russel_protocol::udp::messages::Vector3;
 use std::fmt;
 use std::time::Duration;
 use uuid::Uuid;
@@ -217,8 +221,9 @@ const SENT_IM: [Field; 6] = [
     has("by", Type::SentBy),
 ];
 
-/// Every name a handler can be made for: the events, and the families
-/// that stand for the events below them.
+/// Every name a handler can be made for with the `handler` command: the
+/// events, and the families that stand for the events below them. The
+/// `state` event is not among them: it is for handlers written in Rust.
 static EVENTS: [EventDef; 6] = [
     EventDef { name: "im", fields: &IM },
     EventDef {
@@ -321,6 +326,11 @@ pub struct Record {
 }
 
 impl Record {
+    /// The value at `path`; the record itself for an empty one.
+    pub fn at(&self, path: &[String]) -> Value {
+        Value::Record(self.clone()).at(path)
+    }
+
     fn field(&self, name: &str) -> &Value {
         let found = self.fields.iter().find(|(field, _)| *field == name);
         found.map_or(&Value::Absent, |(_, value)| value)
@@ -610,30 +620,278 @@ impl SentBy {
     }
 }
 
-/// An event as it is handed to the handlers.
+/// An avatar: who sent something, who it went to, who owns an object.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Event {
-    /// The full name, which is its `type` too.
-    pub name: &'static str,
-    record: Record,
+pub struct Avatar {
+    pub uuid: Uuid,
+    /// The legacy name, `First Last`, when the bot knows it.
+    pub name: Option<String>,
+    pub display_name: Option<String>,
 }
 
-impl Event {
-    fn new(name: &'static str, time: u64, mut fields: Vec<(&'static str, Value)>) -> Event {
-        let mut all = vec![("type", Value::Text(name.to_string())), ("time", Value::Time(time))];
-        all.append(&mut fields);
-        Event {
+fn known_text(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| text.to_string())
+}
+
+impl Avatar {
+    /// An avatar. `name` is the legacy name where the grid's message
+    /// carries it; what it leaves out comes from `known`, when the bot
+    /// has looked the avatar up before.
+    pub fn new(uuid: Uuid, name: &str, known: Option<&Names>) -> Avatar {
+        let name = match (name.is_empty(), known) {
+            (true, Some(names)) => known_text(&names.legacy),
+            _ => known_text(name),
+        };
+        Avatar {
+            uuid,
             name,
-            record: Record {
-                ty: Type::Event,
-                fields: all,
-            },
+            display_name: known.and_then(|names| known_text(&names.display)),
         }
     }
 
-    /// The value at `path`; the event itself for an empty one.
-    pub fn at(&self, path: &[String]) -> Value {
-        Value::Record(self.record.clone()).at(path)
+    fn value(&self) -> Value {
+        let name = self.name.as_deref().unwrap_or_default();
+        let names = self.display_name.as_ref().map(|display| Names {
+            legacy: name.to_string(),
+            display: display.clone(),
+        });
+        Value::avatar(self.uuid, name, names.as_ref())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Group {
+    pub uuid: Uuid,
+    pub name: Option<String>,
+}
+
+impl Group {
+    fn value(&self) -> Value {
+        Value::group(self.uuid, self.name.as_deref().unwrap_or_default())
+    }
+}
+
+/// Who owns an object.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Owner {
+    Avatar(Avatar),
+    Group(Group),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Object {
+    /// Absent for an object the grid has not named by its UUID.
+    pub uuid: Option<Uuid>,
+    pub name: String,
+    /// Absent while the grid has not said who owns the object.
+    pub owner: Option<Owner>,
+    pub claimed_owner: Option<String>,
+}
+
+impl Object {
+    fn value(&self) -> Value {
+        let owner = match &self.owner {
+            Some(Owner::Avatar(avatar)) => avatar.value(),
+            Some(Owner::Group(group)) => group.value(),
+            None => Value::Absent,
+        };
+        let claimed = self.claimed_owner.as_deref().unwrap_or_default();
+        Value::object(self.uuid, &self.name, owner, claimed)
+    }
+}
+
+/// The grid itself, or a service of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct System {
+    pub name: String,
+}
+
+/// Who or what sent an instant message.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Sender {
+    Avatar(Avatar),
+    Object(Object),
+    System(System),
+}
+
+/// An instant message the avatar received: `im:avatar`, `im:object` or
+/// `im:system`, by its sender.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Im {
+    /// When the bot learned of the message, in seconds since 1970.
+    pub time: u64,
+    pub sender: Sender,
+    pub text: String,
+    /// The grid stored the message while the avatar was offline.
+    pub offline: bool,
+    /// When a stored message was sent, in seconds since 1970.
+    pub sent_at: Option<u64>,
+}
+
+/// An instant message an `im` command sent: `sent:im`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SentIm {
+    pub time: u64,
+    pub to: Avatar,
+    pub text: String,
+    /// It went out as an automatic response.
+    pub auto: bool,
+    pub by: SentBy,
+}
+
+/// How the avatar sits. The documents call the type `Sitting`; that name
+/// is taken here by what the session tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SitKind {
+    /// On an object.
+    Object,
+    /// On the ground, where the bot sat it.
+    Ground,
+    /// Not at all: it stands.
+    None,
+}
+
+impl SitKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            SitKind::Object => "object",
+            SitKind::Ground => "ground",
+            SitKind::None => "none",
+        }
+    }
+}
+
+/// Where the bot's avatar is and how it sits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AvatarState {
+    pub region: String,
+    /// Where the avatar is in the region: metres east, north and up.
+    /// Absent while it sits on an object the simulator has not placed.
+    pub position: Option<Vector3>,
+    /// The position as the simulator last reported it: in the region
+    /// while the avatar stands, relative to its seat while it sits on an
+    /// object. Absent after a teleport or on a new seat, until the next
+    /// report.
+    pub raw: Option<Vector3>,
+    pub sitting: SitKind,
+    /// What the avatar sits on, while `sitting` is `Object`: without a
+    /// `uuid` for a seat the simulator has not named, and with an empty
+    /// `name` until the simulator has told it.
+    pub seat: Option<Object>,
+}
+
+/// The avatar's state from what a session tells: the region, the position
+/// and the position as the simulator reported it, whether the seat has
+/// been placed (so that `position` is worked out from it), how the avatar
+/// sits, and the seat's name as far as it is known.
+pub fn avatar_state(
+    region: &str,
+    position: Option<Vector3>,
+    raw: Option<Vector3>,
+    seat_placed: bool,
+    sitting: Sitting,
+    seat_name: &str,
+) -> AvatarState {
+    let seat = |uuid: Option<Uuid>| Object {
+        uuid,
+        name: seat_name.to_string(),
+        owner: None,
+        claimed_owner: None,
+    };
+    let (sitting, seat) = match sitting {
+        Sitting::Object(prim) => (SitKind::Object, Some(seat(Some(prim)))),
+        Sitting::Unnamed => (SitKind::Object, Some(seat(None))),
+        Sitting::Ground => (SitKind::Ground, None),
+        Sitting::Standing => (SitKind::None, None),
+    };
+    // Until the seat is placed, the position a session holds is still
+    // the one from before the sit.
+    let position = position.filter(|_| sitting != SitKind::Object || seat_placed);
+    AvatarState {
+        region: region.to_string(),
+        position,
+        raw,
+        sitting,
+        seat,
+    }
+}
+
+/// The avatar's state changed: `state`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StateChange {
+    /// When the bot saw the change, in seconds since 1970.
+    pub time: u64,
+    /// The state as it is; absent where the avatar has none.
+    pub state: Option<AvatarState>,
+    /// The state as it was when the bot last looked.
+    pub old: Option<AvatarState>,
+}
+
+/// An event as it is handed to the handlers. One is made when it fires
+/// and handed on by reference, so the variants are not boxed to one size.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    Im(Im),
+    SentIm(SentIm),
+    State(StateChange),
+}
+
+impl Event {
+    /// The full name, which is the event's `type` too.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Event::Im(im) => match im.sender {
+                Sender::Avatar(_) => "im:avatar",
+                Sender::Object(_) => "im:object",
+                Sender::System(_) => "im:system",
+            },
+            Event::SentIm(_) => "sent:im",
+            Event::State(_) => "state",
+        }
+    }
+
+    /// When the bot learned of the event, in seconds since 1970.
+    pub fn time(&self) -> u64 {
+        match self {
+            Event::Im(im) => im.time,
+            Event::SentIm(sent) => sent.time,
+            Event::State(change) => change.time,
+        }
+    }
+
+    /// The event as a filter reads it: `None` for an event the `handler`
+    /// command does not accept.
+    pub fn record(&self) -> Option<Record> {
+        let fields = match self {
+            Event::Im(im) => {
+                let sender = match &im.sender {
+                    Sender::Avatar(avatar) => avatar.value(),
+                    Sender::Object(object) => object.value(),
+                    Sender::System(system) => Value::system(&system.name),
+                };
+                vec![
+                    ("sender", sender),
+                    ("text", Value::Text(im.text.clone())),
+                    ("offline", Value::Bool(im.offline)),
+                    ("sent_at", im.sent_at.map_or(Value::Absent, Value::Time)),
+                ]
+            }
+            Event::SentIm(sent) => vec![
+                ("to", sent.to.value()),
+                ("text", Value::Text(sent.text.clone())),
+                ("auto", Value::Bool(sent.auto)),
+                ("by", Value::Enum(Type::SentBy, sent.by.name())),
+            ],
+            // The table of the events has no types for what it carries.
+            Event::State(_) => return None,
+        };
+        let mut all = vec![("type", Value::Text(self.name().to_string())), ("time", Value::Time(self.time()))];
+        all.extend(fields);
+        Some(Record {
+            ty: Type::Event,
+            fields: all,
+        })
     }
 }
 
@@ -641,8 +899,8 @@ impl Event {
 /// gives the names of an avatar the bot has looked up before; `time` is
 /// when the bot learned of the message, in seconds since 1970.
 pub fn im(message: &Message, known: &dyn Fn(Uuid) -> Option<Names>, time: u64) -> Event {
-    let (name, sender) = match &message.source {
-        Source::Avatar { id, name } => ("im:avatar", Value::avatar(*id, name, known(*id).as_ref())),
+    let sender = match &message.source {
+        Source::Avatar { id, name } => Sender::Avatar(Avatar::new(*id, name, known(*id).as_ref())),
         Source::Object {
             id,
             name,
@@ -650,42 +908,42 @@ pub fn im(message: &Message, known: &dyn Fn(Uuid) -> Option<Names>, time: u64) -
             group_owned,
         } => {
             let owner = match (owner.is_nil(), group_owned) {
-                (true, _) => Value::Absent,
-                (false, true) => Value::group(*owner, ""),
-                (false, false) => Value::avatar(*owner, "", known(*owner).as_ref()),
+                (true, _) => None,
+                (false, true) => Some(Owner::Group(Group { uuid: *owner, name: None })),
+                (false, false) => Some(Owner::Avatar(Avatar::new(*owner, "", known(*owner).as_ref()))),
             };
-            ("im:object", Value::object(*id, name, owner, ""))
+            Sender::Object(Object {
+                uuid: *id,
+                name: name.clone(),
+                owner,
+                claimed_owner: None,
+            })
         }
-        Source::System { name } => ("im:system", Value::system(name)),
+        Source::System { name } => Sender::System(System { name: name.clone() }),
     };
-    let sent_at = message.sent_at.map_or(Value::Absent, |at| Value::Time(u64::from(at)));
-    Event::new(
-        name,
+    Event::Im(Im {
         time,
-        vec![
-            ("sender", sender),
-            ("text", Value::Text(message.text.clone())),
-            ("offline", Value::Bool(message.sent_at.is_some())),
-            ("sent_at", sent_at),
-        ],
-    )
+        sender,
+        text: message.text.clone(),
+        offline: message.sent_at.is_some(),
+        sent_at: message.sent_at.map(u64::from),
+    })
 }
 
 /// The `sent:im` event of an instant message an `im` command sent.
-pub fn sent_im(sent: &SentIm, known: &dyn Fn(Uuid) -> Option<Names>, time: u64) -> Event {
-    Event::new(
-        "sent:im",
+pub fn sent_im(sent: &commands::SentIm, known: &dyn Fn(Uuid) -> Option<Names>, time: u64) -> Event {
+    Event::SentIm(SentIm {
         time,
-        vec![
-            ("to", Value::avatar(sent.to, &sent.name, known(sent.to).as_ref())),
-            ("text", Value::Text(sent.text.clone())),
-            ("auto", Value::Bool(sent.auto)),
-            ("by", Value::Enum(Type::SentBy, sent.by.name())),
-        ],
-    )
+        to: Avatar::new(sent.to, &sent.name, known(sent.to).as_ref()),
+        text: sent.text.clone(),
+        auto: sent.auto,
+        by: sent.by,
+    })
 }
 
-#[cfg(test)]
+/// What the tests of events, here and beside the handlers, make events
+/// with.
+#[cfg(any(test, feature = "testing"))]
 pub mod testing {
     use super::*;
 
@@ -740,7 +998,7 @@ pub mod testing {
 
     /// The `sent:im` event of a message to Jane.
     pub fn sent_to_jane(text: &str, auto: bool, by: SentBy) -> Event {
-        let sent = SentIm {
+        let sent = commands::SentIm {
             to: jane(),
             name: "Jane Doe".to_string(),
             text: text.to_string(),
@@ -762,6 +1020,11 @@ mod tests {
 
     fn text(text: &str) -> Value {
         Value::Text(text.to_string())
+    }
+
+    /// The value at `at` of the event as a filter reads it.
+    fn at(event: &Event, at: &str) -> Value {
+        event.record().expect("an event with a record").at(&path(at))
     }
 
     fn ty(event: &str, at: &str) -> Result<Type, String> {
@@ -800,14 +1063,14 @@ mod tests {
     #[test]
     fn every_event_carries_its_type_and_time() {
         let event = janes("hi");
-        assert_eq!(event.name, "im:avatar");
-        assert_eq!(event.at(&path("type")), text("im:avatar"));
-        assert_eq!(event.at(&path("time")), Value::Time(1_700_000_000));
+        assert_eq!(event.name(), "im:avatar");
+        assert_eq!(at(&event, "type"), text("im:avatar"));
+        assert_eq!(at(&event, "time"), Value::Time(1_700_000_000));
         for name in ["im", "im:avatar", "im:object", "im:system", "sent", "sent:im"] {
             assert_eq!(ty(name, "type"), Ok(Type::String), "{name}");
             assert_eq!(ty(name, "time"), Ok(Type::Time), "{name}");
         }
-        assert_eq!(sent_to_jane("x", false, SentBy::Operator).at(&path("type")), text("sent:im"));
+        assert_eq!(at(&sent_to_jane("x", false, SentBy::Operator), "type"), text("sent:im"));
     }
 
     #[test]
@@ -821,12 +1084,12 @@ mod tests {
         assert_eq!(ty("im", "sent_at"), Ok(Type::Time));
         assert_eq!(ty("im", ""), Ok(Type::Event));
         let event = janes("hi");
-        assert_eq!(event.at(&path("text")), text("hi"));
-        assert_eq!(event.at(&path("offline")), Value::Bool(false));
-        assert_eq!(event.at(&path("sent_at")), Value::Absent);
-        assert_eq!(event.at(&path("sender.name")), text("Jane Doe"));
+        assert_eq!(at(&event, "text"), text("hi"));
+        assert_eq!(at(&event, "offline"), Value::Bool(false));
+        assert_eq!(at(&event, "sent_at"), Value::Absent);
+        assert_eq!(at(&event, "sender.name"), text("Jane Doe"));
         // The display name is there only when the bot knows it already.
-        assert_eq!(event.at(&path("sender.display_name")), Value::Absent);
+        assert_eq!(at(&event, "sender.display_name"), Value::Absent);
     }
 
     #[test]
@@ -846,46 +1109,46 @@ mod tests {
     #[test]
     fn an_object_names_its_owner_when_the_grid_has() {
         let event = objects(Some(object_id()), jane(), false);
-        assert_eq!(event.name, "im:object");
-        assert_eq!(event.at(&path("sender.owner.uuid")), Value::Uuid(jane()));
-        assert_eq!(event.at(&path("sender.uuid")), Value::Uuid(object_id()));
-        assert_eq!(event.at(&path("sender.claimed_owner")), Value::Absent);
+        assert_eq!(event.name(), "im:object");
+        assert_eq!(at(&event, "sender.owner.uuid"), Value::Uuid(jane()));
+        assert_eq!(at(&event, "sender.uuid"), Value::Uuid(object_id()));
+        assert_eq!(at(&event, "sender.claimed_owner"), Value::Absent);
         // No owner is said.
         let event = objects(Some(object_id()), Uuid::nil(), false);
-        assert_eq!(event.at(&path("sender.owner")), Value::Absent);
-        assert_eq!(event.at(&path("sender.owner.uuid")), Value::Absent);
+        assert_eq!(at(&event, "sender.owner"), Value::Absent);
+        assert_eq!(at(&event, "sender.owner.uuid"), Value::Absent);
     }
 
     #[test]
     fn an_object_without_a_uuid_has_its_name() {
         let event = objects(None, jane(), false);
-        assert_eq!(event.at(&path("sender.uuid")), Value::Absent);
-        assert_eq!(event.at(&path("sender.name")), text("Collar"));
+        assert_eq!(at(&event, "sender.uuid"), Value::Absent);
+        assert_eq!(at(&event, "sender.name"), text("Collar"));
     }
 
     #[test]
     fn a_sender_has_a_kind_and_a_person() {
         let event = janes("hi");
-        assert_eq!(event.at(&path("sender.kind")), Value::Enum(Type::EntityKind, "avatar"));
-        assert_eq!(event.at(&path("sender.person.uuid")), Value::Uuid(jane()));
+        assert_eq!(at(&event, "sender.kind"), Value::Enum(Type::EntityKind, "avatar"));
+        assert_eq!(at(&event, "sender.person.uuid"), Value::Uuid(jane()));
         // The person of an object is the avatar that owns it.
         let event = objects(Some(object_id()), jane(), false);
-        assert_eq!(event.at(&path("sender.kind")), Value::Enum(Type::EntityKind, "object"));
-        assert_eq!(event.at(&path("sender.person.uuid")), Value::Uuid(jane()));
+        assert_eq!(at(&event, "sender.kind"), Value::Enum(Type::EntityKind, "object"));
+        assert_eq!(at(&event, "sender.person.uuid"), Value::Uuid(jane()));
         // A group's object has none, and neither has the grid.
         let event = objects(Some(object_id()), jane(), true);
-        assert_eq!(event.at(&path("sender.person")), Value::Absent);
-        assert_eq!(event.at(&path("sender.owner.kind")), Value::Enum(Type::EntityKind, "group"));
-        assert_eq!(event.at(&path("sender.owner.uuid")), Value::Uuid(jane()));
+        assert_eq!(at(&event, "sender.person"), Value::Absent);
+        assert_eq!(at(&event, "sender.owner.kind"), Value::Enum(Type::EntityKind, "group"));
+        assert_eq!(at(&event, "sender.owner.uuid"), Value::Uuid(jane()));
         let system = Source::System {
             name: "Second Life".to_string(),
         };
         let event = im(&message(system, "maintenance"), &nobody, 0);
-        assert_eq!(event.name, "im:system");
-        assert_eq!(event.at(&path("sender.kind")), Value::Enum(Type::EntityKind, "system"));
-        assert_eq!(event.at(&path("sender.name")), text("Second Life"));
-        assert_eq!(event.at(&path("sender.uuid")), Value::Absent);
-        assert_eq!(event.at(&path("sender.person")), Value::Absent);
+        assert_eq!(event.name(), "im:system");
+        assert_eq!(at(&event, "sender.kind"), Value::Enum(Type::EntityKind, "system"));
+        assert_eq!(at(&event, "sender.name"), text("Second Life"));
+        assert_eq!(at(&event, "sender.uuid"), Value::Absent);
+        assert_eq!(at(&event, "sender.person"), Value::Absent);
         // The types of what a sender has.
         assert_eq!(ty("im", "sender.kind"), Ok(Type::EntityKind));
         assert_eq!(ty("im", "sender.name"), Ok(Type::String));
@@ -905,9 +1168,9 @@ mod tests {
         assert_eq!(ty("im", "sender.owner.uuid"), Ok(Type::Uuid));
         assert_eq!(ty("im", "sender.display_name"), Ok(Type::String));
         assert_eq!(ty("im:avatar", "sender.owner"), Ok(Type::Owner));
-        assert_eq!(janes("hi").at(&path("sender.owner")), Value::Absent);
+        assert_eq!(at(&janes("hi"), "sender.owner"), Value::Absent);
         // A field of an absent value is absent too.
-        assert_eq!(janes("hi").at(&path("sender.owner.uuid")), Value::Absent);
+        assert_eq!(at(&janes("hi"), "sender.owner.uuid"), Value::Absent);
     }
 
     #[test]
@@ -916,13 +1179,13 @@ mod tests {
         assert_eq!(ty("im", "sender.Avatar.uuid"), Ok(Type::Uuid));
         assert_eq!(ty("im", "sender.Object.owner.Group"), Ok(Type::Group));
         assert_eq!(ty("im:avatar", "sender.Avatar.uuid"), Ok(Type::Uuid));
-        assert_eq!(janes("hi").at(&path("sender.Avatar.uuid")), Value::Uuid(jane()));
+        assert_eq!(at(&janes("hi"), "sender.Avatar.uuid"), Value::Uuid(jane()));
         let event = objects(Some(object_id()), jane(), false);
-        assert_eq!(event.at(&path("sender.Avatar.uuid")), Value::Absent);
-        assert_eq!(event.at(&path("sender.Avatar")), Value::Absent);
-        assert_eq!(event.at(&path("sender.Object.uuid")), Value::Uuid(object_id()));
-        assert_eq!(event.at(&path("sender.owner.Avatar.uuid")), Value::Uuid(jane()));
-        assert_eq!(event.at(&path("sender.owner.Group")), Value::Absent);
+        assert_eq!(at(&event, "sender.Avatar.uuid"), Value::Absent);
+        assert_eq!(at(&event, "sender.Avatar"), Value::Absent);
+        assert_eq!(at(&event, "sender.Object.uuid"), Value::Uuid(object_id()));
+        assert_eq!(at(&event, "sender.owner.Avatar.uuid"), Value::Uuid(jane()));
+        assert_eq!(at(&event, "sender.owner.Group"), Value::Absent);
     }
 
     #[test]
@@ -995,7 +1258,7 @@ mod tests {
         assert!(error.contains("`owner`") && error.contains("`SentBy`"), "{error}");
         assert!(error.contains("`operator`") && error.contains("`bot`"), "{error}");
         assert!(read(Type::EntityKind, "operator").is_err());
-        let by = sent_to_jane("x", false, SentBy::Operator).at(&path("by"));
+        let by = at(&sent_to_jane("x", false, SentBy::Operator), "by");
         assert_eq!(equal(&by, &read(Type::SentBy, "operator").unwrap()), Some(true));
         assert_eq!(equal(&by, &read(Type::SentBy, "handler").unwrap()), Some(false));
     }
@@ -1021,14 +1284,14 @@ mod tests {
 
     #[test]
     fn an_avatar_equals_itself_by_uuid_or_by_name() {
-        let sender = janes("hi").at(&path("sender"));
+        let sender = at(&janes("hi"), "sender");
         assert_eq!(equal(&sender, &read(Type::Avatar, "jane.doe").unwrap()), Some(true));
         assert_eq!(equal(&sender, &read(Type::Avatar, "JANE  DOE").unwrap()), Some(true));
         assert_eq!(equal(&sender, &read(Type::Avatar, "john.roe").unwrap()), Some(false));
         assert_eq!(equal(&sender, &read(Type::Avatar, &jane().to_string()).unwrap()), Some(true));
         assert_eq!(equal(&sender, &read(Type::Avatar, &john().to_string()).unwrap()), Some(false));
         // A single word stands for the last name `Resident`.
-        let sitbot = im_of(john(), "sitbot Resident", "hi").at(&path("sender"));
+        let sitbot = at(&im_of(john(), "sitbot Resident", "hi"), "sender");
         assert_eq!(equal(&sitbot, &read(Type::Avatar, "sitbot").unwrap()), Some(true));
         // Without a name the bot cannot tell.
         let unnamed = Value::avatar(jane(), "", None);
@@ -1041,9 +1304,9 @@ mod tests {
         let named = read(Type::Avatar, "Jane Doe").unwrap();
         let by_id = read(Type::Avatar, &jane().to_string()).unwrap();
         // The name of the owner is not known here; the UUID is.
-        assert_eq!(equal(&event.at(&path("sender.person")), &by_id), Some(true));
-        assert_eq!(equal(&event.at(&path("sender.Avatar")), &by_id), None);
-        assert_eq!(equal(&event.at(&path("sender")), &by_id), Some(false));
+        assert_eq!(equal(&at(&event, "sender.person"), &by_id), Some(true));
+        assert_eq!(equal(&at(&event, "sender.Avatar"), &by_id), None);
+        assert_eq!(equal(&at(&event, "sender"), &by_id), Some(false));
         // With the owner's name known, the person equals the name too.
         let known = |id: Uuid| {
             (id == jane()).then(|| Names {
@@ -1058,23 +1321,23 @@ mod tests {
             group_owned: false,
         };
         let event = im(&message(source, "hi"), &known, 0);
-        assert_eq!(equal(&event.at(&path("sender.person")), &named), Some(true));
-        assert_eq!(equal(&event.at(&path("sender.Avatar")), &named), None);
+        assert_eq!(equal(&at(&event, "sender.person"), &named), Some(true));
+        assert_eq!(equal(&at(&event, "sender.Avatar"), &named), None);
         // An object named like an avatar equals no avatar.
-        assert_eq!(equal(&event.at(&path("sender")), &named), Some(false));
-        assert_eq!(event.at(&path("sender.person.display_name")), text("JD"));
+        assert_eq!(equal(&at(&event, "sender"), &named), Some(false));
+        assert_eq!(at(&event, "sender.person.display_name"), text("JD"));
     }
 
     #[test]
     fn objects_and_groups_are_equal_by_uuid() {
         let object = objects(Some(object_id()), jane(), true);
-        let sender = object.at(&path("sender"));
+        let sender = at(&object, "sender");
         assert_eq!(equal(&sender, &read(Type::Object, &object_id().to_string()).unwrap()), Some(true));
         assert_eq!(equal(&sender, &read(Type::Object, &jane().to_string()).unwrap()), Some(false));
         // An object without a UUID equals nothing, itself included.
-        let unnamed = objects(None, jane(), false).at(&path("sender"));
+        let unnamed = at(&objects(None, jane(), false), "sender");
         assert_eq!(equal(&unnamed, &unnamed), Some(false));
-        let owner = object.at(&path("sender.owner"));
+        let owner = at(&object, "sender.owner");
         assert_eq!(equal(&owner, &read(Type::Group, &jane().to_string()).unwrap()), Some(true));
         // A group is no avatar, whatever its UUID.
         assert_eq!(equal(&owner, &read(Type::Avatar, &jane().to_string()).unwrap()), Some(false));
@@ -1109,16 +1372,16 @@ mod tests {
 
     #[test]
     fn keys_are_values_that_can_be_hashed() {
-        assert_eq!(key(&janes("hi").at(&path("sender"))), Some(Key::Uuid(jane())));
+        assert_eq!(key(&at(&janes("hi"), "sender")), Some(Key::Uuid(jane())));
         assert_eq!(key(&text("hi")), Some(Key::Text("hi".to_string())));
         assert_eq!(key(&Value::Absent), None);
-        assert_eq!(key(&objects(None, jane(), false).at(&path("sender"))), None);
+        assert_eq!(key(&at(&objects(None, jane(), false), "sender")), None);
         assert_eq!(key(&Value::Name("jane doe".to_string())), None);
     }
 
     #[test]
     fn values_are_shown_for_the_log() {
-        let sender = janes("hi").at(&path("sender"));
+        let sender = at(&janes("hi"), "sender");
         assert_eq!(sender.show(), format!("Jane Doe <{}>", jane()));
         assert_eq!(Value::avatar(jane(), "", None).show(), jane().to_string());
         assert_eq!(Value::Duration(Duration::from_secs(5400)).show(), "1h30m");
@@ -1126,6 +1389,115 @@ mod tests {
     }
 
     // ---------------------------------------------------- building events
+
+    #[test]
+    fn a_handler_reads_an_instant_message_as_typed_values() {
+        let event = janes("hi");
+        assert_eq!(event.name(), "im:avatar");
+        assert_eq!(event.time(), 1_700_000_000);
+        let Event::Im(im) = &event else { panic!("{event:?}") };
+        let Sender::Avatar(sender) = &im.sender else {
+            panic!("{:?}", im.sender)
+        };
+        assert_eq!(sender.uuid, jane());
+        assert_eq!(sender.name.as_deref(), Some("Jane Doe"));
+        assert_eq!(im.text, "hi");
+        assert!(!im.offline);
+        // A field without a value is told apart from one that has one.
+        assert_eq!(sender.display_name, None);
+        assert_eq!(im.sent_at, None);
+        // An object says who owns it, and the grid is neither.
+        let Event::Im(im) = objects(Some(object_id()), jane(), true) else {
+            panic!("no instant message")
+        };
+        let Sender::Object(collar) = im.sender else {
+            panic!("{:?}", im.sender)
+        };
+        assert_eq!((collar.uuid, collar.name.as_str()), (Some(object_id()), "Collar"));
+        assert!(matches!(collar.owner, Some(Owner::Group(Group { uuid, name: None })) if uuid == jane()));
+        let Event::SentIm(sent) = sent_to_jane("one moment", true, SentBy::Handler) else {
+            panic!("no sent message")
+        };
+        assert_eq!(
+            (sent.to.uuid, sent.text.as_str(), sent.auto, sent.by),
+            (jane(), "one moment", true, SentBy::Handler)
+        );
+    }
+
+    // ------------------------------------------------- the avatar's state
+
+    fn prim() -> Uuid {
+        Uuid::from_bytes([9; 16])
+    }
+
+    #[test]
+    fn a_standing_avatar_has_its_region_and_its_position_twice() {
+        let at = Some([128.0, 128.0, 25.0]);
+        let state = avatar_state("Blue Lagoon", at, at, false, Sitting::Standing, "");
+        assert_eq!(state.region, "Blue Lagoon");
+        assert_eq!((state.position, state.raw), (at, at));
+        assert_eq!(state.sitting, SitKind::None);
+        assert_eq!(state.seat, None);
+        // The simulator's report may be outdated, as after a teleport.
+        let state = avatar_state("Blue Lagoon", at, None, false, Sitting::Standing, "");
+        assert_eq!((state.position, state.raw), (at, None));
+    }
+
+    #[test]
+    fn a_seated_avatar_has_its_seat_and_its_place_on_it() {
+        let (place, on_seat) = (Some([131.0, 64.5, 23.0]), Some([0.0, 0.5, 0.6]));
+        let state = avatar_state("Blue Lagoon", place, on_seat, true, Sitting::Object(prim()), "Bench");
+        assert_eq!(state.sitting, SitKind::Object);
+        assert_eq!((state.position, state.raw), (place, on_seat));
+        let seat = state.seat.expect("a seat");
+        assert_eq!((seat.uuid, seat.name.as_str()), (Some(prim()), "Bench"));
+        assert_eq!((seat.owner, seat.claimed_owner), (None, None));
+        // On the ground there is no seat, and the report is the place.
+        let state = avatar_state("Blue Lagoon", place, place, false, Sitting::Ground, "");
+        assert_eq!(state.sitting, SitKind::Ground);
+        assert_eq!(state.seat, None);
+        assert_eq!((state.position, state.raw), (place, place));
+    }
+
+    #[test]
+    fn a_seat_that_is_not_placed_gives_no_position() {
+        // What the session still holds is where the avatar stood.
+        let (stood, on_seat) = (Some([100.0, 100.0, 25.0]), Some([0.0, 0.5, 0.6]));
+        let state = avatar_state("Blue Lagoon", stood, on_seat, false, Sitting::Object(prim()), "");
+        assert_eq!((state.position, state.raw), (None, on_seat));
+        // The name is empty until the simulator has told it.
+        assert_eq!(state.seat.map(|seat| seat.name), Some(String::new()));
+    }
+
+    #[test]
+    fn a_seat_the_simulator_has_not_named_has_no_uuid() {
+        let on_seat = Some([0.0, 0.5, 0.6]);
+        let state = avatar_state("Blue Lagoon", None, on_seat, false, Sitting::Unnamed, "");
+        assert_eq!(state.sitting, SitKind::Object);
+        assert_eq!(state.seat.expect("a seat").uuid, None);
+        assert_eq!(state.position, None);
+    }
+
+    #[test]
+    fn the_state_event_is_for_handlers_written_in_rust_only() {
+        let at = Some([128.0, 128.0, 25.0]);
+        let event = Event::State(StateChange {
+            time: 1_700_000_000,
+            state: Some(avatar_state("Blue Lagoon", at, at, false, Sitting::Standing, "")),
+            old: None,
+        });
+        assert_eq!(event.name(), "state");
+        assert_eq!(event.time(), 1_700_000_000);
+        // No filter can read it, and no handler can be made for it.
+        assert_eq!(event.record(), None);
+        assert!(super::event("state").is_none());
+        assert!(!event_names().contains("state"));
+        assert!(!covers("im", "state") && !covers("sent", "state"));
+        assert_eq!(
+            [SitKind::Object, SitKind::Ground, SitKind::None].map(SitKind::name),
+            ["object", "ground", "none"]
+        );
+    }
 
     #[test]
     fn a_stored_message_is_offline_and_says_when_it_was_sent() {
@@ -1136,10 +1508,10 @@ mod tests {
         let mut stored = message(source, "earlier");
         stored.sent_at = Some(1_600_000_000);
         let event = im(&stored, &nobody, 1_700_000_000);
-        assert_eq!(event.name, "im:avatar");
-        assert_eq!(event.at(&path("offline")), Value::Bool(true));
-        assert_eq!(event.at(&path("sent_at")), Value::Time(1_600_000_000));
-        assert_eq!(event.at(&path("time")), Value::Time(1_700_000_000));
+        assert_eq!(event.name(), "im:avatar");
+        assert_eq!(at(&event, "offline"), Value::Bool(true));
+        assert_eq!(at(&event, "sent_at"), Value::Time(1_600_000_000));
+        assert_eq!(at(&event, "time"), Value::Time(1_700_000_000));
     }
 
     #[test]
@@ -1155,30 +1527,30 @@ mod tests {
             name: "Jane Doe".to_string(),
         };
         let event = im(&message(source, "hi"), &known, 0);
-        assert_eq!(event.at(&path("sender.display_name")), text("JD"));
-        assert_eq!(event.at(&path("sender.name")), text("Jane Doe"));
+        assert_eq!(at(&event, "sender.display_name"), text("JD"));
+        assert_eq!(at(&event, "sender.name"), text("Jane Doe"));
     }
 
     #[test]
     fn a_sent_message_says_to_whom_how_and_by_whom() {
         let event = sent_to_jane("one moment", false, SentBy::Operator);
-        assert_eq!(event.name, "sent:im");
-        assert_eq!(event.at(&path("to.uuid")), Value::Uuid(jane()));
-        assert_eq!(event.at(&path("to.name")), text("Jane Doe"));
-        assert_eq!(event.at(&path("text")), text("one moment"));
-        assert_eq!(event.at(&path("auto")), Value::Bool(false));
-        assert_eq!(event.at(&path("by")), Value::Enum(Type::SentBy, "operator"));
+        assert_eq!(event.name(), "sent:im");
+        assert_eq!(at(&event, "to.uuid"), Value::Uuid(jane()));
+        assert_eq!(at(&event, "to.name"), text("Jane Doe"));
+        assert_eq!(at(&event, "text"), text("one moment"));
+        assert_eq!(at(&event, "auto"), Value::Bool(false));
+        assert_eq!(at(&event, "by"), Value::Enum(Type::SentBy, "operator"));
         let event = sent_to_jane("Away", true, SentBy::Handler);
-        assert_eq!(event.at(&path("auto")), Value::Bool(true));
-        assert_eq!(event.at(&path("by")), Value::Enum(Type::SentBy, "handler"));
+        assert_eq!(at(&event, "auto"), Value::Bool(true));
+        assert_eq!(at(&event, "by"), Value::Enum(Type::SentBy, "handler"));
         // A recipient given by UUID has a name only when the bot knows it.
-        let sent = SentIm {
+        let sent = commands::SentIm {
             to: jane(),
             name: String::new(),
             text: "hi".to_string(),
             auto: false,
             by: SentBy::Operator,
         };
-        assert_eq!(sent_im(&sent, &nobody, 0).at(&path("to.name")), Value::Absent);
+        assert_eq!(at(&sent_im(&sent, &nobody, 0), "to.name"), Value::Absent);
     }
 }

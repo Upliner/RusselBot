@@ -1,7 +1,7 @@
 use super::*;
-use crate::control::{request_line, split};
-use crate::events::testing::*;
-use crate::events::SentBy;
+use russel_core::control::{request_line, split};
+use russel_core::events::testing::*;
+use russel_core::events::SentBy;
 use uuid::Uuid;
 
 /// The handlers with a stand-in for the bot: it carries out what they
@@ -1399,13 +1399,13 @@ fn list_and_show_change_nothing() {
             form: HandlerForm::Show,
         },
     ] {
-        assert!(!Handlers::changes(&request));
+        assert!(!request.changes());
     }
     let disable = HandlerRequest::On {
         name: "greet".to_string(),
         form: HandlerForm::Disable,
     };
-    assert!(Handlers::changes(&disable));
+    assert!(disable.changes());
 }
 
 #[test]
@@ -1432,4 +1432,57 @@ fn the_state_of_a_handler_is_read_for_the_short_form() {
             paused: 1,
         }
     );
+}
+
+// ------------------------------------------------ as a handler of the bot
+
+#[test]
+fn the_handlers_want_what_one_that_acts_is_made_for() {
+    use russel_core::handler::Handler as _;
+    let mut rig = Rig::new();
+    let wanted = |rig: &Rig| {
+        let names = ["im:avatar", "im:object", "im:system", "sent:im", "state"];
+        names.into_iter().filter(|name| rig.handlers.wants(name)).collect::<Vec<_>>()
+    };
+    assert_eq!(wanted(&rig), [] as [&str; 0]);
+    // A handler that is disabled wants nothing.
+    rig.set(&["greet event im:avatar", "greet action im $ev.sender hello"]);
+    assert_eq!(wanted(&rig), [] as [&str; 0]);
+    rig.ok("greet enable");
+    assert_eq!(wanted(&rig), ["im:avatar"]);
+    // A family stands for the events below it.
+    rig.set(&["heard event im", "heard action handler heard pause reset", "heard enable"]);
+    assert_eq!(wanted(&rig), ["im:avatar", "im:object", "im:system"]);
+    // One that depends on a disabled handler does not act.
+    rig.set(&[
+        "greet disable",
+        "greet pause key $ev.sender",
+        "greet pause on sent:im $ev.to",
+        "heard disable",
+    ]);
+    assert_eq!(wanted(&rig), [] as [&str; 0]);
+    rig.ok("greet enable");
+    assert_eq!(wanted(&rig), ["im:avatar", "sent:im"]);
+    assert_eq!(rig.handlers.name(), "scripted");
+}
+
+#[test]
+fn the_handlers_answer_the_handler_and_autoreply_commands_and_no_other() {
+    use russel_core::commands::Origin;
+    use russel_core::handler::Handler;
+    let mut handlers = Handlers::default();
+    let now = Instant::now();
+    // The command as the bot offers it, not the `handler` command alone.
+    let mut asked = |line: &str| {
+        let request = Request::decode(line.as_bytes()).unwrap();
+        Handler::command(&mut handlers, &request, Origin::Operator, now)
+    };
+    assert_eq!(asked("handler\tlist"), Some(Ok("there are no handlers".to_string())));
+    assert_eq!(
+        asked("autoreply\tmessage\tAway"),
+        Some(Ok("autoreply: on, message: Away".to_string()))
+    );
+    assert!(matches!(asked("handler\tother\tenable"), Some(Err(reason)) if reason.contains("`other`")));
+    assert_eq!(asked("status"), None);
+    assert_eq!(asked("im\tJane Doe\thello"), None);
 }

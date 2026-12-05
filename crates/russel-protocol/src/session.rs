@@ -837,6 +837,15 @@ impl<N: Net> Session<N> {
         self.sim.position
     }
 
+    /// The position the simulator last reported for the avatar, as it
+    /// reported it: in the region while the avatar stands, relative to
+    /// its seat while it sits on an object. `None` until the simulator
+    /// has described the avatar, and again after a teleport or on a new
+    /// seat until its next report.
+    pub fn raw_position(&self) -> Option<Vector3> {
+        self.sim.own_offset
+    }
+
     /// Whether the position of a seated avatar has been worked out from
     /// its seat. False while it does not sit on an object.
     pub fn seat_frame_known(&self) -> bool {
@@ -5308,6 +5317,33 @@ mod tests {
         assert_eq!(rig.position(), [5.0, 6.0, 7.0]);
         rig.own_at(0, [5.0, 6.0, 7.2]);
         assert_eq!(rig.position(), [5.0, 6.0, 7.2]);
+    }
+
+    #[test]
+    fn the_reported_position_is_what_the_simulator_last_said_of_the_avatar() {
+        // Until the simulator has described the avatar there is none.
+        let mut rig = Rig::entered();
+        assert_eq!(rig.session.raw_position(), None);
+        // Standing, it is the position in the region.
+        rig.own_at(0, [100.0, 100.0, 25.0]);
+        assert_eq!(rig.session.raw_position(), Some([100.0, 100.0, 25.0]));
+        assert_eq!(rig.session.raw_position(), rig.session.position());
+        // Seated, it is the place on the seat, whether or not the seat
+        // has been described.
+        let mut rig = Rig::on_chair([0.0, 0.5, 0.6]);
+        assert_eq!(rig.session.raw_position(), Some([0.0, 0.5, 0.6]));
+        rig.chair_at([131.0, 64.0, 22.4], [0.0; 3]);
+        assert_eq!(rig.session.raw_position(), Some([0.0, 0.5, 0.6]));
+        assert!(near(rig.position(), [131.0, 64.5, 23.0]), "{:?}", rig.position());
+        // The seat moving on leaves it as it is.
+        rig.terse(CHAIR, false, [141.0, 64.0, 22.4]);
+        assert_eq!(rig.session.raw_position(), Some([0.0, 0.5, 0.6]));
+        // A teleport outdates it until the next report.
+        rig.receive(messages::TELEPORT_LOCAL, &wire::teleport_local([5.0, 6.0, 7.0]));
+        assert_eq!(rig.session.raw_position(), None);
+        assert_eq!(rig.position(), [5.0, 6.0, 7.0]);
+        rig.own_at(0, [5.0, 6.0, 7.2]);
+        assert_eq!(rig.session.raw_position(), Some([5.0, 6.0, 7.2]));
     }
 
     #[test]

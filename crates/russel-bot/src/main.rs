@@ -202,7 +202,10 @@ fn run_bot(config_path: &Path) -> i32 {
     }
     #[cfg(feature = "web")]
     let warning = open_web_warning(config.payments.as_ref(), web.as_ref());
-    let mut bot = Bot::new(config, logs, events, modules);
+    // The handlers are in every build: the commands they answer are
+    // no module's.
+    let handlers = russel_handlers::all(&config);
+    let mut bot = Bot::new(config, logs, events, modules, handlers);
     bot.start_payments(&back, wall_clock());
     #[cfg(feature = "web")]
     if let Some(warning) = warning {

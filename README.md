@@ -297,13 +297,18 @@ and test all of it. Its crates are in `crates/`:
 | Crate | What it is |
 |---|---|
 | `russel-protocol` | A library that talks to a Second Life or OpenSimulator grid: login, the simulator circuit and its messages, capabilities, a session, and the workers that ask the grid for names, profiles and inventory. It needs nothing of the bot, reads no config and writes no file. |
-| `russel-core` | The bot itself: its main loop, the control commands and their socket, placement, permission requests, event handlers and autoreply, payments, RLV and the logs. |
+| `russel-core` | The bot itself: its main loop, the control commands and their socket, placement, permission requests, the events it fires and what a handler of them plugs into, payments, RLV and the logs. |
+| `russel-handlers` | The handlers: what the bot does by itself when an event fires. The [event handlers](#event-handlers) of the `handler` command and [autoreply](#autoreplies) are the first of them. |
 | `russel-xmpp` | The [XMPP gateway](#xmpp-gateway). |
 | `russel-web` | The [web interface](#web-interface). |
-| `russel-bot` | The `rslbot` program: the command line, the config file, and putting the bot together with its modules. |
+| `russel-bot` | The `rslbot` program: the command line, the config file, and putting the bot together with its handlers and its modules. |
 
-`russel-protocol` depends on none of the others and `russel-core` only on it;
-the XMPP gateway and the web interface depend on both and not on each other.
+`russel-protocol` depends on none of the others and `russel-core` only on it.
+`russel-handlers`, the XMPP gateway and the web interface each depend on those
+two; the gateway and the web interface do not depend on each other, and need
+`russel-handlers` for their tests only. Only `russel-bot` depends on the
+gateway and the web interface, and it depends on `russel-handlers` in every
+build: no Cargo feature leaves the handlers out.
 
 ### Building without a module
 
@@ -318,8 +323,9 @@ cargo build --release -p russel-bot --no-default-features --features xmpp  # the
 ```
 
 A build without a module is the same bot in everything else: the control
-socket, its commands and `rslbot ctl --help` do not change, and an `xmpp`
-command is answered as it is when the config has no `[xmpp]` table. Such a
+socket, its commands and `rslbot ctl --help` do not change, `handler` and
+`autoreply` work as in a default build, and an `xmpp` command is answered as
+it is when the config has no `[xmpp]` table. Such a
 build still knows the module's table. A config that has it is refused before
 the bot contacts any server, with exit status 2:
 

@@ -1818,7 +1818,8 @@ mod tests {
         config.startup = startup::parse(&lines.join("\n")).unwrap();
         assert!(config.startup.iter().all(|line| startup::is_setting(&line.request)));
         // Carried out as the head of the script, none of them is refused.
-        let mut bot = russel_core::bot::testing::bot(config);
+        let handlers = russel_handlers::all(&config);
+        let mut bot = russel_core::bot::testing::bot_with(config, handlers);
         assert_eq!(bot.startup_head(std::time::Instant::now()), Ok(()));
         let listed = russel_core::bot::testing::ok(&mut bot, "handler\tlist");
         assert_eq!(listed, "greet\tim:avatar\tenabled\ngreet:pause\tsent:im\tenabled");

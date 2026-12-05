@@ -13,3 +13,5 @@ uuid.workspace = true
 
 [dev-dependencies]
 russel-core = { workspace = true, features = ["testing"] }
+# The tests that run `handler` and `autoreply` through a bot.
+russel-handlers.workspace = true

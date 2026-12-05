@@ -416,6 +416,7 @@ dependencies = [
  "ctrlc",
  "rpassword",
  "russel-core",
+ "russel-handlers",
  "russel-protocol",
  "russel-web",
  "russel-xmpp",
@@ -430,6 +431,15 @@ version = "0.1.0"
 dependencies = [
  "russel-protocol",
  "ureq",
+ "uuid",
+]
+
+[[package]]
+name = "russel-handlers"
+version = "0.1.0"
+dependencies = [
+ "russel-core",
+ "russel-protocol",
  "uuid",
 ]
 
@@ -449,6 +459,7 @@ version = "0.1.0"
 dependencies = [
  "getrandom",
  "russel-core",
+ "russel-handlers",
  "russel-protocol",
  "sha1",
  "uuid",
@@ -460,6 +471,7 @@ version = "0.1.0"
 dependencies = [
  "quick-xml",
  "russel-core",
+ "russel-handlers",
  "russel-protocol",
  "sha1",
  "uuid",

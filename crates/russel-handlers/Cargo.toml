@@ -1,0 +1,13 @@
+[package]
+name = "russel-handlers"
+version.workspace = true
+edition.workspace = true
+description = "The bot's handlers: what it does by itself when an event fires"
+
+[dependencies]
+russel-core.workspace = true
+russel-protocol.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+russel-core = { workspace = true, features = ["testing"] }

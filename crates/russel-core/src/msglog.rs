@@ -69,7 +69,7 @@ pub enum Recorded {
     Group(GroupMessage),
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 impl Recorded {
     /// The message this is; a test's mistake otherwise.
     pub fn message(&self) -> &Record {

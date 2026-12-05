@@ -753,6 +753,20 @@ pub enum HandlerRequest {
     On { name: String, form: HandlerForm },
 }
 
+impl HandlerRequest {
+    /// Whether the command changes anything, for the operator log.
+    pub fn changes(&self) -> bool {
+        !matches!(
+            self,
+            HandlerRequest::List
+                | HandlerRequest::On {
+                    form: HandlerForm::Show,
+                    ..
+                }
+        )
+    }
+}
+
 /// The forms of `handler NAME`. What may hold values of an event, and
 /// what is read as a type the handler gives, stays words.
 #[derive(Debug, Clone, PartialEq)]

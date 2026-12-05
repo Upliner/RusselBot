@@ -73,7 +73,8 @@ impl Rig {
         let (events, incoming) = mpsc::channel();
         let port = Port::new(events.clone(), Interface::Xmpp);
         let gateway = Gateway::new(&table(fake.address()), port);
-        let mut bot = Bot::new(config, Logs::none(), events, vec![Box::new(gateway)]);
+        let handlers = russel_handlers::all(&config);
+        let mut bot = Bot::new(config, Logs::none(), events, vec![Box::new(gateway)], handlers);
         bot.start_modules();
         if grid {
             bot.set_grid(FakeGrid::default());
@@ -1041,7 +1042,8 @@ fn xmpp_commands_at_the_head_of_the_startup_script() {
     let (events, _incoming) = mpsc::channel();
     let port = Port::new(events.clone(), Interface::Xmpp);
     let gateway = Gateway::new(&table(super::DEFAULT_XMPP_SERVER.into()), port);
-    let mut with_gateway = Bot::new(config(), Logs::none(), events, vec![Box::new(gateway)]);
+    let handlers = russel_handlers::all(&config());
+    let mut with_gateway = Bot::new(config(), Logs::none(), events, vec![Box::new(gateway)], handlers);
     with_gateway.startup_head(Instant::now()).unwrap();
     assert_eq!(
         ok(&mut with_gateway, "xmpp\tstatus"),

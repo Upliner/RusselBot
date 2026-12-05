@@ -9,6 +9,7 @@ edition = "2021"
 [workspace.dependencies]
 russel-protocol = { path = "crates/russel-protocol" }
 russel-core = { path = "crates/russel-core" }
+russel-handlers = { path = "crates/russel-handlers" }
 russel-web = { path = "crates/russel-web" }
 russel-xmpp = { path = "crates/russel-xmpp" }
 ctrlc = { version = "3.5.2", features = ["termination"] }

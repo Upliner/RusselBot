@@ -7,8 +7,10 @@ comes from in today's code. `docs/events.md` lists the events that carry
 them.
 
 The change `add-event-handlers` has built the first part of it, specified
-in `openspec/specs/bot-events` and `openspec/specs/event-handlers`.
-Everything else here is design, for later changes.
+in `openspec/specs/bot-events` and `openspec/specs/event-handlers`. The
+change `add-pluggable-handlers` has built what the `state` event carries,
+for handlers written in Rust (`openspec/specs/bot-handlers`). Everything
+else here is design, for later changes.
 
 Built:
 
@@ -23,11 +25,17 @@ Built:
 - `Avatar`; `Object` with `uuid`, `name`, `owner` and `claimed_owner`;
   `Group`; `System`; and `Sender` with `kind`, `name`, `uuid` and
   `person`.
+- `AvatarState`, with `Vector` and the enum `Sitting`, as far as the
+  `state` event carries it: as typed values for a handler written in
+  Rust (`events::AvatarState`). No filter can read it, and no `$` value
+  stands for it.
 
 Not built: `float`, `amount`, `channel` and `list<T>`; the other enums;
-"Order and text"; casts; `$me`; "Lists", the lists the bot keeps among
-them; `placement` and `distance` of an `Object`; `Location`, `Item`,
-`Experience`, `Request`, `Dialog` and `Transaction`.
+"Order and text"; casts; `$me` and `$nearby`; "Lists", the lists the bot
+keeps among them; `state` and `online` of an `Avatar`; `AvatarState`,
+`Vector` and `Sitting` as types a filter knows; `placement` and
+`distance` of an `Object`; `Location`, `Item`, `Experience`, `Request`,
+`Dialog` and `Transaction`.
 
 The types follow what the bot already keeps, not the handler examples of
 the sketch. Where the bot's own types disagree with each other (three
@@ -69,7 +77,8 @@ type, and in a filter when the handler is checked.
 | `RequestKind` | `tp`, `tprequest`, `friend`, `inventory`, `group`, `anim`, `attach`, `controls`, `camera`, `experience`, `multiple` | `Request.kind`, and the elements of `kinds` and `permissions` | `perms::Kind`, which has no `multiple` |
 | `DialogKind` | `buttons`, `text` | `Dialog.kind` | `dialogs::Kind` |
 | `TransactionKind` | `paid`, `unconfirmed`, `failed`, `received`, `spent` | `Transaction.kind` | `txlog::Kind` |
-| `SentBy` | `operator`, `handler`, `rlv`, `bot` | `by` of the `sent` events | Nothing yet; `commands::Origin` is the nearest |
+| `SentBy` | `operator`, `handler`, `rlv`, `bot` | `by` of the `sent` events | `events::SentBy`, from `commands::Origin` |
+| `Sitting` | `object`, `ground`, `none` | `AvatarState.sitting` | `events::SitKind`; the name `Sitting` is taken in the code by what the session tells (`surroundings::Sitting`) |
 
 The names of the types are decided as the table gives them.
 
@@ -192,6 +201,12 @@ Decided: beside `$ev` and `$params` there is `$me`, the bot's own avatar,
 of the type `Avatar`. It serves tests such as `$ev.sender != $me` and
 `$ev.sender.owner == $me`. It is known from the first login on.
 
+Decided: `$me.state` is where the avatar is and how it sits (see
+"AvatarState"): present whenever the avatar is in a region, and null
+otherwise. `$me.online` is true while there is a session and false
+otherwise, and never null. Both are for later changes; what is built of
+them is the `state` event, which carries the same `AvatarState`.
+
 ## Lists
 
 A list with a name holds values for the filters to test against: the avatars
@@ -270,6 +285,26 @@ Also decided:
 More such lists are to be expected, the friends that are online among
 them, and are not designed here.
 
+### `$nearby`
+
+Decided, for later changes: `$nearby` is what is around the avatar.
+
+| Field | Type | Holds | In the code |
+|---|---|---|---|
+| `$nearby.avatars` | `list<Avatar>` | Every avatar in the region, as the simulator last listed them | `surroundings::Seen`, which `scan avatars` reads |
+| `$nearby.objects` | | Reserved: the objects the simulator has described. Not designed | `surroundings::Sighting` |
+
+`$nearby.avatars` is null, and a test on it does not hold, as with a list
+the bot does not know:
+
+- after a login or an arrival in a region, until the simulator's first
+  list of the avatars there has come;
+- while RLV holds `shownearby`;
+- whenever RLV hides any avatar's name. A list that left the hidden ones
+  out would tell who they are not.
+
+Each element has its `state` and `online` as "Avatar" says.
+
 ## Who and what
 
 ### Avatar
@@ -281,6 +316,8 @@ An avatar other than the bot's own, or the bot's own where an event says so.
 | `uuid` | `uuid` | |
 | `name` | `string?` | The legacy name, `First Last`. Present at once where the grid's message carries it (instant messages, chat, offers), otherwise after a lookup |
 | `display_name` | `string?` | Present only after a name lookup has answered |
+| `state` | `AvatarState?` | Where the avatar is and how it sits. For later changes, but for what the `state` event carries of the bot's own |
+| `online` | `bool?` | Whether the avatar is online, as far as the bot can tell. For later changes |
 
 In the code: `session::Source::Avatar`, `perms::Sender::Avatar`,
 `names::Names` (`legacy`, `display`), the `avatar_name`, `display_name` and
@@ -299,6 +336,61 @@ that waits for the name as well as one that does not.
 Decided: the same holds for `name` where the grid's message does not carry
 it, as with the `party` of a transaction. It is null unless the bot knows
 it already, and becomes a `lazy<string>` in that later change.
+
+Decided for `state`:
+
+- For the bot's own avatar, `$me`, it is present whenever the avatar is
+  in a region, and null otherwise.
+- For another avatar it is present once the simulator has described that
+  avatar. It is null while only the simulator's list of the avatars in
+  the region knows of it, which gives a rough place and no more
+  (`surroundings::Seen`), and null for an avatar RLV hides.
+- The `position` of another avatar that sits is where the root of its
+  seat is: the bot does not work out the place of others on their seats.
+
+Decided for `online`, for later changes:
+
+- True for an avatar the simulator lists in the region, unless RLV hides
+  who it is.
+- For a friend who lets the avatar see it, what the friend list says
+  (`friends::Friends`).
+- Null otherwise: the bot does not know. A profile the grid marked as
+  online is no evidence for it, since the mark is as old as the profile.
+- `$me.online` is true while there is a session and false otherwise,
+  never null.
+
+### AvatarState
+
+Where an avatar is and how it sits. Built for the bot's own avatar, as
+the `state` event carries it (see `docs/events.md`, "The avatar and its
+session").
+
+| Field | Type | Notes |
+|---|---|---|
+| `region` | `string` | The name of the region the avatar is in |
+| `position` | `Vector?` | Where the avatar is in the region. While it sits on an object this is worked out from where the object is and how it is turned, and is absent until the simulator has told where the object is |
+| `raw` | `Vector?` | The position as the simulator last reported it: in the region while the avatar stands or sits on the ground, relative to its seat while it sits on an object. Absent after a teleport and on a new seat, until the next report |
+| `sitting` | `Sitting` | `object`, `ground` or `none` |
+| `seat` | `Object?` | What the avatar sits on; present only while `sitting` is `object`. Its `uuid` is absent for a seat the simulator has not named, and its `name` is empty until the simulator has told it. Its `owner` is not known this way |
+
+In the code: `events::AvatarState`, made by `events::avatar_state` from
+`Session::region`, `position`, `raw_position`, `seat_frame_known`,
+`sitting` and `seat_name`.
+
+The avatar has no state while there is no session, and from a login until
+it has entered a region. `ground` is known only where the bot itself sat
+the avatar on the ground, since the simulator does not say it.
+
+### Vector
+
+Three numbers: a position in a region, or a place relative to a seat.
+
+| Field | Type | Notes |
+|---|---|---|
+| `x`, `y`, `z` | `float` | Metres east, north and up |
+
+In the code: `messages::Vector3`. A `Location` is a `Vector` with the
+region it is in.
 
 ### Object
 
@@ -496,7 +588,7 @@ names.
 | `GroupProfile` | `messages::Profile` | A group's profile: `charter`, `fee`, `open`, `members`, `founder` |
 | `Seen` | `surroundings::Seen` | Another avatar in the region: `position`, `height`, `hidden` |
 | `Sighting` | `surroundings::Sighting` | A prim as `scan` lists it: `distance`, `flags`, `parent`, `properties` |
-| `Seat` | `session::Sat`, `session::Seat` | What the avatar sits on |
+| `Seat` | `session::Sat`, `session::Seat` | What the avatar sits on, with what it was asked to sit on. The `state` event carries the seat itself as the `Object` of `AvatarState.seat` |
 | `Restriction` | `rlv::Rule`, `rlv::Who` | An RLV restriction and its holder |
 
 ## Open questions
