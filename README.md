@@ -70,6 +70,12 @@ login, sitting, logging of chat and IMs from avatars and from objects, and
 fetching offline IMs (delivered with the time they were sent). Multi-factor login is not supported: an account that has it enabled
 makes the bot exit with an error.
 
+[Event handlers](#event-handlers), and autoreply as one of them, are
+verified by unit tests and on the local OpenSim (`docs/test-rig.md`, items
+520 to 541, 2026-12-05). Handlers for the instant messages of scripts and
+of the grid are unit-tested only, since the rig cannot produce those, and
+nothing of the handlers has been tried on Second Life.
+
 [RLV](#rlv) is verified by unit tests and on the local OpenSim
 (`docs/test-rig.md`, items 108 to 124, 2026-11-19), with a script of the
 bot's own that says to it what it is told: the version queries, the force
@@ -291,7 +297,7 @@ and test all of it. Its crates are in `crates/`:
 | Crate | What it is |
 |---|---|
 | `russel-protocol` | A library that talks to a Second Life or OpenSimulator grid: login, the simulator circuit and its messages, capabilities, a session, and the workers that ask the grid for names, profiles and inventory. It needs nothing of the bot, reads no config and writes no file. |
-| `russel-core` | The bot itself: its main loop, the control commands and their socket, placement, permission requests, autoreply, payments, RLV and the logs. |
+| `russel-core` | The bot itself: its main loop, the control commands and their socket, placement, permission requests, event handlers and autoreply, payments, RLV and the logs. |
 | `russel-xmpp` | The [XMPP gateway](#xmpp-gateway). |
 | `russel-web` | The [web interface](#web-interface). |
 | `russel-bot` | The `rslbot` program: the command line, the config file, and putting the bot together with its modules. |
@@ -458,9 +464,10 @@ before the tables (`[xmpp]`) at the end of the file. `startup_file =
   belongs to the argument, so an autoreply text can have several lines.
   Blank lines and lines that start with `#` are skipped.
 * The **setting commands** at the head of the script are carried out
-  before the first login: `perms`, `autoreply`, `xmpp`, and `rlv` other
-  than `rlv cmd`. RLV is then on, the rules are there, and the channels of
-  the [XMPP gateway](#xmpp-gateway) are as you want them, when the avatar
+  before the first login: `perms`, `autoreply`, `handler`, `xmpp`, and
+  `rlv` other than `rlv cmd`. RLV is then on, the rules and the
+  [event handlers](#event-handlers) are there, and the channels of the
+  [XMPP gateway](#xmpp-gateway) are as you want them, when the avatar
   arrives. (`xmpp` in a config without an `[xmpp]` table is a config error.) The head ends at the first other command, so put the setting
   commands first: one further down waits with the rest.
 * **The rest** starts once the avatar is at the place the config describes
@@ -472,8 +479,9 @@ before the tables (`[xmpp]`) at the end of the file. `startup_file =
   has arrived.
 * The script is checked before the bot contacts any server. An unknown
   command, a wrong number of arguments, an unclosed quote, and a setting
-  command at the head that is refused (`perms autoaccept money all`) are
-  config errors: the bot names the line and exits with status 2.
+  command at the head that is refused (`perms autoaccept money all`, or
+  `handler greet enable` for a handler that has no action) are config
+  errors: the bot names the line and exits with status 2.
 * A command of the rest that is refused when it is due (`sit` on an object
   that is not there) stops the script: the commands after it are not
   carried out, the bot keeps running, and the log says how many were left
@@ -604,6 +612,16 @@ Configs written for earlier versions still load, but these things changed:
 * `log_chat` and `log_im` are deprecated in favour of the `[logs]` table,
   which also takes the new transactions file. They still work; the bot
   logs what to write instead.
+* Autoreply is an [event handler](#event-handlers) now, which the
+  `autoreply` command and the `[autoreply]` table set up. It answers as it
+  did, but for two things. An `im` you send while autoreply is off no
+  longer starts the recipient's pause: after `rslbot ctl im "Jane Doe" ...`
+  and then `autoreply on`, Jane Doe's next message is answered. And
+  autoreply has a rate limit: when it would answer more than 50 avatars
+  within a minute it switches itself off, says so in the log and in
+  `autoreply status`, and stays off until `autoreply on`.
+  `rslbot ctl handler autoreply rate limit 500` raises the limit. See
+  [Autoreplies](#autoreplies).
 * `status` has a second line, `avatar`, with the avatar's name, and, for
   an interface that may pay, two lines `balance` and `limit` at its end. A
   script that reads `status` by line number needs adjusting.
@@ -623,10 +641,11 @@ The bot reads local chat the avatar hears and instant messages sent to it,
 from avatars and from objects, and writes each one to standard error. It
 talks only when told to through the [control socket](#control-socket) or
 the [XMPP gateway](#xmpp-gateway), and answers instant messages by itself
-only with an [autoreply](#autoreplies) and when RLV `recvim` hides them
-(see [Restrictions](#restrictions)). The instant messages it sends on
-command are recorded too, as kind `im_out`, and those automatic answers as
-kind `im_auto`. The chat and the notices of the avatar's groups are
+only with an [autoreply](#autoreplies) or another
+[event handler](#event-handlers), and when RLV `recvim` hides them
+(see [Restrictions](#restrictions)). The instant messages it sends as
+plain messages are recorded too, as kind `im_out`, and those it sends as
+automatic responses as kind `im_auto`, whoever gave the command. The chat and the notices of the avatar's groups are
 recorded apart, as [group messages](#group-chat-and-notices). Offers
 (teleport offers and requests included; those appear on standard error
 only), invitations, conferences and typing notifications are not
@@ -795,7 +814,7 @@ target/release/rslbot ctl rlv cmd @versionnum=5     # an RLV command, by hand
 |---|---|
 | `say MESSAGE...` | Local chat, read the way a viewer's chat bar reads it (below) |
 | `shout MESSAGE...`, `whisper MESSAGE...` | Local chat on channel 0, shouted or whispered; the message is sent as it is |
-| `im AVATAR MESSAGE...` | Instant message |
+| `im [--type TYPE] AVATAR MESSAGE...` | Instant message. `--type autoresponse` sends it as an automatic response; see [Talking](#talking) |
 | `stand`, `unsit` | Stand up (two names for the same command) |
 | `sit UUID` | Sit on that object. Answers when the simulator has confirmed, or after 15 s with an error |
 | `sit ground` | Sit on the ground |
@@ -830,6 +849,8 @@ target/release/rslbot ctl rlv cmd @versionnum=5     # an RLV command, by hand
 | `rlv status` | Print the RLV mode, the two `rlv persist` settings, and the restrictions that are kept |
 | `rlv reset` | Forget every restriction |
 | `rlv cmd COMMAND...` | Carry out RLV commands as if an object had sent them, and print what became of each. Restrictions given this way are held apart from every object's |
+| `autoreply message TEXT...`, `autoreply pause DURATION`, `autoreply refresh`, `on`, `off`, `status` | Answer instant messages by itself. See [Autoreplies](#autoreplies) |
+| `handler list`, `handler NAME ...` | Say what the bot does by itself when something happens: an event, a filter, a pause and an action. See [Event handlers](#event-handlers) |
 | `xmpp enable CHANNEL...`, `xmpp disable CHANNEL...` | Switch channels of the [XMPP gateway](#xmpp-gateway) on or off: `control`, `local`, `dialogs`, `objects`, `groups`. See [Channels](#channels) |
 | `xmpp objects MODE` | Where the instant messages of objects go on the gateway: `local`, `channel` or `separate` |
 | `xmpp status` | Print whether the gateway is connected, each channel with its state and address, and the address of each group |
@@ -860,6 +881,23 @@ keep other spacing. A message can be 1023 bytes long. Everything after
 `ctl` belongs to the command, so a message may start with `-`. Mind the
 shell: quote what it would expand, and in Git Bash on Windows write `//1`
 for a leading `/1`, which it would otherwise turn into a path.
+
+`im` takes `--type TYPE` in front of the avatar, which says how the
+message goes out:
+
+| `--type` | The message goes out as |
+|---|---|
+| `regular` | A plain instant message |
+| `autoresponse` | An automatic response, the way a viewer's Do Not Disturb autoresponse goes out: viewers show it as automatic, and neither viewers nor this bot answer one |
+| `default` | What an `im` without `--type` is: plain, and automatic when it is a command of an [event handler](#event-handlers)'s action |
+
+```sh
+rslbot ctl im --type autoresponse "Jane Doe" back in an hour
+```
+
+`--type` anywhere else is part of the message, and another type is
+refused. An automatic response is recorded as kind `im_auto`, a plain
+message as `im_out`.
 
 ### Moving, and staying put
 
@@ -2478,6 +2516,293 @@ switched off (`xmpp disable dialogs`; see "Dialogs" there).
 Not there: answering by rule, and the other things a script can pop up
 (`llLoadURL`, `llMapDestination`).
 
+### Event handlers
+
+A handler says what the bot does by itself when something happens. It
+names an event, a filter, a pause and an action, and is set up with
+`handler` commands, usually in the [startup script](#startup-script):
+
+```toml
+startup = '''
+handler greet event im:avatar
+handler greet param add message string
+handler greet param set message Hello! Jane Doe looks after this bot.
+handler greet filter add $ev.offline == false
+handler greet filter add $ev.sender != jane.doe
+handler greet pause period 2h
+handler greet pause key $ev.sender
+handler greet action im $ev.sender $params.message
+handler greet enable
+'''
+```
+
+This handler answers every avatar but Jane Doe that sends the bot an
+instant message, once in two hours for each avatar.
+
+| Form | Does |
+|---|---|
+| `handler NAME event EVENT` | Makes the handler `NAME`, disabled, when there is none, and sets the event it is for |
+| `handler NAME action COMMAND...` | Sets what it does: one command, or several, see [Actions](#actions) |
+| `handler NAME param add PARAM [TYPE]` | Gives it a parameter. `TYPE` is `string`, `int`, `bool`, `duration`, `uuid`, or `any` when it is left out |
+| `handler NAME param set PARAM VALUE...` | Sets the parameter's value: the words joined with single spaces, read as its type |
+| `handler NAME filter add LEFT == RIGHT`, `handler NAME filter add LEFT != RIGHT` | Adds a test; see [Filters](#filters) |
+| `handler NAME filter remove N`, `handler NAME filter clear` | Removes the test `show` gives the number `N`, or all of them |
+| `handler NAME pause period DURATION` | How long the handler does not act again after it has acted; `0`, which a new handler has, for no pause |
+| `handler NAME pause key VALUE...` | The values that have a pause each; see [Pauses](#pauses) |
+| `handler NAME pause start [KEY...]`, `handler NAME pause reset` | Starts a pause by hand, or forgets every pause and says how many were running |
+| `handler NAME pause on EVENT [KEY...]` | Makes a handler that starts `NAME`'s pause when `EVENT` fires; see [Dependent handlers](#dependent-handlers) |
+| `handler NAME rate period DURATION`, `handler NAME rate limit NUMBER` | How often the handler may act; see [Rate limit](#rate-limit) |
+| `handler NAME enable` | Checks the handler and switches it on |
+| `handler NAME disable` | Switches it off and keeps everything else: its values, its filter, its pauses |
+| `handler NAME delete` | Removes it, and the handlers that depend on it |
+| `handler NAME show`, `handler list` | Prints one handler in full, or a line for each: name, event, and whether it is `enabled`, `disabled` or `disabled by its rate limit` |
+
+A name is 1 to 32 letters, digits, `_` and `-`, and not `list`.
+
+`event`, `action`, `param add`, `filter`, `pause key` and `pause on`
+change a disabled handler only: `handler greet disable` first. Events
+arrive between two commands, and a handler whose filter has just been
+cleared would act on everyone. `param set`, `pause period`, `rate period`
+and `rate limit` work on an enabled handler and apply at once. `enable`
+checks what can be checked without an event: that there is an action,
+that every parameter has a value, that every field named exists, and that
+every value has the type its place asks for. What does not fit is named,
+and the handler stays disabled. In the startup script that is a config
+error, as with every setting command.
+
+`handler` commands work whether or not the avatar is connected, no RLV
+restriction refuses them, and they do not use up an
+[override](#override). Nothing of a handler is saved: a restarted bot has
+the handlers its startup script makes. The [XMPP control
+contact](#channels) and the Console tab of the [web
+interface](#web-interface) take them as they are written here. A shell
+would put something of its own in place of `$ev`, so quote it there:
+
+```sh
+rslbot ctl handler greet action im '$ev.sender' hello
+rslbot ctl handler greet filter add '$ev.sender' != jane.doe
+rslbot ctl handler greet show
+```
+
+#### Events
+
+| Event | Fires for |
+|---|---|
+| `im:avatar` | An instant message an avatar sent the bot |
+| `im:object` | An instant message a script sent it (`llInstantMessage`) |
+| `im:system` | An instant message with neither an avatar nor an object behind it |
+| `sent:im` | An instant message an `im` command sent, whoever gave it: you, an XMPP owner, or a handler |
+
+`im` stands for the three events that start with it, and `sent` for
+`sent:im`. An `im` event fires for every message the bot records as `im`
+or `object` in the [IM log](#chat-and-im-logs), at once, without waiting
+for a name. It does not fire for a message RLV `recvim` hides, nor for
+what is not recorded: group chat, typing notices, offers, and the
+automatic responses of other viewers and bots. The reply RLV viewers send
+to a hidden message fires no `sent:im`.
+
+| Field | Type | On | Holds |
+|---|---|---|---|
+| `type` | `string` | every event | The event's full name, such as `im:avatar` |
+| `time` | `time` | every event | When the bot learned of it |
+| `sender` | `Sender` | `im` | Who sent the message: an `Avatar` on `im:avatar`, an `Object` on `im:object`, a `System` on `im:system` |
+| `text` | `string` | `im`, `sent:im` | The message |
+| `offline` | `bool` | `im` | `true` for a message stored while the avatar was offline (`fetch_offline_im`) |
+| `sent_at` | `time` | `im` | When such a message was sent; absent otherwise |
+| `to` | `Avatar` | `sent:im` | The recipient |
+| `auto` | `bool` | `sent:im` | `true` for an automatic response |
+| `by` | `SentBy` | `sent:im` | `operator` for a command of yours, `handler` for one of a handler's action |
+
+| Type | Fields |
+|---|---|
+| `Avatar` | `uuid`; `name`, the name as `First Last`; `display_name`, present only when the bot has looked the avatar up before |
+| `Object` | `uuid`, absent when the message does not say which object it was; `name`; `owner`, an `Avatar` or a `Group`, present when the message names an owner |
+| `Group` | `uuid`; `name`, when the bot knows it |
+| `System` | `name` |
+| `Sender` | One of `Avatar`, `Object` and `System`: `kind` (`avatar`, `object` or `system`), `name`, `uuid`, and `person`, an `Avatar`: the sender itself, or the avatar that owns the object. A group's object and the grid have no `person` |
+
+A field is reached with a path: `$ev.sender.name`, `$ev.sender.owner.uuid`.
+A field that only some senders have, such as `owner`, is absent on the
+others. A member's name in a path narrows the value to that member:
+`$ev.sender.Avatar` is the sender when it is an avatar and absent
+otherwise, so `$ev.sender.Avatar.uuid` is the UUID of an avatar only.
+
+#### Values
+
+In a test, a pause key and an action, an argument that is `$ev`,
+`$ev.FIELD` or `$params.PARAM` stands for a value. Any other word that
+starts with `$` and a letter is refused.
+
+A value goes into a command as one argument whatever it holds, and is
+never read again as text: not split at its spaces, and not read for an
+option, a channel or a name. An avatar who sends the bot `--type regular
+hello` or a text with quotes and tabs cannot change what the command is;
+`im $ev.sender $ev.text` sends that text back as it is.
+
+For the same reason a value has a type, and its type has to be the one
+its place takes. `im` takes an `Avatar` and then text:
+`im $ev.sender.uuid hello` is refused by `enable`, since a `uuid` is not
+an `Avatar`, and so is `im $ev.sender hello` in a handler for `im`, whose
+sender may be an object. In a handler for `im:avatar` the sender is an
+`Avatar`, and `$ev.sender.person` and `$ev.sender.Avatar` are avatars
+under every event. A parameter added without a type is `any` and fits no
+place that asks for a type.
+
+A value can be absent: a display name the bot has not learned, the owner
+of an avatar. A test that reads an absent value does not hold, whatever
+its operator, and nothing is logged. An action or a pause key that reads
+one gives that firing up, with a line in the log that names the value;
+nothing is sent in its place and the handler stays enabled.
+
+#### Filters
+
+A handler acts on an event only when every test of its filter holds, and
+on every event it is handed when it has none. A test is one comparison
+with `==` or `!=`:
+
+```
+handler greet filter add $ev.offline == false
+handler greet filter add $ev.sender != jane.doe
+handler greet filter add $ev.sender.person == "Jane Doe"
+handler greet filter add $ev.text == $params.word
+handler greet:pause filter add $ev.by == operator
+```
+
+* The left side is a value: a `string`, an `int`, a `bool`, a `uuid`, a
+  `duration`, a `time`, one of the kinds (`$ev.sender.kind`, `$ev.by`), an
+  `Avatar`, an `Object` or a `Group`.
+* The right side is a value of the same type, or a word, which is read as
+  the left side's type: `false` as a `bool`, `operator` as a `SentBy`. An
+  avatar is written as a UUID or a name (`"Jane Doe"`, `jane.doe`, one
+  word for the last name `Resident`), an object and a group as a UUID. A
+  `time` has no written form.
+* Text is compared letter for letter. An avatar, an object and a group are
+  compared by UUID; an avatar written by name by the name the event
+  carries, in any letter case. An object without a UUID equals nothing.
+* A `Sender` is not compared: `$ev.sender == "Jane Doe"` in a handler for
+  `im` is refused by `enable`. `$ev.sender.Avatar` is Jane Doe herself and
+  no object of hers; `$ev.sender.person` is Jane Doe and everything she
+  owns.
+* A name is compared only where the bot knows it. An avatar's instant
+  message carries its name. An object's message does not carry its
+  owner's, and an `im` to a UUID not the recipient's: the bot knows those
+  names only when it has looked the avatar up before, and until then a
+  test of `$ev.sender.person` or `$ev.to` against a name does not hold,
+  whatever its operator. A UUID on the right always works.
+
+`show` numbers the tests, and `filter remove N` takes the number.
+
+#### Pauses
+
+While a pause is running the handler does not act. Without a pause key it
+has one pause; with a key it has one for each key it met:
+`pause key $ev.sender` gives every sender a pause of its own.
+
+* A pause starts when an action has succeeded, and when `pause start`
+  names it. An action that was refused starts none, and neither does an
+  event the handler did not act on.
+* A pause is running while less than the current `pause period` has passed
+  since it started, so a new period applies at once to every pause.
+* A firing looks at its pause when its turn comes. Of two messages that
+  arrive together, the second finds the pause the first answer started.
+* `handler NAME pause start KEY...` takes as many values as the key has,
+  of the same types, and an avatar as a UUID. `pause reset` forgets every
+  pause.
+* Pauses are kept across logins and while the handler is disabled. They
+  are forgotten when the bot stops, on `pause reset`, when the handler is
+  deleted, and when its pause key is set anew.
+
+#### Dependent handlers
+
+A handler named `A:B` depends on the handler `A`. It can be made only
+when `A` exists, it has an `enable` of its own, and it acts only while it
+and `A` are both enabled. `handler A delete` deletes it too.
+
+This is how an event other than a handler's own starts its pause.
+`pause on` makes such a handler, enabled, and says its name:
+
+```
+handler greet pause on sent:im $ev.to
+```
+
+does what these three lines do:
+
+```
+handler greet:pause event sent:im
+handler greet:pause action handler greet pause start $ev.to
+handler greet:pause enable
+```
+
+With it, an `im` you send an avatar starts that avatar's pause in
+`greet`, so that the bot does not answer an avatar you are talking to. A
+second `pause on` makes `greet:pause2`. What it made is a handler like
+any other: `handler greet:pause filter add $ev.by == operator` narrows it
+to your own messages. Enabling `greet` checks that what its family passes
+to `pause start` fits its pause key.
+
+#### Rate limit
+
+Every handler has a rate limit, 50 firings in `1m` unless `rate limit`
+and `rate period` set another. A firing counts when its action starts;
+what the filter or a pause turns away does not count. The firing that
+would be one too many is not carried out: the handler is disabled
+instead, the log says so, and `show` and `list` say `disabled by its rate
+limit`. It stays so until `enable`, which starts the count again. A
+dependent handler has a limit of its own and is disabled alone.
+
+#### Actions
+
+An action is one command:
+
+```
+handler greet action im $ev.sender $params.message
+```
+
+or several, as the lines of one quoted argument, read as the startup
+script is read:
+
+```
+handler greet action "
+  try im $ev.sender hello
+  im $ev.sender $params.message
+"
+```
+
+The commands are carried out in order, each after the answer of the one
+before. A command that is refused ends the action, which has then failed
+and starts no pause; a command with `try` in front may be refused without
+ending it. A handler carries out one action at a time, and further
+firings wait their turn.
+
+An action may use:
+
+| Command | In an action |
+|---|---|
+| `im [--type TYPE] AVATAR MESSAGE...` | The avatar is a value of the type `Avatar`, or written out as for `rslbot ctl im`. The message is words and `string` values, joined with single spaces. Without `--type` the message is an automatic response, see [Talking](#talking) |
+| `handler NAME pause start KEY...`, `handler NAME pause reset` | On the handler itself, the one it depends on, and those that depend on that one |
+
+Every other command is refused when the action is set. A handler for a
+`sent` event may not use `im`: each message it sent would fire it again.
+
+A command of an action is the handler's, not yours. [RLV
+restrictions](#restrictions) apply to it as to what the bot does by
+itself, it is never the command an [override](#override) lets through,
+and it leaves the override and the placement mode as they are.
+
+#### Handlers in the log
+
+```
+handler greet: acting on im:avatar
+handler greet: im Jane Doe <11111111-...> hello refused: sendim, held by Collar <...>
+handler greet: gave up on im:avatar: `$ev.sender.display_name` is absent
+handler greet: disabled by its rate limit of 50 in 1m; `handler greet enable` switches it on again
+```
+
+The log has a line for every action a handler starts, for every command
+of an action that is refused, with the values that went into it, for
+every firing given up, and for a handler its rate limit disabled. It has
+none for an event that a filter or a pause turned away.
+
 ### Autoreplies
 
 With an autoreply text the bot answers an avatar that sends it an instant
@@ -2499,11 +2824,13 @@ pause` it is one hour. A text of several lines goes in double quotes.
 * Only instant messages from avatars are answered. Objects, the grid,
   group chats, and messages stored while the avatar was offline get no
   answer.
-* An avatar's pause starts when the bot answers it, and when the bot sends
-  it an instant message on command: `rslbot ctl im`, or an owner's message
-  through the [XMPP gateway](#xmpp-gateway). An avatar you are talking to
-  is not told the bot will not answer. Messages from the avatar during its
-  pause do not make the pause longer.
+* An avatar's pause starts when the bot answers it, and, while autoreply
+  is on, when the bot sends it an instant message on command:
+  `rslbot ctl im`, or an owner's message through the
+  [XMPP gateway](#xmpp-gateway). An avatar you are talking to is not told
+  the bot will not answer. Messages from the avatar during its pause do
+  not make the pause longer. An `im` sent while autoreply is off starts
+  no pause.
 * The answer goes out the way a viewer's Do Not Disturb autoresponse does:
   viewers show it as automatic, and neither viewers nor this bot answer
   one, so two bots cannot answer each other forever.
@@ -2539,6 +2866,48 @@ These commands work whether or not the avatar is connected, no RLV
 restriction refuses them, and they are not saved: a restarted bot starts
 from its config and the `autoreply` commands in its startup script. The
 pauses are kept across logins until the bot stops.
+
+`autoreply` is a short form over an [event handler](#event-handlers)
+named `autoreply`. The first `autoreply` command other than `status`
+makes that handler, as these lines would:
+
+```
+handler autoreply event im:avatar
+handler autoreply param add message string
+handler autoreply filter add $ev.offline == false
+handler autoreply pause period 1h
+handler autoreply pause key $ev.sender
+handler autoreply pause on sent:im $ev.to
+handler autoreply action im $ev.sender $params.message
+```
+
+| `autoreply` | Is `handler autoreply` |
+|---|---|
+| `message TEXT...` | `param set message TEXT...`, then `enable` |
+| `pause DURATION` | `pause period DURATION` |
+| `refresh` | `pause reset` |
+| `on`, `off` | `enable`, `disable` |
+| `status` | Reads the handler: without one, autoreply is off |
+
+After that the handler is one like any other, and you may change it:
+
+```sh
+rslbot ctl handler autoreply disable
+rslbot ctl handler autoreply filter add '$ev.sender' != jane.doe   # not Jane Doe
+rslbot ctl handler autoreply enable
+rslbot ctl handler autoreply show
+```
+
+`autoreply` does not change a handler `autoreply` that exists. A form
+that the handler no longer takes, because you gave it another shape, is
+answered with the error of the `handler` command it stands for.
+
+The handler's [rate limit](#rate-limit) applies: when autoreply would
+answer more than 50 avatars within a minute it switches itself off. The
+log says so, `autoreply status` shows `autoreply: off, switched off by
+its rate limit of 50 in 1m`, and `autoreply on` or `autoreply message`
+switches it on again. `rslbot ctl handler autoreply rate limit 500`
+raises the limit.
 
 ### Payments
 

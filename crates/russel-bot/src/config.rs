@@ -1807,6 +1807,23 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_handler_lines_of_the_example_make_a_handler_that_can_be_enabled() {
+        let text = include_str!("../../../russelbot.example.toml");
+        // The lines commented out inside the script, without their `# # `.
+        let commented = text.lines().filter_map(|line| line.strip_prefix("# # "));
+        let lines: Vec<&str> = commented.filter(|line| line.starts_with("handler ")).collect();
+        assert_eq!(lines.len(), 10, "{lines:?}");
+        let mut config = parse(text).unwrap().config;
+        config.startup = startup::parse(&lines.join("\n")).unwrap();
+        assert!(config.startup.iter().all(|line| startup::is_setting(&line.request)));
+        // Carried out as the head of the script, none of them is refused.
+        let mut bot = russel_core::bot::testing::bot(config);
+        assert_eq!(bot.startup_head(std::time::Instant::now()), Ok(()));
+        let listed = russel_core::bot::testing::ok(&mut bot, "handler\tlist");
+        assert_eq!(listed, "greet\tim:avatar\tenabled\ngreet:pause\tsent:im\tenabled");
+    }
+
     fn perms_of(tables: &str) -> Rules {
         parse(&format!("{}{tables}", base())).unwrap().perms.clone()
     }

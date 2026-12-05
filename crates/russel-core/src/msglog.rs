@@ -115,6 +115,12 @@ impl Recorder {
         (now.duration_since(*at) < CACHE_LIFETIME).then_some(names)
     }
 
+    /// The names of an avatar the grid has given before, while they are
+    /// still good.
+    pub fn known(&self, id: Uuid, now: Instant) -> Option<Names> {
+        self.cached(id, now).cloned().flatten()
+    }
+
     fn awaited(&self, id: Uuid) -> bool {
         self.in_flight.contains(&id) || self.wanted.contains(&id)
     }
@@ -545,6 +551,7 @@ mod tests {
             id: Some(id(0xB0)),
             name: "Clock".into(),
             owner: id(owner),
+            group_owned: false,
         };
         Message {
             kind: "say".into(),

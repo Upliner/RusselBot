@@ -1,12 +1,10 @@
-//! Answering instant messages by itself: the autoreply setting (whether it
-//! is on, the text, the pause), the pause each avatar is in after it was
-//! answered or written to, and the duration form the config and the
-//! `autoreply` command take. Nothing here talks to the grid.
+//! What is left of autoreply since it became the event handler
+//! `autoreply` (see `handlers` and `Bot::autoreply_form`): the duration
+//! form the config, the `autoreply` command and the handlers take, the
+//! default pause, and the check of an autoreply text.
 
 use russel_protocol::udp::messages::MAX_TEXT;
-use std::collections::HashMap;
-use std::time::{Duration, Instant};
-use uuid::Uuid;
+use std::time::Duration;
 
 const MINUTE: u64 = 60;
 const HOUR: u64 = 60 * MINUTE;
@@ -84,119 +82,12 @@ pub fn check_message(text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The autoreply setting and the avatars' pauses.
-#[derive(Debug)]
-pub struct Autoreply {
-    on: bool,
-    text: Option<String>,
-    pause: Duration,
-    /// When each avatar's pause started: its last autoreply, or the last
-    /// instant message the bot sent it on command.
-    started: HashMap<Uuid, Instant>,
-}
-
-impl Autoreply {
-    /// On when there is a text, as a config with an `[autoreply]` table.
-    pub fn new(text: Option<String>, pause: Duration) -> Autoreply {
-        Autoreply {
-            on: text.is_some(),
-            text,
-            pause,
-            started: HashMap::new(),
-        }
-    }
-
-    fn in_pause(&self, who: Uuid, now: Instant) -> bool {
-        self.started
-            .get(&who)
-            .is_some_and(|&start| now.saturating_duration_since(start) < self.pause)
-    }
-
-    /// The text to answer `from` with, if autoreply is on and `from` is not
-    /// in its pause. The pause starts only with `sent`, once the answer has
-    /// gone out.
-    pub fn answer(&self, from: Uuid, now: Instant) -> Option<&str> {
-        match &self.text {
-            Some(text) if self.on && !self.in_pause(from, now) => Some(text),
-            _ => None,
-        }
-    }
-
-    /// The bot sent `to` an instant message: its pause starts again.
-    /// Pauses that have run out are forgotten on the way.
-    pub fn sent(&mut self, to: Uuid, now: Instant) {
-        let pause = self.pause;
-        self.started.retain(|_, start| now.saturating_duration_since(*start) < pause);
-        self.started.insert(to, now);
-    }
-
-    /// Forgets every pause; returns how many avatars were in theirs.
-    pub fn refresh(&mut self, now: Instant) -> usize {
-        let paused = self.paused(now);
-        self.started.clear();
-        paused
-    }
-
-    /// Sets the text and switches autoreply on.
-    pub fn set_text(&mut self, text: String) {
-        self.text = Some(text);
-        self.on = true;
-    }
-
-    pub fn set_pause(&mut self, pause: Duration) {
-        self.pause = pause;
-    }
-
-    /// Switches autoreply on or off; returns whether that changed anything.
-    /// It cannot be switched on without a text.
-    pub fn switch(&mut self, on: bool) -> Result<bool, String> {
-        if on && self.text.is_none() {
-            return Err("there is no autoreply text; `autoreply message TEXT` sets one and switches autoreply on".to_string());
-        }
-        let changed = self.on != on;
-        self.on = on;
-        Ok(changed)
-    }
-
-    #[cfg(test)]
-    pub fn is_on(&self) -> bool {
-        self.on
-    }
-
-    /// How many avatars are in their pause.
-    pub fn paused(&self, now: Instant) -> usize {
-        self.started.keys().filter(|&&who| self.in_pause(who, now)).count()
-    }
-
-    /// What `autoreply status` answers.
-    pub fn status(&self, now: Instant) -> String {
-        let state = if self.on { "on" } else { "off" };
-        let text = self.text.as_deref().unwrap_or("(none)");
-        format!(
-            "autoreply: {state}\nmessage: {text}\npause: {}\navatars in their pause: {}",
-            format_duration(self.pause),
-            self.paused(now)
-        )
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn secs(n: u64) -> Duration {
         Duration::from_secs(n)
-    }
-
-    fn avatar(n: u8) -> Uuid {
-        Uuid::from_bytes([n; 16])
-    }
-
-    const JANE: u8 = 1;
-    const JOHN: u8 = 2;
-
-    fn two_hours() -> Autoreply {
-        Autoreply::new(Some("Away".to_string()), secs(2 * HOUR))
     }
 
     #[test]
@@ -244,119 +135,5 @@ mod tests {
         assert!(check_message("  \n").unwrap_err().contains("blank"));
         assert!(check_message(&"x".repeat(MAX_TEXT)).is_ok());
         assert!(check_message(&"x".repeat(MAX_TEXT + 1)).unwrap_err().contains("1023"));
-    }
-
-    #[test]
-    fn first_message_is_answered_and_the_second_within_the_pause_is_not() {
-        let mut auto = two_hours();
-        let t = Instant::now();
-        assert_eq!(auto.answer(avatar(JANE), t), Some("Away"));
-        auto.sent(avatar(JANE), t);
-        assert_eq!(auto.answer(avatar(JANE), t + secs(HOUR)), None);
-        assert_eq!(auto.answer(avatar(JANE), t + secs(3 * HOUR)), Some("Away"));
-    }
-
-    #[test]
-    fn messages_within_the_pause_do_not_extend_it() {
-        let mut auto = two_hours();
-        let t = Instant::now();
-        let mut answered = Vec::new();
-        for half_hour in 0..=6 {
-            let now = t + secs(half_hour * 30 * MINUTE);
-            if auto.answer(avatar(JANE), now).is_some() {
-                auto.sent(avatar(JANE), now);
-                answered.push(half_hour);
-            }
-        }
-        assert_eq!(answered, [0, 4]);
-    }
-
-    #[test]
-    fn pauses_are_per_avatar() {
-        let mut auto = two_hours();
-        let t = Instant::now();
-        auto.sent(avatar(JANE), t);
-        assert_eq!(auto.answer(avatar(JOHN), t + secs(MINUTE)), Some("Away"));
-    }
-
-    #[test]
-    fn a_shorter_pause_applies_at_once() {
-        let mut auto = two_hours();
-        let t = Instant::now();
-        auto.sent(avatar(JANE), t);
-        let later = t + secs(40 * MINUTE);
-        assert_eq!(auto.answer(avatar(JANE), later), None);
-        auto.set_pause(secs(30 * MINUTE));
-        assert_eq!(auto.answer(avatar(JANE), later), Some("Away"));
-    }
-
-    #[test]
-    fn pause_zero_answers_every_message() {
-        let mut auto = Autoreply::new(Some("Away".to_string()), Duration::ZERO);
-        let t = Instant::now();
-        for _ in 0..3 {
-            assert_eq!(auto.answer(avatar(JANE), t), Some("Away"));
-            auto.sent(avatar(JANE), t);
-        }
-        assert_eq!(auto.paused(t), 0);
-    }
-
-    #[test]
-    fn off_answers_nothing_and_keeps_the_pauses() {
-        let mut auto = two_hours();
-        let t = Instant::now();
-        auto.sent(avatar(JANE), t);
-        assert_eq!(auto.switch(false), Ok(true));
-        assert_eq!(auto.switch(false), Ok(false));
-        assert_eq!(auto.answer(avatar(JOHN), t), None);
-        assert_eq!(auto.switch(true), Ok(true));
-        assert_eq!(auto.answer(avatar(JOHN), t), Some("Away"));
-        assert_eq!(auto.answer(avatar(JANE), t), None);
-    }
-
-    #[test]
-    fn refresh_forgets_every_pause() {
-        let mut auto = two_hours();
-        let t = Instant::now();
-        auto.sent(avatar(JANE), t);
-        auto.sent(avatar(JOHN), t);
-        let later = t + secs(10 * MINUTE);
-        assert_eq!(auto.refresh(later), 2);
-        assert_eq!(auto.answer(avatar(JANE), later), Some("Away"));
-        assert_eq!(auto.refresh(later), 0);
-    }
-
-    #[test]
-    fn on_needs_a_text() {
-        let mut auto = Autoreply::new(None, DEFAULT_PAUSE);
-        assert!(!auto.is_on());
-        assert!(auto.switch(true).unwrap_err().contains("autoreply message"));
-        assert!(!auto.is_on());
-        assert_eq!(auto.answer(avatar(JANE), Instant::now()), None);
-        auto.set_text("Back soon".to_string());
-        assert!(auto.is_on());
-        assert_eq!(auto.answer(avatar(JANE), Instant::now()), Some("Back soon"));
-    }
-
-    #[test]
-    fn run_out_pauses_are_forgotten() {
-        let mut auto = two_hours();
-        let t = Instant::now();
-        auto.sent(avatar(JANE), t);
-        auto.sent(avatar(JOHN), t + secs(3 * HOUR));
-        assert_eq!(auto.started.len(), 1);
-    }
-
-    #[test]
-    fn status_says_everything() {
-        let mut auto = two_hours();
-        let t = Instant::now();
-        auto.sent(avatar(JANE), t);
-        assert_eq!(auto.status(t), "autoreply: on\nmessage: Away\npause: 2h\navatars in their pause: 1");
-        let none = Autoreply::new(None, DEFAULT_PAUSE);
-        assert_eq!(
-            none.status(t),
-            "autoreply: off\nmessage: (none)\npause: 1h\navatars in their pause: 0"
-        );
     }
 }

@@ -387,6 +387,9 @@ pub enum Source {
         id: Option<Uuid>,
         name: String,
         owner: Uuid,
+        /// The simulator said that `owner` is a group: an instant message
+        /// says so, chat does not.
+        group_owned: bool,
     },
     /// The grid itself.
     System {
@@ -2258,6 +2261,7 @@ impl<N: Net> Session<N> {
                         id: Some(source_id),
                         name: from_name,
                         owner: owner_id,
+                        group_owned: false,
                     },
                     _ => Source::System { name: from_name },
                 };
@@ -2459,6 +2463,7 @@ impl<N: Net> Session<N> {
                         id,
                         name: from_name,
                         owner: from_agent,
+                        group_owned: from_group,
                     },
                 )
             }
@@ -3931,6 +3936,7 @@ mod tests {
             id: Some(Uuid::from_bytes([0x77; 16])),
             name: "Speaker".into(),
             owner: Uuid::from_bytes([0x88; 16]),
+            group_owned: false,
         };
         assert_eq!(rig.events(), [SessionEvent::Chat(message("say", object, "tick"))]);
         rig.chat(0, 1, 1, "notice");
@@ -3964,6 +3970,7 @@ mod tests {
             id: Some(object),
             name: "Sender".into(),
             owner: sender,
+            group_owned: false,
         };
         assert_eq!(rig.events(), [SessionEvent::InstantMessage(message("object", source, "done"))]);
 
@@ -3973,6 +3980,7 @@ mod tests {
             id: None,
             name: "Sender".into(),
             owner: sender,
+            group_owned: false,
         };
         assert_eq!(rig.events(), [SessionEvent::InstantMessage(message("object", source, "done"))]);
 

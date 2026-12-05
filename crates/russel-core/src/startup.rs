@@ -40,12 +40,16 @@ fn ends_quoted(text: &str, mut quoted: bool) -> bool {
     quoted
 }
 
-/// Reads a script: one command per line. A line end inside double quotes
-/// belongs to the argument, and the command goes on in the next line.
-/// Blank lines and lines that start with `#` are skipped, unless they are
-/// inside double quotes. Every command must be one the control socket
-/// takes, in its form.
-pub fn parse(text: &str) -> Result<Vec<Line>, ScriptError> {
+/// One command of a script as it is written: the line it starts on,
+/// its text without the blanks around it, and its arguments.
+pub type Written = (usize, String, Vec<String>);
+
+/// Splits a script into its commands: one per line. A line end inside
+/// double quotes belongs to the argument, and the command goes on in the
+/// next line. Blank lines and lines that start with `#` are skipped,
+/// unless they are inside double quotes. The action of an event handler
+/// is read the same way.
+pub fn read(text: &str) -> Result<Vec<Written>, ScriptError> {
     let mut script = Vec::new();
     let mut lines = text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).enumerate();
     while let Some((index, line)) = lines.next() {
@@ -66,12 +70,19 @@ pub fn parse(text: &str) -> Result<Vec<Line>, ScriptError> {
             quoted = ends_quoted(more, true);
         }
         let args = split(&command).map_err(fail)?;
+        script.push((number, command.trim_matches([' ', '\t']).to_string(), args));
+    }
+    Ok(script)
+}
+
+/// Reads a script as `read` does. Every command must be one the control
+/// socket takes, in its form.
+pub fn parse(text: &str) -> Result<Vec<Line>, ScriptError> {
+    let mut script = Vec::new();
+    for (number, text, args) in read(text)? {
+        let fail = |reason: String| ScriptError { line: number, reason };
         let request = Request::decode(request_line(&args).as_bytes()).map_err(fail)?;
-        script.push(Line {
-            number,
-            text: command.trim_matches([' ', '\t']).to_string(),
-            request,
-        });
+        script.push(Line { number, text, request });
     }
     Ok(script)
 }
@@ -81,7 +92,7 @@ pub fn parse(text: &str) -> Result<Vec<Line>, ScriptError> {
 /// carried out before the first login.
 pub fn is_setting(request: &Request) -> bool {
     match request {
-        Request::Perms(_) | Request::Autoreply(_) | Request::Xmpp(_) => true,
+        Request::Perms(_) | Request::Autoreply(_) | Request::Handler(_) | Request::Xmpp(_) => true,
         Request::Rlv(rlv) => !matches!(rlv, RlvRequest::Cmd(_)),
         _ => false,
     }
@@ -272,6 +283,25 @@ mod tests {
     }
 
     #[test]
+    fn a_script_is_read_into_its_commands_as_they_are_written() {
+        let script = read("# first\n  handler greet action \"\n  try im $ev.sender hello\n\"\n\nsay  hi there\n").unwrap();
+        assert_eq!(script.len(), 2);
+        let (number, text, args) = &script[0];
+        assert_eq!(
+            (*number, text.as_str()),
+            (2, "handler greet action \"\n  try im $ev.sender hello\n\"")
+        );
+        assert_eq!(args[..], ["handler", "greet", "action", "\n  try im $ev.sender hello\n"]);
+        assert_eq!(
+            script[1],
+            (6, "say  hi there".to_string(), vec!["say".into(), "hi".into(), "there".into()])
+        );
+        // What is no command of the control socket is still read here.
+        assert_eq!(read("try im x y").unwrap()[0].2, ["try", "im", "x", "y"]);
+        assert_eq!(read("say \"open").unwrap_err().line, 1);
+    }
+
+    #[test]
     fn a_script_without_commands_is_valid() {
         assert_eq!(parse("").unwrap(), []);
         assert_eq!(parse("\n\n").unwrap(), []);
@@ -350,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn setting_commands_are_perms_autoreply_xmpp_and_rlv_but_rlv_cmd() {
+    fn setting_commands_are_perms_autoreply_handler_xmpp_and_rlv_but_rlv_cmd() {
         for line in [
             "perms autoaccept anim all",
             "perms revoke anim all",
@@ -358,6 +388,12 @@ mod tests {
             "autoreply message Away",
             "autoreply pause 2h",
             "autoreply off",
+            "handler list",
+            "handler greet event im:avatar",
+            "handler greet action im $ev.sender hello",
+            "handler greet pause start",
+            "handler greet enable",
+            "handler greet show",
             "rlv mode on",
             "rlv persist follow",
             "rlv persist override sit tp",

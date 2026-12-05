@@ -427,7 +427,7 @@ pub enum Set {
 
 /// The restrictions the bot keeps: for every holder, in the order the
 /// holders first set one, what it has set, in the order it set them.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Restrictions {
     holders: Vec<Holder>,
 }
@@ -2482,6 +2482,7 @@ mod tests {
             id: Some(collar().id),
             name: "Collar".to_string(),
             owner: Uuid::from_bytes([1; 16]),
+            group_owned: false,
         }
     }
 

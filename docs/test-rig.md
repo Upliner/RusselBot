@@ -1947,3 +1947,61 @@ A build without the modules, and the library by itself:
 | 517 | `rslbot ctl --help` of that build and of the default build | The same text | Pass: the 236 lines are identical |
 | 518 | `echo secret \| target/debug/examples/hear http://127.0.0.1:9000/ "Sit Bot" 45`, the example of `russel-protocol`, and `talk.py` meanwhile | It logs in, prints the local chat it hears and logs out | Pass: `* in Target`, `Rig Owner: hello from the rig`, `psst`, `HEY`, the line with a tab and a break, `Object: Script running`, `* logged out`, status 0 |
 | 519 | `cargo fmt --check`, `cargo clippy --workspace --all-targets`, `cargo test --workspace`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate split-into-crates --strict` | All clean | Pass: 1604 tests in the default build (1582 before the change), 105, 114 and 116 in `russel-bot` without the modules, with the web interface only and with the gateway only |
+
+## Event handlers
+
+Run on 2026-12-05 after autoreply became an event handler
+(`add-event-handlers`), with the debug build and a `RUSSELBOT_SOCK` of the
+run's own; `ctl` is `rslbot ctl` on that socket. The avatar stands at
+128, 128 in `Target`; no seat is configured. The other avatar is
+`test-rig/listen.py`, whose `im=T,...` sends the bot `hello <T>` and which
+prints an automatic answer (dialog 20) as an `autoresponse` line, and
+`test-rig/talk.py` for item 538.
+
+The items of [Autoreplies](#autoreplies) again, with the config of that
+section (`persist = "cfg"`, `rlv = true`, `log_im` and the `[autoreply]`
+table with a pause of `2m`):
+
+| # | Inject | Expected | Result (2026-12-05, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 520 | Start the bot; `ctl autoreply status`; `ctl handler list` | The answers of before, and the two handlers the table makes | Pass: `autoreply: on`, the text, `pause: 2m`, `avatars in their pause: 0`; `autoreply im:avatar enabled` and `autoreply:pause sent:im enabled` |
+| 521 | Item 179: `listen.py 135 im=3,8,128` | `hello 3` answered as an `autoresponse`, `hello 8` not, `hello 128` answered; `im.tsv` has an `im_auto` row after the first and the third `im` row | Pass, as item 179. The log has `handler autoreply: acting on im:avatar` and `handler autoreply:pause: acting on sent:im` for each answer and nothing for `hello 8` |
+| 522 | Item 180: `ctl autoreply refresh`; an IM | The pauses forgotten; the IM answered | Pass: `autoreply: forgot the pause of 1 avatar` (the pause of `hello 128` was still running), and the IM answered |
+| 523 | Item 181: `ctl im "Rig Owner" one moment`, then the helper's `pong` and an IM | Neither is answered: the operator's `im` starts the pause through `autoreply:pause` | Pass: `handler autoreply:pause: acting on sent:im` in the second of the `im`; `im.tsv` has `im_out`, the `pong` and the IM, and no `im_auto` |
+| 524 | Item 182: `ctl autoreply off`; an IM | `autoreply: off`; not answered | Pass |
+| 525 | Item 183: `ctl autoreply on`; `ctl autoreply refresh`; `ctl rlv cmd @recvim=n`; an IM | The RLV viewers' reply as an `autoresponse`; `(blocked by RLV: recvim)` and an `im_auto` row; no handler acts | Pass; the log has no `handler` line for it |
+| 526 | Item 184: `ctl rlv cmd @recvim=y,sendim=n`; an IM | Recorded with its text, not answered, and a line that names the avatar, the restriction and its holder | Pass. The line is the handler's now: `handler autoreply: im Rig Owner <uuid> Hello, I'm bot. ... refused: sendim, held by the operator`, where item 184 had `autoreply: not sent to Rig Owner <uuid>: sendim is in force, held by the operator` |
+| 527 | Item 185: `ctl rlv cmd @sendim=y`; an IM; `ctl autoreply status` | Answered (the held-back answer started no pause); the status as before | Pass: `autoreply: on`, the text, `pause: 2m`, `avatars in their pause: 1` |
+
+A handler of one's own. The config has `socket = true`, a `[logs]` table
+with `im`, and the script `rlv mode on`; `handler greet event im:avatar`;
+`handler greet param add message string`; `handler greet param set message
+Hello from greet, see you in 30 seconds`; `handler greet filter add
+$ev.offline == false`; `handler greet filter add $ev.sender == rig.owner`;
+`handler greet pause period 30s`; `handler greet pause key $ev.sender`;
+`handler greet action im $ev.sender $params.message`; `handler greet
+enable`; `persist cfg cfg`:
+
+| # | Inject | Expected | Result (2026-12-05, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 528 | Start the bot | A `startup: line N` and a `startup: line N answered` line for each of the ten setting commands, all before `logging in` | Pass: lines 2 to 11, the last `handler greet: enabled`; `persist cfg cfg` after `the avatar is in place` |
+| 529 | `ctl handler list`; `ctl handler greet show` | One line; the state, the event, the parameter with its value, two numbered tests, the pause with its key, the rate limit and the action | Pass: `greet im:avatar enabled`; `message (string) = Hello from greet, see you in 30 seconds`, `1. $ev.offline == false`, `2. $ev.sender == rig.owner`, `pause: 30s, key: $ev.sender, running: 0`, `rate limit: 50 in 1m`, `im $ev.sender $params.message` |
+| 530 | `listen.py 12 im=2,7` | `hello 2` answered with the parameter's text as an `autoresponse`; `hello 7`, within the pause, not | Pass |
+| 531 | `ctl handler greet filter clear` | Refused, status 1, naming `handler greet disable`; the filter unchanged | Pass: ``the handler `greet` is enabled, and its filter can be changed only while it is disabled: `handler greet disable` first`` |
+| 532 | `ctl handler greet disable`; `filter remove 2`; `filter add '$ev.sender' != rig.owner`; `enable`; `pause reset`; an IM | `removed test 2: $ev.sender == rig.owner`; `forgot 1 pause`; the IM is not answered and the log has no line for it | Pass |
+| 533 | `disable`; `filter remove 2`; `pause period 0`; `rate limit 2`; `enable`; `listen.py 12 im=2,4,6`; `ctl handler list` | Two answers; the third IM disables the handler | Pass: `handler greet: disabled by its rate limit of 2 in 1m; `handler greet enable` switches it on again` in the log, and `greet im:avatar disabled by its rate limit of 2 in 1m` |
+| 534 | `listen.py 10`; `ctl im --type autoresponse "Rig Owner" back in an hour` | The helper prints it as an `autoresponse`; an `im_auto` row | Pass: `sent to Rig Owner <uuid>`, `autoresponse Sit Bot ...: back in an hour`, `im_auto` in the IM log |
+| 535 | The commands of the README's "Event handlers" as written, in a shell: `ctl handler greet action im '$ev.sender' hello`; `filter add '$ev.sender' != jane.doe`; `pause key '$ev.sender'`; `pause on sent:im '$ev.to'`; `enable`; `show`; `list` | Each answers with what it changed; `pause on` names `greet:pause` | Pass: `handler greet:pause: made, enabled, for sent:im: handler greet pause start $ev.to`; the list has `greet` and `greet:pause`, both enabled. The action was set on the handler the rate limit had disabled |
+| 536 | The commands of the README's "Autoreplies": `ctl autoreply message "New autoreply from the bot"`; `autoreply pause 30m`; `handler autoreply disable`; `handler autoreply filter add '$ev.sender' != jane.doe`; `enable`; `show`; `handler autoreply rate limit 500`; `autoreply status` | The first command makes the handler; the status reads it | Pass: `show` has the two tests, `pause: 30m, key: $ev.sender` and `im $ev.sender $params.message`; `rate limit 500 in 1m`; the status `on`, the new text, `pause: 30m` |
+| 537 | `ctl handler greet action im $nothing hello`, unquoted, on the enabled handler | Refused, status 1 | Pass, with the error of an enabled handler. On a disabled one the shell's empty word leaves `im hello`, which is refused for the missing avatar (unit-tested) |
+| 538 | `talk.py`, with `greet` (action `im $ev.sender hello`) and `autoreply` both enabled | Both answer its IM, in the order they were made, and both pauses start | Pass: `im_auto` rows `hello` and `New autoreply from the bot` after the `im` row; `handler greet:pause` acted once and `handler autoreply:pause` twice, once for each answer |
+| 539 | A config whose script is `handler greet event im:avatar`; `handler greet enable` | Exit status 2, naming the line and `action`, and no `logging in` line | Pass: ``rslbot: d.toml: `startup`: line 2: the handler `greet` has no action; `handler greet action COMMAND...` sets one`` |
+| 540 | The script of the README's "Event handlers" (nine `handler greet` lines, with `$ev.sender != jane.doe` and a pause of `2h`); `ctl handler list`; `listen.py 10 im=2,5` | The handler is enabled before the login; the first IM is answered, the second not | Pass: 18 `startup:` lines, `greet im:avatar enabled`, one `autoresponse` with `Hello! Jane Doe looks after this bot.` |
+| 541 | `cargo test --workspace`, `cargo clippy --workspace --all-targets`, `cargo fmt --check`, `openspec validate add-event-handlers --strict` | All four pass | Pass |
+
+Not covered on this rig: instant messages of scripts and of the grid
+(`im:object`, `im:system`) and stored messages, which the rig cannot
+produce; a handler whose action waits for a name lookup; the rate limit of
+50 with 51 avatars; an owner's message through the XMPP gateway starting a
+pause (all unit-tested). Nothing of this has been tried on Second Life,
+and no viewer was at hand to show an answer as automatic.

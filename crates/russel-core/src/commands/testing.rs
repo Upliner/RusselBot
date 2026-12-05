@@ -7,7 +7,8 @@ use super::*;
 pub enum Call {
     Say(i32, u8, String),
     Im(Uuid, String),
-    /// An automatic answer: an autoreply or RLV's.
+    /// An instant message sent as an automatic response: a handler's, the
+    /// operator's with `--type autoresponse`, or RLV's.
     AutoIm(Uuid, String),
     Find(Uuid, String),
     Stand,
@@ -172,13 +173,6 @@ impl Default for FakeGrid {
 }
 
 impl FakeGrid {
-    /// What `Session::autoresponse` does, which is no part of `Grid`.
-    pub fn autoresponse(&mut self, to: Uuid, text: &str) -> Result<(), String> {
-        self.check()?;
-        self.calls.push(Call::AutoIm(to, text.to_string()));
-        Ok(())
-    }
-
     fn check(&self) -> Result<(), String> {
         if self.offline {
             Err(NOT_CONNECTED.to_string())
@@ -236,6 +230,11 @@ impl Grid for FakeGrid {
     fn instant_message(&mut self, to: Uuid, text: &str, _: Instant) -> Result<(), String> {
         self.check()?;
         self.calls.push(Call::Im(to, text.to_string()));
+        Ok(())
+    }
+    fn autoresponse(&mut self, to: Uuid, text: &str, _: Instant) -> Result<(), String> {
+        self.check()?;
+        self.calls.push(Call::AutoIm(to, text.to_string()));
         Ok(())
     }
     fn find_avatar(&mut self, query: Uuid, name: &str, _: Instant) -> Result<(), String> {

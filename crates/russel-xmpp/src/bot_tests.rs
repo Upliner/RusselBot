@@ -332,11 +332,29 @@ fn commands_are_answered_as_the_control_socket_answers_them() {
     assert_eq!(answer(&mut rig), "autoreply: on, message: back soon");
     rig.owner_sends(CONTROL, "autoreply off");
     assert_eq!(answer(&mut rig), "autoreply: off");
+    // The handler behind it, and one of the owner's own.
+    rig.owner_sends(CONTROL, "handler list");
+    assert_eq!(
+        answer(&mut rig),
+        "autoreply\tim:avatar\tdisabled\nautoreply:pause\tsent:im\tenabled, and not acting while `autoreply` is disabled"
+    );
+    rig.owner_sends(CONTROL, "handler greet event im:avatar");
+    assert_eq!(answer(&mut rig), "handler greet: made, disabled, for im:avatar");
+    rig.owner_sends(CONTROL, "handler greet action im $ev.sender \"good day\"");
+    assert_eq!(answer(&mut rig), "handler greet: action: im $ev.sender \"good day\"");
+    rig.owner_sends(CONTROL, "handler greet enable");
+    assert_eq!(answer(&mut rig), "handler greet: enabled");
+    rig.owner_sends(CONTROL, "handler greet disable");
+    assert_eq!(answer(&mut rig), "handler greet: disabled");
+    rig.owner_sends(CONTROL, "handler greet start");
+    assert!(answer(&mut rig).starts_with("error: `handler` takes `list`"));
 }
 
 #[test]
 fn owners_messages_become_commands_ims_and_chat() {
     let mut rig = Rig::connected(true);
+    // Autoreply is on: an instant message on command starts a pause.
+    ok(&mut rig.bot, "autoreply\tmessage\tAway");
     // Name with a space: the answer comes once the name is found.
     rig.owner_sends(CONTROL, "im \"Jane Doe\" see you later");
     let query = rig.lookup();
@@ -345,7 +363,6 @@ fn owners_messages_become_commands_ims_and_chat() {
     rig.next();
     assert_eq!(answer(&mut rig), format!("sent to Jane Doe <{}>", jane()));
     // Jane is in her autoreply pause now: her answer gets none.
-    ok(&mut rig.bot, "autoreply\tmessage\tAway");
     let message = session::Message {
         kind: "im".to_string(),
         source: session::Source::Avatar {
@@ -465,6 +482,7 @@ fn instant_messages_and_chat_reach_the_owners() {
         id: Some(collar()),
         name: "Collar".into(),
         owner: jane(),
+        group_owned: false,
     };
     rig.heard(Channel::Im, message("object", object.clone(), "locked"), vec![janes_names()]);
     assert_eq!(
@@ -532,6 +550,7 @@ fn instant_messages_and_chat_reach_the_owners() {
             id: Some(collar()),
             name: "Collar".into(),
             owner: jane(),
+            group_owned: false,
         },
         "ready",
     );

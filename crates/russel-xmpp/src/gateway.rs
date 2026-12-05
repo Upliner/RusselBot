@@ -15,7 +15,7 @@ use super::stanza::{self, Condition, Shown, Stanza, NS_DISCO_INFO, NS_PING};
 use super::stream::Element;
 use super::XmppConfig;
 use russel_core::config::Secret;
-use russel_core::control::{request_line, GroupRequest, Request, Response, XmppRequest};
+use russel_core::control::{request_line, GroupRequest, ImType, Request, Response, XmppRequest};
 use russel_core::dialogs::{Closing, Dialog};
 use russel_core::grouplog::GroupMessage;
 use russel_core::module::{Asked, Change, Module, Port, View};
@@ -656,7 +656,11 @@ impl Gateway {
                     Recipient::Id(id) => id.to_string(),
                     Recipient::Name(name) => name,
                 };
-                Request::Im { to, text: body }
+                Request::Im {
+                    to,
+                    text: body,
+                    kind: ImType::Default,
+                }
             }
             Contact::Gateway | Contact::Nobody(_) | Contact::Objects | Contact::Object => return None,
         };
@@ -1323,7 +1327,8 @@ mod tests {
             command.request,
             Request::Im {
                 to: id(1).to_string(),
-                text: "see you".into()
+                text: "see you".into(),
+                kind: ImType::Default,
             }
         );
     }

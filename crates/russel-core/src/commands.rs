@@ -6,7 +6,8 @@
 
 use crate::avatars::{self, Seen};
 use crate::config::DEFAULT_REQUESTTP_TIMEOUT;
-use crate::control::{PermsRequest, Request, Response};
+use crate::control::{ImType, PermsRequest, Request, Response};
+use crate::events::SentBy;
 use crate::friends::Friends;
 use crate::perms::{self, Ask, Kind, Owner, Rules};
 use crate::persist::{Location, SitState};
@@ -200,6 +201,11 @@ pub enum Origin {
     /// list up to date: the operator's, but never the exempt one, and
     /// with no line in the operator log.
     Page,
+    /// A command of an event handler's action: held to the restrictions
+    /// as what the bot does by itself, and never the exempt one. The
+    /// handlers write its line in the operator log, with the handler's
+    /// name.
+    Handler,
 }
 
 /// How the operator log marks the operator's commands.
@@ -212,6 +218,17 @@ impl Origin {
             Origin::Operator | Origin::Exempt | Origin::Page => CONTROL,
             Origin::Rlv(_) => "rlv",
             Origin::Bot => "bot",
+            Origin::Handler => "handler",
+        }
+    }
+
+    /// Who the `by` of a `sent` event says this is.
+    fn sent_by(self) -> SentBy {
+        match self {
+            Origin::Operator | Origin::Exempt | Origin::Page => SentBy::Operator,
+            Origin::Rlv(_) => SentBy::Rlv,
+            Origin::Bot => SentBy::Bot,
+            Origin::Handler => SentBy::Handler,
         }
     }
 
@@ -222,7 +239,7 @@ impl Origin {
 
     /// Whether what this origin asks for stays out of the operator log.
     fn quiet(self) -> bool {
-        matches!(self, Origin::Page)
+        matches!(self, Origin::Page | Origin::Handler)
     }
 
     /// The restrictions that are in force for what this origin does: none
@@ -232,7 +249,7 @@ impl Origin {
         match self {
             Origin::Exempt => Limits::none(),
             Origin::Rlv(who) => Limits::new(kept, Some(who)),
-            Origin::Operator | Origin::Bot | Origin::Page => Limits::new(kept, None),
+            Origin::Operator | Origin::Bot | Origin::Page | Origin::Handler => Limits::new(kept, None),
         }
     }
 
@@ -256,6 +273,9 @@ fn distance(from: Vector3, to: Vector3) -> f32 {
 pub trait Grid {
     fn say(&mut self, channel: i32, chat_type: u8, text: &str, now: Instant) -> Result<(), String>;
     fn instant_message(&mut self, to: Uuid, text: &str, now: Instant) -> Result<(), String>;
+    /// Sends an instant message as an automatic response, as a viewer in
+    /// Do Not Disturb mode does.
+    fn autoresponse(&mut self, to: Uuid, text: &str, now: Instant) -> Result<(), String>;
     fn find_avatar(&mut self, query: Uuid, name: &str, now: Instant) -> Result<(), String>;
     fn stand(&mut self, now: Instant) -> Result<(), String>;
     fn sit_ground(&mut self, now: Instant) -> Result<(), String>;
@@ -642,12 +662,17 @@ pub struct SentIm {
     /// `First Last`; empty when the recipient was given by UUID.
     pub name: String,
     pub text: String,
+    /// It went out as an automatic response.
+    pub auto: bool,
+    /// Whose command sent it.
+    pub by: SentBy,
 }
 
 /// What a command does with an avatar once it is known who that is.
 #[derive(Debug, Clone, PartialEq)]
 enum After {
-    Im(String),
+    /// The text, and whether it goes out as an automatic response.
+    Im(String, bool),
     RequestTp(String),
     SendTp(String),
     AddFriend(String),
@@ -662,7 +687,7 @@ enum After {
 impl After {
     fn command(&self) -> &'static str {
         match self {
-            After::Im(_) => "im",
+            After::Im(..) => "im",
             After::RequestTp(_) => "requesttp",
             After::SendTp(_) => "sendtp",
             After::AddFriend(_) => "addfriend",
@@ -937,6 +962,19 @@ impl Commands {
         self.origin.refused(refusal)
     }
 
+    /// The names of an avatar as far as a command has learnt them: from
+    /// a listing, or from the lookup of a name a command gave.
+    pub fn names_of(&self, id: Uuid) -> Option<Names> {
+        if let Some(Some(names)) = self.owners.get(&id) {
+            return Some(names.clone());
+        }
+        let resolved = self.known.values().find(|(known, _)| *known == id);
+        resolved.map(|(_, legacy)| Names {
+            legacy: legacy.clone(),
+            display: String::new(),
+        })
+    }
+
     /// An avatar sent the bot an instant message: the two are talking.
     pub fn im_received(&mut self, from: Uuid) {
         self.talking.insert(from);
@@ -982,7 +1020,15 @@ impl Commands {
             Request::Say(message) => self.say(&message, grid, now),
             Request::Shout(message) => self.say_plainly(SHOUT, &message, grid, now),
             Request::Whisper(message) => self.say_plainly(WHISPER, &message, grid, now),
-            Request::Im { to, text } => check_text(&text).and_then(|()| self.with_avatar(&to, After::Im(text), &reply, grid, now)),
+            Request::Im { to, text, kind } => {
+                // What `default` stands for is the origin's to say.
+                let auto = match kind {
+                    ImType::Default => origin == Origin::Handler,
+                    ImType::Regular => false,
+                    ImType::Autoresponse => true,
+                };
+                check_text(&text).and_then(|()| self.with_avatar(&to, After::Im(text, auto), &reply, grid, now))
+            }
             Request::Stand => self.stand(grid, now),
             Request::Sit(target) => self.sit(&target, &reply, grid, now),
             Request::Tp(args) => self.tp(&args, &reply, grid, now),
@@ -1015,6 +1061,7 @@ impl Commands {
             | Request::Status
             | Request::Rlv(_)
             | Request::Autoreply(_)
+            | Request::Handler(_)
             | Request::Xmpp(_)
             | Request::Quit
             | Request::Pay { .. }
@@ -2453,12 +2500,22 @@ impl Commands {
     ) -> Result<Done, String> {
         let who = whom(id, &name);
         match then {
-            After::Im(text) => {
+            After::Im(text, auto) => {
                 let allowed = self.limits(&*grid).im(id, self.talking.contains(&id));
                 allowed.map_err(|refusal| self.refused(refusal))?;
-                grid.instant_message(id, &text, now)?;
+                match auto {
+                    true => grid.autoresponse(id, &text, now)?,
+                    false => grid.instant_message(id, &text, now)?,
+                }
                 self.talking.insert(id);
-                Ok(Done::Sent(format!("sent to {who}"), SentIm { to: id, name, text }))
+                let sent = SentIm {
+                    to: id,
+                    name,
+                    text,
+                    auto,
+                    by: self.origin.sent_by(),
+                };
+                Ok(Done::Sent(format!("sent to {who}"), sent))
             }
             After::RequestTp(message) => {
                 grid.request_teleport(id, &message, now)?;
@@ -2558,7 +2615,7 @@ impl Commands {
                 }
             };
             self.origin = Origin::Operator;
-            sent.extend(finish(Origin::Operator, what, done, &reply));
+            sent.extend(finish(origin, what, done, &reply));
         }
         sent
     }
@@ -2570,13 +2627,15 @@ impl Commands {
         let (failed, waiting) = std::mem::take(&mut self.waiting).into_iter().partition(|w| w.query == query);
         self.waiting = waiting;
         for command in failed {
-            let Waiting { given, then, reply, .. } = command;
-            refuse(
-                CONTROL,
-                then.command(),
-                &reply,
-                format!("the lookup of \"{given}\" failed: {reason}"),
-            );
+            let Waiting {
+                given,
+                then,
+                origin,
+                reply,
+                ..
+            } = command;
+            let reason = format!("the lookup of \"{given}\" failed: {reason}");
+            refuse_from(origin, then.command(), &reply, reason);
         }
     }
 
@@ -2585,10 +2644,16 @@ impl Commands {
         let (late, waiting) = std::mem::take(&mut self.waiting).into_iter().partition(|w| now >= w.deadline);
         self.waiting = waiting;
         for command in late {
-            let Waiting { given, then, reply, .. } = command;
+            let Waiting {
+                given,
+                then,
+                origin,
+                reply,
+                ..
+            } = command;
             let limit = LOOKUP_LIMIT.as_secs();
             let reason = format!("the grid did not answer the lookup of \"{given}\" within {limit} s");
-            refuse(CONTROL, then.command(), &reply, reason);
+            refuse_from(origin, then.command(), &reply, reason);
         }
         // The worker answers by the deadline; this is for one that does not.
         let late: Vec<u64> = self
@@ -2633,7 +2698,7 @@ impl Commands {
         self.groups_lost();
         self.dialogs.session_ended();
         for command in std::mem::take(&mut self.waiting) {
-            refuse(CONTROL, command.then.command(), &command.reply, NOT_CONNECTED.to_string());
+            refuse_from(command.origin, command.then.command(), &command.reply, NOT_CONNECTED.to_string());
         }
         if let Some((reply, origin)) = self.pending_sit.take() {
             refuse(origin.tag(), "sit", &reply, "the session was lost".to_string());
@@ -3659,6 +3724,8 @@ mod tests {
             to: jane(),
             name: "Jane Doe".to_string(),
             text: text.to_string(),
+            auto: false,
+            by: SentBy::Operator,
         }
     }
 
@@ -3692,6 +3759,7 @@ mod tests {
             self.run(Request::Im {
                 to: to.to_string(),
                 text: text.to_string(),
+                kind: ImType::Default,
             })
         }
 
@@ -3759,9 +3827,8 @@ mod tests {
         assert_eq!(
             sent,
             Some(SentIm {
-                to: jane(),
                 name: String::new(),
-                text: "hello".into()
+                ..sent_to_jane("hello")
             })
         );
         assert_eq!(answer.try_recv(), Ok(Response::Ok(Some(format!("sent to {}", jane())))));
@@ -3814,7 +3881,7 @@ mod tests {
             [SentIm {
                 to: id,
                 name: "sitbot Resident".into(),
-                text: "hi".into()
+                ..sent_to_jane("hi")
             }]
         );
         assert!(matches!(answer.try_recv(), Ok(Response::Ok(Some(_)))));
@@ -6614,6 +6681,98 @@ mod tests {
         // They end with the session.
         rig.commands.session_lost();
         held_back(&rig.im(&john().to_string(), "hi").0, "startim");
+    }
+
+    /// Carries out an `im` to Jane of this type as `origin`'s.
+    fn im_as(rig: &mut Rig, origin: Origin, kind: ImType, text: &str) -> (Receiver<Response>, Option<SentIm>) {
+        let (reply, answer) = mpsc::channel();
+        let request = Request::Im {
+            to: jane().to_string(),
+            text: text.to_string(),
+            kind,
+        };
+        let sent = rig.commands.handle_from(origin, request, reply, Some(&mut rig.grid), rig.now);
+        (answer, sent)
+    }
+
+    #[test]
+    fn the_type_of_an_im_says_how_it_goes_out() {
+        let sent = |text: &str, auto: bool, by: SentBy| {
+            Some(SentIm {
+                name: String::new(),
+                auto,
+                by,
+                ..sent_to_jane(text)
+            })
+        };
+        let mut rig = Rig::new();
+        // An automatic response by hand.
+        let (answer, went) = im_as(&mut rig, Origin::Operator, ImType::Autoresponse, "back in an hour");
+        assert_eq!(went, sent("back in an hour", true, SentBy::Operator));
+        assert_eq!(answer.try_recv(), Ok(Response::Ok(Some(format!("sent to {}", jane())))));
+        assert_eq!(rig.calls(), [Call::AutoIm(jane(), "back in an hour".into())]);
+        // A plain message from a handler.
+        let (_, went) = im_as(&mut rig, Origin::Handler, ImType::Regular, "hello");
+        assert_eq!(went, sent("hello", false, SentBy::Handler));
+        assert_eq!(rig.calls(), [Call::Im(jane(), "hello".into())]);
+        // What `default` stands for is the origin's to say.
+        let (_, went) = im_as(&mut rig, Origin::Handler, ImType::Default, "hello");
+        assert_eq!(went, sent("hello", true, SentBy::Handler));
+        assert_eq!(rig.calls(), [Call::AutoIm(jane(), "hello".into())]);
+        for origin in [Origin::Operator, Origin::Exempt, Origin::Page, Origin::Bot] {
+            let (_, went) = im_as(&mut rig, origin, ImType::Default, "hello");
+            assert!(went.is_some_and(|sent| !sent.auto), "{origin:?}");
+            assert_eq!(rig.calls(), [Call::Im(jane(), "hello".into())], "{origin:?}");
+        }
+        let (_, went) = im_as(&mut rig, Origin::Operator, ImType::Regular, "hello");
+        assert_eq!(went, sent("hello", false, SentBy::Operator));
+        // An automatic response that cannot be sent is refused like any.
+        rig.grid.offline = true;
+        let (answer, went) = im_as(&mut rig, Origin::Handler, ImType::Default, "hello");
+        assert_eq!((error(&answer).as_str(), went), (NOT_CONNECTED, None));
+    }
+
+    #[test]
+    fn a_handlers_im_is_held_to_the_restrictions_as_the_bots_own() {
+        let mut rig = Rig::new();
+        take_refusals();
+        rig.hold(&["sendim"]);
+        rig.commands.im_received(jane());
+        let (answer, sent) = im_as(&mut rig, Origin::Handler, ImType::Default, "Away");
+        // It is told without the way past it, which is the operator's.
+        let reason = error(&answer);
+        assert!(reason.starts_with("sendim, held by "), "{reason}");
+        assert!(!reason.contains("override"), "{reason}");
+        assert_eq!((sent, rig.calls()), (None, vec![]));
+        // The handlers write its line in the log, with the handler's name.
+        assert_eq!(take_refusals(), [] as [String; 0]);
+        // `startim` does not hold back an answer to one who wrote first.
+        rig.lift_all();
+        rig.hold(&["startim"]);
+        let (_, sent) = im_as(&mut rig, Origin::Handler, ImType::Default, "Away");
+        assert!(sent.is_some());
+        assert_eq!(rig.calls(), [Call::AutoIm(jane(), "Away".into())]);
+        // To one who has not, it does.
+        rig.commands.session_lost();
+        let (answer, sent) = im_as(&mut rig, Origin::Handler, ImType::Default, "Away");
+        assert!(error(&answer).starts_with("startim, held by "));
+        assert_eq!(sent, None);
+        // A lookup that fails is the handlers' to write down as well.
+        rig.lift_all();
+        let (reply, answer) = mpsc::channel();
+        let request = Request::Im {
+            to: "Nobody Here".to_string(),
+            text: "hello".to_string(),
+            kind: ImType::Default,
+        };
+        let sent = rig
+            .commands
+            .handle_from(Origin::Handler, request, reply, Some(&mut rig.grid), rig.now);
+        assert_eq!(sent, None);
+        let query = rig.lookup("nobody here");
+        rig.found(query, &[]);
+        assert!(error(&answer).contains("knows no avatar"));
+        assert_eq!(take_refusals(), [] as [String; 0]);
     }
 
     #[test]

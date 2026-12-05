@@ -1,10 +1,48 @@
 # Events of the event system
 
 This is a design document for the event system sketched in
-`event_system.md`. Nothing here is implemented. It lists the events a
-handler could be made for: their names, what each carries, when it would
-fire, and what in today's code it comes from. The value types are in
-`docs/objects.md`.
+`event_system.md`. It lists the events a handler could be made for: their
+names, what each carries, when it would fire, and what in today's code it
+comes from. The value types are in `docs/objects.md`.
+
+The change `add-event-handlers` has built the first part of it. What that
+part does is specified in `openspec/specs/bot-events` and
+`openspec/specs/event-handlers`, and the README says how it is used under
+"Event handlers". Everything else here is design, for later changes.
+
+Built:
+
+- The events `im:avatar`, `im:object`, `im:system` and `sent:im`, with the
+  fields their tables give, the families `im` and `sent` that stand for
+  them, and `type` and `time` on each. `by` of `sent:im` is `operator` or
+  `handler`.
+- Of "What a handler sees": rules 1, 3, 4 and 5, for these events.
+- The `--type` option of `im`, with its three values.
+- Of "Filters": tests with `==` and `!=`; `filter add`, `filter remove N`
+  and `filter clear`; a written right side read as the left side's type;
+  a test on an absent field that never holds; the filter before the
+  pause; the pause looked at when the firing's turn comes; the checks of
+  `enable`; a handler's structure changed only while it is disabled.
+- "Dependent handlers" and "Rate limit" as they stand.
+- "The `autoreply` short form" as it stands, the `[autoreply]` table of
+  the config with it.
+- Of "The questions, as settled": pauses (2), an origin of its own for a
+  handler's commands (3), the rate limit (4), typed arguments for `im`,
+  `handler NAME pause start` and `handler NAME pause reset` (5), and
+  actions of several commands with `try` (7).
+
+Not built: every other event of this document, `sent:chat` and
+`sent:group` among them; lists, `in` and `not in`, `$friends` and
+`$groups`; the comparisons of numbers and the tests on text; `accept $ev`
+and `decline $ev`; any command but `im` and the two `handler` forms in an
+action; an interface of its own for a handler's payments; and what "The
+changes" lists as waiting.
+
+One thing the built part settles that this document leaves open: an
+avatar written by name is compared with the name the event carries, and
+where the bot does not know that name (the owner of an object, the
+recipient of an `im` to a UUID, until a lookup has answered) the test
+does not hold, whatever its operator.
 
 Each event is marked:
 

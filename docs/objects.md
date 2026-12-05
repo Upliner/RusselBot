@@ -1,10 +1,33 @@
 # Objects of the event system
 
 This is a design document for the event system sketched in
-`event_system.md`. Nothing here is implemented. It lists the value types a
-handler can meet in `$ev` and `$params`: their fields, the type of each
-field, and where the value comes from in today's code. `docs/events.md`
-lists the events that carry them.
+`event_system.md`. It lists the value types a handler can meet in `$ev`
+and `$params`: their fields, the type of each field, and where the value
+comes from in today's code. `docs/events.md` lists the events that carry
+them.
+
+The change `add-event-handlers` has built the first part of it, specified
+in `openspec/specs/bot-events` and `openspec/specs/event-handlers`.
+Everything else here is design, for later changes.
+
+Built:
+
+- The scalars `string`, `int`, `bool`, `uuid`, `duration`, `time` and
+  `any`, with their written forms.
+- The enums `EntityKind` and `SentBy`.
+- "Optional fields", "Unions and subtypes" and "Equality" as they stand,
+  for the types below.
+- Of "Literals and `$` values": `$ev` and `$params`, a value put in as
+  one argument that is never read again as text, and its type checked
+  against the argument's.
+- `Avatar`; `Object` with `uuid`, `name`, `owner` and `claimed_owner`;
+  `Group`; `System`; and `Sender` with `kind`, `name`, `uuid` and
+  `person`.
+
+Not built: `float`, `amount`, `channel` and `list<T>`; the other enums;
+"Order and text"; casts; `$me`; "Lists", the lists the bot keeps among
+them; `placement` and `distance` of an `Object`; `Location`, `Item`,
+`Experience`, `Request`, `Dialog` and `Transaction`.
 
 The types follow what the bot already keeps, not the handler examples of
 the sketch. Where the bot's own types disagree with each other (three

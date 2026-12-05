@@ -2,18 +2,21 @@
 //! commands it carries out, and the main loop that keeps the avatar
 //! where the operator wants it.
 
-use crate::autoreply::{self, Autoreply};
+use crate::autoreply;
 use crate::commands::{self, Commands, Grid, SentIm};
 use crate::config::{Config, Persist, PersistOverride, Place, RlvPersist, Sit, Source};
-use crate::control::{AutoreplyRequest, DialogRequest, GroupRequest, PayTo, Request, Response, RlvRequest, XmppRequest};
+use crate::control::{
+    AutoreplyRequest, DialogRequest, GroupRequest, HandlerForm, HandlerRequest, PayTo, Request, Response, RlvRequest, XmppRequest,
+};
 use crate::event::Event;
+use crate::handlers::{Handlers, Job};
 use crate::module::{Asked, Change, Module, View};
 use crate::msglog::{Channel, Logs, Recorded, Recorder};
 use crate::payments::{self, Interface, Ledger};
 use crate::persist::{self, Book, Location, LocationArg, Placement, SitArg, SitState, World};
 use crate::reconciler::{self, Action, Decision, Goal, Reconciler, SeatGoal};
 use crate::rlv::{self, After, Check, Command, Follow, Issuer, Limits, OwnStep, Restrictions, Rlv, Sitting, Step, Verdict, Who};
-use crate::{avatars, dialogs, friends, grouplog, profile, scan, startup, txlog};
+use crate::{avatars, dialogs, events, friends, grouplog, profile, scan, startup, txlog};
 use crate::{debug, info};
 use russel_protocol::login::{self, Outcome};
 use russel_protocol::names::{self, Lookup, Search};
@@ -27,6 +30,9 @@ use uuid::Uuid;
 
 /// What RLV viewers answer an instant message `recvim` hides with
 /// (RLVa's `blocked_recvim_remote`).
+/// The handler the `autoreply` command sets up and steers.
+const AUTOREPLY: &str = "autoreply";
+
 const RLV_RECVIM_REPLY: &str =
     "The Resident you messaged is currently prevented from reading your instant messages at the moment, please try again later.";
 
@@ -106,8 +112,12 @@ pub struct Bot {
     /// The modules the bot was started with, such as the XMPP gateway
     /// and the web interface, in the order they are told things.
     modules: Vec<Box<dyn Module>>,
-    /// Whether and with what the bot answers instant messages by itself.
-    autoreply: Autoreply,
+    /// The event handlers: what the bot does by itself when an event
+    /// fires. Autoreply is one of them.
+    handlers: Handlers,
+    /// The lines the handlers wrote to the operator log.
+    #[cfg(any(test, feature = "testing"))]
+    handler_lines: Vec<String>,
     /// The balance has been asked for since the last login.
     balance_asked: bool,
     /// Stands in for a session's view of the world, which tests have none of.
@@ -288,6 +298,9 @@ impl Grid for Live<'_> {
     }
     fn instant_message(&mut self, to: Uuid, text: &str, now: Instant) -> Result<(), String> {
         self.session.instant_message(to, text, now)
+    }
+    fn autoresponse(&mut self, to: Uuid, text: &str, now: Instant) -> Result<(), String> {
+        self.session.autoresponse(to, text, now)
     }
     fn find_avatar(&mut self, query: Uuid, name: &str, now: Instant) -> Result<(), String> {
         let Some(url) = &self.lookups.search_url else {
@@ -474,7 +487,8 @@ impl Bot {
         // `start_payments`.
         let ledger = config.payments.as_ref().map_or(Ledger::new(None, None), Ledger::from_config);
         commands.set_payments(config.payments.clone(), ledger);
-        Bot {
+        let autoreply = config.autoreply.clone();
+        let mut bot = Bot {
             rlv: Rlv::new(config.rlv, config.rlv_persist, config.persist_override),
             follow: Follow::default(),
             follow_seat: false,
@@ -490,10 +504,9 @@ impl Bot {
             grid: None,
             modules,
             balance_asked: false,
-            autoreply: match &config.autoreply {
-                Some(auto) => Autoreply::new(Some(auto.message.clone()), auto.pause),
-                None => Autoreply::new(None, autoreply::DEFAULT_PAUSE),
-            },
+            handlers: Handlers::default(),
+            #[cfg(any(test, feature = "testing"))]
+            handler_lines: Vec::new(),
             reconciler: Reconciler::new(goal(book.held(), config_start(&config))),
             book,
             startup: Some(config.persist),
@@ -527,7 +540,18 @@ impl Bot {
             http: caps::http_agent(LOGIN_HTTP_TIMEOUT),
             next_generation: 1,
             stopping: false,
+        };
+        // The deprecated `[autoreply]` table is the `autoreply` command
+        // run twice, in front of the head of the startup script.
+        if let Some(auto) = autoreply {
+            let pause = AutoreplyRequest::Pause(autoreply::format_duration(auto.pause));
+            for request in [pause, AutoreplyRequest::Message(auto.message)] {
+                if let Err(reason) = bot.autoreply_form(request, Instant::now()) {
+                    info!("the config's `[autoreply]` table was not carried out: {reason}");
+                }
+            }
         }
+        bot
     }
 
     /// Restores the limit from the transactions file read at startup,
@@ -766,6 +790,7 @@ impl Bot {
                 self.record_sent(sent, now);
             }
             self.follow_commands();
+            self.service_handlers(now);
             return;
         }
         let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
@@ -773,6 +798,7 @@ impl Bot {
             self.record_sent(sent, now);
         }
         self.follow_commands();
+        self.service_handlers(now);
     }
 
     /// Stops putting the avatar back once a command has moved it. The
@@ -1048,7 +1074,14 @@ impl Bot {
     /// `via` is the interface it came through, which decides whether it
     /// may pay and what `status` shows.
     fn control_as(&mut self, request: Request, reply: Sender<Response>, own: bool, via: Interface, now: Instant) -> Flow {
-        // While RLV is in override, the next command but these seven is
+        let flow = self.carry_out(request, reply, own, via, now);
+        // An instant message that went out is an event for the handlers.
+        self.service_handlers(now);
+        flow
+    }
+
+    fn carry_out(&mut self, request: Request, reply: Sender<Response>, own: bool, via: Interface, now: Instant) -> Flow {
+        // While RLV is in override, the next command but these is
         // exempt from the restrictions, and RLV is on again with it. No
         // restriction applies to `friends` and `profile`, so they have no
         // use for one; `scan` is held to some, and uses it up.
@@ -1058,6 +1091,7 @@ impl Bot {
                 | Request::Status
                 | Request::Perms(_)
                 | Request::Autoreply(_)
+                | Request::Handler(_)
                 | Request::Xmpp(_)
                 | Request::Friends
                 | Request::Profile(_)
@@ -1113,6 +1147,23 @@ impl Bot {
                     Ok(answer) => Response::Ok(Some(answer)),
                     Err(reason) => {
                         info!("control: autoreply refused: {reason}");
+                        Response::Error(reason)
+                    }
+                });
+            }
+            Request::Handler(request) => {
+                let changes = Handlers::changes(&request);
+                let _ = reply.send(match self.handlers.command(request, now) {
+                    Ok(answer) => {
+                        if changes && !own {
+                            info!("control: {}", answer.replace('\n', "; "));
+                        }
+                        Response::Ok(Some(answer))
+                    }
+                    Err(reason) => {
+                        if !own {
+                            info!("control: handler refused: {reason}");
+                        }
                         Response::Error(reason)
                     }
                 });
@@ -1413,82 +1464,169 @@ impl Bot {
 
     /// Carries out an `autoreply` command; returns its answer.
     fn autoreply_command(&mut self, request: AutoreplyRequest, now: Instant) -> Result<String, String> {
-        let auto = &mut self.autoreply;
-        let answer = match request {
-            AutoreplyRequest::Status => return Ok(auto.status(now)),
-            AutoreplyRequest::Message(text) => {
-                autoreply::check_message(&text)?;
-                let answer = format!("autoreply: on, message: {text}");
-                auto.set_text(text);
-                answer
-            }
-            AutoreplyRequest::Pause(text) => {
-                let pause = autoreply::parse_duration(&text)?;
-                auto.set_pause(pause);
-                format!("autoreply pause: {}", autoreply::format_duration(pause))
-            }
-            AutoreplyRequest::Refresh => match auto.refresh(now) {
-                1 => "autoreply: forgot the pause of 1 avatar".to_string(),
-                count => format!("autoreply: forgot the pauses of {count} avatars"),
-            },
-            AutoreplyRequest::On | AutoreplyRequest::Off => {
-                let on = matches!(request, AutoreplyRequest::On);
-                let state = if on { "on" } else { "off" };
-                match auto.switch(on)? {
-                    true => format!("autoreply: {state}"),
-                    false => format!("autoreply: already {state}; nothing changed"),
-                }
-            }
-        };
-        info!("control: {answer}");
+        let changes = request != AutoreplyRequest::Status;
+        let answer = self.autoreply_form(request, now)?;
+        if changes {
+            info!("control: {answer}");
+        }
         Ok(answer)
     }
 
-    /// An instant message arrived: RLV may hide it, and the bot may answer
-    /// it by itself.
-    fn im_received(&mut self, mut message: session::Message, now: Instant) {
-        let session::Source::Avatar { id: from, name } = &message.source else {
-            return self.record(Channel::Im, message, now);
-        };
-        let (from, name) = (*from, name.clone());
-        self.commands.im_received(from);
-        // A message stored while the avatar was offline gets no answer.
-        let live = message.sent_at.is_none();
-        let limits = Bot::own_limits(&self.rlv, false, None);
-        let (hidden, barred) = (limits.recvim(from), limits.im(from, true));
-        if let Err(refusal) = hidden {
-            message.text = format!("(blocked by RLV: {})", refusal.rule);
-            self.record(Channel::Im, message, now);
-            if live {
-                self.answer(from, name, RLV_RECVIM_REPLY.to_string(), now);
+    /// A `handler` command on the handler `autoreply`.
+    fn autoreply_handler(&mut self, form: HandlerForm, now: Instant) -> Result<String, String> {
+        let name = AUTOREPLY.to_string();
+        self.handlers.command(HandlerRequest::On { name, form }, now)
+    }
+
+    /// Makes the handler `autoreply` as the `autoreply` command means it,
+    /// disabled, when there is none. One that exists stays as it is.
+    fn autoreply_set_up(&mut self, now: Instant) -> Result<(), String> {
+        if self.handlers.exists(AUTOREPLY) {
+            return Ok(());
+        }
+        let words = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<String>>();
+        let forms = [
+            HandlerForm::Event("im:avatar".to_string()),
+            HandlerForm::ParamAdd {
+                param: "message".to_string(),
+                ty: Some("string".to_string()),
+            },
+            HandlerForm::FilterAdd {
+                left: "$ev.offline".to_string(),
+                equal: true,
+                right: "false".to_string(),
+            },
+            HandlerForm::PausePeriod(autoreply::format_duration(autoreply::DEFAULT_PAUSE)),
+            HandlerForm::PauseKey(words(&["$ev.sender"])),
+            HandlerForm::PauseOn {
+                event: "sent:im".to_string(),
+                keys: words(&["$ev.to"]),
+            },
+            HandlerForm::Action(words(&["im", "$ev.sender", "$params.message"])),
+        ];
+        for form in forms {
+            self.autoreply_handler(form, now)?;
+        }
+        Ok(())
+    }
+
+    /// The `autoreply` command as a short form for `handler` commands on
+    /// the handler `autoreply`, with its own checks and answers.
+    fn autoreply_form(&mut self, request: AutoreplyRequest, now: Instant) -> Result<String, String> {
+        // A form that is refused for what it says changes nothing.
+        match &request {
+            AutoreplyRequest::Status => return Ok(self.autoreply_status(now)),
+            AutoreplyRequest::Message(text) => autoreply::check_message(text)?,
+            AutoreplyRequest::Pause(text) => {
+                autoreply::parse_duration(text)?;
             }
-            return;
+            _ => {}
         }
-        self.record(Channel::Im, message, now);
-        if !live {
-            return;
-        }
-        let Some(text) = self.autoreply.answer(from, now).map(str::to_string) else {
-            return;
-        };
-        if let Err(refusal) = barred {
-            return info!(
-                "autoreply: not sent to {}: {} is in force, held by {}",
-                commands::whom(from, &name),
-                refusal.rule,
-                refusal.holder
-            );
-        }
-        if self.answer(from, name, text, now) {
-            self.autoreply.sent(from, now);
+        self.autoreply_set_up(now)?;
+        let was_on = self.handlers.state(AUTOREPLY, now).is_some_and(|state| state.enabled);
+        match request {
+            AutoreplyRequest::Status => Ok(self.autoreply_status(now)),
+            AutoreplyRequest::Message(text) => {
+                let (param, value) = ("message".to_string(), text.clone());
+                self.autoreply_handler(HandlerForm::ParamSet { param, value }, now)?;
+                self.autoreply_handler(HandlerForm::Enable, now)?;
+                Ok(format!("autoreply: on, message: {text}"))
+            }
+            AutoreplyRequest::Pause(text) => {
+                let pause = autoreply::parse_duration(&text)?;
+                self.autoreply_handler(HandlerForm::PausePeriod(text), now)?;
+                Ok(format!("autoreply pause: {}", autoreply::format_duration(pause)))
+            }
+            AutoreplyRequest::Refresh => {
+                let paused = self.handlers.state(AUTOREPLY, now).map_or(0, |state| state.paused);
+                self.autoreply_handler(HandlerForm::PauseReset, now)?;
+                Ok(match paused {
+                    1 => "autoreply: forgot the pause of 1 avatar".to_string(),
+                    count => format!("autoreply: forgot the pauses of {count} avatars"),
+                })
+            }
+            AutoreplyRequest::On => {
+                if self.handlers.param(AUTOREPLY, "message") == Some(None) {
+                    return Err("there is no autoreply text; `autoreply message TEXT` sets one and switches autoreply on".to_string());
+                }
+                self.autoreply_handler(HandlerForm::Enable, now)?;
+                Ok(match was_on {
+                    true => "autoreply: already on; nothing changed".to_string(),
+                    false => "autoreply: on".to_string(),
+                })
+            }
+            AutoreplyRequest::Off => {
+                self.autoreply_handler(HandlerForm::Disable, now)?;
+                Ok(match was_on {
+                    true => "autoreply: off".to_string(),
+                    false => "autoreply: already off; nothing changed".to_string(),
+                })
+            }
         }
     }
 
-    /// Sends `to` an automatic answer and records it; returns whether it
-    /// went out.
+    /// What `autoreply status` answers: the handler `autoreply` as the
+    /// autoreply setting. Without the handler autoreply is off, with no
+    /// text and a pause of one hour.
+    fn autoreply_status(&self, now: Instant) -> String {
+        let Some(state) = self.handlers.state(AUTOREPLY, now) else {
+            let pause = autoreply::format_duration(autoreply::DEFAULT_PAUSE);
+            return format!("autoreply: off\nmessage: (none)\npause: {pause}\navatars in their pause: 0");
+        };
+        let on = match (state.enabled, &state.limited) {
+            (true, _) => "on".to_string(),
+            (false, Some(limit)) => {
+                format!("off, switched off by its rate limit of {limit}; `autoreply on` switches it on again")
+            }
+            (false, None) => "off".to_string(),
+        };
+        let text = match self.handlers.param(AUTOREPLY, "message") {
+            Some(Some(value)) => value.show(),
+            _ => "(none)".to_string(),
+        };
+        format!(
+            "autoreply: {on}\nmessage: {text}\npause: {}\navatars in their pause: {}",
+            autoreply::format_duration(state.pause),
+            state.paused
+        )
+    }
+
+    /// An instant message arrived: RLV may hide it, and otherwise it is
+    /// an event for the handlers, which may answer it.
+    fn im_received(&mut self, mut message: session::Message, now: Instant) {
+        if let session::Source::Avatar { id: from, name } = &message.source {
+            let (from, name) = (*from, name.clone());
+            self.commands.im_received(from);
+            let limits = Bot::own_limits(&self.rlv, false, None);
+            if let Err(refusal) = limits.recvim(from) {
+                // A message stored while the avatar was offline gets no
+                // answer.
+                let live = message.sent_at.is_none();
+                message.text = format!("(blocked by RLV: {})", refusal.rule);
+                self.record(Channel::Im, message, now);
+                if live {
+                    self.answer(from, name, RLV_RECVIM_REPLY.to_string(), now);
+                }
+                return;
+            }
+        }
+        // The event does not wait for a name the grid has yet to give.
+        let known = |id| self.recorder.known(id, now).or_else(|| self.commands.names_of(id));
+        let event = events::im(&message, &known, wall_clock());
+        self.record(Channel::Im, message, now);
+        self.handlers.fire(&event);
+        self.service_handlers(now);
+    }
+
+    /// Sends `to` the reply RLV viewers give to a blocked message and
+    /// records it; returns whether it went out. It is no `im` command:
+    /// no event fires for it and it starts no pause.
     fn answer(&mut self, to: Uuid, name: String, text: String, now: Instant) -> bool {
         if let Err(why) = self.send_autoresponse(to, &text, now) {
-            info!("autoreply: not sent to {}: {why}", commands::whom(to, &name));
+            info!(
+                "rlv: the reply to a blocked message was not sent to {}: {why}",
+                commands::whom(to, &name)
+            );
             return false;
         }
         let message = session::Message {
@@ -1504,7 +1642,7 @@ impl Bot {
     fn send_autoresponse(&mut self, to: Uuid, text: &str, now: Instant) -> Result<(), String> {
         #[cfg(any(test, feature = "testing"))]
         if let Some(grid) = self.grid.as_mut() {
-            return grid.autoresponse(to, text);
+            return grid.autoresponse(to, text, now);
         }
         match self.session.as_mut() {
             Some(session) => session.autoresponse(to, text, now),
@@ -1512,21 +1650,73 @@ impl Bot {
         }
     }
 
-    /// Puts an instant message the bot sent into the message log. The
-    /// avatar it went to is in its autoreply pause from now on.
+    /// Puts an instant message an `im` command sent into the message log,
+    /// as an automatic response or a plain message, and fires its event.
+    /// Whoever calls this lets the handlers go on afterwards.
     fn record_sent(&mut self, sent: SentIm, now: Instant) {
-        self.autoreply.sent(sent.to, now);
+        let known = |id| self.recorder.known(id, now).or_else(|| self.commands.names_of(id));
+        let event = events::sent_im(&sent, &known, wall_clock());
+        let kind = if sent.auto { "im_auto" } else { "im_out" };
         let source = session::Source::Avatar {
             id: sent.to,
             name: sent.name,
         };
         let message = session::Message {
-            kind: "im_out".to_string(),
+            kind: kind.to_string(),
             source,
             sent_at: None,
             text: sent.text,
         };
         self.record(Channel::Im, message, now);
+        self.handlers.fire(&event);
+    }
+
+    /// Goes on with the event handlers: takes the answers their commands
+    /// got, and carries out the next command of every action that can go
+    /// on, until nothing more can start. Returns whether a command was
+    /// carried out.
+    fn service_handlers(&mut self, now: Instant) -> bool {
+        let mut acted = false;
+        // A command is out of the handlers while it is carried out: what
+        // it sends is an event for them again.
+        while let Some(job) = self.handlers.next(now) {
+            acted = true;
+            self.handler_job(job, now);
+        }
+        for line in self.handlers.take_log() {
+            info!("{line}");
+            #[cfg(any(test, feature = "testing"))]
+            self.handler_lines.push(line);
+        }
+        acted
+    }
+
+    /// Carries out a command of a handler's action as the handler's: held
+    /// to the restrictions as what the bot does by itself, never the
+    /// exempt command of an override, which stays in place, and without
+    /// a change of the placement mode.
+    fn handler_job(&mut self, job: Job, now: Instant) {
+        let Job { request, reply, .. } = job;
+        let (origin, via) = (commands::Origin::Handler, Interface::Ctl);
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(grid) = self.grid.as_mut() {
+            // The stand-in keeps restrictions of its own. Where the bot
+            // keeps some, they are the ones in force, as on a session.
+            let kept = self.rlv.in_force().filter(|kept| kept.count() > 0).cloned();
+            let own = kept.map(|kept| std::mem::replace(&mut grid.kept, kept));
+            let sent = self.commands.handle_through(origin, via, request, reply, Some(grid), now);
+            if let Some(own) = own {
+                grid.kept = own;
+            }
+            if let Some(sent) = sent {
+                self.record_sent(sent, now);
+            }
+            return;
+        }
+        let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
+        if let Some(sent) = self.commands.handle_through(origin, via, request, reply, live.as_mut(), now) {
+            self.record_sent(sent, now);
+        }
     }
 
     pub fn record(&mut self, channel: Channel, message: session::Message, now: Instant) {
@@ -2555,6 +2745,10 @@ fn run_loop(bot: &mut Bot, incoming: &Receiver<Event>) -> i32 {
                 Ok(false) => {}
                 Err(code) => return code,
             }
+            // The answers the commands of the handlers' actions got since.
+            if bot.service_handlers(Instant::now()) {
+                continue;
+            }
         }
         if let Some(session) = &bot.session {
             wake = wake.min(session.next_deadline());
@@ -2694,6 +2888,12 @@ pub mod testing {
         /// The operator placed the avatar by hand.
         pub fn is_manual(&self) -> bool {
             self.reconciler.is_manual()
+        }
+
+        /// The lines the event handlers wrote to the operator log since
+        /// this was last asked.
+        pub fn take_handler_lines(&mut self) -> Vec<String> {
+            std::mem::take(&mut self.handler_lines)
         }
 
         /// The avatar the bot logs in.
@@ -3224,6 +3424,7 @@ mod tests {
                 id: Some(Uuid::from_bytes([7; 16])),
                 name: "Collar".to_string(),
                 owner: Uuid::from_bytes([1; 16]),
+                group_owned: false,
             },
             sent_at: None,
             text: text.to_string(),
@@ -4135,6 +4336,7 @@ mod tests {
             id: Some(Uuid::from_bytes([7; 16])),
             name: "Collar".to_string(),
             owner: Uuid::from_bytes([1; 16]),
+            group_owned: false,
         };
         let avatar = || session::Source::Avatar {
             id: Uuid::from_bytes([2; 16]),
@@ -4783,6 +4985,7 @@ mod tests {
                 id: Some(Uuid::from_bytes([7; 16])),
                 name: "Collar".to_string(),
                 owner: jane_id(),
+                group_owned: false,
             },
             sent_at: None,
             text: "locked".to_string(),
@@ -4918,6 +5121,7 @@ mod tests {
                 id: Some(Uuid::from_bytes([7; 16])),
                 name: "Collar".to_string(),
                 owner: jane_id(),
+                group_owned: false,
             },
             sent_at: None,
             text: "locked".to_string(),
@@ -4990,6 +5194,566 @@ mod tests {
         ok(&mut bot, "rlv\tmode\toverride");
         assert_eq!(ok(&mut bot, "autoreply\tpause\t10m"), "autoreply pause: 10m");
         assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: override"));
+    }
+
+    // ------------------------------------------------- event handlers
+
+    fn john_id() -> Uuid {
+        Uuid::from_bytes([0x2b; 16])
+    }
+
+    fn johns(text: &str) -> SessionEvent {
+        im_from(john_id(), "John Roe", text)
+    }
+
+    /// A bot on a simulator that takes everything, with the handlers the
+    /// lines of `script` make.
+    fn handling(config: Config, script: &str) -> Bot {
+        let mut bot = scripted(config, script);
+        bot.grid = Some(commands::testing::FakeGrid::default());
+        bot
+    }
+
+    /// The handler `greet`, which answers an avatar's instant message
+    /// with `hello`.
+    const GREET: &str = "handler greet event im:avatar\nhandler greet action im $ev.sender hello\nhandler greet enable\n";
+
+    /// The handlers that acted since the last look, with the event each
+    /// acted on.
+    fn acted(bot: &mut Bot) -> Vec<String> {
+        let lines = bot.take_handler_lines();
+        let acting = lines
+            .iter()
+            .filter_map(|line| line.strip_prefix("handler ")?.split_once(": acting on "));
+        acting.map(|(handler, event)| format!("{handler} on {event}")).collect()
+    }
+
+    /// The plain instant messages sent since the last look.
+    fn plain(bot: &mut Bot) -> Vec<(Uuid, String)> {
+        let calls = std::mem::take(&mut bot.grid.as_mut().unwrap().calls);
+        calls
+            .into_iter()
+            .filter_map(|call| match call {
+                commands::testing::Call::Im(to, text) => Some((to, text)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn handler_commands_work_between_logins_and_are_not_saved() {
+        let mut bot = scripted(full(), GREET);
+        assert_eq!(ok(&mut bot, "handler\tgreet\tdisable"), "handler greet: disabled");
+        assert_eq!(
+            ok(&mut bot, "handler\tgreet\trate\tlimit\t10"),
+            "handler greet: rate limit 10 in 1m"
+        );
+        assert_eq!(ok(&mut bot, "handler\tlist"), "greet\tim:avatar\tdisabled");
+        assert!(refused(&mut bot, "handler\tother\tenable").contains("`other`"));
+        // None of it moved the avatar or touched what is held.
+        assert!(!bot.reconciler.is_manual());
+        // A bot started again has the handlers its startup script makes.
+        let mut again = scripted(full(), GREET);
+        assert_eq!(ok(&mut again, "handler\tlist"), "greet\tim:avatar\tenabled");
+        assert!(ok(&mut again, "handler\tgreet\tshow").contains("rate limit: 50 in 1m"));
+        assert_eq!(ok(&mut testing::bot(full()), "handler\tlist"), "there are no handlers");
+    }
+
+    #[test]
+    fn handler_commands_are_never_refused_by_rlv_and_leave_override_alone() {
+        let mut bot = bot(rlv_on());
+        ok(&mut bot, "rlv\tcmd\t@sendim=n,recvim=n,sendchat=n");
+        ok(&mut bot, "rlv\tmode\toverride");
+        for line in [
+            "handler\tlist",
+            "handler\tgreet\tevent\tim:avatar",
+            "handler\tgreet\taction\tim\t$ev.sender\thello",
+            "handler\tgreet\tenable",
+            "handler\tgreet\tshow",
+            "handler\tgreet\tpause\treset",
+        ] {
+            ok(&mut bot, line);
+            assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: override"), "{line}");
+        }
+    }
+
+    #[test]
+    fn an_action_answers_inside_the_call_that_delivered_the_message() {
+        let mut bot = handling(full(), GREET);
+        hear(&mut bot, janes("hi"));
+        assert_eq!(answers(&mut bot), [(jane_id(), "hello".to_string())]);
+        assert_eq!(recorded(&mut bot), [pair("im", "hi"), pair("im_auto", "hello")]);
+        assert_eq!(acted(&mut bot), ["greet on im:avatar"]);
+        // A handler acts on the events it is for and no other.
+        let object = session::Message {
+            kind: "object".to_string(),
+            source: session::Source::Object {
+                id: Some(Uuid::from_bytes([7; 16])),
+                name: "Collar".to_string(),
+                owner: jane_id(),
+                group_owned: false,
+            },
+            sent_at: None,
+            text: "locked".to_string(),
+        };
+        hear(&mut bot, SessionEvent::InstantMessage(object));
+        assert_eq!(answers(&mut bot), []);
+        assert_eq!(acted(&mut bot), [] as [String; 0]);
+        // The placement mode is as it was.
+        assert!(!bot.reconciler.is_manual());
+    }
+
+    /// Handlers that write down which events fired: one for `im`, and
+    /// for `sent:im` one for what the operator sent as a plain message
+    /// and one for what a handler sent as an automatic response.
+    const WATCH: &str = "handler heard event im\nhandler heard action handler heard pause reset\nhandler heard enable\n\
+         handler plain event sent:im\nhandler plain action handler plain pause reset\n\
+         handler plain filter add $ev.by == operator\nhandler plain filter add $ev.auto == false\nhandler plain enable\n\
+         handler auto event sent:im\nhandler auto action handler auto pause reset\n\
+         handler auto filter add $ev.by == handler\nhandler auto filter add $ev.auto == true\nhandler auto enable\n";
+
+    #[test]
+    fn an_instant_message_fires_one_event_unless_rlv_blocks_it() {
+        let mut bot = handling(rlv_on(), WATCH);
+        hear(&mut bot, janes("hi"));
+        assert_eq!(acted(&mut bot), ["heard on im:avatar"]);
+        let object = session::Message {
+            kind: "object".to_string(),
+            source: session::Source::Object {
+                id: None,
+                name: "Collar".to_string(),
+                owner: jane_id(),
+                group_owned: false,
+            },
+            sent_at: None,
+            text: "locked".to_string(),
+        };
+        hear(&mut bot, SessionEvent::InstantMessage(object));
+        let grid = session::Message {
+            kind: "im".to_string(),
+            source: session::Source::System {
+                name: "Second Life".to_string(),
+            },
+            sent_at: None,
+            text: "maintenance".to_string(),
+        };
+        hear(&mut bot, SessionEvent::InstantMessage(grid));
+        // A stored message fires as it is fetched.
+        let SessionEvent::InstantMessage(mut stored) = janes("earlier") else {
+            unreachable!()
+        };
+        stored.sent_at = Some(1_700_000_000);
+        hear(&mut bot, SessionEvent::InstantMessage(stored));
+        assert_eq!(acted(&mut bot), ["heard on im:object", "heard on im:system", "heard on im:avatar"]);
+        // What `recvim` hides fires nothing, and neither does the reply
+        // RLV viewers send in its place.
+        ok(&mut bot, "rlv\tcmd\t@recvim=n");
+        hear(&mut bot, janes("are you there?"));
+        assert_eq!(answers(&mut bot), [(jane_id(), RLV_RECVIM_REPLY.to_string())]);
+        assert_eq!(acted(&mut bot), [] as [String; 0]);
+        // Chat of a group is no instant message event.
+        let builders = in_builders(&mut bot);
+        hear(&mut bot, group_line(builders, "hello"));
+        assert_eq!(acted(&mut bot), [] as [String; 0]);
+    }
+
+    #[test]
+    fn an_im_command_fires_one_sent_event_when_the_message_goes_out() {
+        let mut bot = handling(full(), &format!("{WATCH}{GREET}"));
+        // The operator's message, to a name the grid resolves.
+        let answer = send(&mut bot, "im\tJane Doe\tone moment");
+        assert_eq!(acted(&mut bot), [] as [String; 0]);
+        let query = match &asked(&mut bot)[..] {
+            [commands::testing::Call::Find(query, _)] => *query,
+            other => panic!("{other:?}"),
+        };
+        bot.avatars_found(query, &[(jane_id(), "Jane Doe".into())], Instant::now());
+        assert!(matches!(answer.try_recv(), Ok(Response::Ok(Some(_)))));
+        assert_eq!(acted(&mut bot), ["plain on sent:im"]);
+        // A handler's answer says so in `by` and `auto`.
+        hear(&mut bot, janes("hi"));
+        assert_eq!(acted(&mut bot), ["heard on im:avatar", "greet on im:avatar", "auto on sent:im"]);
+        // A refused message fires nothing: the grid knows no such name.
+        asked(&mut bot);
+        let answer = send(&mut bot, "im\tNobody Here\thello");
+        let query = match &asked(&mut bot)[..] {
+            [commands::testing::Call::Find(query, _)] => *query,
+            other => panic!("{other:?}"),
+        };
+        bot.avatars_found(query, &[], Instant::now());
+        assert!(matches!(answer.try_recv(), Ok(Response::Error(_))));
+        assert_eq!(acted(&mut bot), [] as [String; 0]);
+        recorded(&mut bot);
+        // An automatic response by hand is the operator's and automatic.
+        ok(&mut bot, &format!("im\t--type\tautoresponse\t{}\tback in an hour", jane_id()));
+        assert_eq!(answers(&mut bot), [(jane_id(), "back in an hour".to_string())]);
+        assert_eq!(acted(&mut bot), [] as [String; 0]);
+        assert_eq!(recorded(&mut bot), [pair("im_auto", "back in an hour")]);
+        // A test on the recipient's name holds for a name the bot knows.
+        ok(&mut bot, "handler\tplain\tdisable");
+        ok(&mut bot, "handler\tplain\tfilter\tadd\t$ev.to\t==\tjane.doe");
+        ok(&mut bot, "handler\tplain\tenable");
+        ok(&mut bot, &format!("im\t{}\tby uuid", jane_id()));
+        ok(&mut bot, &format!("im\t{}\tby uuid", john_id()));
+        assert_eq!(acted(&mut bot), ["plain on sent:im"]);
+    }
+
+    #[test]
+    fn a_handlers_plain_message_is_recorded_as_sent_on_command() {
+        let script = "handler greet event im:avatar\nhandler greet action im --type regular $ev.sender hello\nhandler greet enable\n";
+        let mut bot = handling(full(), script);
+        hear(&mut bot, janes("hi"));
+        assert_eq!(plain(&mut bot), [(jane_id(), "hello".to_string())]);
+        assert_eq!(recorded(&mut bot), [pair("im", "hi"), pair("im_out", "hello")]);
+    }
+
+    #[test]
+    fn an_action_is_held_to_rlv_and_leaves_an_override_in_place() {
+        let mut bot = handling(rlv_on(), GREET);
+        says(&mut bot, &collar(), "@sendim=n");
+        hear(&mut bot, janes("hi"));
+        assert_eq!(answers(&mut bot), []);
+        let lines = bot.take_handler_lines();
+        assert_eq!(lines[0], "handler greet: acting on im:avatar");
+        let refused = &lines[1];
+        assert!(
+            refused.starts_with(&format!("handler greet: im Jane Doe <{}> hello refused: ", jane_id())),
+            "{refused}"
+        );
+        assert!(refused.contains("sendim") && refused.contains("Collar"), "{refused}");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(recorded(&mut bot), [pair("im", "hi")]);
+        // An override is the operator's: the action does not use it up,
+        // and is held back all the same.
+        ok(&mut bot, "rlv\tmode\toverride");
+        hear(&mut bot, janes("hi"));
+        assert_eq!(answers(&mut bot), []);
+        assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: override"));
+        // `startim` does not hold back an answer.
+        says(&mut bot, &collar(), "@sendim=y,startim=n");
+        hear(&mut bot, janes("hi"));
+        assert_eq!(answers(&mut bot), [(jane_id(), "hello".to_string())]);
+        assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: override"));
+    }
+
+    #[test]
+    fn a_handler_is_handed_the_sent_event_of_its_own_answer() {
+        let script = "handler greet event im:avatar\nhandler greet action im $ev.sender hello\n\
+                      handler greet pause period 2h\nhandler greet pause key $ev.sender\n\
+                      handler greet pause on sent:im $ev.to\nhandler greet enable\n";
+        let mut bot = handling(full(), script);
+        hear(&mut bot, janes("hi"));
+        assert_eq!(acted(&mut bot), ["greet on im:avatar", "greet:pause on sent:im"]);
+        assert!(ok(&mut bot, "handler\tgreet\tshow").contains("running: 1\n"));
+        // The operator writes to John: his pause starts by the helper.
+        ok(&mut bot, &format!("im\t{}\tone moment", john_id()));
+        assert_eq!(acted(&mut bot), ["greet:pause on sent:im"]);
+        answers(&mut bot);
+        hear(&mut bot, johns("ok"));
+        assert_eq!(answers(&mut bot), []);
+        assert_eq!(acted(&mut bot), [] as [String; 0]);
+        assert_eq!(
+            ok(&mut bot, "handler\tgreet:pause\tshow").lines().last(),
+            Some("  handler greet pause start $ev.to")
+        );
+    }
+
+    #[test]
+    fn an_action_waits_for_a_name_the_grid_has_to_resolve() {
+        let script = "handler tell event im:avatar\nhandler tell action im \"John Roe\" somebody wrote\n\
+                      handler tell pause period 1h\nhandler tell enable\n";
+        let mut bot = handling(full(), script);
+        hear(&mut bot, janes("hi"));
+        hear(&mut bot, janes("again"));
+        // One firing at a time: one lookup, and the second message waits.
+        let query = match &asked(&mut bot)[..] {
+            [commands::testing::Call::Find(query, name)] if name == "john roe" => *query,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(acted(&mut bot), ["tell on im:avatar"]);
+        bot.avatars_found(query, &[(john_id(), "John Roe".into())], Instant::now());
+        assert_eq!(answers(&mut bot), [(john_id(), "somebody wrote".to_string())]);
+        // The pause started with the answer: the second firing found it.
+        assert_eq!(acted(&mut bot), [] as [String; 0]);
+        assert!(ok(&mut bot, "handler\ttell\tshow").contains("running: 1\n"));
+        // A name the grid does not know is a refusal in the log.
+        ok(&mut bot, "handler\ttell\tdisable");
+        ok(&mut bot, "handler\ttell\taction\tim\tNobody Here\thello");
+        ok(&mut bot, "handler\ttell\tpause\treset");
+        ok(&mut bot, "handler\ttell\tenable");
+        hear(&mut bot, janes("hi"));
+        let query = match &asked(&mut bot)[..] {
+            [commands::testing::Call::Find(query, _)] => *query,
+            other => panic!("{other:?}"),
+        };
+        bot.take_handler_lines();
+        commands::take_refusals();
+        bot.avatars_found(query, &[], Instant::now());
+        let lines = bot.take_handler_lines();
+        assert!(lines[0].starts_with("handler tell: im Nobody Here hello refused: "), "{lines:?}");
+        assert!(lines[0].contains("knows no avatar"), "{lines:?}");
+        assert_eq!(commands::take_refusals(), [] as [String; 0]);
+    }
+
+    #[test]
+    fn the_log_says_what_the_handlers_did_and_not_what_they_turned_away() {
+        let script = "handler greet event im:avatar\nhandler greet action im $ev.sender $ev.sender.display_name\n\
+                      handler greet filter add $ev.text == hi\nhandler greet rate limit 1\nhandler greet enable\n";
+        let mut bot = handling(full(), script);
+        hear(&mut bot, janes("hello"));
+        assert_eq!(bot.take_handler_lines(), [] as [String; 0]);
+        // The display name is not known yet: the firing is given up.
+        hear(&mut bot, janes("hi"));
+        assert_eq!(
+            bot.take_handler_lines(),
+            [
+                "handler greet: acting on im:avatar",
+                "handler greet: gave up on im:avatar: `$ev.sender.display_name` is absent"
+            ]
+        );
+        assert_eq!(answers(&mut bot), []);
+        // One more is over the rate limit.
+        hear(&mut bot, janes("hi"));
+        let lines = bot.take_handler_lines();
+        assert!(
+            lines[0].starts_with("handler greet: disabled by its rate limit of 1 in 1m"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            ok(&mut bot, "handler\tlist"),
+            "greet\tim:avatar\tdisabled by its rate limit of 1 in 1m"
+        );
+        // With the name known the answer goes out.
+        bot.names_resolved(
+            vec![(
+                jane_id(),
+                names::Names {
+                    legacy: "Jane Doe".into(),
+                    display: "JD".into(),
+                },
+            )],
+            vec![],
+            Instant::now(),
+        );
+        ok(&mut bot, "handler\tgreet\tenable");
+        hear(&mut bot, janes("hi"));
+        assert_eq!(answers(&mut bot), [(jane_id(), "JD".to_string())]);
+    }
+
+    #[test]
+    fn handlers_are_set_up_by_the_head_of_the_startup_script() {
+        let mut bot = handling(full(), GREET);
+        assert!(script_is_over(&bot));
+        hear(&mut bot, janes("hi"));
+        assert_eq!(answers(&mut bot), [(jane_id(), "hello".to_string())]);
+        // A handler that cannot be enabled is a mistake in the config.
+        let head = |script: &str| {
+            let mut bot = testing::bot(Config {
+                startup: config::testing::script(script),
+                ..full()
+            });
+            bot.startup_head(Instant::now()).unwrap_err()
+        };
+        let error = head("handler greet event im:avatar\nhandler greet enable\n");
+        assert_eq!(error.line, 2);
+        assert!(error.reason.contains("action"), "{}", error.reason);
+        let error = head("# handlers\nhandler greet event request:tp\n");
+        assert_eq!(error.line, 2);
+        assert!(error.reason.contains("`im:avatar`"), "{}", error.reason);
+        // An action of several commands is one quoted argument.
+        let script = "handler greet event im:avatar\nhandler greet param add message string\n\
+                      handler greet param set message back in an hour\n\
+                      handler greet action \"\n  try im $ev.sender hello\n  im $ev.sender $params.message\n\"\n\
+                      handler greet enable\n";
+        let mut bot = handling(full(), script);
+        assert!(ok(&mut bot, "handler\tgreet\tshow").ends_with("action:\n  try im $ev.sender hello\n  im $ev.sender $params.message"));
+        hear(&mut bot, janes("hi"));
+        assert_eq!(
+            answers(&mut bot),
+            [(jane_id(), "hello".to_string()), (jane_id(), "back in an hour".to_string())]
+        );
+    }
+
+    // ------------------------------------------- autoreply as a handler
+
+    const AUTOREPLY_SHOWN: &str = "handler autoreply: enabled\n\
+         event: im:avatar\n\
+         parameters:\n  message (string) = Away\n\
+         filter:\n  1. $ev.offline == false\n\
+         pause: 1h, key: $ev.sender, running: 0\n\
+         rate limit: 50 in 1m\n\
+         action:\n  im $ev.sender $params.message";
+
+    #[test]
+    fn the_first_autoreply_command_sets_the_handler_up() {
+        let mut bot = bot(full());
+        // `status` makes nothing.
+        assert_eq!(
+            ok(&mut bot, "autoreply\tstatus"),
+            "autoreply: off\nmessage: (none)\npause: 1h\navatars in their pause: 0"
+        );
+        assert_eq!(ok(&mut bot, "handler\tlist"), "there are no handlers");
+        // Neither does a form that is refused for what it says.
+        assert!(refused(&mut bot, "autoreply\tpause\tsoon").contains("not a duration"));
+        assert!(refused(&mut bot, "autoreply\tmessage\t  ").contains("blank"));
+        assert_eq!(ok(&mut bot, "handler\tlist"), "there are no handlers");
+        assert_eq!(ok(&mut bot, "autoreply\tmessage\tAway"), "autoreply: on, message: Away");
+        assert_eq!(
+            ok(&mut bot, "handler\tlist"),
+            "autoreply\tim:avatar\tenabled\nautoreply:pause\tsent:im\tenabled"
+        );
+        assert_eq!(ok(&mut bot, "handler\tautoreply\tshow"), AUTOREPLY_SHOWN);
+        assert_eq!(
+            ok(&mut bot, "handler\tautoreply:pause\tshow").lines().last(),
+            Some("  handler autoreply pause start $ev.to")
+        );
+        // The pause before the text: the handler is there, disabled.
+        let mut bot = testing::bot(full());
+        assert_eq!(ok(&mut bot, "autoreply\tpause\t30m"), "autoreply pause: 30m");
+        assert_eq!(
+            ok(&mut bot, "handler\tlist"),
+            "autoreply\tim:avatar\tdisabled\nautoreply:pause\tsent:im\tenabled, and not acting while `autoreply` is disabled"
+        );
+        assert!(ok(&mut bot, "handler\tautoreply\tshow").contains("pause: 30m, key: $ev.sender"));
+        assert!(refused(&mut bot, "autoreply\ton").contains("`autoreply message TEXT`"));
+        assert_eq!(
+            ok(&mut bot, "autoreply\tstatus"),
+            "autoreply: off\nmessage: (none)\npause: 30m\navatars in their pause: 0"
+        );
+        // The `[autoreply]` table of the config goes the same way.
+        let mut bot = answering(full());
+        assert_eq!(
+            ok(&mut bot, "handler\tautoreply\tshow"),
+            AUTOREPLY_SHOWN.replace("pause: 1h", "pause: 2h")
+        );
+    }
+
+    #[test]
+    fn the_autoreply_command_and_the_handler_command_steer_one_handler() {
+        let mut bot = answering(full());
+        assert_eq!(
+            ok(&mut bot, "handler\tautoreply\tpause\tperiod\t30m"),
+            "handler autoreply: pause 30m"
+        );
+        assert!(ok(&mut bot, "autoreply\tstatus").contains("\npause: 30m\n"));
+        ok(&mut bot, "handler\tautoreply\tdisable");
+        assert!(ok(&mut bot, "autoreply\tstatus").starts_with("autoreply: off\nmessage: Away\n"));
+        assert_eq!(ok(&mut bot, "autoreply\toff"), "autoreply: already off; nothing changed");
+        // A handler that exists is kept as the operator has changed it.
+        ok(&mut bot, "handler\tautoreply\tfilter\tadd\t$ev.sender\t!=\tjane.doe");
+        assert_eq!(ok(&mut bot, "autoreply\tmessage\tBack soon"), "autoreply: on, message: Back soon");
+        let shown = ok(&mut bot, "handler\tautoreply\tshow");
+        assert!(shown.contains("  2. $ev.sender != jane.doe\n") && shown.contains("message (string) = Back soon\n"));
+        // Only John is answered now.
+        hear(&mut bot, janes("hi"));
+        hear(&mut bot, johns("hi"));
+        assert_eq!(answers(&mut bot), [(john_id(), "Back soon".to_string())]);
+    }
+
+    #[test]
+    fn a_handler_that_no_longer_fits_answers_with_its_own_error() {
+        let mut bot = bot(full());
+        ok(&mut bot, "handler\tautoreply\tevent\tim:avatar");
+        let own = refused(&mut bot, "handler\tautoreply\tparam\tset\tmessage\tAway");
+        assert_eq!(refused(&mut bot, "autoreply\tmessage\tAway"), own);
+        assert!(own.contains("no parameter `message`"), "{own}");
+        // The other forms are those of the handler too.
+        assert_eq!(ok(&mut bot, "autoreply\tpause\t10m"), "autoreply pause: 10m");
+        assert!(refused(&mut bot, "autoreply\ton").contains("no action"));
+        assert_eq!(ok(&mut bot, "handler\tlist"), "autoreply\tim:avatar\tdisabled");
+    }
+
+    #[test]
+    fn the_rate_limit_switches_autoreply_off_until_it_is_switched_on() {
+        let mut bot = answering(full());
+        for number in 1..=51 {
+            hear(&mut bot, im_from(Uuid::from_u128(number), &format!("Avatar {number}"), "hi"));
+        }
+        assert_eq!(answers(&mut bot).len(), 50);
+        let status = ok(&mut bot, "autoreply\tstatus");
+        assert!(
+            status.starts_with("autoreply: off, switched off by its rate limit of 50 in 1m"),
+            "{status}"
+        );
+        assert!(
+            status.ends_with("\nmessage: Away\npause: 2h\navatars in their pause: 50"),
+            "{status}"
+        );
+        hear(&mut bot, janes("hi"));
+        assert_eq!(answers(&mut bot), []);
+        assert_eq!(ok(&mut bot, "autoreply\ton"), "autoreply: on");
+        hear(&mut bot, janes("hi"));
+        assert_eq!(answers(&mut bot), [(jane_id(), "Away".to_string())]);
+        assert!(ok(&mut bot, "autoreply\tstatus").starts_with("autoreply: on\n"));
+        // The handler command raises the limit.
+        assert_eq!(
+            ok(&mut bot, "handler\tautoreply\trate\tlimit\t500"),
+            "handler autoreply: rate limit 500 in 1m"
+        );
+    }
+
+    #[test]
+    fn two_messages_at_once_get_one_autoreply() {
+        let mut bot = answering(full());
+        hear(&mut bot, janes("hi"));
+        hear(&mut bot, janes("hello?"));
+        assert_eq!(answers(&mut bot), [(jane_id(), "Away".to_string())]);
+        assert_eq!(
+            recorded(&mut bot),
+            [pair("im", "hi"), pair("im_auto", "Away"), pair("im", "hello?")]
+        );
+    }
+
+    #[test]
+    fn pauses_outlast_a_lost_session() {
+        let mut bot = answering(full());
+        hear(&mut bot, janes("hi"));
+        assert_eq!(answers(&mut bot).len(), 1);
+        let grid = bot.take_grid();
+        bot.drop_session();
+        bot.grid = grid;
+        hear(&mut bot, janes("hi"));
+        assert_eq!(answers(&mut bot), []);
+        assert!(ok(&mut bot, "autoreply\tstatus").ends_with("avatars in their pause: 1"));
+    }
+
+    #[test]
+    fn an_im_sent_while_autoreply_is_off_starts_no_pause() {
+        let mut bot = answering(full());
+        ok(&mut bot, "autoreply\toff");
+        ok(&mut bot, &format!("im\t{}\tone moment", jane_id()));
+        ok(&mut bot, "autoreply\ton");
+        hear(&mut bot, janes("ok"));
+        assert_eq!(answers(&mut bot), [(jane_id(), "Away".to_string())]);
+        // While it is on, the same message starts one.
+        ok(&mut bot, &format!("im\t{}\tone moment", john_id()));
+        hear(&mut bot, johns("ok"));
+        assert_eq!(answers(&mut bot), []);
+        assert!(ok(&mut bot, "autoreply\tstatus").ends_with("avatars in their pause: 2"));
+    }
+
+    #[test]
+    fn autoreply_changed_as_a_handler_answers_whom_its_filter_lets_through() {
+        let mut bot = answering(full());
+        for line in [
+            "handler\tautoreply\tdisable",
+            "handler\tautoreply\tfilter\tadd\t$ev.sender\t!=\tjane.doe",
+            "handler\tautoreply\tenable",
+        ] {
+            ok(&mut bot, line);
+        }
+        hear(&mut bot, janes("hi"));
+        hear(&mut bot, johns("hi"));
+        assert_eq!(answers(&mut bot), [(john_id(), "Away".to_string())]);
+        // Deleting the handler forgets the pauses, and autoreply is off.
+        assert_eq!(
+            ok(&mut bot, "handler\tautoreply\tdelete"),
+            "handler autoreply: deleted, with autoreply:pause"
+        );
+        assert_eq!(
+            ok(&mut bot, "autoreply\tstatus"),
+            "autoreply: off\nmessage: (none)\npause: 1h\navatars in their pause: 0"
+        );
     }
 
     // ------------------------------------------------ permission requests

@@ -273,6 +273,19 @@ fn console_lines_are_split_as_the_control_contact_splits_them() {
     let unclosed = rig.unread("/api/console", "im \"Jane Doe hi");
     assert!(unclosed.starts_with("error\t") && unclosed.contains("double quotes"), "{unclosed}");
     assert_eq!(rig.calls(), []);
+    // A handler is set up through the Console tab as anywhere else.
+    assert_eq!(
+        rig.console("handler greet event im:avatar"),
+        "ok\thandler greet: made, disabled, for im:avatar\n"
+    );
+    assert_eq!(
+        rig.console("handler greet action im $ev.sender \"two  words\""),
+        "ok\thandler greet: action: im $ev.sender \"two  words\"\n"
+    );
+    assert_eq!(rig.console("handler greet enable"), "ok\thandler greet: enabled\n");
+    assert!(rig
+        .unread("/api/console", "handler greet start")
+        .starts_with("error\t`handler` takes `list`"));
     // Help, with no `[xmpp]` table in the config.
     assert_eq!(rig.bot.module_count(), 1);
     let help = rig.unread("/api/console", "help");

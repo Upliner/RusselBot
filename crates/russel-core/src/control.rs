@@ -38,6 +38,7 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl shout MESSAGE...
        rslbot ctl whisper MESSAGE...
        rslbot ctl im AVATAR MESSAGE...
+       rslbot ctl im --type TYPE AVATAR MESSAGE...
        rslbot ctl stand | unsit
        rslbot ctl sit UUID | ground
        rslbot ctl tp X Y [Z] [REGION...]
@@ -91,6 +92,22 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl autoreply message TEXT...
        rslbot ctl autoreply pause DURATION
        rslbot ctl autoreply refresh | on | off | status
+       rslbot ctl handler list
+       rslbot ctl handler NAME event EVENT
+       rslbot ctl handler NAME action COMMAND...
+       rslbot ctl handler NAME param add PARAM [TYPE]
+       rslbot ctl handler NAME param set PARAM VALUE...
+       rslbot ctl handler NAME filter add LEFT == | != RIGHT
+       rslbot ctl handler NAME filter remove N
+       rslbot ctl handler NAME filter clear
+       rslbot ctl handler NAME pause period DURATION
+       rslbot ctl handler NAME pause key VALUE...
+       rslbot ctl handler NAME pause start [KEY...]
+       rslbot ctl handler NAME pause reset
+       rslbot ctl handler NAME pause on EVENT [KEY...]
+       rslbot ctl handler NAME rate period DURATION
+       rslbot ctl handler NAME rate limit NUMBER
+       rslbot ctl handler NAME enable | disable | delete | show
        rslbot ctl xmpp enable | disable CHANNEL...
        rslbot ctl xmpp objects local | channel | separate
        rslbot ctl xmpp status
@@ -99,7 +116,11 @@ Usage: rslbot ctl say MESSAGE...
 Sends a command to a running bot that has `socket = true` in its config.
 `say` speaks in local chat; MESSAGE is read as a viewer's chat bar reads it,
 so `/1 hello` goes to channel 1. `im` sends an instant message. AVATAR is
-one argument: \"First Last\", first.last, a single word or a UUID.
+one argument: \"First Last\", first.last, a single word or a UUID. `--type`
+in front of AVATAR says how it goes out: `regular` as a plain instant
+message, `autoresponse` as an automatic response, as a viewer in Do Not
+Disturb mode answers, and `default` as an `im` without it does: plain,
+and automatic in the action of a handler.
 
 `stand`, `sit`, `tp`, `tplm`, `requesttp` and `accept tp` move the avatar,
 and the bot then leaves it where it is until `persist` or `home`. `tp`
@@ -252,7 +273,40 @@ after `im` to it, the bot does not answer it again for the pause, which
 message. `autoreply refresh` forgets every avatar's pause; `autoreply on`
 and `off` switch it on with the text it has and off; `autoreply status`
 prints all of this. None of it is saved; the config's startup script sets
-it at every start.
+it at every start. `autoreply` is a short form: it makes the handler
+`autoreply` and steers it, and `handler` commands can change that handler.
+
+`handler` sets up event handlers: what the bot does by itself when
+something happens. `handler NAME event EVENT` makes the handler NAME,
+disabled, for an event: `im:avatar`, `im:object` or `im:system` (an instant
+message of an avatar, of a script, of the grid; `im` for all three) or
+`sent:im` (an instant message the bot sent). `action` sets what it does:
+one command, or several as the lines of one quoted argument, of which a
+line that starts with `try` may be refused without ending the action. An
+action may use `im`, and `handler NAME pause start` and `pause reset` on
+its own handler and those that depend on it. In an action, a test and a
+pause key, `$ev.FIELD` stands for a value of the event, such as
+`$ev.sender` and `$ev.text`, and `$params.PARAM` for a parameter, which
+`param add` makes, with the TYPE `string`, `int`, `bool`, `duration`,
+`uuid` or `any`, and `param set` gives a value. A value is one argument
+whatever it holds, and its type has to be the one the command takes.
+`filter add` adds a test every event has to pass, such as
+`$ev.offline == false` or `$ev.sender != jane.doe`; `filter remove` takes
+the number `show` gives a test. `pause period` is how long the handler
+does not act again after it has acted, and `pause key` the values that
+have a pause each, such as `$ev.sender`; `pause start` starts a pause by
+hand, with an avatar as its UUID, and `pause reset` forgets them all.
+`rate period` and `rate limit` say how often the handler may act: 50
+times in `1m` unless set; one more disables it until `enable`. `enable`
+checks the handler and switches it on, `disable` switches it off and
+keeps everything, `delete` removes it. `event`, `action`, `param add`,
+`filter` and `pause key` change a disabled handler only. A handler named
+`A:B` depends on `A` and acts only while both are enabled; `pause on`
+makes one for EVENT that starts NAME's pause, so that
+`handler greet pause on sent:im $ev.to` starts the pause of an avatar the
+bot has written to. `handler list` lists the handlers and `show` prints
+one. A shell needs the `$` quoted: 'handler greet action im $ev.sender hi'.
+None of it is saved; the config's startup script sets it at every start.
 
 `xmpp enable` and `xmpp disable` switch channels of the XMPP gateway on and
 off: `control` (commands, at `$control@...`), `local` (local chat, at
@@ -282,6 +336,8 @@ pub enum Request {
     Im {
         to: String,
         text: String,
+        /// `--type TYPE`: how the message goes out.
+        kind: ImType,
     },
     Stand,
     /// A UUID or `ground`, still to be read.
@@ -370,6 +426,7 @@ pub enum Request {
     Rlv(RlvRequest),
     Perms(PermsRequest),
     Autoreply(AutoreplyRequest),
+    Handler(HandlerRequest),
     Xmpp(XmppRequest),
     Quit,
 }
@@ -393,6 +450,7 @@ impl Request {
             Request::Dialog(dialog) => dialog.name(),
             Request::Perms(_) => "perms",
             Request::Autoreply(_) => "autoreply",
+            Request::Handler(_) => "handler",
             Request::Xmpp(_) => "xmpp",
             Request::SendTp { .. } => "sendtp",
             Request::Tplm(_) => "tplm",
@@ -654,6 +712,204 @@ pub enum AutoreplyRequest {
     Status,
 }
 
+/// How an `im` goes out: its `--type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImType {
+    /// An automatic response for a command of a handler's action, a
+    /// plain instant message for every other.
+    #[default]
+    Default,
+    /// A plain instant message.
+    Regular,
+    /// An automatic response, as a viewer in Do Not Disturb mode sends.
+    Autoresponse,
+}
+
+impl ImType {
+    pub const ALL: [ImType; 3] = [ImType::Regular, ImType::Autoresponse, ImType::Default];
+
+    /// The names of the types, as an error lists them.
+    pub const NAMES: &'static str = "`regular`, `autoresponse` and `default`";
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ImType::Default => "default",
+            ImType::Regular => "regular",
+            ImType::Autoresponse => "autoresponse",
+        }
+    }
+
+    pub fn named(word: &str) -> Result<ImType, String> {
+        let found = ImType::ALL.into_iter().find(|kind| kind.name() == word);
+        found.ok_or_else(|| format!("\"{word}\" is no type of `im --type`; the types are {}", ImType::NAMES))
+    }
+}
+
+/// The `handler` commands: `handler list`, or a handler's name and one
+/// of the forms.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HandlerRequest {
+    List,
+    On { name: String, form: HandlerForm },
+}
+
+/// The forms of `handler NAME`. What may hold values of an event, and
+/// what is read as a type the handler gives, stays words.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HandlerForm {
+    /// `event EVENT`
+    Event(String),
+    /// `action COMMAND...`: the words of one command, or one argument
+    /// with a command on each line.
+    Action(Vec<String>),
+    /// `param add PARAM [TYPE]`
+    ParamAdd {
+        param: String,
+        ty: Option<String>,
+    },
+    /// `param set PARAM VALUE...`: the words joined with spaces.
+    ParamSet {
+        param: String,
+        value: String,
+    },
+    /// `filter add LEFT ==|!= RIGHT`
+    FilterAdd {
+        left: String,
+        equal: bool,
+        right: String,
+    },
+    /// `filter remove N`, still to be read.
+    FilterRemove(String),
+    FilterClear,
+    /// `pause period DURATION`, still to be read.
+    PausePeriod(String),
+    /// `pause key VALUE...`
+    PauseKey(Vec<String>),
+    /// `pause start [KEY...]`
+    PauseStart(Vec<String>),
+    PauseReset,
+    /// `pause on EVENT [KEY...]`
+    PauseOn {
+        event: String,
+        keys: Vec<String>,
+    },
+    /// `rate period DURATION`, still to be read.
+    RatePeriod(String),
+    /// `rate limit NUMBER`, still to be read.
+    RateLimit(String),
+    Enable,
+    Disable,
+    Delete,
+    Show,
+}
+
+/// The forms of `handler`, as an error lists them.
+pub const HANDLER_FORMS: &str = "`handler` takes `list`, or a handler's name and one of `event EVENT`, `action COMMAND...`, \
+     `param add PARAM [TYPE]`, `param set PARAM VALUE...`, `filter add LEFT ==|!= RIGHT`, `filter remove N`, \
+     `filter clear`, `pause period DURATION`, `pause key VALUE...`, `pause start [KEY...]`, `pause reset`, \
+     `pause on EVENT [KEY...]`, `rate period DURATION`, `rate limit NUMBER`, `enable`, `disable`, `delete` or `show`";
+
+/// Reads the arguments of `handler`.
+fn handler_request(mut fields: Vec<String>) -> Result<HandlerRequest, String> {
+    if fields.first().map(String::as_str) == Some("list") {
+        return match fields.len() {
+            1 => Ok(HandlerRequest::List),
+            _ => Err("`handler list` takes no arguments".to_string()),
+        };
+    }
+    if fields.len() < 2 {
+        return Err(HANDLER_FORMS.to_string());
+    }
+    let name = fields.remove(0);
+    let words: Vec<&str> = fields.iter().map(String::as_str).collect();
+    let text = |word: &str| word.to_string();
+    let texts = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<String>>();
+    let takes = |form: &str, what: &str| Err(format!("`handler NAME {form}` takes {what}"));
+    let form = match words[..] {
+        ["event", event] => HandlerForm::Event(text(event)),
+        ["event", ..] => return takes("event", "1 argument, an event: `handler NAME event EVENT`"),
+        ["action"] => return takes("action", "a command: `handler NAME action COMMAND...`"),
+        ["action", ref command @ ..] => HandlerForm::Action(texts(command)),
+        ["param", "add", param] => HandlerForm::ParamAdd {
+            param: text(param),
+            ty: None,
+        },
+        ["param", "add", param, ty] => HandlerForm::ParamAdd {
+            param: text(param),
+            ty: Some(text(ty)),
+        },
+        ["param", "add", ..] => {
+            return takes(
+                "param add",
+                "a parameter's name and, if wanted, its type: `handler NAME param add PARAM [TYPE]`",
+            )
+        }
+        ["param", "set", param, ref value @ ..] if !value.is_empty() => HandlerForm::ParamSet {
+            param: text(param),
+            value: value.join(" "),
+        },
+        ["param", "set", ..] => {
+            return takes(
+                "param set",
+                "a parameter's name and its value: `handler NAME param set PARAM VALUE...`",
+            )
+        }
+        ["param", ..] => return takes("param", "`add PARAM [TYPE]` or `set PARAM VALUE...`"),
+        ["filter", "add", left, op @ ("==" | "!="), right] => HandlerForm::FilterAdd {
+            left: text(left),
+            equal: op == "==",
+            right: text(right),
+        },
+        ["filter", "add", ..] => {
+            return takes(
+                "filter add",
+                "a test: `handler NAME filter add LEFT == RIGHT` or `handler NAME filter add LEFT != RIGHT`; \
+                 a value of several words has to be quoted",
+            )
+        }
+        ["filter", "remove", number] => HandlerForm::FilterRemove(text(number)),
+        ["filter", "remove", ..] => return takes("filter remove", "1 argument, the number of a test as `show` gives it"),
+        ["filter", "clear"] => HandlerForm::FilterClear,
+        ["filter", "clear", ..] => return takes("filter clear", "no arguments"),
+        ["filter", ..] => return takes("filter", "`add LEFT ==|!= RIGHT`, `remove N` or `clear`"),
+        ["pause", "period", period] => HandlerForm::PausePeriod(text(period)),
+        ["pause", "period", ..] => return takes("pause period", "1 argument, a duration such as `30m` or `2h`"),
+        ["pause", "key", ref values @ ..] if !values.is_empty() => HandlerForm::PauseKey(texts(values)),
+        ["pause", "key"] => return takes("pause key", "one value or more, such as `$ev.sender`"),
+        ["pause", "start", ref keys @ ..] => HandlerForm::PauseStart(texts(keys)),
+        ["pause", "reset"] => HandlerForm::PauseReset,
+        ["pause", "reset", ..] => return takes("pause reset", "no arguments"),
+        ["pause", "on", event, ref keys @ ..] => HandlerForm::PauseOn {
+            event: text(event),
+            keys: texts(keys),
+        },
+        ["pause", "on"] => {
+            return takes(
+                "pause on",
+                "an event and the values of the pause key: `handler NAME pause on EVENT [KEY...]`",
+            )
+        }
+        ["pause", ..] => {
+            return takes(
+                "pause",
+                "`period DURATION`, `key VALUE...`, `start [KEY...]`, `reset` or `on EVENT [KEY...]`",
+            )
+        }
+        ["rate", "period", period] => HandlerForm::RatePeriod(text(period)),
+        ["rate", "period", ..] => return takes("rate period", "1 argument, a duration such as `1m`"),
+        ["rate", "limit", limit] => HandlerForm::RateLimit(text(limit)),
+        ["rate", "limit", ..] => return takes("rate limit", "1 argument, a number"),
+        ["rate", ..] => return takes("rate", "`period DURATION` or `limit NUMBER`"),
+        ["enable"] => HandlerForm::Enable,
+        ["disable"] => HandlerForm::Disable,
+        ["delete"] => HandlerForm::Delete,
+        ["show"] => HandlerForm::Show,
+        [form @ ("enable" | "disable" | "delete" | "show"), ..] => return takes(form, "no arguments"),
+        _ => return Err(HANDLER_FORMS.to_string()),
+    };
+    Ok(HandlerRequest::On { name, form })
+}
+
 /// A service channel: contacts that are the gateway's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Channel {
@@ -824,12 +1080,25 @@ impl Request {
                 Ok(Request::Whisper(fields.join(" ")))
             }
             "im" => {
-                arguments(2)?;
-                let text = fields.remove(1);
-                Ok(Request::Im {
-                    to: fields.remove(0),
-                    text,
-                })
+                // `--type` is an option only in front of the avatar.
+                let kind = match fields.first().map(String::as_str) {
+                    Some("--type") => {
+                        let Some(word) = fields.get(1) else {
+                            return Err(format!("`im --type` takes a type: {}", ImType::NAMES));
+                        };
+                        let kind = ImType::named(word)?;
+                        fields.drain(..2);
+                        kind
+                    }
+                    _ => ImType::Default,
+                };
+                let [to, text] = <[String; 2]>::try_from(fields).map_err(|fields| {
+                    format!(
+                        "`im` takes 2 arguments, not {}: an avatar and a message; a name of two words has to be quoted",
+                        fields.len()
+                    )
+                })?;
+                Ok(Request::Im { to, text, kind })
             }
             "stand" | "unsit" => arguments(0).map(|()| Request::Stand),
             "sit" => {
@@ -1147,6 +1416,7 @@ impl Request {
                     _ => Err(FORMS.to_string()),
                 }
             }
+            "handler" => handler_request(fields).map(Request::Handler),
             "xmpp" => {
                 const FORMS: &str = "`xmpp` takes `enable CHANNEL...`, `disable CHANNEL...`, `objects MODE` or `status`";
                 let mut fields = fields.into_iter();
@@ -1254,7 +1524,18 @@ pub fn request_line(args: &[String]) -> String {
     let mut fields: Vec<String> = Vec::new();
     match args.first().map(String::as_str) {
         Some("say") if args.len() > 1 => fields.extend([args[0].clone(), args[1..].join(" ")]),
-        Some("im") if args.len() > 2 => fields.extend([args[0].clone(), args[1].clone(), args[2..].join(" ")]),
+        Some("im") => {
+            // `--type TYPE` in front of the avatar is no word of the
+            // message.
+            let avatar = if args.get(1).map(String::as_str) == Some("--type") { 3 } else { 1 };
+            match args.len() > avatar + 1 {
+                true => {
+                    fields.extend(args[..=avatar].iter().cloned());
+                    fields.push(args[avatar + 1..].join(" "));
+                }
+                false => fields.extend(args.iter().cloned()),
+            }
+        }
         Some("group") if args.len() > 3 && args[1] == "chat" => {
             fields.extend([args[0].clone(), args[1].clone(), args[2].clone(), args[3..].join(" ")])
         }
@@ -1601,7 +1882,8 @@ mod tests {
             Request::decode(b"im\tJane Doe\tare you there?"),
             Ok(Request::Im {
                 to: "Jane Doe".into(),
-                text: "are you there?".into()
+                text: "are you there?".into(),
+                kind: ImType::Default,
             })
         );
         // Escapes carry what a line cannot.
@@ -2600,9 +2882,9 @@ mod tests {
     #[test]
     fn the_usage_points_at_the_startup_script_for_what_is_not_saved() {
         let flowed = CTL_USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
-        // Once each for `perms`, `rlv`, `autoreply` and `xmpp`, and once
-        // for what the script is.
-        assert_eq!(flowed.matches("startup script").count(), 5, "{flowed}");
+        // Once each for `perms`, `rlv`, `autoreply`, `handler` and `xmpp`,
+        // and once for what the script is.
+        assert_eq!(flowed.matches("startup script").count(), 6);
         assert!(flowed.contains("without `rslbot ctl` in front, are the lines of the config's startup script (`startup`)"));
         // The deprecated tables are no longer where the operator is sent.
         for table in ["[perms.autoaccept]", "[perms.except]", "[autoreply]", "[persist]"] {
@@ -2626,10 +2908,242 @@ mod tests {
         // What is not saved belongs in the startup script, not in the
         // deprecated tables; how `rslbot ctl` relates to it is left out.
         let flowed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert_eq!(flowed.matches("the config's startup script").count(), 4, "{text}");
+        assert_eq!(flowed.matches("the config's startup script").count(), 5);
         assert!(!text.contains("[autoreply]") && !text.contains("[perms."), "{text}");
         assert!(!text.contains("are the lines of"), "{text}");
         assert!(text.contains("`say` speaks in local chat"), "{text}");
+    }
+
+    // ----------------------------------------------- handler and im --type
+
+    /// The request of a line as the Console tab, the XMPP control contact
+    /// and the startup script read it.
+    fn typed(line: &str) -> Result<Request, String> {
+        Request::decode(request_line(&split(line).unwrap()).as_bytes())
+    }
+
+    fn on(name: &str, form: HandlerForm) -> Result<Request, String> {
+        Ok(Request::Handler(HandlerRequest::On {
+            name: name.to_string(),
+            form,
+        }))
+    }
+
+    #[test]
+    fn handler_requests_are_read_from_their_lines() {
+        assert_eq!(Request::decode(b"handler\tlist"), Ok(Request::Handler(HandlerRequest::List)));
+        assert_eq!(
+            Request::decode(b"handler\tgreet\tevent\tim:avatar"),
+            on("greet", HandlerForm::Event("im:avatar".into()))
+        );
+        assert_eq!(
+            Request::decode(b"handler\tgreet\taction\tim\t$ev.sender\t$params.message"),
+            on("greet", HandlerForm::Action(strings(&["im", "$ev.sender", "$params.message"])))
+        );
+        for (line, form) in [
+            ("event im", HandlerForm::Event("im".into())),
+            (
+                "action im $ev.sender hello",
+                HandlerForm::Action(strings(&["im", "$ev.sender", "hello"])),
+            ),
+            (
+                "action \"try im $ev.sender hello\nim $ev.sender again\"",
+                HandlerForm::Action(strings(&["try im $ev.sender hello\nim $ev.sender again"])),
+            ),
+            (
+                "param add message",
+                HandlerForm::ParamAdd {
+                    param: "message".into(),
+                    ty: None,
+                },
+            ),
+            (
+                "param add message string",
+                HandlerForm::ParamAdd {
+                    param: "message".into(),
+                    ty: Some("string".into()),
+                },
+            ),
+            (
+                "param set message back in  an hour",
+                HandlerForm::ParamSet {
+                    param: "message".into(),
+                    value: "back in an hour".into(),
+                },
+            ),
+            (
+                "filter add $ev.offline == false",
+                HandlerForm::FilterAdd {
+                    left: "$ev.offline".into(),
+                    equal: true,
+                    right: "false".into(),
+                },
+            ),
+            (
+                "filter add $ev.sender != \"Jane Doe\"",
+                HandlerForm::FilterAdd {
+                    left: "$ev.sender".into(),
+                    equal: false,
+                    right: "Jane Doe".into(),
+                },
+            ),
+            ("filter remove 2", HandlerForm::FilterRemove("2".into())),
+            ("filter clear", HandlerForm::FilterClear),
+            ("pause period 2h", HandlerForm::PausePeriod("2h".into())),
+            (
+                "pause key $ev.sender $ev.text",
+                HandlerForm::PauseKey(strings(&["$ev.sender", "$ev.text"])),
+            ),
+            ("pause start", HandlerForm::PauseStart(vec![])),
+            ("pause start a b", HandlerForm::PauseStart(strings(&["a", "b"]))),
+            ("pause reset", HandlerForm::PauseReset),
+            (
+                "pause on sent:im $ev.to",
+                HandlerForm::PauseOn {
+                    event: "sent:im".into(),
+                    keys: strings(&["$ev.to"]),
+                },
+            ),
+            (
+                "pause on sent:im",
+                HandlerForm::PauseOn {
+                    event: "sent:im".into(),
+                    keys: vec![],
+                },
+            ),
+            ("rate period 1m", HandlerForm::RatePeriod("1m".into())),
+            ("rate limit 50", HandlerForm::RateLimit("50".into())),
+            ("enable", HandlerForm::Enable),
+            ("disable", HandlerForm::Disable),
+            ("delete", HandlerForm::Delete),
+            ("show", HandlerForm::Show),
+        ] {
+            assert_eq!(typed(&format!("handler greet {line}")), on("greet", form), "{line}");
+        }
+        // The name is not read here: the handlers say what one is.
+        assert_eq!(typed("handler \"my handler\" enable"), on("my handler", HandlerForm::Enable));
+        assert_eq!(typed("handler greet:pause show"), on("greet:pause", HandlerForm::Show));
+        assert_eq!(typed("handler list").unwrap().name(), "handler");
+    }
+
+    #[test]
+    fn malformed_handler_requests_name_what_the_form_takes() {
+        for line in [
+            "handler",
+            "handler greet",
+            "handler greet start",
+            "handler greet list",
+            "handler greet events im",
+        ] {
+            let error = typed(line).unwrap_err();
+            assert_eq!(error, HANDLER_FORMS, "{line}");
+        }
+        assert!(HANDLER_FORMS.contains("`event EVENT`") && HANDLER_FORMS.contains("`pause on EVENT [KEY...]`"));
+        for (line, names) in [
+            ("handler list all", "`handler list` takes no arguments"),
+            ("handler greet event", "`handler NAME event EVENT`"),
+            ("handler greet event im sent", "`handler NAME event EVENT`"),
+            ("handler greet action", "`handler NAME action COMMAND...`"),
+            ("handler greet param", "`add PARAM [TYPE]` or `set PARAM VALUE...`"),
+            ("handler greet param add", "`handler NAME param add PARAM [TYPE]`"),
+            ("handler greet param add a string more", "`handler NAME param add PARAM [TYPE]`"),
+            ("handler greet param set message", "`handler NAME param set PARAM VALUE...`"),
+            ("handler greet filter", "`add LEFT ==|!= RIGHT`, `remove N` or `clear`"),
+            (
+                "handler greet filter add $ev.text contains help",
+                "`handler NAME filter add LEFT != RIGHT`",
+            ),
+            ("handler greet filter add $ev.text == a b", "has to be quoted"),
+            ("handler greet filter add $ev.text ==", "LEFT == RIGHT"),
+            ("handler greet filter remove", "the number of a test"),
+            ("handler greet filter clear all", "no arguments"),
+            ("handler greet pause", "`period DURATION`, `key VALUE...`"),
+            ("handler greet pause period", "a duration"),
+            ("handler greet pause period 1h 2h", "a duration"),
+            ("handler greet pause key", "one value or more"),
+            ("handler greet pause reset now", "no arguments"),
+            ("handler greet pause on", "`handler NAME pause on EVENT [KEY...]`"),
+            ("handler greet rate", "`period DURATION` or `limit NUMBER`"),
+            ("handler greet rate period", "a duration"),
+            ("handler greet rate limit", "a number"),
+            ("handler greet enable now", "`handler NAME enable` takes no arguments"),
+            ("handler greet show all", "`handler NAME show` takes no arguments"),
+        ] {
+            let error = typed(line).unwrap_err();
+            assert!(error.contains(names), "{line}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_usage_and_help_list_the_handler_forms() {
+        let help = help();
+        for line in [
+            "handler list",
+            "handler NAME event EVENT",
+            "handler NAME action COMMAND...",
+            "handler NAME param add PARAM [TYPE]",
+            "handler NAME param set PARAM VALUE...",
+            "handler NAME filter add LEFT == | != RIGHT",
+            "handler NAME filter remove N",
+            "handler NAME filter clear",
+            "handler NAME pause period DURATION",
+            "handler NAME pause key VALUE...",
+            "handler NAME pause start [KEY...]",
+            "handler NAME pause reset",
+            "handler NAME pause on EVENT [KEY...]",
+            "handler NAME rate period DURATION",
+            "handler NAME rate limit NUMBER",
+            "handler NAME enable | disable | delete | show",
+            "im --type TYPE AVATAR MESSAGE...",
+        ] {
+            assert!(CTL_USAGE.contains(&format!("rslbot ctl {line}\n")), "{line}");
+            assert!(help.contains(&format!("\n{line}\n")), "{line}");
+        }
+        let flowed = CTL_USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flowed.contains("`handler` sets up event handlers"));
+        assert!(flowed.contains("A shell needs the `$` quoted"));
+        assert!(flowed.contains("`regular` as a plain instant message, `autoresponse` as an automatic response"));
+    }
+
+    #[test]
+    fn im_takes_a_type_in_front_of_the_avatar() {
+        let im = |kind: ImType, text: &str| {
+            Ok(Request::Im {
+                to: "Jane Doe".into(),
+                text: text.into(),
+                kind,
+            })
+        };
+        assert_eq!(
+            typed("im --type autoresponse \"Jane Doe\" back in an hour"),
+            im(ImType::Autoresponse, "back in an hour")
+        );
+        assert_eq!(typed("im --type regular \"Jane Doe\" hi"), im(ImType::Regular, "hi"));
+        assert_eq!(typed("im --type default \"Jane Doe\" hi"), im(ImType::Default, "hi"));
+        assert_eq!(typed("im \"Jane Doe\" hi"), im(ImType::Default, "hi"));
+        // `rslbot ctl` joins the words after the avatar, with the option
+        // and without it.
+        let line = request_line(&strings(&["im", "--type", "autoresponse", "Jane Doe", "back", "in", "an", "hour"]));
+        assert_eq!(line, "im\t--type\tautoresponse\tJane Doe\tback in an hour\n");
+        assert_eq!(Request::decode(line.as_bytes()), im(ImType::Autoresponse, "back in an hour"));
+        // Anywhere else the option is part of the message.
+        assert_eq!(
+            typed("im \"Jane Doe\" use --type regular here"),
+            im(ImType::Default, "use --type regular here")
+        );
+        assert_eq!(typed("im \"Jane Doe\" --type regular"), im(ImType::Default, "--type regular"));
+        // Another type is refused with the three there are.
+        let error = typed("im --type urgent \"Jane Doe\" hello").unwrap_err();
+        assert!(error.contains("\"urgent\"") && error.contains(ImType::NAMES), "{error}");
+        assert!(typed("im --type").unwrap_err().contains(ImType::NAMES));
+        assert!(typed("im --type regular").unwrap_err().contains("2 arguments, not 0"));
+        assert!(typed("im --type regular \"Jane Doe\"").unwrap_err().contains("2 arguments, not 1"));
+        // What is missing is still for the bot to complain about.
+        assert_eq!(
+            request_line(&strings(&["im", "--type", "regular", "Jane Doe"])),
+            "im\t--type\tregular\tJane Doe\n"
+        );
+        assert_eq!(request_line(&strings(&["im", "--type"])), "im\t--type\n");
     }
 
     mod command_line {
@@ -2650,7 +3164,8 @@ mod tests {
                 Request::decode(line.as_bytes()),
                 Ok(Request::Im {
                     to: "Jane Doe".into(),
-                    text: "see you later".into()
+                    text: "see you later".into(),
+                    kind: ImType::Default,
                 })
             );
         }
@@ -2770,7 +3285,7 @@ mod tests {
             Some(match request {
                 Request::Say(text) if text == "fail" => Response::Error("refused".to_string()),
                 Request::Say(_) => Response::Ok(None),
-                Request::Im { to, text } => Response::Ok(Some(format!("sent to {to}: {text}"))),
+                Request::Im { to, text, .. } => Response::Ok(Some(format!("sent to {to}: {text}"))),
                 other => Response::Ok(Some(format!("{other:?}"))),
             })
         }
