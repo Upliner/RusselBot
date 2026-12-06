@@ -151,9 +151,11 @@ fn say_shout_and_whisper_take_a_message() {
     assert!(reason.contains("`im`, `say`, `shout` and `whisper`"), "{reason}");
     assert!(reason.contains("`accept $ev`") && reason.contains("pause reset"), "{reason}");
     // The other commands that speak are none of an action's.
-    for command in ["group leave Builders", "dialog answer 1 Yes", "sendtp jane.doe come"] {
+    for command in ["group leave Builders", "dialog list", "sendtp jane.doe come"] {
         assert!(rig.err(&format!("greet action {command}")).contains("is no command for an action"));
     }
+    // A dialog is answered by the one the event tells of only.
+    assert!(rig.err("greet action dialog answer 1 Yes").contains("takes the dialog, `$ev`"));
     // Nothing was set.
     assert!(rig.err("greet enable").contains("has no action"));
     // A word that is no value is refused as in any command.

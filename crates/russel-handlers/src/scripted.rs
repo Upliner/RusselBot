@@ -16,7 +16,8 @@ use russel_core::autoreply::{self, format_duration, parse_duration};
 use russel_core::commands::{self, Origin, Prefix};
 use russel_core::config::Config;
 use russel_core::control::{
-    self, AutoreplyRequest, FilterOp, GroupRequest, HandlerForm, HandlerRequest, ImType, ListRequest, OpKind, PayTo, Request, Response,
+    self, AutoreplyRequest, DialogRequest, FilterOp, GroupRequest, HandlerForm, HandlerRequest, ImType, ListRequest, OpKind, PayTo,
+    Request, Response,
 };
 use russel_core::events::{self, Event, EventDef, Key, Place, Record, Type, Value};
 use russel_core::handler::{Act, Job, Standing, View};
@@ -39,8 +40,12 @@ const MAX_NAME: usize = 32;
 
 /// The commands an action may use, as an error lists them.
 const ACTION_COMMANDS: &str = "an action may use `im`, `say`, `shout` and `whisper`, `group chat`, `pay`, `accept $ev` \
-     and `decline $ev` in a handler for a request, and `handler NAME pause start` and `handler NAME pause reset` on its \
-     own family";
+     and `decline $ev` in a handler for a request, `dialog answer $ev LABEL [INDEX]` and `dialog ignore $ev` in a handler \
+     for a dialog, and `handler NAME pause start` and `handler NAME pause reset` on its own family";
+
+/// The forms of `dialog` in an action, as an error shows them.
+const DIALOG_FORMS: &str = "`dialog answer $ev LABEL [INDEX]` or `dialog ignore $ev`, with LABEL one word and INDEX a \
+     button's place in digits";
 
 /// The forms of `pay` in an action, as an error shows them.
 const PAY_FORMS: &str = "`pay` in an action is `pay AMOUNT avatar AVATAR [-d DESCRIPTION...]` or `pay AMOUNT object OBJECT`, \
@@ -303,6 +308,11 @@ enum Command {
         /// of the description.
         description: Option<(&'static str, Vec<Word>)>,
     },
+    /// `dialog answer DIALOG LABEL [INDEX]`: the dialog is a value, and a
+    /// written index is digits.
+    DialogAnswer { dialog: Word, label: Word, index: Option<Word> },
+    /// `dialog ignore DIALOG`
+    DialogIgnore(Word),
 }
 
 /// Whom a `pay` of an action pays.
@@ -357,6 +367,14 @@ impl fmt::Display for Step {
                     None => Ok(()),
                 }
             }
+            Command::DialogAnswer { dialog, label, index } => {
+                write!(f, "dialog answer {dialog} {label}")?;
+                match index {
+                    Some(index) => write!(f, " {index}"),
+                    None => Ok(()),
+                }
+            }
+            Command::DialogIgnore(dialog) => write!(f, "dialog ignore {dialog}"),
         }
     }
 }
@@ -385,13 +403,15 @@ struct Answer {
 /// An event that fired, as the handlers keep it: its full name, the
 /// record their filters, pause keys and actions read, the bot's own
 /// avatar as it was when the event arrived, which they read as `$me`,
-/// and for a `request` event what answers the request.
+/// for a `request` event what answers the request, and for a `dialog`
+/// event the number of the dialog.
 struct Fired {
     name: &'static str,
     record: Record,
     /// Absent before the first login.
     me: Value,
     request: Option<Answer>,
+    dialog: Option<u64>,
 }
 
 /// The firing a handler is carrying out.
@@ -508,8 +528,17 @@ impl Handler {
 /// what the operator asks for is decided: an absent side, an empty text
 /// on the right of a test on text and two values that cannot be put in
 /// order decide nothing, so the test does not hold, with `not` or
-/// without. A membership test is read against its list, not here.
+/// without. A membership test is read against its list, not here. With
+/// a list of values on the left, `contains` asks that one of them equals
+/// the right side and `not contains` that none does.
 fn decided(op: FilterOp, left: &Value, right: &Value) -> bool {
+    if let Value::List(values) = left {
+        return match op {
+            FilterOp::Contains => among(values, right) == Some(true),
+            FilterOp::NotContains => among(values, right) == Some(false),
+            _ => false,
+        };
+    }
     let equal = |wanted: bool| events::equal(left, right) == Some(wanted);
     let order = |wanted: &[Ordering]| events::order(left, right).is_some_and(|order| wanted.contains(&order));
     let within = |place: Place, wanted: bool| events::within(left, right, place) == Some(wanted);
@@ -528,6 +557,24 @@ fn decided(op: FilterOp, left: &Value, right: &Value) -> bool {
         FilterOp::NotEnds => within(Place::End, false),
         FilterOp::In | FilterOp::NotIn => false,
     }
+}
+
+/// Whether one of `values` equals `value`: yes, no, or not decided, for
+/// an absent `value` and when it equals none while one comparison could
+/// not be made.
+fn among(values: &[Value], value: &Value) -> Option<bool> {
+    if value.is_absent() {
+        return None;
+    }
+    let mut decided = true;
+    for element in values {
+        match events::equal(element, value) {
+            Some(true) => return Some(true),
+            Some(false) => {}
+            None => decided = false,
+        }
+    }
+    decided.then_some(false)
 }
 
 /// `a string`, `an Avatar`: a type with its article and in backticks.
@@ -821,9 +868,59 @@ impl Handlers {
                 }
             }
             ["pay", ref rest @ ..] => Handlers::read_pay(rest)?,
+            ["dialog", "answer", ref rest @ ..] => Handlers::read_dialog_answer(rest)?,
+            ["dialog", "ignore", ref rest @ ..] => match rest {
+                [dialog] => Command::DialogIgnore(Handlers::read_dialog(dialog, "ignore")?),
+                _ => {
+                    return Err(format!(
+                        "`dialog ignore` in an action takes the dialog, `$ev`, and nothing else; {DIALOG_FORMS}"
+                    ))
+                }
+            },
+            ["dialog", form, ..] => return Err(format!("`dialog {form}` is no command for an action; {ACTION_COMMANDS}")),
             [other, ..] => return Err(format!("`{other}` is no command for an action; {ACTION_COMMANDS}")),
         };
         Ok(Step { attempt, command })
+    }
+
+    /// Reads the dialog of `dialog answer` or `dialog ignore` of an
+    /// action: a value, never a written word, which could name another
+    /// dialog than the event's.
+    fn read_dialog(word: &str, verb: &str) -> Result<Word, String> {
+        match Word::read(word)? {
+            Word::Literal(_) => Err(format!(
+                "`dialog {verb}` in an action takes the dialog, `$ev`, not \"{word}\": a number, `last` or an object \
+                 can name another dialog than the one the event tells of; {DIALOG_FORMS}"
+            )),
+            dialog => Ok(dialog),
+        }
+    }
+
+    /// Reads `dialog answer DIALOG LABEL [INDEX]` of an action. A written
+    /// index is digits, and read when the action is set.
+    fn read_dialog_answer(rest: &[&str]) -> Result<Command, String> {
+        let (dialog, label, index) = match rest {
+            [dialog, label] => (dialog, label, None),
+            [dialog, label, index] => (dialog, label, Some(index)),
+            _ => {
+                return Err(format!(
+                    "`dialog answer` in an action takes a dialog, a label and an index at most; {DIALOG_FORMS}"
+                ))
+            }
+        };
+        let dialog = Handlers::read_dialog(dialog, "answer")?;
+        let label = Word::read(label)?;
+        let index = match index.map(|index| Word::read(index)).transpose()? {
+            Some(Word::Literal(text)) if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) => {
+                return Err(format!(
+                    "`{}` is no index: an index is a button's place in digits, counted from 0, or a value that is an \
+                     `int`; a label of two words is quoted; {DIALOG_FORMS}",
+                    quote(&text)
+                ))
+            }
+            index => index,
+        };
+        Ok(Command::DialogAnswer { dialog, label, index })
     }
 
     /// Reads `pay` of an action by position: the amount, `avatar` or
@@ -1296,6 +1393,22 @@ impl Handlers {
                         Handlers::fits(word, ty(word).map_err(fail)?, Type::String).map_err(fail)?;
                     }
                 }
+                Command::DialogAnswer { dialog, .. } | Command::DialogIgnore(dialog) => {
+                    if events::covers("dialog_closed", handler.event.name) {
+                        return Err(fail(
+                            "a handler for `dialog_closed` answers no dialog: the dialog it tells of is closed".to_string(),
+                        ));
+                    }
+                    Handlers::fits(dialog, ty(dialog).map_err(fail)?, Type::Dialog).map_err(fail)?;
+                    if let Command::DialogAnswer { label, index, .. } = &step.command {
+                        if !matches!(label, Word::Literal(_)) {
+                            Handlers::fits(label, ty(label).map_err(fail)?, Type::String).map_err(fail)?;
+                        }
+                        if let Some(index) = index.as_ref().filter(|index| !matches!(index, Word::Literal(_))) {
+                            Handlers::fits(index, ty(index).map_err(fail)?, Type::Int).map_err(fail)?;
+                        }
+                    }
+                }
             }
         }
         Ok(checks)
@@ -1326,7 +1439,7 @@ impl Handlers {
         };
         let listed = || {
             format!(
-                "`{0}` is a list of values, which only `in` and `not in` test: `{0} in LIST`",
+                "`{0}` is a list of values, which only `in`, `not in`, `contains` and `not contains` test: `{0} in LIST`",
                 test.left
             )
         };
@@ -1386,6 +1499,19 @@ impl Handlers {
                 }
             }
             OpKind::Text => {
+                // A list of values on the left of `contains`: the right is
+                // one of its values, written out or a value of that type.
+                let among = matches!(test.op, FilterOp::Contains | FilterOp::NotContains);
+                if let Some(element) = left.element().filter(|_| among) {
+                    return match right {
+                        None => written(element),
+                        Some(right) => {
+                            Handlers::fits(word, right, element)
+                                .map_err(|reason| format!("{reason}: `{}` holds values of the type `{element}`", test.left))?;
+                            Ok(value())
+                        }
+                    };
+                }
                 // Both sides are a `string`; `any` is none.
                 Handlers::fits(&test.left, left, Type::String).map_err(|reason| format!("{reason}: `{op}` tests a text"))?;
                 match right {
@@ -1638,8 +1764,18 @@ impl Handlers {
                     }),
                     _ => None,
                 };
+                let dialog = match event {
+                    Event::Dialog(shown) => Some(shown.number),
+                    _ => None,
+                };
                 let (record, me) = (record.clone(), me.clone());
-                let fired = Fired { name, record, me, request };
+                let fired = Fired {
+                    name,
+                    record,
+                    me,
+                    request,
+                    dialog,
+                };
                 self.list[index].waiting.push_back(fired);
             }
         }
@@ -1745,14 +1881,18 @@ impl Handlers {
     }
 
     /// The turn of a firing has come: the pause, then the rate limit,
-    /// and then the action starts. A firing whose request no longer
-    /// waits is dropped before any of that, and without a line: another
-    /// handler, the rules or the operator answered the request first.
+    /// and then the action starts. A firing whose request or dialog no
+    /// longer waits is dropped before any of that, and without a line:
+    /// another handler, the rules or the operator answered it first, or
+    /// a newer dialog took the dialog's place.
     fn begin(&mut self, index: usize, event: Fired, view: &dyn View, now: Instant) {
         if !self.active(index) {
             return;
         }
         if event.request.as_ref().is_some_and(|request| !view.waits(request.number)) {
+            return;
+        }
+        if event.dialog.is_some_and(|dialog| !view.dialog_waits(dialog)) {
             return;
         }
         let handler = &mut self.list[index];
@@ -2050,6 +2190,61 @@ impl Handlers {
                         payee,
                         description,
                     },
+                    reply,
+                    standing: Standing::Held,
+                })
+            }
+            Command::DialogAnswer { dialog, .. } | Command::DialogIgnore(dialog) => {
+                // The dialog by its number in digits, which names no other.
+                let number = match dialog.get(&event, &me, &handler.params) {
+                    Value::Record(record) if record.ty == Type::Dialog => match record.at(&["number".to_string()]) {
+                        Value::Int(number) => number,
+                        _ => return self.give_up(index, &absent(dialog)),
+                    },
+                    _ => return self.give_up(index, &absent(dialog)),
+                };
+                let which = number.to_string();
+                let (request, described) = match &step.command {
+                    Command::DialogAnswer { label, index: place, .. } => {
+                        let label = match label {
+                            Word::Literal(text) => text.clone(),
+                            word => match word.get(&event, &me, &handler.params) {
+                                Value::Text(text) => text,
+                                _ => return self.give_up(index, &absent(word)),
+                            },
+                        };
+                        let place = match place {
+                            None => None,
+                            Some(Word::Literal(digits)) => Some(digits.clone()),
+                            Some(word) => match word.get(&event, &me, &handler.params) {
+                                Value::Int(place) => Some(place.to_string()),
+                                _ => return self.give_up(index, &absent(word)),
+                            },
+                        };
+                        let described = match &place {
+                            Some(place) => format!("dialog answer {which} {} {place}", quote(&label)),
+                            None => format!("dialog answer {which} {}", quote(&label)),
+                        };
+                        let request = DialogRequest::Answer {
+                            which: which.clone(),
+                            label,
+                            index: place,
+                        };
+                        (request, described)
+                    }
+                    _ => (DialogRequest::Ignore(which.clone()), format!("dialog ignore {which}")),
+                };
+                let (reply, answer) = mpsc::channel();
+                let running = handler.running.as_mut()?;
+                running.flight = Some(Flight {
+                    answer,
+                    described,
+                    attempt: step.attempt,
+                    answered: None,
+                });
+                Some(Job {
+                    handler: handler.name.clone(),
+                    request: Request::Dialog(request),
                     reply,
                     standing: Standing::Held,
                 })

@@ -2612,3 +2612,81 @@ confirms a handler's payment late; two bots that pay each other; a
 payment to an object that does not say which it is. All of these are
 unit-tested, through a bot on a stand-in for the simulator where the bot
 takes part. Nothing of this has been tried on Second Life.
+
+## Handlers for dialogs
+
+Run on 2026-12-06 after dialogs became events and an action learnt to
+answer them (`add-scripted-dialogs`). An operator is to notice that a
+handler answers a menu or a text box of a trusted owner's object as they
+would, with `handler` where their own line says `control`; that a second
+handler for the same menu leaves it alone; that a handler for
+`dialog_closed` hears of their answers and the handlers' alike and can
+tell them apart by `by`; that RLV holds a handler's answer on channel 0
+back as it holds theirs; and that the page and the XMPP gateway show a
+handler's answer as they show theirs. The debug build, the avatar
+standing at 128, 128 in `Target`, RLV on, Prosody running with the
+`[xmpp]` table of [XMPP server (Prosody)](#xmpp-server-prosody), the web
+interface on `127.0.0.1:8088`; `ctl` is `rslbot ctl` on the run's own
+socket. Left there by earlier runs and used here: the two asker boxes of
+`Rig Owner` (`Asker box` on channel 78, `Asker box 2` on 79), and the
+`Relay` the avatar wears with the `Relay box` beside it (`say /77`). The
+owner's side was `test-rig/xmpp.py owner` subscribed to
+`$dialogs@bot.rig.test` after `ctl xmpp enable dialogs`; `listen.py 400`
+stood in for `Rig Owner` and printed the instant messages; the page's
+side was `web.py --at 127.0.0.1:8088 events`. The startup script:
+
+```toml
+startup = '''
+rlv mode on
+list trusted type Avatar
+list trusted add "Rig Owner"
+handler pick event dialog:buttons
+handler pick filter add $ev.object.owner in trusted
+handler pick filter add $ev.buttons contains Green
+handler pick action dialog answer $ev Green
+handler pick enable
+handler again event dialog:buttons
+handler again filter add $ev.buttons contains Green
+handler again action dialog answer $ev Green
+handler again enable
+handler door event dialog:text
+handler door param add code string
+handler door param set code "open sesame"
+handler door action dialog answer $ev $params.code
+handler door enable
+handler strangers event dialog
+handler strangers filter add $ev.object.name == "Asker box 2"
+handler strangers action dialog ignore $ev
+handler strangers enable
+handler told event dialog_closed:answered
+handler told action im "Rig Owner" answered: $ev.dialog.object.name $ev.answer
+handler told enable
+handler mine event dialog_closed:answered
+handler mine filter add $ev.by == operator
+handler mine action im "Rig Owner" by you: $ev.answer
+handler mine enable
+'''
+```
+
+| # | Inject | Expected | Result (2026-12-06, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 656 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-scripted-dialogs --strict` | All pass, and the default build runs the tests of before and the new ones | Pass: 2316 tests in the default build, 1 of them ignored (2255 before the change, and 61 new: 9 of the events and their types, 2 of whose command closed a dialog, 9 through a bot (the module's order and the question whether a dialog waits among them) and 1 of that question on a set of handlers in `russel-core`; 25 of the scripted handlers and 15 through a bot, one of them the README's handlers, in `russel-handlers`, with two old tests that refused `dialog answer` in an action and `contains` on a list turned round); 108 in `russel-bot` without the modules and 126 with the web interface only and with the gateway only; no warning of `clippy` |
+| 657 | The start of the bot | The six handlers made and enabled before the login | Pass: `control: handler pick: action: dialog answer $ev Green`, `control: handler door: action: dialog answer $ev $params.code` and `enabled` for each of the six, all before `logging in as Sit Bot` |
+| 658 | `ctl say /78 dialog -7700 Red Green Blue` | `pick` answers `Green`, the box says what it heard; `again` neither acts nor writes a line; `told` tells `Rig Owner`, `mine` does not | Pass: `dialog 1 of Asker box <uuid>, owned by Rig Owner <...aa>, on channel -7700: waits; ...`, `handler pick: acting on dialog:buttons`, `handler: dialog answer: answered dialog 1 of Asker box <uuid> with "Green"`, `handler told: acting on dialog_closed:answered`; no line of `again` or `mine`; `listen.py` printed `answered: Asker box Green` and `chat 1 Asker box: heard -7700: Green from Sit Bot`; `dialog list all` has dialog 1 `answered` with `Green` |
+| 659 | `ctl say /78 dialog -7701 Yes No`; `ctl dialog list`; `ctl dialog answer 2 Yes` | No handler acts on the menu, which waits; the operator's answer fires `told` and `mine` | Pass: the line of dialog 2 and no `handler` line; `2 waiting buttons ...`; then `control: dialog answer: answered dialog 2 ... with "Yes"`, `handler told: acting on dialog_closed:answered`, `handler mine: acting on dialog_closed:answered`, and `Rig Owner` got `answered: Asker box Yes` and `by you: Yes` |
+| 660 | `ctl say /78 textbox -7700` | `door` answers with the parameter's text of two words | Pass: `handler door: acting on dialog:text`, `handler: dialog answer: answered dialog 3 of Asker box <uuid> with "open sesame"`; the box said `heard -7700: open sesame from Sit Bot`; `told` sent `answered: Asker box open sesame` |
+| 661 | `ctl say /79 dialog -7702 A B`; `ctl say /79 dialog -7705 Yes No`; `ctl dialog list`; `ctl dialog list all` | `strangers` ignores the menus of the second box; nothing sent; listed as `ignored` | Pass: `handler strangers: acting on dialog:buttons` and `handler: dialog ignore: ignored dialog 4 of Asker box 2 <uuid>`, the same for dialog 8; no line of the box; the list empty, the history with 4 and 8 `ignored`. Between the two, `ctl say /79 dialog -7703 Red Green Blue` (dialog 5) was answered `Green` by `pick`, which was made before `strangers`: the firing of `strangers` was dropped without a line, as the dialog no longer waited |
+| 662 | `ctl say /77 @sendchat=n`; `ctl rlv status`; `ctl say /78 dialog 0 Red Green Blue` | The worn `Relay` holds `sendchat`; the answer on channel 0 refused, naming the restriction and its holder; the dialog waits | Pass: `restrictions: 2` with `Relay <uuid>: sendchat` and `Relay box <uuid>: sendchat`; `handler pick: dialog answer 6 Green refused: sendchat, held by Relay <uuid>`, then the same for `again`, whose firing found the dialog still waiting; `dialog list` has 6 `waiting` on channel 0; nothing was said |
+| 663 | `ctl say /77 @clear`; with `web.py events` running, `ctl say /78 dialog -7704 Red Green Blue`, then `ctl dialog answer 6 Green` | The page and the dialogs contact are told of the handler's answer as of the operator's | Pass: the page's stream had `dialogs -` after each, and nothing else that tells them apart; `$dialogs@` sent `#7 Asker box: answered with "Green"` for `pick`'s answer and `#6 Asker box: answered with "Green"` for the operator's, each after the message of its dialog, as items 658 to 661 had `#1`, `#2`, `#3` and `#5 ...: answered with ...` and `#4 Asker box 2: ignored`. The operator's answer on channel 0 was said in local chat (`Sit Bot [region]: Green` on `$local@`) |
+| 664 | `ctl quit` | The bot logs out | Pass |
+
+Not covered on this rig: a dialog without the owner's UUID, which
+OpenSim always sends, so a handler that tests the owner and leaves such
+a dialog waiting; an object of a group; a dialog that is replaced while
+a handler's earlier action runs, and one the operator answers while the
+action runs; a session lost in the middle of an action; a script that
+sends a menu for every answer until the rate limit stops the handler;
+and an answer that `redirchat` holds back. All of these are unit-tested,
+through a bot on a stand-in for the simulator where the bot takes part.
+The run rezzed nothing; the `Relay` is still worn and holds nothing.
+Nothing of this has been tried on Second Life.

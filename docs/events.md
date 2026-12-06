@@ -27,8 +27,11 @@ the `group` events and `sent:group`, `to` of the family `sent` as an
 `add-scripted-money` has built the `money` events, with the enum
 `TransactionKind` and `party` as an `Avatar` or a `Group`. The change
 `add-scripted-pay` has built `pay` in an action, the interface `handler`
-of `payments.perms`, and `by` of the `money` events. Everything else
-here is design, for later changes.
+of `payments.perms`, and `by` of the `money` events. The change
+`add-scripted-dialogs` has built the `dialog` and `dialog_closed` events,
+the dialog as a value, `contains` with a list on its left, and `dialog
+answer $ev` and `dialog ignore $ev` in an action. Everything else here
+is design, for later changes.
 
 Built:
 
@@ -67,6 +70,16 @@ Built:
   an `Avatar` or a `Group` on all five. `by` is `operator` or `handler`
   on the record that settles a payment of the bot, and absent on every
   other.
+- The `dialog:buttons` and `dialog:text` events, with `number`,
+  `object`, `text`, `channel`, `kind` and `buttons`, and the family
+  `dialog` that stands for them: one for every dialog the bot reads, when
+  it begins to wait, whatever RLV holds. `$ev` is a `Dialog` in a
+  handler for them (see "`dialog`: a script shows a dialog").
+- The `dialog_closed:answered` and `dialog_closed:ignored` events, with
+  `dialog`, `answer` and `by`, and the family `dialog_closed`: one for
+  every dialog that is answered or ignored, whoever's command did it, and
+  none for one that is replaced, dropped for the bound or lost with the
+  session (see "`dialog_closed`: a dialog was answered or ignored").
 - The `state` event, for handlers written in Rust only: the `handler`
   command does not accept its name, and no filter can read what it
   carries (see "The avatar and its session").
@@ -90,12 +103,20 @@ Built:
   rule 2 for the `request` events. Of the
   exceptions to rule 5, `by` of `sent:im` and of `moved`, that `state`
   always fires, that an event a handler written in Rust raises goes
-  to every handler that wants it, and that the `money` event of a
-  handler's payment fires, with `by` as `handler`.
+  to every handler that wants it, that the `money` event of a
+  handler's payment fires, with `by` as `handler`, and that the
+  `dialog_closed` event of a handler's answer or ignore fires, with `by`
+  as `handler`.
 - `pay` in an action, for the interface `handler` of `payments.perms`,
   refused by `enable` in a handler for a `money` event other than
   `money:received`; a handler's `pay` waits its turn while a payment is
   under way.
+- `dialog answer $ev LABEL [INDEX]` and `dialog ignore $ev` in an
+  action, in a handler for a `dialog` event: carried out as the
+  operator's `dialog answer` and `dialog ignore` for the dialog's number,
+  held to RLV as what the bot does by itself; a firing dropped when its
+  dialog no longer waits; refused by `enable` in a handler for a
+  `dialog_closed` event.
 - The `--type` option of `im`, with its three values.
 - Of "Filters": every operator of the table of "Operators". Tests with
   `==` and `!=`, a union on the left among them when the right side is a
@@ -107,7 +128,9 @@ Built:
   `starts`
   and `ends`, each alone or after `not`, with an empty text on the right
   refused when it is written and holding under no operator when a `$`
-  value gives it; `filter add`,
+  value gives it; `contains` and `not contains` with a list of values on
+  the left, which ask whether one of its values equals the right side;
+  `filter add`,
   `filter remove N` and `filter clear`; a written right side read as the
   left side's type; a test on an absent field, or on a list the bot does
   not know, that never holds; the filter before the pause; the pause
@@ -148,10 +171,10 @@ as a `group:chat` event among them; `state` for the `handler` command;
 the type `float`, which no built event carries, and so its comparisons;
 the volume of a `sent:chat`; a notice's attachment as an `Item`;
 `$me.state` and `$me.online`; any command but `im`, `say`, `shout`,
-`whisper`, `group chat`, `accept`, `decline` and the two `handler` forms
-in an action, `pay` among them, with an interface of its own for a
-handler's payments; and what
-"The changes" lists as waiting.
+`whisper`, `group chat`, `accept`, `decline`, `pay`, `dialog answer`,
+`dialog ignore` and the two `handler` forms in an action; a dialog named
+in an action other than by `$ev`; and what "The changes" lists as
+waiting.
 
 One thing the built part settles that this document leaves open: an
 avatar written by name is compared with the name the event carries, and
@@ -241,6 +264,11 @@ matches something the bot already does for the operator.
      with `by` as `handler`. A handler for a `money` event other than
      `money:received` may not pay, so that no payment fires a payment
      again.
+   - The `dialog_closed` event of a dialog that a handler's `dialog
+     answer` or `dialog ignore` closed fires, with `by` as `handler`. A
+     handler for a `dialog_closed` event uses neither command, since the
+     dialog it tells of is closed; what a script sends back after an
+     answer is a new `dialog` event, which the rate limit bounds.
    - An event that a handler written in Rust raises goes to every handler
      that wants it. A scripted handler raises none.
 
@@ -477,27 +505,71 @@ Decided, and built:
 
 | Type | Fires for | Viewer | Status |
 |---|---|---|---|
-| `dialog:buttons` | `llDialog` | `ScriptDialog` | raised |
-| `dialog:text` | `llTextBox` | `ScriptDialog` with the one button `!!llTextBox!!` | raised |
+| `dialog:buttons` | `llDialog` | `ScriptDialog` | built, for every handler |
+| `dialog:text` | `llTextBox` | `ScriptDialog` with the one button `!!llTextBox!!` | built, likewise |
 
-The event is a `Dialog`. In the code: `SessionEvent::Dialog`,
-`dialogs::Event::Began`, `module::Change::DialogBegan`.
+The event is a `Dialog` (see `docs/objects.md`) with the fields every
+event has: `number`, `object`, `text`, `channel`, `kind` and `buttons`.
+It can be passed to `dialog answer` and `dialog ignore` as it is.
+
+In the code: `SessionEvent::Dialog`, `dialogs::Event::Began`,
+`module::Change::DialogBegan`. The event itself is `events::DialogShown`,
+built by `events::dialog` from a `dialogs::Dialog`, and fired by
+`Bot::fire_dialogs`.
+
+Decided, and built:
+
+- **One event for every dialog the bot reads**, when it begins to wait,
+  whatever RLV holds (a viewer shows a dialog under `recvim` and
+  `recvchat` too) and without asking the grid anything. A menu sent
+  again on the same channel fires again, for its new number.
+- **Before the modules are told.** The bot takes the dialogs' events
+  where it has read a dialog and after every command it carried out, the
+  operator's and a handler's, fires the handlers' event and lets them go
+  on; `Bot::pass_changes` tells the modules from what it kept, in the
+  order it happened, as before.
+- **`object`** has the object's UUID and name, `claimed_owner` as the
+  dialog names the owner, and `owner` only where the dialog carries the
+  owner's UUID: an `Avatar` when the dialog gives a first name, a `Group`
+  otherwise. A simulator that leaves the owner's UUID out leaves
+  `$ev.object.owner` absent, so that a test on it does not hold and the
+  dialog waits for the operator.
+- **`buttons`** is a list of `string`: the labels in the dialog's order,
+  none for a text box. `$ev.buttons contains Yes` asks whether one of
+  them is `Yes`.
+- **For the `handler` command.** `handler x event dialog:text` and
+  `handler x event dialog` make a handler, whose action answers the
+  dialog with `dialog answer $ev LABEL [INDEX]` or closes it with
+  `dialog ignore $ev`. Those are carried out as the operator's commands
+  for the dialog's number in digits, the one form of `<which>` that can
+  name no other dialog, held to RLV as what the bot does by itself. The
+  line the commands write starts with `handler`; a refused one is the
+  handler's line, with its name.
+- **A firing whose dialog no longer waits** when its turn comes is
+  dropped before its pause is looked at, without a line and without
+  counting (`handler::View::dialog_waits`): another handler or the
+  operator answered it, or a newer dialog of the object and channel took
+  its place.
 
 ### `dialog_closed`: a dialog was answered or ignored
 
 | Type | Fires for | Status |
 |---|---|---|
-| `dialog_closed:answered` | | raised |
-| `dialog_closed:ignored` | | raised |
+| `dialog_closed:answered` | `dialog answer`, the operator's, the dialogs contact's of the XMPP gateway, the page's or a handler's | built, for every handler |
+| `dialog_closed:ignored` | `dialog ignore`, likewise | built, likewise |
 
 | Field | Type | Notes |
 |---|---|---|
-| `dialog` | `Dialog` | |
-| `answer` | `string?` | What was sent |
+| `dialog` | `Dialog` | The dialog as its `dialog` event told of it |
+| `answer` | `string?` | What was sent; absent for an ignored dialog. The empty text a text box was answered with is an answer |
+| `by` | `SentBy` | `handler` for a handler's command, `operator` for any other |
 
-In the code: `dialogs::Event::Closed`, `dialogs::Closing`. A dialog that is
-replaced by a newer one, dropped for the bound or lost with the session
-closes without an event, as it does for the modules today.
+In the code: `dialogs::Event::Closed`, with whose command it was
+(`commands::Origin::sent_by`), `dialogs::Closing`, `events::DialogClosed`.
+A dialog that is replaced by a newer one, dropped for the bound or lost
+with the session closes without an event, as it does for the modules,
+and so does an answer that is refused. `$ev` is an `event` here, and the
+dialog is `$ev.dialog`: a handler for `dialog_closed` answers no dialog.
 
 ## Money
 
@@ -776,6 +848,10 @@ handler thanks filter add $ev.party in $friends
 handler help event im:avatar
 handler help filter add $ev.text starts "!help"
 handler help filter add $ev.sender in $friends
+
+handler seat event dialog:buttons
+handler seat filter add $ev.object.owner in trusted       # the owner of the object
+handler seat filter add $ev.buttons contains Yes          # one of the buttons
 ```
 
 ### Operators
@@ -790,12 +866,20 @@ handler help filter add $ev.sender in $friends
 | `<`, `<=`, `>`, `>=` | a number of type `T` | a literal, or a `$` value of type `T` | The left is smaller, not greater, greater, or not smaller |
 | `contains`, `starts`, `ends` | a `string` | a literal, or a `$` value of type `string` | The text on the right is in the left one, at its start, or at its end |
 | `not contains`, `not starts`, `not ends` | a `string` | the same | It is not |
+| `contains` | a `list<T>` | a literal, or a `$` value of type `T` | One of the left equals the right |
+| `not contains` | a `list<T>` | the same | None of the left equals the right |
 
 A list on the right is one the operator made with `list`, written by its
 name, or one the bot keeps, written with `$`.
 
 With a list on the left, `not in` is not the opposite of `in`: it is the
 reading under which `$ev.permissions not in dangerous` is safe.
+
+`contains` means "a part of" for a text and "one of" for a list:
+`$ev.text contains Ye` holds for the text `Yes`, and `$ev.buttons
+contains Ye` does not hold for the button `Yes`. A list on the right of
+`in` is a list of names; one on the left of `contains` is a value of the
+event, and `starts` and `ends` take none.
 
 A number is an `int`, a `float`, an `amount`, a `duration`, a `channel` or
 a `time` (see `docs/objects.md`, "Order and text"). The right side has the
@@ -1216,6 +1300,16 @@ payment fires its `money` event (rule 5 of "What a handler sees"), while
 `enable` refuses `pay` to a handler for a `money` event other than
 `money:received`.
 
+After that, `add-scripted-dialogs`, which is built: the `dialog` and
+`dialog_closed` events for every handler, the first fired when a dialog
+begins to wait and the second when it is answered or ignored, with `by`;
+the dialog as a value, `$ev` in a handler for a `dialog` event, with the
+enum `DialogKind` and its `buttons` a `list<string>`; `contains` and
+`not contains` with a list of values on the left; and `dialog answer $ev
+LABEL [INDEX]` and `dialog ignore $ev` in an action, with a firing whose
+dialog no longer waits dropped, while `enable` refuses both to a handler
+for a `dialog_closed` event. With it "Requests" is built.
+
 Decided to wait for later changes:
 
 - the replacement of the `perms autoaccept` command by scripted handlers
@@ -1238,7 +1332,11 @@ Decided to wait for later changes:
   recorded as it was said today, and the XMPP owners read it;
 - the name of a speaker that `shownames` hides, which a `chat` event
   carries as an `im` event does;
-- further commands for an action;
+- further commands for an action; a dialog named in an action by a
+  written number, by `last` or by its object, each of which can name
+  another dialog than the event's; the label of a button by its place as
+  a value, such as `$ev.buttons.0`; and an event for a dialog that was
+  replaced or dropped;
 - `$me.state` and `$me.online`, and `$nearby` (`docs/objects.md`);
 - `handler NAME filter expression ...`;
 - a test that a field is present or absent. Since a test on an absent

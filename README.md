@@ -2628,7 +2628,7 @@ control: perms refused: `money` is no kind of request; the kinds are ...
 A scripted object talks to an avatar through dialogs: a menu of buttons
 (`llDialog`) or a box to type into (`llTextBox`). The bot reads every one
 that is shown to its avatar and keeps it until you answer or ignore it. It
-answers none by itself.
+answers none by itself, but an [event handler](#dialogs) you make can.
 
 ```sh
 rslbot ctl dialog list                    # the dialogs that wait
@@ -2698,8 +2698,9 @@ The owners of the [XMPP gateway](#xmpp-gateway) get each dialog as a
 message and answer it with a number, unless its `dialogs` channel is
 switched off (`xmpp disable dialogs`; see "Dialogs" there).
 
-Not there: answering by rule, and the other things a script can pop up
-(`llLoadURL`, `llMapDestination`).
+Answering by rule is for an [event handler](#dialogs): its log lines
+say `handler` where yours say `control`. Not there: the other things a
+script can pop up (`llLoadURL`, `llMapDestination`).
 
 ### Event handlers
 
@@ -2733,7 +2734,7 @@ instant message, once in two hours for each avatar.
 | `handler NAME filter add LEFT == RIGHT`, `handler NAME filter add LEFT != RIGHT` | Adds a test; see [Filters](#filters) |
 | `handler NAME filter add LEFT in LIST`, `handler NAME filter add LEFT not in LIST` | Adds a test against a [list](#lists); see [Membership tests](#membership-tests) |
 | `handler NAME filter add LEFT < RIGHT`, and likewise with `<=`, `>` and `>=` | Adds a test that compares two numbers; see [Comparisons](#comparisons) |
-| `handler NAME filter add LEFT contains RIGHT`, and likewise with `starts` and `ends`, each alone or after `not` | Adds a test on a text; see [Tests on text](#tests-on-text) |
+| `handler NAME filter add LEFT contains RIGHT`, and likewise with `starts` and `ends`, each alone or after `not` | Adds a test on a text; see [Tests on text](#tests-on-text). With a list of values on the left, `contains` and `not contains` test its values; see [One of a list's values](#one-of-a-lists-values) |
 | `handler NAME filter remove N`, `handler NAME filter clear` | Removes the test `show` gives the number `N`, or all of them |
 | `handler NAME pause period DURATION` | How long the handler does not act again after it has acted; `0`, which a new handler has, for no pause |
 | `handler NAME pause key VALUE...` | The values that have a pause each; see [Pauses](#pauses) |
@@ -2790,6 +2791,8 @@ rslbot ctl handler greet show
 | `placed` | The bot, [holding a place](#holding-a-place), found the avatar there: in the held region, and seated as it is to be |
 | `request:tp`, `request:tprequest`, `request:friend`, `request:inventory`, `request:group`, `request:script`, `request:experience` | A [request](#permission-requests) began to wait: a teleport offer, an avatar's request to be teleported to the bot, a friendship offer, an inventory offer, an invitation into a group, a script's request for permissions, its request to take part in an experience. See [Requests](#requests) |
 | `money:received`, `money:spent`, `money:paid`, `money:failed`, `money:unconfirmed` | A [transaction](#payments) the bot recorded, by its kind: the avatar was paid, it paid and not by `pay`, the bot's payment was confirmed, a transaction failed, the bot's payment was neither confirmed nor refused in time. See [Money](#money) |
+| `dialog:buttons`, `dialog:text` | A [script dialog](#script-dialogs) began to wait: a menu of buttons, or a box to type into. See [Dialogs](#dialogs) |
+| `dialog_closed:answered`, `dialog_closed:ignored` | A dialog was answered or ignored, by you, an XMPP owner, the page or a handler |
 
 `placed` fires once for each time the avatar comes to be in its place:
 after a login, after a `persist` or `home` that changed what is held, and
@@ -2810,7 +2813,9 @@ handler back enable
 `im` stands for the three events that start with it, `chat` for the
 seven, `group` for `group:chat` and `group:notice`, `sent` for `sent:im`,
 `sent:chat` and `sent:group`, `request` for the seven
-that start with it, and `money` for the five. An `im` event fires for every message the bot records as `im`
+that start with it, `money` for the five, `dialog` for `dialog:buttons`
+and `dialog:text`, and `dialog_closed` for its two, which are no `dialog`
+events. An `im` event fires for every message the bot records as `im`
 or `object` in the [IM log](#chat-and-im-logs), at once, without waiting
 for a name. It does not fire for a message RLV `recvim` hides, nor for
 what is not recorded there: group chat, which has events of its own,
@@ -2835,6 +2840,8 @@ to a hidden message fires no `sent:im`.
 | `auto` | `bool` | `sent` | `true` for an automatic response; always `false` on `sent:chat` and `sent:group` |
 | `by` | `SentBy` | `sent` | `operator` for a command of yours, `handler` for one of a handler's action |
 | `kind`, `amount`, `balance`, `party`, `object`, `text`, `code` | | `money` | See [Money](#money) |
+| `number`, `object`, `text`, `channel`, `kind`, `buttons` | | `dialog` | See [Dialogs](#dialogs) |
+| `dialog`, `answer`, `by` | | `dialog_closed` | See [Dialogs](#dialogs) |
 
 A handler for the family `sent` can read both `to` and `channel`: each is
 absent on the event that does not carry it. Its `to` is an `Avatar` or a
@@ -2914,6 +2921,7 @@ left, an operator, and a value or a word on its right:
 | `<`, `<=`, `>`, `>=` | An `int`, an `amount`, a `channel`, a `duration` or a `time` | A value of the same type, or a word, read as that type | The left side is smaller, not greater, greater, or not smaller; see [Comparisons](#comparisons) |
 | `contains`, `starts`, `ends` | A `string` | A `string`, or a word, taken as it is | The text on the right is in the one on the left, at its start, or at its end; see [Tests on text](#tests-on-text) |
 | `not contains`, `not starts`, `not ends` | A `string` | The same | It is not |
+| `contains`, `not contains` | A list of values, such as `$ev.buttons` | A value of the type of its values, or a word, read as that type | One of the values is the right side; with `not`, none is. See [One of a list's values](#one-of-a-lists-values) |
 
 The simplest test is one comparison with `==` or `!=`:
 
@@ -3117,8 +3125,8 @@ handler clubs filter add $ev.group not in $groups
   as `$ev.granted` while RLV is off, passes both.
 * `enable` refuses a test whose list does not exist, whose list has the
   type `any`, or whose left side is of another type than the list. A list
-  of values is read by these two operators only: `$ev.kinds == anim` is
-  refused.
+  of values is read by these two operators and by `contains` and `not
+  contains` only: `$ev.kinds == anim` is refused.
 * `$friends` and `$groups` are asked when the event arrives, and compared
   by UUID. `list` commands cannot make, change or show them.
 
@@ -3141,6 +3149,35 @@ says `in` or `not in`; the handler does not act and nothing is logged:
   does not hold for the message of an object whose owner the bot knows by
   UUID only: it cannot tell that the owner is not John Roe. List a UUID
   where that matters; a UUID is always decided.
+
+#### One of a list's values
+
+`contains` and `not contains` with a list of values on the left ask
+whether one of its values is the right side:
+
+```
+handler seat filter add $ev.buttons contains Yes
+handler seat filter add $ev.buttons not contains Cancel
+handler scripts filter add $ev.permissions contains attach
+```
+
+* The right side is a word, read as the type of the list's values, or a
+  value of that type: `Yes` as a `string` beside `$ev.buttons`, `attach`
+  as a `RequestKind` beside `$ev.permissions`, where `teleport` is
+  refused by `enable`.
+* The values are compared as `==` compares them: a label letter for
+  letter, and whole. **On a list `contains` means "one of", where on a
+  text it means "a part of"**: `$ev.buttons contains Ye` does not hold
+  for a menu with the button `Yes`, and `$ev.text contains Ye` holds for
+  the text `Yes`.
+* `not contains` holds when none of the values is the right side, and so
+  for a list that holds none: `$ev.buttons not contains Cancel` holds for
+  a text box.
+* `starts` and `ends` take no list: `$ev.buttons starts Yes` is refused.
+
+Beside `in` on a list of values: `$ev.permissions in harmless` asks that
+every permission asked for is in the list `harmless`, and
+`$ev.permissions contains attach` that one of them is `attach`.
 
 #### Lists
 
@@ -3295,13 +3332,15 @@ An action may use:
 | `handler NAME pause start KEY...`, `handler NAME pause reset` | On the handler itself, the one it depends on, and those that depend on that one |
 | `accept $ev`, `decline $ev` | In a handler for a `request` event: accepts or declines the request the event tells of. See [Requests](#requests) |
 | `pay AMOUNT avatar AVATAR [-d DESCRIPTION...]`, `pay AMOUNT object OBJECT` | Pays as `rslbot ctl pay` does, when `payments.perms` lists `handler`. See [Pay in an action](#pay-in-an-action) |
+| `dialog answer $ev LABEL [INDEX]`, `dialog ignore $ev` | In a handler for a `dialog` event: answers or ignores the dialog the event tells of. See [Dialogs](#dialogs) |
 
-Every other command is refused when the action is set, `prices` and
-`payees` among them. A handler for a `sent` event may use none of `im`,
+Every other command is refused when the action is set, `prices`,
+`payees` and `dialog list` among them. A handler for a `sent` event may use none of `im`,
 `say`, `shout`, `whisper` and `group chat`: what it sent would fire it,
 or another handler for a `sent` event, again. For the same reason only a
 handler for `money:received` may use `pay` among the handlers for
-`money`, see [Pay in an action](#pay-in-an-action).
+`money`, see [Pay in an action](#pay-in-an-action), and a handler for
+`dialog_closed` uses neither `dialog` command.
 
 **`accept $ev` pays no fee.** An invitation into a group that costs L$
 to join is left waiting, whether or not handlers may pay, see
@@ -3807,6 +3846,132 @@ Cautions:
   before it that the grid does not confirm. Its further firings wait their
   turn meanwhile.
 
+#### Dialogs
+
+`dialog:buttons` fires for a menu a script shows the avatar
+(`llDialog`), and `dialog:text` for a box to type into (`llTextBox`):
+one event for every dialog the bot reads, when it begins to wait (see
+[Script dialogs](#script-dialogs)), whatever RLV holds. `dialog` stands
+for both. `dialog_closed:answered` and `dialog_closed:ignored` fire when
+a dialog is answered or ignored, whoever did it: you, an XMPP owner, the
+page or a handler; `dialog_closed` stands for both, and is no `dialog`
+event. A dialog that a newer one of its object and channel replaced, or
+that went with the session, fires no `dialog_closed`, nor does an answer
+that was refused.
+
+| Field | Type | On | Holds |
+|---|---|---|---|
+| `number` | `int` | `dialog` | The dialog's number, as `dialog list` gives it |
+| `object` | `Object` | `dialog` | The object that showed it: `uuid`; `name`; `claimed_owner`, the owner's name as the dialog gives it; and `owner`, an `Avatar` or a `Group`, present only when the dialog gives the owner's UUID |
+| `text` | `string` | `dialog` | What the dialog says, line ends included |
+| `channel` | `channel` | `dialog` | Where the answer is said |
+| `kind` | `DialogKind` | `dialog` | `buttons` or `text` |
+| `buttons` | `list<string>` | `dialog` | The labels, in the dialog's order; none for a text box |
+| `dialog` | `Dialog` | `dialog_closed` | The dialog, with the fields above: `$ev.dialog.object.name` |
+| `answer` | `string` | `dialog_closed` | What was sent; absent for an ignored dialog. The empty text a text box was answered with is an answer |
+| `by` | `SentBy` | `dialog_closed` | `handler` for a handler's command, `operator` for any other |
+
+In a handler for a `dialog` event `$ev` is the dialog itself, a value of
+the type `Dialog`. It has no written form, and no test and no pause key
+takes it as a whole: a pause is keyed by one of its fields, such as
+`$ev.object`. An action answers it, or closes it without an answer:
+
+```
+dialog answer $ev LABEL [INDEX]
+dialog ignore $ev
+```
+
+* The dialog is `$ev` and nothing else: `dialog answer 6 Yes` and
+  `dialog answer last Yes` are refused when the action is set, since a
+  number, `last` or an object can name another dialog than the one the
+  event tells of. The bot answers the dialog by its number.
+* `LABEL` is one word, written out or a `string` value: a button's label,
+  or the text for a text box. `INDEX`, the button's place counted from 0,
+  is written in digits or is an `int` value. They are read as `rslbot ctl
+  dialog answer` reads them: `dialog answer $ev "" 0` presses the first
+  button. A label of two words is quoted: `dialog answer $ev open sesame`
+  is refused, since `sesame` is no index. `$ev.buttons` is no label, and
+  an `int` parameter neither.
+* RLV holds an answer back as it holds yours, on channel 0 while
+  `sendchat` or a `redirchat` is held. `dialog ignore` sends nothing and
+  is held to nothing.
+* An answer that is refused, for no button of that label or for RLV,
+  ends the action, and the dialog goes on waiting for you.
+* **A dialog that no longer waits when the firing's turn comes drops
+  the firing**: you or another handler answered it, or its object sent a
+  newer one on the same channel, which fires again. The firing leaves no
+  line and does not count towards the rate limit, so of two handlers
+  that answer one menu the first does. A dialog that stops waiting while
+  the action runs has its `dialog answer` refused: `dialog 6 was
+  answered`.
+* A handler for `dialog_closed` uses neither command: `enable` refuses
+  it, saying that a handler for `dialog_closed` answers no dialog.
+* A handler's answer fires `dialog_closed:answered` with `by` as
+  `handler`; `$ev.by == operator` tells your answers from the handlers'.
+
+These handlers sit the avatar down when a seat of Jane Doe's asks, give
+her door its code, and tell Rig Owner of every dialog that is left for
+you:
+
+```toml
+startup = '''
+list trusted type Avatar
+list trusted add "Jane Doe"
+
+handler seat event dialog:buttons
+handler seat filter add $ev.object.owner in trusted
+handler seat filter add $ev.buttons contains Yes
+handler seat action dialog answer $ev Yes
+handler seat enable
+
+handler door event dialog:text
+handler door param add code string
+handler door param set code "open sesame"
+handler door filter add $ev.object.owner in trusted
+handler door filter add $ev.text contains code
+handler door action dialog answer $ev $params.code
+handler door enable
+
+handler ask event dialog
+handler ask action im "Rig Owner" $ev.object.name asks: $ev.text
+handler ask enable
+'''
+```
+
+`ask` comes after the other two, and its firing for a dialog that one of
+them answered is dropped: Rig Owner hears of a menu of John Roe's, of
+one of Jane Doe's without `Yes`, and of one whose answer RLV held back,
+and of none that was answered. The operator log has, for the seat:
+
+```
+handler seat: acting on dialog:buttons
+handler: dialog answer: answered dialog 6 of Bench <...> with "Yes"
+```
+
+Cautions:
+
+* **Any object near the avatar can show it a dialog**, and a handler that
+  answers `Yes` to every menu agrees to whatever a script asks. Test the
+  owner and the buttons, as `seat` does. A simulator that does not give
+  the owner's UUID leaves `$ev.object.owner` absent: the test does not
+  hold, and the dialog waits for you.
+* **A script that answers every answer with a new menu fires the handler
+  without end**, until the rate limit disables it at 50 firings in a
+  minute. A pause keyed by the object answers its first menu only:
+
+  ```
+  handler seat pause period 1m
+  handler seat pause key $ev.object
+  ```
+* **An answer on channel 0 is said in local chat**, where everyone near
+  hears it, and RLV may refuse it: the refusal is the handler's line in
+  the log, and the dialog goes on waiting.
+* **`contains` on `buttons` is "one of"**: `$ev.buttons contains Ye` does
+  not hold for the button `Yes` (see [One of a list's
+  values](#one-of-a-lists-values)).
+* **A menu sent again is another dialog**: the handler acts on the newer
+  one, and the firing for the one it replaced is dropped.
+
 #### Handlers in the log
 
 ```
@@ -3831,6 +3996,13 @@ handler: pay L$50 to Jane Doe <11111111-...>: sent, counted against the limit (l
 handler: pay L$50 to Jane Doe <11111111-...>: made, balance L$1000
 handler refund: pay 50 avatar 11111111-... refused: payments are not enabled for `handler`: `perms` in the config's `[payments]` table does not list it
 handler refund: pay 50 avatar 11111111-... refused: L$50 is more than what is left of the limit: L$20
+handler seat: acting on dialog:buttons
+handler: dialog answer: answered dialog 6 of Bench <...> with "Yes"
+handler strangers: acting on dialog:buttons
+handler: dialog ignore: ignored dialog 7 of Box <...>
+handler seat: dialog answer 8 Yes refused: dialog 8 has no button "Yes"; its buttons are "Red", "Green"
+handler seat: dialog answer 9 Yes refused: sendchat, held by Collar <...>
+handler ask: dialog answer 6 Yes refused: dialog 6 was answered
 ```
 
 The log has a line for every action a handler starts, for every request
@@ -3847,7 +4019,11 @@ A line an action says in a group has no line of the handlers' beside
 `acting on`: it is in the [group log](#group-chat-and-notices) as
 `chat_out`, like your own. A payment of an action has the lines your own
 `pay` gets, with `handler` in place of `ctl`; one that is refused before
-anything is sent has the handler's line only.
+anything is sent has the handler's line only. A dialog an action answered
+or ignored has the line your own `dialog answer` or `dialog ignore` gets,
+with `handler` in place of `control`, and one that is refused the
+handler's line only; a firing dropped since its dialog no longer waited
+has none.
 
 ### Autoreplies
 

@@ -92,6 +92,9 @@ pub struct Bot {
     /// The lines the handlers wrote to the operator log.
     #[cfg(any(test, feature = "testing"))]
     handler_lines: Vec<String>,
+    /// What happened to the dialogs since the modules were last told, in
+    /// the order it happened: the handlers have had each as an event.
+    dialog_events: Vec<dialogs::Event>,
     /// The avatar's state as it was when the bot last looked: what the
     /// `state` event carries as `old` the next time it fires.
     state: Option<events::AvatarState>,
@@ -518,6 +521,7 @@ impl Bot {
             handlers: Set::new(handlers),
             #[cfg(any(test, feature = "testing"))]
             handler_lines: Vec::new(),
+            dialog_events: Vec::new(),
             reconciler: Reconciler::new(),
             placement: Placement::of_config(&config),
             manual: false,
@@ -902,6 +906,8 @@ impl Bot {
     /// may pay and what `status` shows.
     fn control_as(&mut self, request: Request, reply: Sender<Response>, own: bool, via: Interface, now: Instant) -> Flow {
         let flow = self.carry_out(request, reply, own, via, now);
+        // So is a dialog the command answered or ignored.
+        self.fire_dialogs(now);
         // An instant message that went out is an event for the handlers.
         self.service_handlers(now);
         flow
@@ -1596,6 +1602,8 @@ impl Bot {
         self.carry_out_job(job, now);
         // A command that moves the avatar says so whoever gave it.
         self.fire_moves(Some(&handler), now);
+        // A dialog it answered or ignored is an event too.
+        self.fire_dialogs(now);
         // And so does one that says a line in a group.
         self.take_group_messages(now);
     }
@@ -1712,6 +1720,34 @@ impl Bot {
                     }
                 }
             }
+        }
+    }
+
+    /// Fires a `dialog` event for every dialog that began to wait since
+    /// this was last called, and a `dialog_closed` event for every one
+    /// that was answered or ignored, in the order it happened, and keeps
+    /// each for the modules, which `pass_changes` tells. Returns whether
+    /// any fired: whoever calls this lets the handlers go on afterwards.
+    fn fire_dialogs(&mut self, now: Instant) -> bool {
+        let taken = self.commands.take_dialog_events();
+        let fired = !taken.is_empty();
+        for event in taken {
+            let time = wall_clock();
+            let known = |id| self.recorder.known(id, now).or_else(|| self.commands.names_of(id));
+            let fired = match &event {
+                dialogs::Event::Began(dialog) => events::dialog(dialog, &known, time),
+                dialogs::Event::Closed(dialog, closing, by) => events::dialog_closed(dialog, closing, *by, &known, time),
+            };
+            self.dialog_events.push(event);
+            self.fire(&fired, now);
+        }
+        fired
+    }
+
+    /// The same, and the handlers go on.
+    fn take_dialogs(&mut self, now: Instant) {
+        if self.fire_dialogs(now) {
+            self.service_handlers(now);
         }
     }
 
@@ -1859,11 +1895,13 @@ impl Bot {
     /// avatar's groups, and that the dialogs or the requests that wait
     /// are not what they were.
     pub fn pass_changes(&mut self) {
-        let events = self.commands.take_dialog_events();
-        for event in &events {
-            let change = match event {
+        // The handlers have every dialog's event before the modules are
+        // told of it; this one catches any the bot has not taken yet.
+        self.take_dialogs(Instant::now());
+        for event in std::mem::take(&mut self.dialog_events) {
+            let change = match &event {
                 dialogs::Event::Began(dialog) => Change::DialogBegan(dialog),
-                dialogs::Event::Closed(dialog, closing) => Change::DialogClosed(dialog, closing),
+                dialogs::Event::Closed(dialog, closing, _) => Change::DialogClosed(dialog, closing),
             };
             self.tell_modules(&change);
         }
@@ -2004,7 +2042,10 @@ impl Bot {
                     now
                 ));
             }
-            SessionEvent::Dialog(received) => self.commands.dialog_received(received),
+            SessionEvent::Dialog(received) => {
+                self.commands.dialog_received(received);
+                self.take_dialogs(now);
+            }
             SessionEvent::ObjectOwner {
                 object,
                 owner,
@@ -2510,6 +2551,10 @@ impl handler::View for Bot {
 
     fn waits(&self, request: u64) -> bool {
         self.commands.request_waits(request)
+    }
+
+    fn dialog_waits(&self, dialog: u64) -> bool {
+        self.commands.dialog_waits(dialog)
     }
 
     fn me(&self) -> Option<events::Avatar> {
@@ -6755,6 +6800,63 @@ mod tests {
         }
 
         #[test]
+        fn the_handlers_have_a_dialog_before_the_modules_are_told() {
+            use crate::control::DialogRequest;
+            use crate::dialogs::testing::{menu, text_box};
+            const DIALOGS: [&str; 4] = ["dialog:buttons", "dialog:text", "dialog_closed:answered", "dialog_closed:ignored"];
+            let (handler, got) = crate::handler::testing::recording("recorder", &DIALOGS);
+            let (mut bot, calls, _) = spied(full(), &[Interface::Web]);
+            bot.handlers = Set::new(vec![handler]);
+            bot.grid = Some(commands::testing::FakeGrid::default());
+            let names = |got: &crate::handler::testing::Recording| -> Vec<String> {
+                let line = |event: &events::Event| match event {
+                    events::Event::Dialog(shown) => format!("{} {}", event.name(), shown.number),
+                    events::Event::DialogClosed(closed) => format!("{} {} {}", event.name(), closed.dialog.number, closed.by.name()),
+                    other => other.name().to_string(),
+                };
+                got.events().iter().map(line).collect()
+            };
+            let shows = |bot: &mut Bot, received| hear(bot, SessionEvent::Dialog(received));
+            // In one pass: two dialogs begin, a third replaces the first,
+            // one is answered and one ignored.
+            shows(&mut bot, menu(-7700, &["Red", "Green"]));
+            shows(&mut bot, text_box(-7701));
+            shows(&mut bot, menu(-7700, &["Yes", "No"]));
+            ok(&mut bot, "dialog\tanswer\t3\tYes");
+            // The XMPP gateway's reply, which a module sends.
+            let (reply, _answer) = mpsc::channel();
+            let request = Request::Dialog(DialogRequest::Ignore("2".into()));
+            bot.control_as(request, reply, false, Interface::Xmpp, Instant::now());
+            assert_eq!(
+                names(&got),
+                [
+                    "dialog:buttons 1",
+                    "dialog:text 2",
+                    "dialog:buttons 3",
+                    "dialog_closed:answered 3 operator",
+                    "dialog_closed:ignored 2 operator"
+                ]
+            );
+            assert_eq!(taken(&calls), [] as [&str; 0]);
+            bot.pass_changes();
+            // The modules are told as before: the dialogs in the order of
+            // what happened to them, then that the dialogs changed.
+            assert_eq!(
+                taken(&calls),
+                [
+                    "web: dialog 1 began",
+                    "web: dialog 2 began",
+                    "web: dialog 3 began",
+                    "web: dialog 3 closed",
+                    "web: dialog 2 closed",
+                    "web: dialogs"
+                ]
+            );
+            bot.pass_changes();
+            assert_eq!(taken(&calls), [] as [&str; 0]);
+        }
+
+        #[test]
         fn a_modules_event_comes_back_to_it_and_its_request_is_carried_out() {
             let (mut bot, calls, answers) = spied(full(), &[Interface::Xmpp, Interface::Web]);
             let event = Event::Module {
@@ -7861,6 +7963,184 @@ mod tests {
                 );
             }
             assert_eq!((rows[0].counted, rows[1].counted), (0, 10));
+        }
+    }
+
+    // ------------------------------------------------------ dialog events
+
+    mod dialog_events {
+        use super::*;
+        use crate::control::DialogRequest;
+        use crate::dialogs::testing::{menu, text_box, JANE, VENDOR};
+
+        const DIALOGS: [&str; 4] = ["dialog:buttons", "dialog:text", "dialog_closed:answered", "dialog_closed:ignored"];
+        const COLOURS: [&str; 3] = ["Red", "Green", "Blue"];
+
+        /// What the handler was handed since the last look: each event's
+        /// name and dialog's number, and of a closed one what was sent
+        /// and whose command it was.
+        fn told(got: &Recording) -> Vec<String> {
+            let line = |event: &events::Event| match event {
+                events::Event::Dialog(shown) => format!("{} {}", event.name(), shown.number),
+                events::Event::DialogClosed(closed) => {
+                    let answer = closed.answer.as_deref().map_or("-".to_string(), |sent| format!("{sent:?}"));
+                    format!("{} {} {answer} {}", event.name(), closed.dialog.number, closed.by.name())
+                }
+                other => other.name().to_string(),
+            };
+            got.events().iter().map(line).collect()
+        }
+
+        /// A menu arrives.
+        fn shows(bot: &mut Bot, channel: i32, buttons: &[&str]) {
+            hear(bot, SessionEvent::Dialog(menu(channel, buttons)));
+        }
+
+        /// Dialog `number` waits, the menu of `Vendor` on -7700: before it
+        /// came menus on channel 1, each in place of the one before.
+        fn up_to(bot: &mut Bot, number: u64) {
+            for _ in 1..number {
+                shows(bot, 1, &COLOURS);
+            }
+            shows(bot, -7700, &COLOURS);
+        }
+
+        fn run(bot: &mut Bot, request: DialogRequest, via: Interface) -> Response {
+            let (reply, answer) = mpsc::channel();
+            assert!(matches!(
+                bot.control_as(Request::Dialog(request), reply, false, via, Instant::now()),
+                Flow::Continue
+            ));
+            answer.try_recv().unwrap()
+        }
+
+        #[test]
+        fn a_menu_and_a_text_box_each_fire_one_event() {
+            // Scenarios "Menu" and "Text box" of "Dialog events".
+            let (mut bot, got) = recorded_by(full(), &DIALOGS);
+            shows(&mut bot, -7700, &COLOURS);
+            assert_eq!(told(&got), ["dialog:buttons 1"]);
+            hear(&mut bot, SessionEvent::Dialog(text_box(-7701)));
+            let events = got.events();
+            assert_eq!(events.len(), 1);
+            let events::Event::Dialog(shown) = &events[0] else {
+                panic!("{events:?}")
+            };
+            assert_eq!((events[0].name(), shown.number, shown.channel), ("dialog:text", 2, -7701));
+            assert_eq!(shown.object.uuid, Some(VENDOR));
+            assert!(matches!(&shown.object.owner, Some(events::Owner::Avatar(owner)) if owner.uuid == JANE));
+            assert_eq!(shown.object.claimed_owner.as_deref(), Some("Jane Doe"));
+            // Nothing was asked of the grid on its account.
+            assert_eq!(asked(&mut bot), []);
+        }
+
+        #[test]
+        fn a_menu_sent_again_fires_again_and_closes_nothing() {
+            // Scenario "Menu sent again" of "Dialog events", and "Replaced"
+            // of "Dialog closed events".
+            let (mut bot, got) = recorded_by(full(), &DIALOGS);
+            up_to(&mut bot, 5);
+            got.events();
+            shows(&mut bot, -7700, &COLOURS);
+            assert_eq!(told(&got), ["dialog:buttons 6"]);
+            assert!(!bot.commands.dialog_waits(5) && bot.commands.dialog_waits(6));
+        }
+
+        #[test]
+        fn a_dialog_fires_whatever_rlv_holds() {
+            // Scenario "Under restrictions" of "Dialog events".
+            let (mut bot, got) = recorded_by(rlv_on(), &DIALOGS);
+            says(&mut bot, &collar(), "@recvim=n,recvchat=n");
+            shows(&mut bot, -7700, &COLOURS);
+            assert_eq!(told(&got), ["dialog:buttons 1"]);
+        }
+
+        #[test]
+        fn the_operators_answer_and_ignore_fire_a_closed_event() {
+            // Scenarios "Answered by the operator" and "Ignored".
+            let (mut bot, got) = recorded_by(full(), &DIALOGS);
+            up_to(&mut bot, 6);
+            got.events();
+            assert!(ok(&mut bot, "dialog\tanswer\t6\tGreen").contains("answered dialog 6"));
+            assert_eq!(told(&got), ["dialog_closed:answered 6 \"Green\" operator"]);
+            assert!(ok(&mut bot, "dialog\tignore\t5").contains("ignored dialog 5"));
+            assert_eq!(told(&got), ["dialog_closed:ignored 5 - operator"]);
+            // A handler for the family is handed both.
+            let (mut bot, got) = recorded_by(full(), &DIALOGS[2..]);
+            up_to(&mut bot, 6);
+            assert_eq!(told(&got), [] as [String; 0]);
+            ok(&mut bot, "dialog\tanswer\t6\tGreen");
+            ok(&mut bot, "dialog\tignore\t5");
+            assert_eq!(
+                told(&got),
+                ["dialog_closed:answered 6 \"Green\" operator", "dialog_closed:ignored 5 - operator"]
+            );
+        }
+
+        #[test]
+        fn an_answer_through_xmpp_is_the_operators() {
+            // Scenario "Answered through XMPP".
+            let (mut bot, got) = recorded_by(full(), &DIALOGS);
+            up_to(&mut bot, 6);
+            got.events();
+            let reply = DialogRequest::Reply {
+                which: "6".into(),
+                reply: crate::dialogs::Reply::Button(2),
+            };
+            assert!(matches!(run(&mut bot, reply, Interface::Xmpp), Response::Ok(_)));
+            assert_eq!(told(&got), ["dialog_closed:answered 6 \"Green\" operator"]);
+        }
+
+        #[test]
+        fn an_empty_text_is_an_answer() {
+            // Scenario "An empty text".
+            let (mut bot, got) = recorded_by(full(), &DIALOGS);
+            hear(&mut bot, SessionEvent::Dialog(text_box(-7700)));
+            got.events();
+            assert!(ok(&mut bot, "dialog\tanswer\t1\t").contains("answered dialog 1"));
+            assert_eq!(told(&got), ["dialog_closed:answered 1 \"\" operator"]);
+        }
+
+        #[test]
+        fn a_handler_asks_whether_the_dialog_of_a_number_waits() {
+            // Scenario "A dialog that was answered" of "What a handler can
+            // ask the bot".
+            let (mut bot, got) = recorded_by(full(), &DIALOGS);
+            got.ask_dialogs(&[5, 6, 7]);
+            up_to(&mut bot, 6);
+            assert_eq!(got.seen().dialogs, [true, true, false]);
+            ok(&mut bot, "dialog\tanswer\t6\tGreen");
+            assert_eq!(got.seen().dialogs, [true, false, false]);
+            shows(&mut bot, -7701, &COLOURS);
+            assert_eq!(got.seen().dialogs, [true, false, true]);
+            // A dialog that a newer one of its object and channel replaced
+            // does not wait.
+            shows(&mut bot, 1, &COLOURS);
+            assert_eq!(got.seen().dialogs, [false, false, true]);
+            // Nor does any after the session was lost.
+            hear(&mut bot, SessionEvent::Lost("kicked".to_string()));
+            command(&mut bot, "dialog\tlist");
+            assert_eq!(got.seen().dialogs, [false, false, false]);
+        }
+
+        #[test]
+        fn a_lost_session_and_a_refused_answer_close_nothing() {
+            // Scenario "Session lost".
+            let (mut bot, got) = recorded_by(full(), &DIALOGS);
+            shows(&mut bot, -7700, &COLOURS);
+            shows(&mut bot, -7701, &COLOURS);
+            got.events();
+            hear(&mut bot, SessionEvent::Lost("kicked".to_string()));
+            bot.pass_changes();
+            assert_eq!(told(&got), [] as [String; 0]);
+            // Scenario "A refused answer".
+            let (mut bot, got) = recorded_by(full(), &DIALOGS);
+            up_to(&mut bot, 6);
+            got.events();
+            assert!(refused(&mut bot, "dialog\tanswer\t6\tgreen").contains("no button \"green\""));
+            bot.pass_changes();
+            assert_eq!(told(&got), [] as [String; 0]);
+            assert!(bot.commands.dialog_waits(6));
         }
     }
 }

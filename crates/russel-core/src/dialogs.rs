@@ -3,6 +3,7 @@
 //! operator, the ones that were answered or ignored, how a command names
 //! one, and what an answer to one has to be. Nothing here sends anything.
 
+use crate::events::SentBy;
 use russel_protocol::escape::escape;
 use russel_protocol::names::full_name;
 pub use russel_protocol::surroundings::Received;
@@ -258,8 +259,8 @@ fn parse_which(given: &str) -> Result<Which, String> {
 pub enum Event {
     /// A dialog began to wait.
     Began(Dialog),
-    /// A dialog was answered or ignored.
-    Closed(Dialog, Closing),
+    /// A dialog was answered or ignored, on a command of this origin.
+    Closed(Dialog, Closing, SentBy),
 }
 
 /// The most events kept for one that never takes them.
@@ -374,8 +375,9 @@ impl Dialogs {
         }
     }
 
-    /// Closes the waiting dialog with this number, and returns it.
-    pub fn close(&mut self, number: u64, closing: Closing) -> Option<Dialog> {
+    /// Closes the waiting dialog with this number on a command of `by`,
+    /// and returns it.
+    pub fn close(&mut self, number: u64, closing: Closing, by: SentBy) -> Option<Dialog> {
         let at = self.waiting.iter().position(|dialog| dialog.number == number)?;
         let dialog = self.waiting.remove(at);
         self.closed.push_back((dialog.clone(), closing.clone()));
@@ -383,7 +385,7 @@ impl Dialogs {
             self.closed.pop_front();
         }
         self.changed = true;
-        self.events.push_back(Event::Closed(dialog.clone(), closing));
+        self.events.push_back(Event::Closed(dialog.clone(), closing, by));
         if self.events.len() > MAX_EVENTS {
             self.events.pop_front();
         }
@@ -575,7 +577,7 @@ mod tests {
         let mut dialogs = Dialogs::default();
         dialogs.received(menu(1, &COLOURS));
         dialogs.received(menu(2, &COLOURS));
-        dialogs.close(1, Closing::Answered("Green".into()));
+        dialogs.close(1, Closing::Answered("Green".into()), SentBy::Operator);
         dialogs.session_ended();
         assert_eq!(dialogs.list_text(false), "");
         assert!(dialogs.list_text(true).starts_with("1\tanswered\t"));
@@ -682,17 +684,17 @@ mod tests {
         assert_eq!(dialogs.take_events(), [Event::Began(first.clone()), Event::Began(second.clone())]);
         assert_eq!(dialogs.take_events(), [], "taken once");
         // Answered and ignored: each with how it was closed.
-        dialogs.close(first.number, Closing::Answered("Green".into()));
-        dialogs.close(second.number, Closing::Ignored);
+        dialogs.close(first.number, Closing::Answered("Green".into()), SentBy::Operator);
+        dialogs.close(second.number, Closing::Ignored, SentBy::Handler);
         assert_eq!(
             dialogs.take_events(),
             [
-                Event::Closed(first, Closing::Answered("Green".into())),
-                Event::Closed(second, Closing::Ignored)
+                Event::Closed(first, Closing::Answered("Green".into()), SentBy::Operator),
+                Event::Closed(second, Closing::Ignored, SentBy::Handler)
             ]
         );
         // A number that does not wait closes nothing.
-        assert!(dialogs.close(99, Closing::Ignored).is_none());
+        assert!(dialogs.close(99, Closing::Ignored, SentBy::Operator).is_none());
         assert_eq!(dialogs.take_events(), []);
     }
 
@@ -725,7 +727,7 @@ mod tests {
         let mut dialogs = Dialogs::default();
         for _ in 0..MAX_EVENTS {
             let number = dialogs.received(menu(-7700, &COLOURS)).number;
-            dialogs.close(number, Closing::Ignored);
+            dialogs.close(number, Closing::Ignored, SentBy::Operator);
         }
         assert_eq!(dialogs.take_events().len(), MAX_EVENTS);
     }
@@ -739,9 +741,9 @@ mod tests {
         assert!(!dialogs.take_changed());
         dialogs.received(menu(1, &COLOURS));
         assert!(dialogs.take_changed());
-        assert!(dialogs.close(2, Closing::Ignored).is_some());
+        assert!(dialogs.close(2, Closing::Ignored, SentBy::Operator).is_some());
         assert!(dialogs.take_changed());
-        assert!(dialogs.close(2, Closing::Ignored).is_none());
+        assert!(dialogs.close(2, Closing::Ignored, SentBy::Operator).is_none());
         assert!(!dialogs.take_changed());
         dialogs.session_ended();
         assert!(dialogs.take_changed());
@@ -754,7 +756,9 @@ mod tests {
         let mut dialogs = Dialogs::default();
         dialogs.received(menu(1, &COLOURS));
         assert_eq!(
-            dialogs.close(1, Closing::Answered("Green".into())).map(|dialog| dialog.number),
+            dialogs
+                .close(1, Closing::Answered("Green".into()), SentBy::Operator)
+                .map(|dialog| dialog.number),
             Some(1)
         );
         assert_eq!(dialogs.list_text(false), "");
@@ -762,11 +766,11 @@ mod tests {
         let fields: Vec<&str> = line.split('\t').collect();
         assert_eq!((fields[0], fields[1], fields[10]), ("1", "answered", "Green"));
         // It cannot be closed again, and its number says why.
-        assert_eq!(dialogs.close(1, Closing::Ignored), None);
+        assert_eq!(dialogs.close(1, Closing::Ignored, SentBy::Operator), None);
         assert_eq!(dialogs.named("1"), Err("dialog 1 was answered".into()));
         for _ in 0..MAX_CLOSED {
             let number = dialogs.received(menu(1, &COLOURS)).number;
-            dialogs.close(number, Closing::Ignored);
+            dialogs.close(number, Closing::Ignored, SentBy::Operator);
         }
         let all = dialogs.list_text(true);
         assert_eq!(all.lines().count(), MAX_CLOSED);
@@ -981,8 +985,8 @@ mod tests {
         dialogs.received(menu(2, &COLOURS));
         dialogs.received(menu(3, &COLOURS));
         // Closed out of order: the listing is by number all the same.
-        dialogs.close(5, Closing::Ignored);
-        dialogs.close(4, Closing::Answered("Blue".into()));
+        dialogs.close(5, Closing::Ignored, SentBy::Operator);
+        dialogs.close(4, Closing::Answered("Blue".into()), SentBy::Operator);
         assert_eq!(dialogs.list_text(false).split('\t').next(), Some("6"));
         assert_eq!(dialogs.list_text(false).lines().count(), 1);
         let all = dialogs.list_text(true);
@@ -991,7 +995,7 @@ mod tests {
         assert_eq!(shown, [("4", "answered", "Blue"), ("5", "ignored", ""), ("6", "waiting", "")]);
         // An answered text box with an empty text is told by its state.
         dialogs.received(text_box(9));
-        dialogs.close(7, Closing::Answered(String::new()));
+        dialogs.close(7, Closing::Answered(String::new()), SentBy::Operator);
         assert!(dialogs.list_text(true).contains("7\tanswered\ttext\t"));
         assert_eq!(Dialogs::default().list_text(true), "");
     }

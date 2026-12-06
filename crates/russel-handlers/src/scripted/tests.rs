@@ -37,6 +37,10 @@ struct Rig {
     payments: Vec<(String, Request)>,
     /// What the stand-in answers a payment with, when it refuses.
     pay_refusal: Option<&'static str>,
+    /// The `dialog` commands carried out: the handler and the request.
+    dialog_requests: Vec<(String, DialogRequest)>,
+    /// What the stand-in answers a `dialog` command with, when it refuses.
+    dialog_refusal: Option<&'static str>,
 }
 
 impl Rig {
@@ -55,6 +59,8 @@ impl Rig {
             numbered: 0,
             payments: Vec::new(),
             pay_refusal: None,
+            dialog_requests: Vec::new(),
+            dialog_refusal: None,
         }
     }
 
@@ -162,6 +168,25 @@ impl Rig {
                     let _ = job.reply.send(answer);
                     continue;
                 }
+                // An answer to a dialog, or its ignore: it no longer waits
+                // when the stand-in takes it.
+                Request::Dialog(request) => {
+                    let answer = match self.dialog_refusal {
+                        Some(reason) => Response::Error(reason.to_string()),
+                        None => {
+                            let which = match &request {
+                                DialogRequest::Answer { which, .. } | DialogRequest::Ignore(which) => which.clone(),
+                                other => panic!("an action asked for {other:?}"),
+                            };
+                            let number: u64 = which.parse().expect("an action names a dialog by its number");
+                            self.sight.dialogs.retain(|waits| *waits != number);
+                            Response::Ok(Some(format!("closed dialog {number}")))
+                        }
+                    };
+                    self.dialog_requests.push((job.handler, request));
+                    let _ = job.reply.send(answer);
+                    continue;
+                }
                 other => panic!("an action asked for {other:?}"),
             };
             let answer = match self.refused.contains(&text.as_str()) {
@@ -246,6 +271,7 @@ impl Rig {
 
 mod chat;
 mod comparisons;
+mod dialogs;
 mod group_chat;
 mod lists;
 mod money;

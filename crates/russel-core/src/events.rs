@@ -8,6 +8,7 @@
 
 use crate::autoreply::{format_duration, parse_duration};
 use crate::commands::{self, whom};
+use crate::dialogs;
 use crate::grouplog::{self, GroupMessage};
 use crate::payments::MAX_AMOUNT;
 use crate::perms;
@@ -67,6 +68,12 @@ pub enum Type {
     /// A `request` event as a whole: the request `accept` and `decline`
     /// of an action take.
     Request,
+    /// `buttons` or `text`: what a dialog asks for.
+    DialogKind,
+    /// A dialog: a `dialog` event as a whole, which `dialog answer` and
+    /// `dialog ignore` of an action take, and the `dialog` of a
+    /// `dialog_closed` event.
+    Dialog,
     /// Values of one type, in order.
     List(&'static Type),
 }
@@ -137,6 +144,7 @@ const ITEM: [Field; 3] = [may("uuid", Type::Uuid), has("name", Type::String), ha
 const EXPERIENCE: [Field; 2] = [has("uuid", Type::Uuid), may("name", Type::String)];
 
 const ENTITY_KINDS: [&str; 4] = ["avatar", "object", "group", "system"];
+const DIALOG_KINDS: [&str; 2] = ["buttons", "text"];
 const SENT_BY: [&str; 4] = ["operator", "handler", "rlv", "bot"];
 
 /// The names of `RequestKind`: the kinds of `perms`, and `multiple`.
@@ -200,8 +208,11 @@ impl Type {
             Type::Item => "Item",
             Type::Experience => "Experience",
             Type::Request => "Request",
+            Type::DialogKind => "DialogKind",
+            Type::Dialog => "Dialog",
             // The only lists an event carries.
             Type::List(Type::RequestKind) => "list<RequestKind>",
+            Type::List(Type::String) => "list<string>",
             Type::List(_) => "list",
         }
     }
@@ -231,6 +242,7 @@ impl Type {
             Type::System => &SYSTEM,
             Type::Item => &ITEM,
             Type::Experience => &EXPERIENCE,
+            Type::Dialog => &DIALOG_VALUE,
             _ => &[],
         }
     }
@@ -252,6 +264,7 @@ impl Type {
             Type::RequestKind => Some(request_kinds()),
             Type::ItemType => Some(item_types()),
             Type::TransactionKind => Some(transaction_kinds()),
+            Type::DialogKind => Some(&DIALOG_KINDS),
             _ => None,
         }
     }
@@ -279,7 +292,7 @@ impl Type {
     pub fn comparable(self) -> bool {
         !matches!(
             self,
-            Type::Any | Type::System | Type::Sender | Type::Owner | Type::Event | Type::Item | Type::Request | Type::List(_)
+            Type::Any | Type::System | Type::Sender | Type::Owner | Type::Event | Type::Item | Type::Request | Type::Dialog | Type::List(_)
         )
     }
 
@@ -316,7 +329,8 @@ impl fmt::Display for Type {
 pub struct EventDef {
     pub name: &'static str,
     /// What `$ev` is in a handler for the event: a `Request` for a
-    /// `request` event, an `event` for every other.
+    /// `request` event, a `Dialog` for a `dialog` event, an `event` for
+    /// every other.
     pub ty: Type,
     fields: &'static [Field],
 }
@@ -333,6 +347,14 @@ const fn asking(name: &'static str, fields: &'static [Field]) -> EventDef {
     EventDef {
         name,
         ty: Type::Request,
+        fields,
+    }
+}
+
+const fn showing(name: &'static str, fields: &'static [Field]) -> EventDef {
+    EventDef {
+        name,
+        ty: Type::Dialog,
         fields,
     }
 }
@@ -506,11 +528,44 @@ const REQUEST: [Field; 14] = request_fields(
     ],
 );
 
+const BUTTONS: Type = Type::List(&Type::String);
+
+/// What a dialog carries: the fields of a `Dialog`, which a `dialog`
+/// event has after its type and time, and the `dialog` of a
+/// `dialog_closed` event has as they are.
+const DIALOG_VALUE: [Field; 6] = [
+    has("number", Type::Int),
+    has("object", Type::Object),
+    has("text", Type::String),
+    has("channel", Type::Channel),
+    has("kind", Type::DialogKind),
+    has("buttons", BUTTONS),
+];
+const DIALOG: [Field; 8] = [
+    has("type", Type::String),
+    has("time", Type::Time),
+    DIALOG_VALUE[0],
+    DIALOG_VALUE[1],
+    DIALOG_VALUE[2],
+    DIALOG_VALUE[3],
+    DIALOG_VALUE[4],
+    DIALOG_VALUE[5],
+];
+/// A dialog that was answered or ignored: what was sent is absent for
+/// an ignored one.
+const DIALOG_CLOSED: [Field; 5] = [
+    has("type", Type::String),
+    has("time", Type::Time),
+    has("dialog", Type::Dialog),
+    may("answer", Type::String),
+    has("by", Type::SentBy),
+];
+
 /// Every name a handler can be made for with the `handler` command: the
 /// events, and the families that stand for the events below them. The
 /// `state`, `moved`, `teleport` and `placement` events are not among
 /// them: they are for handlers written in Rust.
-static EVENTS: [EventDef; 34] = [
+static EVENTS: [EventDef; 40] = [
     plain("im", &IM),
     plain("im:avatar", &IM_AVATAR),
     plain("im:object", &IM_OBJECT),
@@ -545,6 +600,12 @@ static EVENTS: [EventDef; 34] = [
     plain("money:paid", &MONEY),
     plain("money:failed", &MONEY),
     plain("money:unconfirmed", &MONEY),
+    showing("dialog", &DIALOG),
+    showing("dialog:buttons", &DIALOG),
+    showing("dialog:text", &DIALOG),
+    plain("dialog_closed", &DIALOG_CLOSED),
+    plain("dialog_closed:answered", &DIALOG_CLOSED),
+    plain("dialog_closed:ignored", &DIALOG_CLOSED),
 ];
 
 /// The event or family of this name.
@@ -958,7 +1019,7 @@ pub fn read(ty: Type, word: &str) -> Result<Value, String> {
                 .map(Value::Channel)
                 .ok_or_else(|| not(&format!("a channel in digits, from {} to {}", i32::MIN, i32::MAX)))
         }
-        Type::EntityKind | Type::SentBy | Type::RequestKind | Type::ItemType | Type::TransactionKind => {
+        Type::EntityKind | Type::SentBy | Type::RequestKind | Type::ItemType | Type::TransactionKind | Type::DialogKind => {
             let names = ty.names().unwrap_or_default();
             match names.iter().find(|name| **name == word) {
                 Some(name) => Ok(Value::Enum(ty, name)),
@@ -986,7 +1047,7 @@ pub fn read(ty: Type, word: &str) -> Result<Value, String> {
             Ok(uuid) => Ok(Value::experience(uuid, "")),
             Err(_) => Err(not("an experience is written as its UUID")),
         },
-        Type::System | Type::Sender | Type::Owner | Type::Event | Type::Item | Type::Request | Type::List(_) => {
+        Type::System | Type::Sender | Type::Owner | Type::Event | Type::Item | Type::Request | Type::Dialog | Type::List(_) => {
             Err(format!("{} `{ty}` has no written form", article(ty)))
         }
     }
@@ -1708,6 +1769,83 @@ pub struct Money {
     pub by: Option<SentBy>,
 }
 
+/// What a dialog asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogKind {
+    /// A menu of buttons.
+    Buttons,
+    /// A box for a text.
+    Text,
+}
+
+impl DialogKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            DialogKind::Buttons => "buttons",
+            DialogKind::Text => "text",
+        }
+    }
+}
+
+/// A dialog began to wait: `dialog:buttons` or `dialog:text`, by its
+/// kind. It is the `dialog` of a `dialog_closed` event too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DialogShown {
+    /// When it began to wait, in seconds since 1970.
+    pub time: u64,
+    /// The number it waits under, which `dialog answer` names.
+    pub number: u64,
+    /// The object that showed it: its owner where the dialog carries the
+    /// owner's UUID, and the owner's name as the dialog gives it.
+    pub object: Object,
+    /// What the dialog says, with its line ends.
+    pub text: String,
+    pub channel: i32,
+    pub kind: DialogKind,
+    /// The labels in the dialog's order; none for a text box.
+    pub buttons: Vec<String>,
+}
+
+impl DialogShown {
+    /// What a filter reads of the dialog beside a type and a time.
+    fn fields(&self) -> Vec<(&'static str, Value)> {
+        let number = i64::try_from(self.number).unwrap_or(i64::MAX);
+        let buttons = self.buttons.iter().map(|label| Value::Text(label.clone())).collect();
+        vec![
+            ("number", Value::Int(number)),
+            ("object", self.object.value()),
+            ("text", Value::Text(self.text.clone())),
+            ("channel", Value::Channel(self.channel)),
+            ("kind", Value::Enum(Type::DialogKind, self.kind.name())),
+            ("buttons", Value::List(buttons)),
+        ]
+    }
+
+    /// The dialog as a value, as the `dialog` of a `dialog_closed` event
+    /// holds it.
+    fn value(&self) -> Value {
+        Value::Record(Record {
+            ty: Type::Dialog,
+            fields: self.fields(),
+        })
+    }
+}
+
+/// A dialog was answered or ignored: `dialog_closed:answered` or
+/// `dialog_closed:ignored`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DialogClosed {
+    /// When it was closed, in seconds since 1970.
+    pub time: u64,
+    /// The dialog as its `dialog` event told of it.
+    pub dialog: DialogShown,
+    /// What was sent; none for a dialog that was ignored. The empty text
+    /// is an answer.
+    pub answer: Option<String>,
+    /// Whose command closed it: `handler` or `operator`.
+    pub by: SentBy,
+}
+
 /// An event as it is handed to the handlers. One is made when it fires
 /// and handed on by reference, so the variants are not boxed to one size.
 #[allow(clippy::large_enum_variant)]
@@ -1730,6 +1868,8 @@ pub enum Event {
     },
     Request(Request),
     Money(Money),
+    Dialog(DialogShown),
+    DialogClosed(DialogClosed),
 }
 
 impl Event {
@@ -1785,6 +1925,14 @@ impl Event {
                 txlog::Kind::Failed => "money:failed",
                 txlog::Kind::Unconfirmed => "money:unconfirmed",
             },
+            Event::Dialog(shown) => match shown.kind {
+                DialogKind::Buttons => "dialog:buttons",
+                DialogKind::Text => "dialog:text",
+            },
+            Event::DialogClosed(closed) => match closed.answer {
+                Some(_) => "dialog_closed:answered",
+                None => "dialog_closed:ignored",
+            },
         }
     }
 
@@ -1804,6 +1952,8 @@ impl Event {
             Event::Placed { time } => *time,
             Event::Request(request) => request.time,
             Event::Money(money) => money.time,
+            Event::Dialog(shown) => shown.time,
+            Event::DialogClosed(closed) => closed.time,
         }
     }
 
@@ -1868,6 +2018,12 @@ impl Event {
                 ("code", Value::Int(i64::from(money.code))),
                 ("by", money.by.map_or(Value::Absent, |by| Value::Enum(Type::SentBy, by.name()))),
             ],
+            Event::Dialog(shown) => shown.fields(),
+            Event::DialogClosed(closed) => vec![
+                ("dialog", closed.dialog.value()),
+                ("answer", closed.answer.clone().map_or(Value::Absent, Value::Text)),
+                ("by", Value::Enum(Type::SentBy, closed.by.name())),
+            ],
             // The table of the events has no types for what they carry.
             Event::State(_) | Event::Moved(_) | Event::Teleport(_) | Event::Placement(_) => return None,
         };
@@ -1875,6 +2031,7 @@ impl Event {
         all.extend(fields);
         let ty = match self {
             Event::Request(_) => Type::Request,
+            Event::Dialog(_) => Type::Dialog,
             _ => Type::Event,
         };
         Some(Record { ty, fields: all })
@@ -2117,6 +2274,65 @@ pub fn money(transaction: &Transaction, by: Option<SentBy>, known: &dyn Fn(Uuid)
     })
 }
 
+/// What a `dialog` event carries of a dialog that began to wait at
+/// `time`. The object's owner is there only where the dialog gives the
+/// owner's UUID: an avatar of that name when the dialog gives a first
+/// name, a group otherwise. `known` gives the display name of an avatar
+/// the bot has looked up.
+pub fn dialog_shown(dialog: &dialogs::Dialog, known: &dyn Fn(Uuid) -> Option<Names>, time: u64) -> DialogShown {
+    let named = match &dialog.owner {
+        dialogs::Owner::Avatar(name) | dialogs::Owner::Group(name) => name.as_str(),
+    };
+    let owner = dialog.owner_id.map(|id| match &dialog.owner {
+        dialogs::Owner::Avatar(name) => Owner::Avatar(Avatar::new(id, name, known(id).as_ref())),
+        dialogs::Owner::Group(name) => Owner::Group(Group::new(id, name)),
+    });
+    let (kind, buttons) = match &dialog.kind {
+        dialogs::Kind::Buttons(labels) => (DialogKind::Buttons, labels.clone()),
+        dialogs::Kind::Text => (DialogKind::Text, Vec::new()),
+    };
+    DialogShown {
+        time,
+        number: dialog.number,
+        object: Object {
+            uuid: Some(dialog.object),
+            name: dialog.object_name.clone(),
+            owner,
+            claimed_owner: known_text(named),
+        },
+        text: dialog.text.clone(),
+        channel: dialog.channel,
+        kind,
+        buttons,
+    }
+}
+
+/// The `dialog` event of a dialog that began to wait.
+pub fn dialog(dialog: &dialogs::Dialog, known: &dyn Fn(Uuid) -> Option<Names>, time: u64) -> Event {
+    Event::Dialog(dialog_shown(dialog, known, time))
+}
+
+/// The `dialog_closed` event of a dialog that was closed as `closing`
+/// says, by a command of `by`.
+pub fn dialog_closed(
+    dialog: &dialogs::Dialog,
+    closing: &dialogs::Closing,
+    by: SentBy,
+    known: &dyn Fn(Uuid) -> Option<Names>,
+    time: u64,
+) -> Event {
+    let answer = match closing {
+        dialogs::Closing::Answered(sent) => Some(sent.clone()),
+        dialogs::Closing::Ignored => None,
+    };
+    Event::DialogClosed(DialogClosed {
+        time,
+        dialog: dialog_shown(dialog, known, time),
+        answer,
+        by,
+    })
+}
+
 /// What the tests of events, here and beside the handlers, make events
 /// with.
 #[cfg(any(test, feature = "testing"))]
@@ -2340,6 +2556,37 @@ pub mod testing {
 
     pub fn path(text: &str) -> Vec<String> {
         text.split('.').filter(|step| !step.is_empty()).map(str::to_string).collect()
+    }
+
+    /// Dialog `number` of `Vendor`, owned by Jane Doe and carrying her
+    /// UUID (`dialogs::testing::JANE`), on `channel`, with the text `Pick
+    /// a colour`: a text box when `buttons` is the one button of a text
+    /// box, a menu of `buttons` otherwise.
+    pub fn vendors(number: u64, channel: i32, buttons: &[&str]) -> dialogs::Dialog {
+        let kind = match buttons {
+            [dialogs::TEXT_BOX] => dialogs::Kind::Text,
+            buttons => dialogs::Kind::Buttons(buttons.iter().map(|label| label.to_string()).collect()),
+        };
+        dialogs::Dialog {
+            number,
+            object: dialogs::testing::VENDOR,
+            object_name: "Vendor".to_string(),
+            owner: dialogs::Owner::Avatar("Jane Doe".to_string()),
+            owner_id: Some(dialogs::testing::JANE),
+            text: "Pick a colour".to_string(),
+            channel,
+            kind,
+        }
+    }
+
+    /// The `dialog` event of a dialog, with no names known.
+    pub fn dialog_of(dialog: &dialogs::Dialog) -> Event {
+        super::dialog(dialog, &nobody, 1_700_000_000)
+    }
+
+    /// The `dialog_closed` event of a dialog closed so, by `by`.
+    pub fn closed(dialog: &dialogs::Dialog, closing: dialogs::Closing, by: SentBy) -> Event {
+        dialog_closed(dialog, &closing, by, &nobody, 1_700_000_000)
     }
 }
 
@@ -4815,5 +5062,265 @@ mod tests {
             Value::Amount(MAX_AMOUNT)
         );
         assert_eq!(at(&money_of(&paid_by_jane(u64::MAX)), "amount"), Value::Amount(MAX_AMOUNT));
+    }
+
+    // ----------------------------------------------------------- dialogs
+
+    const DIALOG_EVENTS: [&str; 6] = [
+        "dialog",
+        "dialog:buttons",
+        "dialog:text",
+        "dialog_closed",
+        "dialog_closed:answered",
+        "dialog_closed:ignored",
+    ];
+
+    const COLOURS: [&str; 3] = ["Red", "Green", "Blue"];
+
+    fn texts(labels: &[&str]) -> Value {
+        Value::List(labels.iter().map(|label| text(label)).collect())
+    }
+
+    #[test]
+    fn the_kinds_of_dialog_are_buttons_and_text() {
+        // Scenario "A kind of dialog" of "Enum types", as the type reads.
+        assert_eq!(Type::DialogKind.names(), Some(&["buttons", "text"][..]));
+        assert_eq!(read(Type::DialogKind, "text"), Ok(Value::Enum(Type::DialogKind, "text")));
+        assert_eq!(read(Type::DialogKind, "buttons"), Ok(Value::Enum(Type::DialogKind, "buttons")));
+        let error = read(Type::DialogKind, "menu").unwrap_err();
+        assert!(error.contains("`menu`") && error.contains("`DialogKind`"), "{error}");
+        assert_eq!(Type::DialogKind.name(), "DialogKind");
+        assert!(Type::DialogKind.comparable() && !Type::DialogKind.ordered());
+        assert_eq!(Type::parameter("DialogKind"), None);
+    }
+
+    #[test]
+    fn a_dialog_is_a_record_with_no_written_form() {
+        assert_eq!(Type::Dialog.name(), "Dialog");
+        assert!(Type::Dialog.fits(Type::Dialog));
+        for other in [Type::Event, Type::Request, Type::Object, Type::Any, Type::String] {
+            assert!(!Type::Dialog.fits(other), "{other}");
+            assert!(!other.fits(Type::Dialog), "{other}");
+        }
+        assert!(!Type::Dialog.comparable() && !Type::Dialog.ordered() && !Type::Dialog.union());
+        let error = read(Type::Dialog, "6").unwrap_err();
+        assert!(error.contains("`Dialog`") && error.contains("no written form"), "{error}");
+        // No handler parameter has the type.
+        assert_eq!(Type::parameter("Dialog"), None);
+        assert!(!Type::PARAMETERS.contains(&Type::Dialog));
+        // Its fields are those of a `dialog` event but the type and time.
+        for (at, wanted) in [
+            ("number", Type::Int),
+            ("object", Type::Object),
+            ("object.owner.uuid", Type::Uuid),
+            ("text", Type::String),
+            ("channel", Type::Channel),
+            ("kind", Type::DialogKind),
+            ("buttons", Type::List(&Type::String)),
+        ] {
+            assert_eq!(resolve(Type::Dialog, &path(at)), Ok(wanted), "{at}");
+        }
+        for missing in ["type", "time", "answer"] {
+            let error = resolve(Type::Dialog, &path(missing)).unwrap_err();
+            assert!(error.contains(&format!("`{missing}`")), "{error}");
+        }
+        assert_eq!(ty("dialog_closed", "dialog.object.owner.uuid"), Ok(Type::Uuid));
+    }
+
+    #[test]
+    fn a_list_of_strings_holds_strings() {
+        let labels = Type::List(&Type::String);
+        assert_eq!(labels.name(), "list<string>");
+        assert_eq!(labels.element(), Some(Type::String));
+        assert!(!labels.comparable() && !labels.ordered());
+        assert!(!labels.fits(Type::String) && !Type::String.fits(labels));
+        assert!(read(labels, "Yes").unwrap_err().contains("no written form"));
+        assert_eq!(ty("dialog", "buttons"), Ok(labels));
+    }
+
+    #[test]
+    fn the_dialog_events_are_in_the_table() {
+        let listed = event_names();
+        for name in DIALOG_EVENTS {
+            assert!(listed.contains(&format!("`{name}`")), "{name}: {listed}");
+        }
+        for name in ["dialog", "dialog:buttons", "dialog:text"] {
+            let def = super::event(name).unwrap();
+            assert_eq!((def.ty, def.resolve(&[])), (Type::Dialog, Ok(Type::Dialog)), "{name}");
+        }
+        for name in ["dialog_closed", "dialog_closed:answered", "dialog_closed:ignored"] {
+            assert_eq!(super::event(name).map(|def| def.ty), Some(Type::Event), "{name}");
+        }
+        assert!(covers("dialog", "dialog:buttons") && covers("dialog", "dialog:text"));
+        assert!(covers("dialog_closed", "dialog_closed:answered") && covers("dialog_closed", "dialog_closed:ignored"));
+        // A `dialog_closed` event is no `dialog` event.
+        assert!(!covers("dialog", "dialog_closed:answered") && !covers("dialog", "dialog_closed"));
+        assert!(!covers("dialog:text", "dialog:buttons"));
+    }
+
+    #[test]
+    fn every_dialog_event_has_the_fields_with_their_types() {
+        for name in ["dialog", "dialog:buttons", "dialog:text"] {
+            for (at, wanted) in [
+                ("type", Type::String),
+                ("time", Type::Time),
+                ("number", Type::Int),
+                ("object", Type::Object),
+                ("object.uuid", Type::Uuid),
+                ("object.name", Type::String),
+                ("object.owner", Type::Owner),
+                ("object.owner.uuid", Type::Uuid),
+                ("object.owner.Avatar", Type::Avatar),
+                ("object.claimed_owner", Type::String),
+                ("text", Type::String),
+                ("channel", Type::Channel),
+                ("kind", Type::DialogKind),
+                ("buttons", Type::List(&Type::String)),
+            ] {
+                assert_eq!(ty(name, at), Ok(wanted), "{name} {at}");
+            }
+            assert!(ty(name, "answer").is_err() && ty(name, "dialog").is_err(), "{name}");
+        }
+        for name in ["dialog_closed", "dialog_closed:answered", "dialog_closed:ignored"] {
+            for (at, wanted) in [
+                ("type", Type::String),
+                ("time", Type::Time),
+                ("dialog", Type::Dialog),
+                ("dialog.number", Type::Int),
+                ("dialog.object.name", Type::String),
+                ("dialog.buttons", Type::List(&Type::String)),
+                ("answer", Type::String),
+                ("by", Type::SentBy),
+            ] {
+                assert_eq!(ty(name, at), Ok(wanted), "{name} {at}");
+            }
+            assert!(ty(name, "number").is_err() && ty(name, "buttons").is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_menu_carries_its_number_text_channel_kind_and_buttons() {
+        // Scenario "A menu's fields" of "What a dialog event carries".
+        let event = dialog_of(&vendors(6, -7700, &COLOURS));
+        assert_eq!(event.name(), "dialog:buttons");
+        assert_eq!(event.record().map(|record| record.ty), Some(Type::Dialog));
+        assert_eq!(at(&event, "type"), text("dialog:buttons"));
+        assert_eq!(at(&event, "time"), Value::Time(1_700_000_000));
+        assert_eq!(at(&event, "number"), Value::Int(6));
+        assert_eq!(at(&event, "text"), text("Pick a colour"));
+        assert_eq!(at(&event, "channel"), Value::Channel(-7700));
+        assert_eq!(at(&event, "kind"), Value::Enum(Type::DialogKind, "buttons"));
+        assert_eq!(at(&event, "buttons"), texts(&COLOURS));
+        let Event::Dialog(dialog) = &event else {
+            panic!("a dialog event: {event:?}")
+        };
+        assert_eq!((dialog.number, dialog.channel, dialog.kind), (6, -7700, DialogKind::Buttons));
+        assert_eq!(dialog.buttons, COLOURS);
+        // The text keeps its line ends.
+        let lines = dialogs::Dialog {
+            text: "Pick\na colour".to_string(),
+            ..vendors(7, -7700, &COLOURS)
+        };
+        assert_eq!(at(&dialog_of(&lines), "text"), text("Pick\na colour"));
+    }
+
+    #[test]
+    fn a_text_box_has_no_buttons() {
+        // Scenario "A text box has no buttons", as the record reads.
+        let event = dialog_of(&vendors(1, -7700, &[dialogs::TEXT_BOX]));
+        assert_eq!(event.name(), "dialog:text");
+        assert_eq!(at(&event, "kind"), Value::Enum(Type::DialogKind, "text"));
+        assert_eq!(at(&event, "buttons"), Value::List(Vec::new()));
+        // Scenario "A kind of dialog", by the record.
+        let wanted = read(Type::DialogKind, "text").unwrap();
+        assert_eq!(equal(&at(&event, "kind"), &wanted), Some(true));
+        let menu = dialog_of(&vendors(2, -7700, &COLOURS));
+        assert_eq!(equal(&at(&menu, "kind"), &wanted), Some(false));
+    }
+
+    #[test]
+    fn the_object_of_a_dialog_has_its_owner_where_the_dialog_gives_the_uuid() {
+        // Scenario "An avatar's object" of "The object of a dialog".
+        let event = dialog_of(&vendors(6, -7700, &COLOURS));
+        assert_eq!(at(&event, "object.name"), text("Vendor"));
+        assert_eq!(at(&event, "object.uuid"), Value::Uuid(dialogs::testing::VENDOR));
+        assert_eq!(at(&event, "object.owner.kind"), Value::Enum(Type::EntityKind, "avatar"));
+        assert_eq!(at(&event, "object.owner.uuid"), Value::Uuid(dialogs::testing::JANE));
+        assert_eq!(at(&event, "object.owner.name"), text("Jane Doe"));
+        assert_eq!(at(&event, "object.claimed_owner"), text("Jane Doe"));
+        // A display name the bot knows comes with it.
+        let known = |id: Uuid| {
+            (id == dialogs::testing::JANE).then(|| Names {
+                legacy: "Jane Doe".to_string(),
+                display: "Janey".to_string(),
+            })
+        };
+        let named = dialog(&vendors(6, -7700, &COLOURS), &known, 1_700_000_000);
+        assert_eq!(at(&named, "object.owner.display_name"), text("Janey"));
+        // Scenario "A group's object".
+        let builders = Uuid::from_bytes([0xB1; 16]);
+        let grouped = dialogs::Dialog {
+            owner: dialogs::Owner::Group("Builders".to_string()),
+            owner_id: Some(builders),
+            ..vendors(7, -7700, &COLOURS)
+        };
+        let event = dialog_of(&grouped);
+        assert_eq!(at(&event, "object.owner.kind"), Value::Enum(Type::EntityKind, "group"));
+        assert_eq!(at(&event, "object.owner.uuid"), Value::Uuid(builders));
+        assert_eq!(at(&event, "object.owner.Avatar"), Value::Absent);
+        assert_eq!(at(&event, "object.owner.Group.name"), text("Builders"));
+        // Scenario "No owner UUID": the name alone, as claimed.
+        let unowned = dialogs::Dialog {
+            owner_id: None,
+            ..vendors(8, -7700, &COLOURS)
+        };
+        let event = dialog_of(&unowned);
+        assert_eq!(at(&event, "object.owner"), Value::Absent);
+        assert_eq!(at(&event, "object.claimed_owner"), text("Jane Doe"));
+        assert_eq!(at(&event, "object.name"), text("Vendor"));
+        // Scenario "The object itself", by the record: the object is
+        // equal to its UUID written out, and to no other.
+        let vendor = read(Type::Object, &dialogs::testing::VENDOR.to_string()).unwrap();
+        assert_eq!(equal(&at(&event, "object"), &vendor), Some(true));
+        let other = read(Type::Object, &object_id().to_string()).unwrap();
+        assert_eq!(equal(&at(&event, "object"), &other), Some(false));
+    }
+
+    #[test]
+    fn a_closed_dialog_carries_the_dialog_the_answer_and_whose_it_was() {
+        use dialogs::Closing;
+        // Scenario "Fields of a closed dialog" of "The dialog as a value",
+        // and "Answered by the operator" of "Dialog closed events".
+        let dialog = vendors(6, -7700, &COLOURS);
+        let event = closed(&dialog, Closing::Answered("Green".to_string()), SentBy::Operator);
+        assert_eq!(event.name(), "dialog_closed:answered");
+        assert_eq!(event.record().map(|record| record.ty), Some(Type::Event));
+        assert_eq!(at(&event, "dialog.number"), Value::Int(6));
+        assert_eq!(at(&event, "dialog.object.name"), text("Vendor"));
+        assert_eq!(at(&event, "dialog.buttons"), texts(&COLOURS));
+        assert_eq!(at(&event, "dialog.type"), Value::Absent);
+        assert!(matches!(at(&event, "dialog"), Value::Record(record) if record.ty == Type::Dialog));
+        assert_eq!(at(&event, "answer"), text("Green"));
+        assert_eq!(at(&event, "by"), Value::Enum(Type::SentBy, "operator"));
+        let by_handler = closed(&dialog, Closing::Answered("Green".to_string()), SentBy::Handler);
+        assert_eq!(at(&by_handler, "by"), Value::Enum(Type::SentBy, "handler"));
+        // Scenario "Ignored".
+        let ignored = closed(&dialog, Closing::Ignored, SentBy::Operator);
+        assert_eq!(ignored.name(), "dialog_closed:ignored");
+        assert_eq!(at(&ignored, "answer"), Value::Absent);
+        assert_eq!(at(&ignored, "dialog.number"), Value::Int(6));
+        // Scenario "An empty text": an answer all the same.
+        let empty = closed(
+            &vendors(7, -7700, &[dialogs::TEXT_BOX]),
+            Closing::Answered(String::new()),
+            SentBy::Operator,
+        );
+        assert_eq!(empty.name(), "dialog_closed:answered");
+        assert_eq!(at(&empty, "answer"), text(""));
+        assert_eq!(at(&empty, "dialog.kind"), Value::Enum(Type::DialogKind, "text"));
+        let Event::DialogClosed(closed) = &empty else {
+            panic!("a dialog_closed event: {empty:?}")
+        };
+        assert_eq!((closed.answer.as_deref(), closed.by), (Some(""), SentBy::Operator));
     }
 }

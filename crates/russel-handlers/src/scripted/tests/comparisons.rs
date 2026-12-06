@@ -310,6 +310,9 @@ impl View for Counting {
     fn waits(&self, request: u64) -> bool {
         self.sight.waits(request)
     }
+    fn dialog_waits(&self, dialog: u64) -> bool {
+        self.sight.dialog_waits(dialog)
+    }
     fn me(&self) -> Option<Avatar> {
         self.asked.set(self.asked.get() + 1);
         self.sight.me()
@@ -507,7 +510,7 @@ fn a_test_on_text_has_a_string_on_both_sides() {
         ("im", "$ev.time ends 0", "`time`"),
         ("request:group", "$ev.fee not ends 0", "`amount`"),
         ("request", "$ev.kind starts tp", "`RequestKind`"),
-        ("request", "$ev.kinds contains tp", "`list<RequestKind>`"),
+        ("request", "$ev.kinds starts tp", "`list<RequestKind>`"),
         ("im:avatar", "$ev.sender.uuid not contains 1a", "`uuid`"),
         ("im", "$me ends Bot", "`Avatar`"),
         // And on the right.

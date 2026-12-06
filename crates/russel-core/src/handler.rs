@@ -112,6 +112,8 @@ pub trait View {
     fn member(&self, group: Uuid) -> Option<bool>;
     /// Whether the request of this number still waits.
     fn waits(&self, request: u64) -> bool;
+    /// Whether the dialog of this number still waits.
+    fn dialog_waits(&self, dialog: u64) -> bool;
     /// The bot's own avatar: its UUID as the login gave it, the name the
     /// bot logs in with, and its display name when the bot knows it.
     /// `None` until a login has succeeded; a session that ends leaves it
@@ -273,6 +275,8 @@ pub mod testing {
         pub friends: Vec<Option<bool>>,
         pub members: Vec<Option<bool>>,
         pub waits: Vec<bool>,
+        /// Whether each dialog the test has it ask about waits.
+        pub dialogs: Vec<bool>,
         /// The bot's own avatar, as the bot gave it.
         pub me: Option<Avatar>,
     }
@@ -302,6 +306,8 @@ pub mod testing {
         avatars: Vec<Uuid>,
         groups: Vec<Uuid>,
         requests: Vec<u64>,
+        /// The dialogs it asks about.
+        dialogs: Vec<u64>,
         seen: Option<Seen>,
         /// How often it was asked for its next step.
         nexts: usize,
@@ -317,6 +323,7 @@ pub mod testing {
                 friends: self.avatars.iter().map(|avatar| view.friend(*avatar)).collect(),
                 members: self.groups.iter().map(|group| view.member(*group)).collect(),
                 waits: self.requests.iter().map(|request| view.waits(*request)).collect(),
+                dialogs: self.dialogs.iter().map(|dialog| view.dialog_waits(*dialog)).collect(),
                 me: view.me(),
             });
         }
@@ -381,6 +388,12 @@ pub mod testing {
             tape.avatars = avatars.to_vec();
             tape.groups = groups.to_vec();
             tape.requests = requests.to_vec();
+        }
+
+        /// Whenever the bot calls the handler from now on, it asks
+        /// whether these dialogs wait.
+        pub fn ask_dialogs(&self, dialogs: &[u64]) {
+            self.0.borrow_mut().dialogs = dialogs.to_vec();
         }
 
         /// What the bot told the handler the last time it called it.
@@ -504,6 +517,8 @@ pub mod testing {
         pub groups: Option<Vec<Uuid>>,
         /// The numbers of the requests that wait.
         pub waiting: Vec<u64>,
+        /// The numbers of the dialogs that wait.
+        pub dialogs: Vec<u64>,
         /// The bot's own avatar; `None` before the first login.
         pub me: Option<Avatar>,
         /// The steps the handler asked about, with their standing.
@@ -549,6 +564,10 @@ pub mod testing {
 
         fn waits(&self, request: u64) -> bool {
             self.waiting.contains(&request)
+        }
+
+        fn dialog_waits(&self, dialog: u64) -> bool {
+            self.dialogs.contains(&dialog)
         }
 
         fn me(&self) -> Option<Avatar> {
@@ -797,5 +816,21 @@ mod tests {
             (seen.friends, seen.members, seen.waits),
             (vec![Some(false); 2], vec![None; 2], vec![true, false])
         );
+    }
+
+    #[test]
+    fn a_handler_asks_whether_dialogs_wait_whenever_it_is_called() {
+        let (handler, got) = recording("only", &["im:avatar"]);
+        let mut set = Set::new(vec![handler]);
+        let now = Instant::now();
+        got.ask_dialogs(&[6, 7]);
+        let sight = Sight {
+            dialogs: vec![7],
+            ..Sight::default()
+        };
+        set.fire(&janes("hi"), &sight, now);
+        assert_eq!(got.seen().dialogs, [false, true]);
+        set.next(&blind(), now);
+        assert_eq!(got.seen().dialogs, [false, false]);
     }
 }

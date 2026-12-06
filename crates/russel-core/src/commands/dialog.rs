@@ -26,9 +26,15 @@ impl Commands {
     }
 
     /// The dialogs that began to wait and those that were answered or
-    /// ignored since this was last asked, for the XMPP gateway.
+    /// ignored since this was last asked, with whose command closed each,
+    /// for the handlers and the modules.
     pub fn take_dialog_events(&mut self) -> Vec<crate::dialogs::Event> {
         self.dialogs.take_events()
+    }
+
+    /// Whether the dialog of this number waits.
+    pub fn dialog_waits(&self, number: u64) -> bool {
+        self.dialogs.waiting().iter().any(|dialog| dialog.number == number)
     }
 
     /// The dialogs that wait, in the order of their numbers.
@@ -55,7 +61,7 @@ impl Commands {
             DialogRequest::Reply { which, reply } => self.dialog_answer(&which, grid, now, |dialog| dialog.reply(&reply)),
             DialogRequest::Ignore(which) => {
                 let dialog = self.dialogs.named(&which)?.clone();
-                self.dialogs.close(dialog.number, Closing::Ignored);
+                self.dialogs.close(dialog.number, Closing::Ignored, self.origin.sent_by());
                 let done = format!("ignored {dialog}");
                 self.tell(format!("{}: dialog ignore: {done}", self.origin.tag()));
                 Ok(Done::Answer(Some(done)))
@@ -82,7 +88,8 @@ impl Commands {
         let allowed = self.limits(&*grid).dialog_answer(dialog.channel);
         allowed.map_err(|refusal| self.refused(refusal))?;
         grid.answer_dialog(dialog.object, dialog.channel, answer.index, &answer.label, now)?;
-        self.dialogs.close(dialog.number, Closing::Answered(answer.label.clone()));
+        let by = self.origin.sent_by();
+        self.dialogs.close(dialog.number, Closing::Answered(answer.label.clone()), by);
         let done = format!("answered {dialog} with \"{}\"", answer.label);
         self.tell(format!("{}: dialog answer: {done}", self.origin.tag()));
         Ok(Done::Answer(Some(done)))
@@ -420,5 +427,88 @@ mod tests {
         rig.hold("redirchat:abc");
         rig.hold("rediremote:55");
         ok(&rig.answer("1", "Yes", None));
+    }
+
+    // ------------------------------------------------- whose command
+
+    /// What the dialogs' events say of how each was closed since the last
+    /// look, with whose command it was.
+    fn closings(rig: &mut Rig) -> Vec<(u64, Closing, SentBy)> {
+        let events = rig.commands.take_dialog_events();
+        let closed = events.into_iter().filter_map(|event| match event {
+            crate::dialogs::Event::Closed(dialog, closing, by) => Some((dialog.number, closing, by)),
+            crate::dialogs::Event::Began(_) => None,
+        });
+        closed.collect()
+    }
+
+    #[test]
+    fn a_closed_dialog_says_whose_command_closed_it() {
+        let handler = Origin::Handler(crate::handler::Standing::Held);
+        let answer = |which: &str| DialogRequest::Answer {
+            which: which.into(),
+            label: "Green".into(),
+            index: None,
+        };
+        let reply = |which: &str| DialogRequest::Reply {
+            which: which.into(),
+            reply: crate::dialogs::Reply::Button(2),
+        };
+        let ignore = |which: &str| DialogRequest::Ignore(which.into());
+        // The operator's answer and ignore, the XMPP dialogs contact's
+        // reply (which comes as the operator's), and a handler's.
+        let cases: [(Origin, DialogRequest, Closing, SentBy); 6] = [
+            (Origin::Operator, answer("6"), Closing::Answered("Green".into()), SentBy::Operator),
+            (Origin::Operator, ignore("6"), Closing::Ignored, SentBy::Operator),
+            (Origin::Operator, reply("6"), Closing::Answered("Green".into()), SentBy::Operator),
+            (Origin::Page, ignore("6"), Closing::Ignored, SentBy::Operator),
+            (handler, answer("6"), Closing::Answered("Green".into()), SentBy::Handler),
+            (handler, ignore("6"), Closing::Ignored, SentBy::Handler),
+        ];
+        for (origin, request, closing, by) in cases {
+            let mut rig = Rig::with_six();
+            rig.commands.take_dialog_events();
+            ok(&rig.run_as(origin, request.clone(), true));
+            assert_eq!(closings(&mut rig), [(6, closing, by)], "{origin:?} {request:?}");
+        }
+        // The handler's line says `handler`, as the operator's says
+        // `control`.
+        let mut rig = Rig::with_six();
+        ok(&rig.run_as(handler, answer("6"), true));
+        let told = rig.commands.take_told();
+        assert_eq!(
+            told,
+            [format!(
+                "handler: dialog answer: answered dialog 6 of Vendor <{VENDOR}> with \"Green\""
+            )]
+        );
+    }
+
+    #[test]
+    fn a_refused_answer_closes_nothing() {
+        // Scenario "A refused answer" of "Dialog closed events".
+        let handler = Origin::Handler(crate::handler::Standing::Held);
+        for origin in [Origin::Operator, handler] {
+            let mut rig = Rig::with_six();
+            rig.commands.take_dialog_events();
+            let request = DialogRequest::Answer {
+                which: "6".into(),
+                label: "green".into(),
+                index: None,
+            };
+            error(&rig.run_as(origin, request, true));
+            assert_eq!(closings(&mut rig), [], "{origin:?}");
+            assert!(rig.commands.dialog_waits(6));
+            take_refusals();
+        }
+        // Nor does one held back by RLV, or one of a dialog that does not
+        // wait.
+        let mut rig = on_channel_zero();
+        rig.commands.take_dialog_events();
+        rig.hold("sendchat");
+        error(&rig.answer("1", "Yes", None));
+        error(&rig.answer("2", "Yes", None));
+        assert_eq!(closings(&mut rig), []);
+        assert!(rig.commands.dialog_waits(1) && !rig.commands.dialog_waits(2));
     }
 }

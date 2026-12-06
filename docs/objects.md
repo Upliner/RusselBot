@@ -22,7 +22,10 @@ and a `Group` as a value a command of an action takes. The change
 event, with the enum `TransactionKind`, and `Avatar | Group` as the type
 of its `party`. The change `add-scripted-pay` has built `by` of a
 `Transaction`, a `SentBy`, and an `amount`, an `Avatar` and an `Object`
-as values `pay` in an action takes.
+as values `pay` in an action takes. The change `add-scripted-dialogs` has
+built `Dialog`, as `$ev` in a handler for a `dialog` event and as
+`dialog` of a `dialog_closed` event, the enum `DialogKind`, and
+`list<string>`, which a filter reads with `contains`.
 Everything else here is design, for later changes.
 
 Built:
@@ -36,12 +39,16 @@ Built:
 - The type `amount` of a handler parameter, beside `string`, `int`,
   `bool`, `duration`, `uuid` and `any`: what stands on the right of
   `$ev.fee <= $params.limit`.
-- The enums `EntityKind`, `SentBy`, `RequestKind`, `ItemType` and
-  `TransactionKind`. The names of the last three are read off
-  `perms::Kind`, `inventory::type_name` and `txlog::Kind`.
+- The enums `EntityKind`, `SentBy`, `RequestKind`, `ItemType`,
+  `TransactionKind` and `DialogKind`. The names of `RequestKind`,
+  `ItemType` and `TransactionKind` are read off `perms::Kind`,
+  `inventory::type_name` and `txlog::Kind`.
 - `list<T>` as the type of a field: `kinds`, `permissions` and `granted`
-  of a `request` event are lists of `RequestKind`. A filter reads one on
-  the left of `in` and `not in` only.
+  of a `request` event are lists of `RequestKind`, and `buttons` of a
+  `Dialog` is a `list<string>`. A filter reads one on the left of `in`
+  and `not in`, and of `contains` and `not contains`, which ask whether
+  one of its values equals the right side, read as the type of the
+  values. No pause key and no command of an action takes one.
 - "Optional fields", "Unions and subtypes" and "Equality" as they stand,
   for the types below. `==` and `!=` take a union on their left when the
   right side is a `$` value of one of its members.
@@ -88,6 +95,15 @@ Built:
   the amount's place, an `Avatar` or an `Object` in the payee's, and
   `string` values in the description, none of them read again as text,
   and a written amount, avatar or object read as `pay` reads it.
+- `Dialog` with every field of its table, as the `dialog` events carry
+  it: as typed values for a handler written in Rust
+  (`events::DialogShown`, `events::DialogKind`), and as a type a filter
+  knows. `Dialog` is what `$ev` is in a handler for a `dialog` event,
+  `dialog` of a `dialog_closed` event, and the value `dialog answer` and
+  `dialog ignore` of an action take; it has no written form, and no
+  test, pause key or list takes one as a whole. Of "Literals and `$`
+  values", for `dialog answer` in an action: a `string` in the label's
+  place and an `int` in the index's, and a written index read as digits.
 - "Lists" and "Lists the bot keeps" as they stand.
 
 Not built: `float`, and so its order; `channel` as the type of a
@@ -97,7 +113,8 @@ handler parameter or as an argument of a command; the other enums; casts;
 `Avatar`; `AvatarState`,
 `Vector` and `Sitting` as types a filter knows; `placement` and
 `distance` of an `Object`; `Location`, the held placement and
-`PlacementMode` as types a filter knows; `Dialog`.
+`PlacementMode` as types a filter knows; a `Dialog` written out, by its
+number or otherwise.
 
 The types follow what the bot already keeps, not the handler examples of
 the sketch. Where the bot's own types disagree with each other (three
@@ -340,7 +357,9 @@ Also decided:
   `Object`, `Group` and `Experience`. An `Avatar` is written as a UUID or a
   name, the other three as a UUID. A list cannot hold a `Request`, a
   `Dialog` or a
-  `Transaction`.
+  `Transaction`. A list of `string` holds labels a filter can test
+  `$ev.buttons` against with `in`, which asks that every button is one
+  of them.
 - **A value is read when it is added.** A word that does not read as the
   list's type is refused by `add`.
 - **A name is not looked up.** `list` commands are setting commands of the
@@ -702,18 +721,28 @@ Three points of the code shape this type:
 
 ### Dialog
 
-A dialog a script has shown the avatar.
+A dialog a script has shown the avatar. `dialog` events carry one, and it
+is the value `dialog answer` and `dialog ignore` of an action take.
 
 | Field | Type | Notes |
 |---|---|---|
-| `number` | `int` | The number `dialog list` shows; `dialog answer 7 ...` names it |
-| `object` | `Object` | The object that sent it. `owner` is present when the dialog gives the owner's UUID; `claimed_owner` is the owner's name as the dialog gives it |
-| `text` | `string` | |
+| `number` | `int` | The number `dialog list` shows; `dialog answer 7 ...` names it, and so does an action's `dialog answer $ev`, which goes by it |
+| `object` | `Object` | The object that sent it, with its `uuid` and `name`. `owner` is present only when the dialog gives the owner's UUID: an `Avatar` of that UUID and name when the dialog gives a first name, a `Group` otherwise. `claimed_owner` is the owner's name as the dialog gives it |
+| `text` | `string` | What the dialog says, with its line ends |
 | `channel` | `channel` | Where the answer is said |
 | `kind` | `DialogKind` | `buttons`, `text` |
 | `buttons` | `list<string>` | The labels, in the dialog's order; empty for a text box |
 
-In the code: `dialogs::Dialog`, `dialogs::Kind`, `surroundings::Received`.
+In a handler for a `dialog` event `$ev` is a `Dialog` with the fields
+every event has beside these; `dialog` of a `dialog_closed` event is one
+without them. A `Dialog` has no written form: a written number or `last`
+could name another dialog than the event's, so an action names a dialog
+by `$ev` only. No test and no pause key takes one as a whole; its fields
+are tested, `$ev.object` as a pause key among them.
+
+In the code: `dialogs::Dialog`, `dialogs::Kind`, `surroundings::Received`;
+as an event carries it, `events::DialogShown` and `events::DialogKind`,
+built by `events::dialog_shown`.
 
 ## What happened to the money
 

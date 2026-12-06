@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 mod chat;
 mod comparisons;
+mod dialogs;
 mod group_chat;
 mod money;
 mod pay;

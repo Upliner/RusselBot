@@ -80,7 +80,7 @@ fn notecard() -> Ask {
 }
 
 pub(super) const ANIM: i32 = 0x10;
-const ATTACH: i32 = 0x20;
+pub(super) const ATTACH: i32 = 0x20;
 const CONTROLS: i32 = 0x4;
 
 pub(super) fn script(mask: i32) -> Ask {
