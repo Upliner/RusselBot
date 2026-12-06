@@ -288,7 +288,7 @@ When a firing would be one more than the limit within a period, the bot SHALL NO
 - **THEN** the action has two commands, the first marked with `try`
 
 ### Requirement: Commands an action may use
-An action SHALL use only `im` (see `message-send`); `say`, `shout` and `whisper` (see "Chat in an action"); `group chat` (see "Group chat in an action"); `accept` and `decline` with a request (see "Answering a request"); and the forms `pause start` and `pause reset` of `handler` on a handler of its own family. Any other command, any other form of `group`, `handler` on another family and any other form of `handler` SHALL be answered with an error when the action is set. A handler for a `sent` event whose action uses `im`, `say`, `shout`, `whisper` or `group chat` SHALL be refused by `enable`, since what it sent would fire it, or another handler for a `sent` event, again.
+An action SHALL use only `im` (see `message-send`); `say`, `shout` and `whisper` (see "Chat in an action"); `group chat` (see "Group chat in an action"); `accept` and `decline` with a request (see "Answering a request"); `pay` (see "Pay in an action"); and the forms `pause start` and `pause reset` of `handler` on a handler of its own family. Any other command, any other form of `group`, `handler` on another family and any other form of `handler` SHALL be answered with an error when the action is set. A handler for a `sent` event whose action uses `im`, `say`, `shout`, `whisper` or `group chat` SHALL be refused by `enable`, since what it sent would fire it, or another handler for a `sent` event, again. A handler for a `money` event other than `money:received`, the family `money` among them, whose action uses `pay` SHALL be refused by `enable`, since its payment would fire it, or another such handler, again.
 
 #### Scenario: Not for an action
 - **WHEN** `handler greet action tp 128 128 25` is run
@@ -325,6 +325,18 @@ An action SHALL use only `im` (see `message-send`); `say`, `shout` and `whisper`
 #### Scenario: A line in a group for every line
 - **WHEN** the handler `echo` is for `sent:group`, has the action `group chat $ev.to again`, and `handler echo enable` is run
 - **THEN** the command is answered with an error saying that a handler for `sent` says nothing
+
+#### Scenario: A payment for every payment
+- **WHEN** the handler `echo` is for `money:paid`, has the action `pay 1 avatar $ev.party.Avatar`, and `handler echo enable` is run
+- **THEN** the command is answered with an error saying that only a handler for `money:received` pays among the handlers for `money`
+
+#### Scenario: The family of money
+- **WHEN** the handler `all` is for `money`, has the filter test `$ev.kind == received` and the action `pay $ev.amount avatar $ev.party.Avatar`, and `handler all enable` is run
+- **THEN** the command is answered with the same error, and the same handler made for `money:received` is enabled
+
+#### Scenario: Prices are not for an action
+- **WHEN** `handler tips action prices $ev.object` is run
+- **THEN** the command is answered with an error naming `prices` and the commands an action may use
 
 ### Requirement: Carrying out an action
 The commands of an action SHALL be carried out in order, one at a time, each starting when the one before it has been answered. A refused command that is not marked with `try` SHALL end the action, and the action SHALL then have failed. An action that was carried out to its end SHALL have succeeded. A handler SHALL carry out one action at a time: further firings SHALL wait their turn, in the order their events arrived.
@@ -412,7 +424,7 @@ For an event a handler is handed, the bot SHALL read the filter when the event a
 - **THEN** both act on it, in the order the handlers were made
 
 ### Requirement: What an action causes
-An event that a command of an action causes SHALL be handed to no handler of this capability, `sent` events excepted. A `sent` event of an action's command SHALL carry `by` as `handler`. The `moved` and `state` events that a command of an action causes SHALL fire as `bot-events` says, a `moved` event with `by` as `handler` and the handler's name.
+An event that a command of an action causes SHALL be handed to no handler of this capability, `sent` events and the `money` event of an action's payment excepted. A `sent` event of an action's command SHALL carry `by` as `handler`. The `moved` and `state` events that a command of an action causes SHALL fire as `bot-events` says, a `moved` event with `by` as `handler` and the handler's name. The `money` event of a payment that a `pay` of an action sent SHALL fire as `bot-events` says, with `by` as `handler`.
 
 #### Scenario: A handler's own message
 - **WHEN** `greet` answers Jane Doe with an instant message and `greet:pause` is for `sent:im`
@@ -421,6 +433,10 @@ An event that a command of an action causes SHALL be handed to no handler of thi
 #### Scenario: An accepted teleport offer
 - **WHEN** the handler `tp` accepts Jane Doe's teleport offer with `accept $ev` and the acceptance is handed to the simulator
 - **THEN** a `moved:tp` event fires with `by` as `handler`, naming `tp`
+
+#### Scenario: A handler's own payment
+- **WHEN** `refund` pays Jane Doe her L$50 back, the grid confirms it, and `ledger` is for `money:paid` with the action `im "Rig Owner" $ev.text`
+- **THEN** `ledger` is handed the `money:paid` event of that payment, whose `by` is `handler`, and `refund`, which is for `money:received`, is not handed it
 
 ### Requirement: Showing handlers
 `handler list` SHALL answer with one line for each handler, in the order they were made: its name, its event, and whether it is enabled, disabled, or disabled by its rate limit. `handler NAME show` SHALL answer with all of the handler: its state, event, parameters with their types and values, numbered tests, pause period, pause key and how many pauses are running, rate limit, and action. Neither SHALL change anything.
@@ -544,8 +560,8 @@ A membership test SHALL NOT hold, whatever its operator, when LEFT is absent, wh
 - **WHEN** a collar holds `unsit`, the avatar sits, and the handler `tp` fires with `accept $ev` for Jane Doe's teleport offer
 - **THEN** the avatar stays, the offer waits, and the operator log names `tp`, `unsit` and the collar
 
-### Requirement: An action pays nothing
-`accept` in an action SHALL NOT pay. An invitation into a group that costs L$ to join SHALL be refused as `accept group` without `--pay` is (see `permission-requests`, "Invitations with a fee are not accepted by themselves"), and SHALL go on waiting. `pay`, `prices` and `payees` SHALL NOT be commands of an action, whatever event the handler is for: each SHALL be answered with an error when the action is set, as "Commands an action may use" says.
+### Requirement: An accepted invitation pays no fee
+`accept` in an action SHALL NOT pay. An invitation into a group that costs L$ to join SHALL be refused as `accept group` without `--pay` is (see `permission-requests`, "Invitations with a fee are not accepted by themselves"), and SHALL go on waiting, whether or not `payments.perms` lists `handler`. `prices` and `payees` SHALL NOT be commands of an action: each SHALL be answered with an error when the action is set, as "Commands an action may use" says.
 
 #### Scenario: An invitation with a fee
 - **WHEN** the handler `clubs` is for `request:group` with the action `accept $ev`, and Jane Doe invites the avatar into a group that costs L$250 to join
@@ -557,7 +573,7 @@ A membership test SHALL NOT hold, whatever its operator, when LEFT is absent, wh
 
 #### Scenario: Money back
 - **WHEN** `handler refund event money:received` was run and `handler refund action pay $ev.amount avatar $ev.party.Avatar` is run
-- **THEN** the command is answered with an error naming `pay` and the commands an action may use
+- **THEN** the action is accepted, as "Pay in an action" says
 
 ### Requirement: A request that no longer waits
 When the turn of a firing for a `request` event comes and its request no longer waits, the bot SHALL drop the firing before it looks at the pause: it SHALL NOT carry out the action, start a pause, count the firing towards the rate limit or write a line to the operator log. The scripted handlers SHALL have their turn after the handler that holds the auto-accept rules (see `permission-requests`, "Deciding a request").
@@ -774,3 +790,122 @@ A `group chat` of an action SHALL be held to the RLV restrictions as `rlv-restri
 #### Scenario: A group excepted
 - **WHEN** a collar holds `sendim` and `sendim:Builders`, and the same action fires
 - **THEN** `hello` is said in `Builders`
+
+### Requirement: Pay in an action
+`pay AMOUNT avatar AVATAR` and `pay AMOUNT object OBJECT` in an action SHALL pay as the `pay` command of `payments` does, for the interface `handler`, with every check and answer that capability gives. AMOUNT, AVATAR and OBJECT SHALL each be one word. Any other form SHALL be answered with an error that shows both forms when the action is set.
+
+#### Scenario: Money back to the payer
+- **WHEN** `payments.perms` lists `handler`, the handler `refund` for `money:received` has the action `pay $ev.amount avatar $ev.party.Avatar`, and Jane Doe pays the avatar L$50
+- **THEN** Jane Doe is paid L$50, and the transaction log has a `received` and a `paid` record
+
+#### Scenario: Passed on
+- **WHEN** the handler `forward` for `money:received` has the action `pay $ev.amount avatar "Rig Owner"` and Jane Doe pays the avatar L$50
+- **THEN** Rig Owner is paid L$50
+
+#### Scenario: A name in two words
+- **WHEN** `handler forward action pay 10 avatar Rig Owner` is run
+- **THEN** the command is answered with an error showing `pay AMOUNT avatar AVATAR` and `pay AMOUNT object OBJECT`
+
+#### Scenario: Handlers may not pay
+- **WHEN** `payments.perms` is `["ctl"]` and `refund` fires for Jane Doe's payment
+- **THEN** nothing is paid, the action has failed, and the operator log names `refund`, the command and `handler`
+
+#### Scenario: Not on the whitelist
+- **WHEN** `payments.whitelist` holds `Rig Owner` only and `refund` fires for Jane Doe's payment
+- **THEN** nothing is paid, and the operator log names `refund` and the whitelist
+
+### Requirement: The amount of an action's payment
+AMOUNT SHALL be written in digits, as `payments`, "Amounts", has it, or be a `$` value of the type `amount`. A written amount that is no such number SHALL be answered with an error when the action is set, and a value of another type SHALL be refused by `enable`. A value of 0 SHALL be refused when the command is carried out, as the `pay` command refuses that amount.
+
+#### Scenario: The sum received
+- **WHEN** `refund` has the action `pay $ev.amount avatar $ev.party.Avatar` and Jane Doe pays the avatar L$7
+- **THEN** Jane Doe is paid L$7
+
+#### Scenario: A parameter
+- **WHEN** `tip` has the parameter `sum` of the type `amount` with the value `25` and the action `pay $params.sum avatar "Rig Owner"`
+- **THEN** `enable` succeeds and a firing pays Rig Owner L$25
+
+#### Scenario: A number is no amount
+- **WHEN** `tip` has the parameter `sum` of the type `int` and the same action, and `handler tip enable` is run
+- **THEN** the command is answered with an error naming `int` and `amount`
+
+#### Scenario: Written in words
+- **WHEN** `handler tip action pay ten avatar "Rig Owner"` is run
+- **THEN** the command is answered with an error naming `ten`
+
+#### Scenario: Nothing to pay
+- **WHEN** the handler `fees` for `request:group` has the action `pay $ev.fee avatar $ev.sender` and Jane Doe invites the avatar into a group that costs nothing to join
+- **THEN** the `pay` is refused naming the amount `0`, nothing is paid, and the action has failed
+
+### Requirement: The payee of an action's payment
+AVATAR SHALL be written out, as `im` in an action takes its recipient, or be a value that is an `Avatar`. OBJECT SHALL be a UUID written out or a value that is an `Object`. A value of another type SHALL be refused by `enable`, and an `Object` that has no UUID SHALL give the firing up as an absent value does (see "An absent value in a firing").
+
+#### Scenario: An avatar by name
+- **WHEN** `forward` has the action `pay $ev.amount avatar rig.owner` and fires
+- **THEN** the avatar the grid knows as `Rig Owner` is paid
+
+#### Scenario: An avatar or a group is no avatar
+- **WHEN** `refund` for `money:received` has the action `pay $ev.amount avatar $ev.party` and `handler refund enable` is run
+- **THEN** the command is answered with an error naming `Avatar | Group` and `Avatar`
+
+#### Scenario: A UUID is no avatar
+- **WHEN** `refund` has the action `pay $ev.amount avatar $ev.party.uuid` and `handler refund enable` is run
+- **THEN** the command is answered with an error naming `uuid` and `Avatar`
+
+#### Scenario: The object that asked
+- **WHEN** the handler `jar` for `im:object` has the test `$ev.text == "tip me"` and the action `pay 10 object $ev.sender`, and a tip jar nearby sends the avatar that instant message
+- **THEN** the tip jar is paid L$10
+
+#### Scenario: An object that does not say which it is
+- **WHEN** the same handler fires for an instant message that does not give its object's UUID
+- **THEN** nothing is paid, and the operator log names `jar` and `$ev.sender`
+
+#### Scenario: An object by name
+- **WHEN** `handler jar action pay 10 object "Tip Jar"` is run
+- **THEN** the command is answered with an error saying that an object is given by its UUID
+
+### Requirement: The description of an action's payment
+A word `-d` or `--desc` written out after AVATAR SHALL start a description: the words after it, each written out or a `$` value of the type `string`, joined with single spaces and held to `payments`, "Description of a payment to an avatar". A value SHALL NOT be read as that option. `-d` after OBJECT, `-d` with no word after it and any other word after AVATAR SHALL be answered with an error when the action is set.
+
+#### Scenario: With a description
+- **WHEN** `forward` has the action `pay $ev.amount avatar "Rig Owner" -d passed on: $ev.text` and Jane Doe pays the avatar L$5 with the description `for the hat`
+- **THEN** Rig Owner is paid L$5 with the description `passed on: Jane Doe paid you L$5: for the hat`
+
+#### Scenario: A value in the option's place
+- **WHEN** `handler forward action pay 5 avatar "Rig Owner" $params.note` is run
+- **THEN** the command is answered with an error showing the forms, whatever `note` holds
+
+#### Scenario: A value that reads like the option
+- **WHEN** `forward` has the parameter `note` of the type `string` with the value `-d` and the action `pay 5 avatar "Rig Owner" -d $params.note $ev.text`
+- **THEN** the description starts with `-d` and the text follows it
+
+#### Scenario: Too long
+- **WHEN** the description comes to 128 bytes when `forward` fires
+- **THEN** the `pay` is refused naming 127 bytes, nothing is paid, and the action has failed
+
+#### Scenario: Blocked by RLV
+- **WHEN** a collar holds `sendim` and `forward` fires
+- **THEN** Rig Owner is paid without the description, the action goes on, and the line of the operator log that says the payment was sent says that RLV held the description back
+
+### Requirement: An action waits for its payment
+A `pay` of an action SHALL be answered as `payments` answers the command: when the grid has reported the payment, or 15 seconds after it was sent, and after any wait for its turn (see `payments`, "A handler's payment waits its turn"). The action SHALL go on when the payment was made. A payment the grid refuses or does not confirm SHALL be a refused command.
+
+#### Scenario: Thanks after the payment
+- **WHEN** `refund` has the commands `pay $ev.amount avatar $ev.party.Avatar` and `im $ev.party.Avatar "Your money is back"`, and the grid confirms the payment a second after it was sent
+- **THEN** the instant message goes out after the confirmation and not before
+
+#### Scenario: Refused by the grid
+- **WHEN** the grid reports that the payment of `refund` failed
+- **THEN** the instant message does not go out, the action has failed, and the operator log names `refund` and the grid's reason
+
+#### Scenario: Not confirmed
+- **WHEN** the grid reports nothing about the payment of `refund`
+- **THEN** the action has failed 15 seconds after the payment was sent, no pause starts, and a `money:unconfirmed` event has fired
+
+#### Scenario: Under try
+- **WHEN** the first command is `try pay $ev.amount avatar $ev.party.Avatar` and the grid refuses the payment
+- **THEN** the instant message goes out and the action has succeeded
+
+#### Scenario: Two payments in one action
+- **WHEN** the handler `split` has the commands `pay 30 avatar "Rig Owner"` and `pay 20 avatar "Rig Alt"`
+- **THEN** the second payment is sent when the first has been answered, and neither waits for the other's turn
