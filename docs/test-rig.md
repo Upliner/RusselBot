@@ -2383,3 +2383,89 @@ ends it. All of these are unit-tested. After the run `ctl say /77
 @clear` lifted what the relays held (`restrictions: none`) and `ctl
 decline anim` the request of item 617; the run rezzed nothing, and the
 `Relay` is still worn. Nothing of this has been tried on Second Life.
+
+## Handlers for group chat
+
+Run on 2026-12-06 after group chat and notices became events and an
+action learnt to speak in a group (`add-scripted-group-chat`). An
+operator is to notice that a handler's line in a group has no `control:`
+line and is in the group file as `chat_out` like their own, that a
+handler is quiet for a line RLV blocks while a notice still reaches it,
+and that the avatar's own line, which OpenSim delivers back, fires
+nothing. The debug build, the avatar standing at 128, 128 in `Target`
+with no seat configured; `ctl` is `rslbot ctl` on the run's own socket.
+The simulator was started for this run, so `Rig Owner` made `Builders`
+anew (`group.py create Builders open`), and the bot joined it with `ctl
+group join <uuid>` (`control: group join "Builders" <uuid>: confirmed`).
+Left there by earlier runs and used here: the `Relay box` of `Sit Bot`
+and the `Relay` of `RLV gear`, which the avatar wore on its chest when it
+logged in. `say /77 X` makes both relays say `X` to the bot, so each
+becomes a holder of what is said.
+
+No helper was changed for it: `group.py say`, `notice`, `listen` and
+`eject` as `Rig Owner`, and `listen.py as=alt` for a line of local chat
+and an instant message of `Rig Alt`. The config is `login_url`, `user`,
+`password`, `region = "Target"`, `position = [128.0, 128.0, 25.0]`,
+`socket = true`, the chat, the IM and the group log, and this startup
+script:
+
+```toml
+startup = '''
+rlv mode on
+handler help event group:chat
+handler help filter add $ev.text contains "!help"
+handler help action group chat $ev.group I answer !help
+handler help enable
+handler notices event group:notice
+handler notices filter add $ev.offline == false
+handler notices action im "Rig Owner" $ev.group.name has a notice: $ev.subject
+handler notices enable
+handler count event sent:group
+handler count filter add $ev.by == operator
+handler count action handler count pause reset
+handler count enable
+handler door event chat:say
+handler door filter add $ev.text == "!group"
+handler door action group chat Builders somebody asked for the group
+handler door enable
+'''
+```
+
+| # | Inject | Expected | Result (2026-12-06, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 621 | The start of the bot | The four handlers are made and enabled before the login, the two that speak in a group among them | Pass: `control: handler help: action: group chat $ev.group I answer !help`, `control: handler door: action: group chat Builders somebody asked for the group` and `enabled` for each of the four, all before `logging in as Sit Bot` |
+| 622 | A line in a group nobody has spoken in since the login, with the group written out: `group.py listen 22`; `listen.py 10 as=alt say=3 'text=!group'` | `door` acts, the bot enters the session, and the line is said once the grid has let the avatar in | Pass: `handler door: acting on chat:say`, `groups: entering the chat session of "Builders" <uuid>`, a second later `groups: in the chat session of "Builders" <uuid>` and `group [chat_out] Builders: Sit Bot (Sit Bot): somebody asked for the group`; the listener prints `group chat Builders: Sit Bot: somebody asked for the group (first line, as an event)`; no `control:` line for it |
+| 623 | A line of another avatar in the group, with a test on its text: `group.py wait=8 say Builders '!help'` | `help` answers in the group | Pass: `handler help: acting on group:chat`, `group [chat] Builders: Rig Owner (Rig Owner): !help` and `group [chat_out] Builders: Sit Bot (Sit Bot): I answer !help`; the helper prints `group chat Builders: Sit Bot: I answer !help`; `group.tsv` has the `chat` row of `Rig Owner` and the `chat_out` row of `Sit Bot` |
+| 624 | The answer of item 623, which contains `!help` too. OpenSim delivers a line back to who said it: the helper prints its own `group chat Builders: Rig Owner: !help` | `help` does not act a second time, and the answer is recorded once | Pass: no `handler` line after the answer, and one `chat_out` row for it |
+| 625 | A notice: `group.py wait=8 notice Builders Meeting "Tonight at eight"` | `notices` sends `Rig Owner` an instant message with the subject | Pass: `handler notices: acting on group:notice`, `group [notice] Builders: Rig Owner, subject "Meeting": Tonight at eight` and `im [im_auto] Rig Owner (Rig Owner): Builders has a notice: Meeting`; the helper prints `im 20 from Sit Bot <uuid>: Builders has a notice: Meeting`; OpenSim marks the notice as stored, and the bot takes it for a live one |
+| 626 | A notice with an item: `group.py wait=8 notice Builders Agenda "See the notecard" item` | The same, and the group file names the attachment; nothing is taken | Pass: `group [notice] Builders: Rig Owner, subject "Agenda", attachment "Agenda": See the notecard`, `im [im_auto] ...: Builders has a notice: Agenda`, and the `notice` row with `Agenda` in both columns |
+| 627 | The operator's line as an event: `ctl group chat Builders hello from the operator`; `ctl group chat Builders second line` | `count` acts on each, and it did not act on the lines of items 622 and 623, which a handler said | Pass: `control: group chat in "Builders" <uuid>: sent` and `handler count: acting on sent:group` for each, and no line of `count` before |
+| 628 | A line blocked by a worn object: `ctl say /77 @recvim=n`; `ctl rlv status`; `group.py wait=6 say Builders '!help'` | The worn `Relay` and the `Relay box` each hold `recvim`; `help` is quiet; the group file has the line without its text | Pass: `restrictions: 2` with `Relay <uuid>: recvim` and `Relay box <uuid>: recvim`; `group [chat] Builders: Rig Owner (Rig Owner): (blocked by RLV: recvim)` and its row, no `handler` line, and the helper hears no answer |
+| 629 | A notice under `recvim`: `group.py wait=6 notice Builders Blocked "Not for RLV"` | A notice is never blocked: `notices` acts | Pass: `handler notices: acting on group:notice` and `im 20 from Sit Bot <uuid>: Builders has a notice: Blocked` at the helper |
+| 630 | An exception for the group: `ctl say "/77 @recvim:<group>=add"`; `group.py wait=6 say Builders '!help'` | `help` answers again | Pass: `recvim:<group>=add: set` for both relays; `handler help: acting on group:chat` and `group chat Builders: Sit Bot: I answer !help` at the helper |
+| 631 | An action held back by RLV: `ctl say /77 @sendim=n`; `group.py wait=6 say Builders '!help'` | `help` acts, its line is refused with the restriction and its holder, and nothing is said | Pass: `handler help: acting on group:chat` and `handler help: group chat Builders <uuid> I answer !help refused: nothing said in "Builders" <uuid>: sendim, held by Relay <uuid>`; the helper hears no answer, and `group.tsv` has only the `!help`. `ctl say /77 @clear` then lifted three restrictions from each relay |
+| 632 | What is refused: `ctl handler echo event sent:group`, `action group chat '$ev.to' again`, `enable`; `ctl handler club event group:chat`, `action group leave '$ev.group'`; `action group chat '$ev.group'`; `action group chat '$ev.sender' hello`, `enable`; `ctl handler old event sent`, `action handler old pause reset`, `pause key '$ev.to'`, `enable`; `ctl handler x event money:received` | Each refused with status 1 and its reason | Pass: `the action of \`echo\`: \`group chat $ev.to again\`: a handler for \`sent\` says nothing: what it said would fire it, or another handler for \`sent\`, again`; `\`group leave\` is no command for an action; an action may use \`im\`, \`say\`, \`shout\` and \`whisper\`, \`group chat\`, ...`; `\`group chat\` takes a group and a message: \`group chat GROUP MESSAGE...\``; `the action of \`club\`: \`group chat $ev.sender hello\`: \`$ev.sender\` is an \`Avatar\`, and a \`Group\` is asked for there`; `the pause key of \`old\`: \`$ev.to\` is an \`Avatar \| Group\`, which cannot be a value of a pause key`; `\`money:received\` is no event; the events are ...` with `group`, `group:chat`, `group:notice` and `sent:group` among them |
+| 633 | Values in the line, in a handler made while the bot runs: `ctl handler tell event im:avatar`; `ctl handler tell action group chat Builders '$ev.sender.name' wrote: '$ev.text'`; `show`; `enable`; `group.py listen 16`; `listen.py 8 as=alt im=2 'text=hi there'` | `show` gives the action as it was written; the avatar says who wrote and what | Pass: `show` ends in `action:` and `group chat Builders $ev.sender.name wrote: $ev.text`; `handler tell: acting on im:avatar` and `group [chat_out] Builders: Sit Bot (Sit Bot): Rig Alt wrote: hi there`; the listener prints `group chat Builders: Sit Bot: Rig Alt wrote: hi there` |
+| 634 | The first answer after a login: `ctl quit`, start the bot again; `group.py wait=8 say Builders 'is !help there?'` | The grid offers the session with its first line; `help` answers in it without entering it first | Pass: `groups: the grid lists 1 group of the avatar; the active group is "Builders" <uuid>`; then `handler help: acting on group:chat` and `group [chat_out] ...: I answer !help`, with no `entering the chat session` line; the helper prints `group chat Builders: Sit Bot: I answer !help` |
+| 635 | A group the avatar has left: `group.py wait=4 eject Builders`; `listen.py 8 as=alt say=2 'text=!group'` | `door` acts, its line is refused naming the group, and nothing is said | Pass: `groups: the avatar is no longer in "Builders" <uuid>`; `handler door: acting on chat:say` and `handler door: group chat Builders somebody asked for the group refused: the avatar is in no group named "Builders"` |
+| 636 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-scripted-group-chat --strict` | All pass, and the default build runs the tests of before and the new ones | Pass: 2143 tests in the default build, 1 of them ignored (2088 before the change), 949 in `russel-core`, 472 in `russel-handlers`, 125 in `russel-bot`, 90 in `russel-web` and 124 in `russel-xmpp`; 107, 116 and 118 in `russel-bot` without the modules, with the web interface only and with the gateway only, and 125 with either feature beside the defaults; no warning of `clippy` |
+
+After the run `group.tsv` had 15 rows: 5 of kind `chat`, one of them
+blocked, 7 `chat_out` and 3 `notice`, one row for each line and notice
+above and none twice.
+
+Not covered on this rig: a notice the grid stored while the avatar was
+offline, as OpenSim marks every notice as stored and the bot tells them
+apart by their age; a notice that does not give its sender's UUID, and
+one of a group the bot does not list; a line of a conference; a session
+the grid refuses or does not open within 10 seconds; a line that waits
+behind another firing of its handler; the owner's line through the XMPP
+gateway and the page's as `sent:group` events; `recvimfrom`, `sendimto`
+and the `_sec` forms; a display name in a line; a handler for the family
+`sent` that narrows `$ev.to`; and two bots in one group that answer each
+other until the rate limit ends it. All of these are unit-tested, the
+stored notice and the refused session through a bot on a stand-in for
+the simulator. After the run nothing was held (`restrictions: none`),
+the run rezzed nothing, the `Relay` is still worn, and `Sit Bot` is no
+longer in `Builders`, which is gone with the simulator. Nothing of this
+has been tried on Second Life.

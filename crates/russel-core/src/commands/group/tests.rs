@@ -1323,6 +1323,168 @@ fn recvim_hides_a_line_and_not_a_notice() {
     assert_eq!(rig.calls(), []);
 }
 
+// ------------------------------------------------------- what is to fire
+
+/// A handler's command, held to the restrictions as the bot's own.
+const HANDLER: Origin = Origin::Handler(crate::handler::Standing::Held);
+
+impl Rig {
+    /// What is to fire of the group messages since the last call.
+    fn firing(&mut self) -> Vec<GroupFiring> {
+        self.commands.take_group_firing()
+    }
+
+    /// `group chat` as a command of `origin`.
+    fn chat_as(&mut self, origin: Origin, group: &str, text: &str) -> Receiver<Response> {
+        let (reply, answer) = mpsc::channel();
+        let request = Request::Group(GroupRequest::Chat {
+            group: group.to_string(),
+            text: text.to_string(),
+        });
+        self.commands
+            .handle_through(origin, Interface::Ctl, request, reply, Some(&mut self.grid), self.now);
+        answer
+    }
+}
+
+#[test]
+fn a_line_that_is_heard_is_to_fire_as_it_was_recorded() {
+    let mut rig = Rig::listed();
+    rig.commands
+        .group_line(builders(), jane(), "Jane Doe", "anyone around?", Some(&mut rig.grid));
+    rig.commands.group_line(builders(), Uuid::nil(), "", "hello", Some(&mut rig.grid));
+    let records = rig.records();
+    assert_eq!(records.len(), 2);
+    assert_eq!(
+        rig.firing(),
+        [GroupFiring::Heard(records[0].clone()), GroupFiring::Heard(records[1].clone())]
+    );
+    // Taken once.
+    assert_eq!(rig.firing(), []);
+}
+
+#[test]
+fn a_blocked_line_leaves_a_record_and_nothing_to_fire() {
+    let mut rig = Rig::listed();
+    hold(&mut rig, "recvim");
+    rig.commands
+        .group_line(builders(), jane(), "Jane Doe", "are you there?", Some(&mut rig.grid));
+    let records = rig.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].text, "(blocked by RLV: recvim)");
+    assert_eq!(rig.firing(), []);
+    // A line whose real text is the replacement is not taken for one.
+    let mut rig = Rig::listed();
+    rig.commands
+        .group_line(builders(), jane(), "Jane Doe", "(blocked by RLV: recvim)", Some(&mut rig.grid));
+    let records = rig.records();
+    assert_eq!(rig.firing(), [GroupFiring::Heard(records[0].clone())]);
+    // A group that is excepted is heard.
+    let mut rig = Rig::listed();
+    hold(&mut rig, "recvim,recvim:Builders");
+    rig.commands
+        .group_line(builders(), jane(), "Jane Doe", "hello", Some(&mut rig.grid));
+    rig.commands.group_line(dancers(), jane(), "Jane Doe", "hello", Some(&mut rig.grid));
+    let records = rig.records();
+    assert_eq!(
+        (records[0].text.as_str(), records[1].text.as_str()),
+        ("hello", "(blocked by RLV: recvim)")
+    );
+    assert_eq!(rig.firing(), [GroupFiring::Heard(records[0].clone())]);
+}
+
+#[test]
+fn a_line_of_a_conference_leaves_neither() {
+    let mut rig = Rig::listed();
+    let conference = Uuid::from_bytes([0xCC; 16]);
+    rig.commands
+        .group_line(conference, jane(), "Jane Doe", "hi both", Some(&mut rig.grid));
+    assert!(rig.records().is_empty());
+    assert_eq!(rig.firing(), []);
+}
+
+#[test]
+fn a_notice_under_recvim_leaves_both() {
+    let mut rig = Rig::listed();
+    hold(&mut rig, "recvim");
+    let bucket = crate::grouplog::testing::bucket(Some("Agenda"));
+    rig.commands
+        .group_notice(builders(), Some(jane()), "Jane Doe", "Meeting|Tonight at eight", &bucket, None);
+    // A stored one, of a group the bot does not list.
+    rig.commands
+        .group_notice(fishers(), None, "Jane Doe", "Tonight", &[], Some(1_796_122_800));
+    let records = rig.records();
+    assert_eq!(records.len(), 2);
+    assert_eq!(
+        (records[0].text.as_str(), records[0].subject.as_str()),
+        ("Tonight at eight", "Meeting")
+    );
+    assert_eq!((records[1].offline, records[1].group_name.as_str()), (true, ""));
+    assert_eq!(
+        rig.firing(),
+        [GroupFiring::Heard(records[0].clone()), GroupFiring::Heard(records[1].clone())]
+    );
+}
+
+#[test]
+fn a_line_said_at_once_and_one_said_after_the_session_was_entered_each_leave_one_with_their_origin() {
+    let mut rig = Rig::listed();
+    // Nobody has spoken in `Builders`: the lines wait for the session.
+    let first = rig.chat_as(Origin::Operator, "Builders", "see you at eight");
+    let second = rig.chat_as(HANDLER, "Builders", "and again");
+    waits(&first);
+    waits(&second);
+    assert!(rig.records().is_empty());
+    assert_eq!(rig.firing(), []);
+    rig.commands.group_session(builders(), true, "", Some(&mut rig.grid), rig.now);
+    ok(&first);
+    ok(&second);
+    let records = rig.records();
+    assert_eq!(records.len(), 2);
+    assert_eq!(
+        rig.firing(),
+        [
+            GroupFiring::Said(records[0].clone(), Origin::Operator),
+            GroupFiring::Said(records[1].clone(), HANDLER)
+        ]
+    );
+    // In the session a line goes out at once.
+    ok(&rig.chat_as(Origin::Page, "Builders", "now"));
+    let records = rig.records();
+    assert_eq!(records[0].kind, grouplog::Kind::ChatOut);
+    assert_eq!(rig.firing(), [GroupFiring::Said(records[0].clone(), Origin::Page)]);
+}
+
+#[test]
+fn a_refused_group_chat_leaves_nothing_to_fire() {
+    let mut rig = Rig::listed();
+    // A group the avatar is not in.
+    error(&rig.line("group chat Fishers hello"));
+    // Held back by RLV.
+    hold(&mut rig, "sendim");
+    assert!(error(&rig.line("group chat Builders hello")).contains("sendim"));
+    rig.grid.kept = Restrictions::default();
+    // No text.
+    error(&rig.chat_as(Origin::Operator, "Builders", " "));
+    // A session the grid refuses, and one it does not answer for.
+    let answer = rig.line("group chat Builders hello");
+    rig.commands
+        .group_session(builders(), false, "You are not a member", Some(&mut rig.grid), rig.now);
+    error(&answer);
+    let answer = rig.line("group chat Builders hello");
+    rig.advance(10);
+    error(&answer);
+    // A line the grid does not take.
+    rig.commands
+        .group_line(builders(), jane(), "Jane Doe", "first", Some(&mut rig.grid));
+    rig.records();
+    rig.firing();
+    rig.grid.offline = true;
+    error(&rig.line("group chat Builders hello"));
+    assert!(rig.records().is_empty());
+    assert_eq!(rig.firing(), []);
+}
+
 // ---------------------------------------------------------- invitations
 
 #[test]

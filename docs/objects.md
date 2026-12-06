@@ -14,7 +14,10 @@ change `add-placement-handler` what the `moved` and `placement` events
 carry, for the same handlers. The change `add-scripted-requests` has made the
 types of a request types a filter knows, and has built the lists. The
 change `add-filter-comparisons` has built "Order and text" and `$me`. The
-change `add-scripted-chat` has built the scalar `channel`.
+change `add-scripted-chat` has built the scalar `channel`. The change
+`add-scripted-group-chat` has built the union of an `Avatar` and a
+`Group` as the type of a field of an event, `to` of the family `sent`,
+and a `Group` as a value a command of an action takes.
 Everything else here is design, for later changes.
 
 Built:
@@ -37,13 +40,18 @@ Built:
 - "Optional fields", "Unions and subtypes" and "Equality" as they stand,
   for the types below. `==` and `!=` take a union on their left when the
   right side is a `$` value of one of its members.
+- `Avatar | Group` as the type of two fields: `owner` of an `Object`, and
+  `to` of the family `sent`, which is an `Avatar` on `sent:im` and a
+  `Group` on `sent:group` (see "Unions and subtypes").
 - "Order and text" as it stands, for the types that are built: the order
   of `int`, `amount`, `channel`, `duration` and `time`, and the three
   tests on a `string` with their `not` forms.
 - Of "Literals and `$` values": `$ev` and `$params`, a value put in as
   one argument that is never read again as text, and its type checked
   against the argument's. `say` in an action reads its first written
-  word for a channel and no `$` value, as that section asks.
+  word for a channel and no `$` value, as that section asks. `group chat`
+  in an action takes a `Group` in the group's place and `string` values
+  after it, and reads none of them for a group.
 - `$me`, the bot's own avatar, of the type `Avatar`, with `uuid`, `name`
   and `display_name` (see "`$me`").
 - `Avatar`; `Object` with `uuid`, `name`, `owner` and `claimed_owner`;
@@ -166,6 +174,17 @@ handler is checked against the event it is made for, so
 `im $ev.sender hello` is accepted in a handler for `im:avatar` and refused
 at `enable` in one for `im`. `docs/events.md` gives the narrowed types with
 each event.
+
+`to` of the family `sent` is the same case, with the union `Avatar |
+Group`: an `Avatar` on `sent:im`, a `Group` on `sent:group`, and no value
+at all on `sent:chat`. `$ev.to.kind` is `avatar` or `group`,
+`$ev.to.Avatar` and `$ev.to.Group` narrow it, and `$ev.to.name` and
+`$ev.to.uuid` are read without knowing which; `$ev.to.display_name`, which
+only an avatar has, is null on a group. The union itself goes nowhere an
+`Avatar` or a `Group` is asked for, has no written form, and is no value
+of a pause key: `handler greet pause start $ev.to` is accepted in a
+handler for `sent:im` and refused at `enable` in one for `sent`, which
+writes `$ev.to.Avatar`.
 
 ### Equality
 

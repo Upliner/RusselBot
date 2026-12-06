@@ -151,7 +151,7 @@ fn say_shout_and_whisper_take_a_message() {
     assert!(reason.contains("`im`, `say`, `shout` and `whisper`"), "{reason}");
     assert!(reason.contains("`accept $ev`") && reason.contains("pause reset"), "{reason}");
     // The other commands that speak are none of an action's.
-    for command in ["group chat Builders hi", "dialog answer 1 Yes", "sendtp jane.doe come"] {
+    for command in ["group leave Builders", "dialog answer 1 Yes", "sendtp jane.doe come"] {
         assert!(rig.err(&format!("greet action {command}")).contains("is no command for an action"));
     }
     // Nothing was set.
@@ -472,16 +472,17 @@ fn a_sent_line_is_read_by_its_channel_and_who_said_it() {
 #[test]
 fn a_handler_for_the_family_sent_reads_what_one_of_the_two_carries() {
     // Scenario "A field of the other sent event" of "Sent chat events":
-    // a pause keyed on the recipient gives up a line of chat.
+    // a pause keyed on the recipient gives up a line of chat. `to` of
+    // the family is an avatar or a group, which the key narrows.
     let mut rig = Rig::new();
     rig.set(&[
         "seen event sent",
-        "seen pause key $ev.to",
+        "seen pause key $ev.to.Avatar",
         "seen action handler seen pause reset",
         "seen enable",
     ]);
     rig.fire(&said_on(0, "hello", Origin::Operator));
-    assert_eq!(rig.log(), ["handler seen: gave up on sent:chat: `$ev.to` is absent"]);
+    assert_eq!(rig.log(), ["handler seen: gave up on sent:chat: `$ev.to.Avatar` is absent"]);
     rig.fire(&sent_to_jane("hello", false, SentBy::Operator));
     assert_eq!(rig.log(), ["handler seen: acting on sent:im"]);
     // A test on a field one of them lacks holds for the other only.
@@ -492,7 +493,7 @@ fn a_handler_for_the_family_sent_reads_what_one_of_the_two_carries() {
         "said action handler said pause reset",
         "said enable",
         "told event sent",
-        "told filter add $ev.to == jane.doe",
+        "told filter add $ev.to.Avatar == jane.doe",
         "told action handler told pause reset",
         "told enable",
     ]);

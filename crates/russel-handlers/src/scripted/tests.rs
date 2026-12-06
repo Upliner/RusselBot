@@ -16,6 +16,9 @@ struct Rig {
     /// The lines of local chat carried out: the handler, the channel,
     /// the volume and the text.
     said: Vec<(String, i32, u8, String)>,
+    /// The lines of group chat carried out: the handler, the group as
+    /// the request names it, and the text.
+    grouped: Vec<(String, String, String)>,
     /// The texts of the instant messages and of the lines of chat the
     /// stand-in refuses.
     refused: Vec<&'static str>,
@@ -39,6 +42,7 @@ impl Rig {
             now: Instant::now(),
             done: Vec::new(),
             said: Vec::new(),
+            grouped: Vec::new(),
             refused: Vec::new(),
             sight: Sight::default(),
             answers: Vec::new(),
@@ -131,6 +135,17 @@ impl Rig {
                     let _ = job.reply.send(answer);
                     continue;
                 }
+                // A line in a group's chat: the group is a field of its
+                // own, and the text another.
+                Request::Group(GroupRequest::Chat { group, text }) => {
+                    let answer = match self.refused.contains(&text.as_str()) {
+                        true => Response::Error("the stand-in refuses it".to_string()),
+                        false => Response::Ok(Some(format!("said in {group}"))),
+                    };
+                    self.grouped.push((job.handler, group, text));
+                    let _ = job.reply.send(answer);
+                    continue;
+                }
                 other => panic!("an action asked for {other:?}"),
             };
             let answer = match self.refused.contains(&text.as_str()) {
@@ -183,6 +198,12 @@ impl Rig {
         std::mem::take(&mut self.said)
     }
 
+    /// The lines of group chat said since the last look: the handler,
+    /// the group as the request names it, and the text.
+    fn in_groups(&mut self) -> Vec<(String, String, String)> {
+        std::mem::take(&mut self.grouped)
+    }
+
     /// How many instant messages were sent since the last look.
     fn count(&mut self) -> usize {
         self.sent().len()
@@ -209,6 +230,7 @@ impl Rig {
 
 mod chat;
 mod comparisons;
+mod group_chat;
 mod lists;
 mod requests;
 
@@ -304,12 +326,13 @@ fn names_are_words_of_letters_digits_and_two_signs() {
 fn an_event_is_one_of_the_table() {
     let mut rig = Rig::new();
     // Scenario "Not an event yet" of "Event names".
-    let reason = rig.err("x event group:chat");
-    assert!(reason.contains("`group:chat`") && reason.contains("`im:avatar`"), "{reason}");
+    let reason = rig.err("x event money:received");
+    assert!(reason.contains("`money:received`") && reason.contains("`im:avatar`"), "{reason}");
     assert!(reason.contains("`sent:im`") && reason.contains("`chat:say`"), "{reason}");
+    assert!(reason.contains("`group:chat`") && reason.contains("`sent:group`"), "{reason}");
     assert_eq!(rig.ok("list"), "there are no handlers");
     rig.ok("x event sent:im");
-    assert!(rig.err("x event sent:group").contains("`sent:group`"));
+    assert!(rig.err("x event group:conference").contains("`group:conference`"));
     assert_eq!(rig.ok("list"), "x\tsent:im\tdisabled");
 }
 
@@ -1464,7 +1487,12 @@ fn pause_on_names_what_it_makes_and_checks_it() {
         "greet pause key $ev.sender",
     ]);
     assert!(rig.ok("greet pause on sent:im $ev.to").starts_with("handler greet:pause: made"));
-    assert!(rig.ok("greet pause on sent $ev.to").starts_with("handler greet:pause2: made"));
+    // `to` of the family `sent` is an avatar or a group: it is narrowed.
+    let reason = rig.err("greet pause on sent $ev.to");
+    assert!(reason.contains("`Avatar | Group`") && reason.contains("an `Avatar`"), "{reason}");
+    assert!(rig
+        .ok("greet pause on sent $ev.to.Avatar")
+        .starts_with("handler greet:pause2: made"));
     assert!(rig.ok("greet pause on sent:im $ev.to").starts_with("handler greet:pause3: made"));
     // What does not fit the key makes nothing.
     assert!(rig.err("greet pause on sent:im").contains("1 value"));

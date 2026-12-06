@@ -1589,6 +1589,8 @@ impl Bot {
         self.carry_out_job(job, now);
         // A command that moves the avatar says so whoever gave it.
         self.fire_moves(Some(&handler), now);
+        // And so does one that says a line in a group.
+        self.take_group_messages(now);
     }
 
     /// Looks for an object the simulator has not described, for a
@@ -1702,11 +1704,23 @@ impl Bot {
     }
 
     /// Queues the transactions the payment commands recorded, and the
-    /// group messages.
+    /// group messages; those of them that are events fire, and the
+    /// handlers go on.
     fn take_transactions(&mut self, now: Instant) {
         for transaction in self.commands.take_transactions() {
             self.recorder.push_transaction(transaction, now);
         }
+        if self.take_group_messages(now) {
+            self.service_handlers(now);
+        }
+    }
+
+    /// Queues the group messages the commands recorded for the message
+    /// log, and then fires a `group` event for every one the avatar
+    /// received and may read, and a `sent:group` event for every line a
+    /// `group chat` command said. Returns whether any fired: whoever
+    /// calls this lets the handlers go on afterwards.
+    fn take_group_messages(&mut self, now: Instant) -> bool {
         for mut message in self.commands.take_group_records() {
             // A line the bot said carries the avatar's own name.
             if message.kind == grouplog::Kind::ChatOut && message.avatar_name.is_empty() {
@@ -1714,6 +1728,20 @@ impl Bot {
             }
             self.recorder.push_group(message, now);
         }
+        let mut fired = false;
+        for firing in self.commands.take_group_firing() {
+            // The event does not wait for a name the grid has yet to give.
+            let known = |id| self.recorder.known(id, now).or_else(|| self.commands.names_of(id));
+            let event = match &firing {
+                commands::GroupFiring::Heard(heard) => events::group(heard, &known, wall_clock()),
+                commands::GroupFiring::Said(said, origin) => Some(events::sent_group(said, *origin, wall_clock())),
+            };
+            if let Some(event) = event {
+                self.fire(&event, now);
+                fired = true;
+            }
+        }
+        fired
     }
 
     /// The grid named these avatars and does not know those: the message
@@ -2074,11 +2102,13 @@ impl Bot {
     }
 
     /// What the grid says about the avatar's groups, group chat, notices
-    /// and invitations. Group messages are recorded; none is answered.
+    /// and invitations. Group messages are recorded, and those the
+    /// avatar may read are events for the handlers: the bot answers
+    /// none by itself.
     fn group_event(&mut self, event: SessionEvent, now: Instant) {
         #[cfg(any(test, feature = "testing"))]
-        if let Some(grid) = self.grid.as_mut() {
-            Bot::group_event_on(&mut self.commands, Some(grid), event, now);
+        if self.grid.is_some() {
+            self.with_grid(|commands, grid| Bot::group_event_on(commands, Some(grid), event, now));
             return self.take_transactions(now);
         }
         let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
@@ -4197,6 +4227,355 @@ mod tests {
 
     fn yes_or_no(channel: i32) -> SessionEvent {
         SessionEvent::Dialog(crate::dialogs::testing::menu(channel, &["Yes", "No"]))
+    }
+
+    // ------------------------------------------------- group chat events
+
+    /// The `group` events, and what the bot says in a group on command.
+    const GROUP: [&str; 3] = ["group:chat", "group:notice", "sent:group"];
+
+    /// A bot on a simulator that takes everything, in `Builders`, with a
+    /// recording handler for the group events.
+    fn in_a_group(config: Config) -> (Bot, Recording, Uuid) {
+        let (handler, got) = recording("recorder", &GROUP);
+        let mut bot = bot_with(config, vec![handler]);
+        bot.grid = Some(commands::testing::FakeGrid::default());
+        let builders = in_builders(&mut bot);
+        (bot, got, builders)
+    }
+
+    /// The `group` events the handler was handed since the last look.
+    fn heard_in_groups(got: &Recording) -> Vec<events::GroupHeard> {
+        let heard = |event| match event {
+            events::Event::Group(heard) => Some(heard),
+            _ => None,
+        };
+        got.events().into_iter().filter_map(heard).collect()
+    }
+
+    /// The names of the events the handler was handed since the last
+    /// look, with the text of each.
+    fn group_events(got: &Recording) -> Vec<(&'static str, String)> {
+        let named = |event: events::Event| {
+            let text = match &event {
+                events::Event::Group(heard) => heard.text.clone(),
+                events::Event::SentGroup(sent) => sent.text.clone(),
+                other => panic!("{other:?}"),
+            };
+            (event.name(), text)
+        };
+        got.events().into_iter().map(named).collect()
+    }
+
+    fn fired(name: &'static str, text: &str) -> (&'static str, String) {
+        (name, text.to_string())
+    }
+
+    /// A notice of `Builders` that Jane sent, live unless `sent_at` says
+    /// when it was stored.
+    fn notice(group: Uuid, sender: Option<Uuid>, text: &str, item: Option<&str>, sent_at: Option<u32>) -> SessionEvent {
+        let mut bucket = crate::grouplog::testing::bucket(item);
+        bucket[2..18].copy_from_slice(group.as_bytes());
+        SessionEvent::GroupNotice {
+            group,
+            sender,
+            name: "Jane Doe".into(),
+            text: text.into(),
+            bucket,
+            sent_at,
+        }
+    }
+
+    /// The grid lets the avatar into the chat session of `group`.
+    fn session_entered(bot: &mut Bot, group: Uuid) {
+        let entered = SessionEvent::GroupSession {
+            group,
+            ok: true,
+            error: String::new(),
+        };
+        hear(bot, entered);
+    }
+
+    /// The rows the group file gets for what was recorded since the last
+    /// call, without their times.
+    fn group_rows(bot: &mut Bot) -> Vec<String> {
+        bot.take_transactions(Instant::now());
+        let row = |recorded| match recorded {
+            Recorded::Group(message) => {
+                let row = message.row();
+                let (_, rest) = row.split_once('\t').expect("a row with columns");
+                Some(rest.trim_end().to_string())
+            }
+            _ => None,
+        };
+        bot.recorder.flush_all(Instant::now()).into_iter().filter_map(row).collect()
+    }
+
+    #[test]
+    fn someone_speaks_in_a_group() {
+        // Scenario "Someone speaks in a group" of "Group chat events".
+        let (mut bot, got, builders) = in_a_group(full());
+        hear(&mut bot, group_line(builders, "anyone around?"));
+        let handed = got.events();
+        let [event @ events::Event::Group(heard)] = &handed[..] else {
+            panic!("{handed:?}")
+        };
+        assert_eq!(event.name(), "group:chat");
+        assert_eq!((heard.group.uuid, heard.group.name.as_deref()), (builders, Some("Builders")));
+        let sender = heard.sender.as_ref().expect("the line names who said it");
+        assert_eq!((sender.uuid, sender.name.as_deref()), (jane_id(), Some("Jane Doe")));
+        assert_eq!(heard.text, "anyone around?");
+        assert_eq!((heard.subject.as_deref(), heard.offline, heard.sent_at), (None, false, None));
+        // Nothing is said or sent for it.
+        assert_eq!(asked(&mut bot), []);
+        assert_eq!(group_records(&mut bot), [pair("chat", "anyone around?")]);
+    }
+
+    #[test]
+    fn first_line_of_a_session() {
+        // Scenario "First line of a session": the grid offers the session
+        // with its first line, and both lines fire, in their order.
+        let (mut bot, got, builders) = in_a_group(full());
+        hear(&mut bot, SessionEvent::GroupSessionOffered(builders));
+        hear(&mut bot, group_line(builders, "hello"));
+        hear(&mut bot, group_line(builders, "anyone?"));
+        assert_eq!(group_events(&got), [fired("group:chat", "hello"), fired("group:chat", "anyone?")]);
+    }
+
+    #[test]
+    fn display_name_not_known_yet() {
+        // Scenario "Display name not known yet": the event does not wait
+        // for the lookup the message log asks for.
+        let (mut bot, got, builders) = in_a_group(full());
+        hear(&mut bot, group_line(builders, "hello"));
+        let heard = heard_in_groups(&got);
+        let sender = heard[0].sender.as_ref().unwrap();
+        assert_eq!((sender.name.as_deref(), sender.display_name.as_deref()), (Some("Jane Doe"), None));
+        // Once the grid has named her, the next line carries the name.
+        let names = names::Names {
+            legacy: "Jane Doe".into(),
+            display: "Janey".into(),
+        };
+        bot.names_resolved(vec![(jane_id(), names)], vec![], Instant::now());
+        hear(&mut bot, group_line(builders, "again"));
+        let heard = heard_in_groups(&got);
+        assert_eq!(heard[0].sender.as_ref().unwrap().display_name.as_deref(), Some("Janey"));
+    }
+
+    #[test]
+    fn a_notice_fires_with_its_parts() {
+        let (mut bot, got, builders) = in_a_group(full());
+        // Scenario "Notice" of "Group notice events".
+        hear(&mut bot, notice(builders, Some(jane_id()), "Meeting|Tonight at eight", None, None));
+        let handed = got.events();
+        let [event @ events::Event::Group(heard)] = &handed[..] else {
+            panic!("{handed:?}")
+        };
+        assert_eq!(event.name(), "group:notice");
+        assert_eq!(
+            (heard.subject.as_deref(), heard.text.as_str()),
+            (Some("Meeting"), "Tonight at eight")
+        );
+        assert_eq!((heard.offline, heard.attachment.as_deref(), heard.sent_at), (false, None, None));
+        assert_eq!(heard.group.name.as_deref(), Some("Builders"));
+        assert_eq!(heard.sender.as_ref().map(|sender| sender.uuid), Some(jane_id()));
+        // Scenario "Notice with an attachment".
+        hear(&mut bot, notice(builders, Some(jane_id()), "Meeting|Tonight", Some("Agenda"), None));
+        assert_eq!(heard_in_groups(&got)[0].attachment.as_deref(), Some("Agenda"));
+        // Scenario "Notice without a subject".
+        hear(&mut bot, notice(builders, Some(jane_id()), "Tonight at eight", None, None));
+        let heard = heard_in_groups(&got);
+        assert_eq!((heard[0].subject.as_deref(), heard[0].text.as_str()), (None, "Tonight at eight"));
+        // Scenario "Sender not named".
+        hear(&mut bot, notice(builders, None, "Meeting|Tonight", None, None));
+        let heard = heard_in_groups(&got);
+        assert_eq!((heard[0].sender.as_ref(), heard[0].group.uuid), (None, builders));
+        // Nothing is answered or taken.
+        assert_eq!(asked(&mut bot), []);
+    }
+
+    #[test]
+    fn a_stored_notice_says_when_it_was_sent() {
+        // Scenario "Stored notice": sent an hour before the bot fetches it.
+        let (mut bot, got, builders) = in_a_group(full());
+        let before = wall_clock();
+        let sent = u32::try_from(before).unwrap() - 3600;
+        hear(&mut bot, notice(builders, Some(jane_id()), "Meeting|Tonight", None, Some(sent)));
+        let heard = heard_in_groups(&got);
+        assert_eq!((heard[0].offline, heard[0].sent_at), (true, Some(u64::from(sent))));
+        assert!(heard[0].time >= before, "{} < {before}", heard[0].time);
+        // One the grid marks as stored a moment after it was sent is live.
+        let now = u32::try_from(wall_clock()).unwrap();
+        hear(&mut bot, notice(builders, Some(jane_id()), "Meeting|Now", None, Some(now)));
+        let heard = heard_in_groups(&got);
+        assert_eq!((heard[0].offline, heard[0].sent_at), (false, None));
+    }
+
+    #[test]
+    fn a_line_rlv_blocks_fires_no_event() {
+        // Scenario "Blocked by RLV" of "Group messages that fire no event".
+        let (mut bot, got, builders) = in_a_group(rlv_on());
+        says(&mut bot, &collar(), "@recvim=n");
+        hear(&mut bot, group_line(builders, "hello"));
+        assert_eq!(got.events(), []);
+        assert_eq!(group_records(&mut bot), [pair("chat", "(blocked by RLV: recvim)")]);
+        // Scenario "A notice is never blocked".
+        hear(&mut bot, notice(builders, Some(jane_id()), "Meeting|Tonight", None, None));
+        assert_eq!(group_events(&got), [fired("group:notice", "Tonight")]);
+        // Scenario "A group excepted".
+        says(&mut bot, &collar(), "@recvim:Builders=add");
+        hear(&mut bot, group_line(builders, "hello"));
+        assert_eq!(group_events(&got), [fired("group:chat", "hello")]);
+        // With RLV off a restriction that is kept blocks nothing.
+        says(&mut bot, &collar(), "@recvim:Builders=rem");
+        ok(&mut bot, "rlv\tmode\toff");
+        hear(&mut bot, group_line(builders, "hello again"));
+        assert_eq!(group_events(&got), [fired("group:chat", "hello again")]);
+    }
+
+    #[test]
+    fn a_conference_fires_no_event() {
+        // Scenario "Conference": a session that is none of the avatar's
+        // groups.
+        let (mut bot, got, _) = in_a_group(full());
+        let conference = Uuid::from_bytes([0xCC; 16]);
+        hear(&mut bot, SessionEvent::GroupSessionOffered(conference));
+        hear(&mut bot, group_line(conference, "hi both"));
+        assert_eq!(got.events(), []);
+        assert_eq!(group_records(&mut bot), []);
+    }
+
+    #[test]
+    fn the_avatars_own_line_fires_no_group_event() {
+        // Scenario "The avatar's own line comes back": the session drops
+        // what the grid delivers back of the avatar's own
+        // (`the_avatars_own_line_and_empty_lines_are_dropped`), so the
+        // line is the one `sent:group` event and the one record.
+        let (mut bot, got, builders) = in_a_group(full());
+        hear(&mut bot, group_line(builders, "first"));
+        got.events();
+        ok(&mut bot, "group\tchat\tBuilders\thi");
+        assert_eq!(group_events(&got), [fired("sent:group", "hi")]);
+        assert_eq!(group_records(&mut bot), [pair("chat", "first"), pair("chat_out", "hi")]);
+    }
+
+    #[test]
+    fn a_line_said_in_a_group_on_command_fires_one_sent_event() {
+        use events::SentBy;
+        let (mut bot, got, builders) = in_a_group(full());
+        hear(&mut bot, group_line(builders, "first"));
+        got.events();
+        // Scenario "Operator's line" of "Sent group chat events".
+        ok(&mut bot, "group\tchat\tBuilders\tsee you at eight");
+        let handed = got.events();
+        let [event @ events::Event::SentGroup(sent)] = &handed[..] else {
+            panic!("{handed:?}")
+        };
+        assert_eq!(event.name(), "sent:group");
+        assert_eq!((sent.to.uuid, sent.to.name.as_deref()), (builders, Some("Builders")));
+        assert_eq!((sent.text.as_str(), sent.by), ("see you at eight", SentBy::Operator));
+        let record = event.record().expect("an event of the table");
+        assert_eq!(record.at(&["auto".to_string()]), events::Value::Bool(false));
+        // Scenario "Owner's line through XMPP": the gateway gives the
+        // command as its interface, with the group by its UUID.
+        let (reply, answer) = mpsc::channel();
+        let request = Request::Group(GroupRequest::Chat {
+            group: builders.to_string(),
+            text: "brb".to_string(),
+        });
+        bot.control_as(request, reply, false, Interface::Xmpp, Instant::now());
+        assert!(matches!(answer.try_recv(), Ok(Response::Ok(Some(_)))));
+        let handed = got.events();
+        let [events::Event::SentGroup(sent)] = &handed[..] else {
+            panic!("{handed:?}")
+        };
+        assert_eq!((sent.text.as_str(), sent.by), ("brb", SentBy::Operator));
+        // The page's own command is the operator's as well.
+        let (reply, _answer) = mpsc::channel();
+        let request = Request::decode(b"group\tchat\tBuilders\tfrom the page").unwrap();
+        bot.control_as(request, reply, true, Interface::Web, Instant::now());
+        let handed = got.events();
+        assert!(matches!(&handed[..], [events::Event::SentGroup(sent)] if sent.by == SentBy::Operator));
+        // A handler's line says so, when the command has been carried out.
+        got.give("group\tchat\tBuilders\thello");
+        assert!(bot.service_handlers(Instant::now()));
+        let handed = got.events();
+        let [events::Event::SentGroup(sent)] = &handed[..] else {
+            panic!("{handed:?}")
+        };
+        assert_eq!((sent.text.as_str(), sent.by), ("hello", SentBy::Handler));
+        assert!(matches!(&got.answers()[..], [Response::Ok(Some(_))]));
+    }
+
+    #[test]
+    fn a_line_fires_when_it_is_sent_after_the_session_was_entered() {
+        // Scenario "After the session was entered": nobody has spoken in
+        // `Builders` since the bot logged in.
+        let (mut bot, got, builders) = in_a_group(full());
+        let answer = send(&mut bot, "group\tchat\tBuilders\thello");
+        assert!(answer.try_recv().is_err());
+        assert_eq!(asked(&mut bot), [commands::testing::Call::StartSession(builders)]);
+        bot.service_messages();
+        assert_eq!(got.events(), []);
+        session_entered(&mut bot, builders);
+        assert!(matches!(answer.try_recv(), Ok(Response::Ok(Some(_)))));
+        assert_eq!(group_events(&got), [fired("sent:group", "hello")]);
+        assert_eq!(asked(&mut bot), [commands::testing::Call::GroupChat(builders, "hello".to_string())]);
+    }
+
+    #[test]
+    fn a_refused_line_in_a_group_fires_no_sent_event() {
+        // Scenario "Refused line": a group the avatar is not in, and a
+        // collar that holds `sendim`.
+        let (mut bot, got, builders) = in_a_group(rlv_on());
+        hear(&mut bot, group_line(builders, "first"));
+        got.events();
+        let reason = refused(&mut bot, "group\tchat\tDancers\thello");
+        assert!(reason.contains("Dancers"), "{reason}");
+        says(&mut bot, &collar(), "@sendim=n");
+        let reason = refused(&mut bot, "group\tchat\tBuilders\thello");
+        assert!(reason.contains("sendim"), "{reason}");
+        // A session the grid refuses.
+        says(&mut bot, &collar(), "@sendim=y");
+        let dancers = crate::groups::testing::dancers();
+        let both = vec![
+            crate::groups::testing::member(builders, "Builders", 0, true),
+            crate::groups::testing::member(dancers, "Dancers", 0, false),
+        ];
+        hear(&mut bot, SessionEvent::Groups(both));
+        let answer = send(&mut bot, "group\tchat\tDancers\thello");
+        let refusal = SessionEvent::GroupSession {
+            group: dancers,
+            ok: false,
+            error: "You are not a member".into(),
+        };
+        hear(&mut bot, refusal);
+        assert!(matches!(answer.try_recv(), Ok(Response::Error(_))));
+        assert_eq!(got.events(), []);
+        assert_eq!(group_records(&mut bot), [pair("chat", "first")]);
+    }
+
+    #[test]
+    fn the_group_file_gets_the_rows_it_got_before_the_events() {
+        let (mut bot, _got, builders) = in_a_group(rlv_on());
+        hear(&mut bot, group_line(builders, "anyone around?"));
+        hear(
+            &mut bot,
+            notice(builders, Some(jane_id()), "Meeting|Tonight at eight", Some("Agenda"), None),
+        );
+        ok(&mut bot, "group\tchat\tBuilders\tsee you at eight");
+        says(&mut bot, &collar(), "@recvim=n");
+        hear(&mut bot, group_line(builders, "hello"));
+        let own = format!("{} {}", bot.config.first_name, bot.config.last_name);
+        assert_eq!(
+            group_rows(&mut bot),
+            [
+                format!("chat\tBuilders\t{builders}\tJane Doe\t\t\t\tanyone around?"),
+                format!("notice\tBuilders\t{builders}\tJane Doe\t\tMeeting\tAgenda\tTonight at eight"),
+                format!("chat_out\tBuilders\t{builders}\t{own}\t\t\t\tsee you at eight"),
+                format!("chat\tBuilders\t{builders}\tJane Doe\t\t\t\t(blocked by RLV: recvim)"),
+            ]
+        );
     }
 
     #[test]

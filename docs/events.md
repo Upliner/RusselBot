@@ -21,8 +21,10 @@ the lists. The change `add-filter-comparisons` has built the rest of the
 operators of "Filters", the comparisons of numbers and the tests on
 text, and `$me`. The change `add-scripted-chat` has built the `chat`
 events and `sent:chat`, the type `channel`, and `say`, `shout` and
-`whisper` in an action. Everything else here is design, for later
-changes.
+`whisper` in an action. The change `add-scripted-group-chat` has built
+the `group` events and `sent:group`, `to` of the family `sent` as an
+`Avatar` or a `Group`, and `group chat` in an action. Everything else
+here is design, for later changes.
 
 Built:
 
@@ -41,6 +43,16 @@ Built:
   simulator. The family `sent` stands for it and for `sent:im`, and a
   handler made for it reads `to` and `channel` as fields that only one
   of the two carries.
+- The `group:chat` and `group:notice` events, with `group`, `sender`
+  and `text`, and on a notice `subject`, `attachment`, `offline` and
+  `sent_at`, and the family `group` that stands for them. None fires for
+  a line RLV blocks with `recvim`, nor for what the bot does not record
+  as a group message: a line of a conference and the avatar's own line
+  that the grid delivers back (see "`group`: group chat and notices").
+- The `sent:group` event, with `to`, `text`, `auto` and `by`, for every
+  line a `group chat` command hands to the simulator. The family `sent`
+  stands for it too, and `to` of that family is an `Avatar` or a
+  `Group`, narrowed by the subtype.
 - The `state` event, for handlers written in Rust only: the `handler`
   command does not accept its name, and no filter can read what it
   carries (see "The avatar and its session").
@@ -95,6 +107,11 @@ Built:
   is read as the chat bar reads it, for a channel or a volume, and `//`
   is refused; no `$` value is read that way. A handler for a `sent` event
   uses none of them, nor `im`.
+- `group chat` in an action: the group written out, as the operator
+  writes it, or a `$` value of the type `Group`, and the words, written
+  out or `string` values, joined into one line. No word of the text is
+  read for a group, and no other form of `group` is for an action. A
+  handler for a `sent` event does not use it.
 - "Dependent handlers" and "Rate limit" as they stand.
 - "The `autoreply` short form" as it stands, the `[autoreply]` table of
   the config with it.
@@ -102,15 +119,17 @@ Built:
   handler's commands (3), the rate limit (4), typed arguments for `im`,
   `say`, `shout`, `whisper`, `accept`, `decline`, `handler NAME pause
   start` and `handler NAME pause reset` (5), answering a request (6), and
-  actions of several commands with `try` (7).
+  actions of several commands with `try` (7). `group chat` in an action
+  takes a `Group` and `string` values the same way.
 
-Not built: every other event of this document, the `group` events and
-`sent:group` among them; `state` for the `handler` command; the type
-`float`, which no built event carries, and so its comparisons; the
-volume of a `sent:chat`; `$me.state` and `$me.online`; any command but
-`im`, `say`, `shout`, `whisper`, `accept`, `decline` and the two
-`handler` forms in an action; an interface of its own for a handler's
-payments; and what "The changes" lists as waiting.
+Not built: every other event of this document, a line of a conference
+as a `group:chat` event among them; `state` for the `handler` command;
+the type `float`, which no built event carries, and so its comparisons;
+the volume of a `sent:chat`; a notice's attachment as an `Item`;
+`$me.state` and `$me.online`; any command but `im`, `say`, `shout`,
+`whisper`, `group chat`, `accept`, `decline` and the two `handler` forms
+in an action; an interface of its own for a handler's payments; and what
+"The changes" lists as waiting.
 
 One thing the built part settles that this document leaves open: an
 avatar written by name is compared with the name the event carries, and
@@ -272,20 +291,44 @@ handler sees it as chat like any other, after RLV has had it.
 
 | Type | Fires for | Viewer | Status |
 |---|---|---|---|
-| `group:chat` | A line of a group's chat session, or of a conference | `IM_SESSION_SEND` (17) | raised |
-| `group:notice` | A group notice | `IM_GROUP_NOTICE` (32) | raised |
+| `group:chat` | A line of the chat session of a group the avatar is in | `IM_SESSION_SEND` (17) | built, for every handler |
+| `group:chat` | A line of a conference | `IM_SESSION_SEND` (17) | not built: the bot drops it |
+| `group:notice` | A group notice | `IM_GROUP_NOTICE` (32) | built, for every handler |
 
 | Field | Type | Notes |
 |---|---|---|
-| `group` | `Group` | For a conference, the session's id with no name |
-| `sender` | `Avatar?` | Absent where a notice does not give the sender's UUID |
+| `group` | `Group` | With the name the bot knows for it: absent for a notice of a group the bot does not list. For a conference, were it built, the session's id with no name |
+| `sender` | `Avatar?` | Absent where a notice does not give the sender's UUID, or a line names nobody |
 | `text` | `string` | |
-| `subject` | `string?` | A notice's subject |
-| `attachment` | `string?` | The name of the item attached to a notice |
-| `offline` | `bool` | A notice stored while the avatar was offline |
+| `subject` | `string?` | On `group:notice`: the notice's subject, absent for a notice without one |
+| `attachment` | `string?` | On `group:notice`: the name of the item attached to it, absent for a notice without one |
+| `offline` | `bool` | On `group:notice`: stored while the avatar was offline |
+| `sent_at` | `time?` | On `group:notice`: when a stored notice was sent, as an `im` event has it beside `offline`. Without it a handler could not tell a notice of an hour ago from one of last week |
+
+The family `group` has the fields of both, those of a notice as fields
+that are absent on a line of chat.
 
 In the code: `SessionEvent::GroupChat`, `SessionEvent::GroupNotice`,
-`grouplog::GroupMessage`.
+`grouplog::GroupMessage`, `commands::GroupFiring`, `events::group`,
+`Bot::take_group_messages`. The event's `time` is when the bot took the
+message; the record's time is `sent_at` for a stored notice.
+
+Decided, and built: no `group` event fires for
+
+- **a line RLV blocks** (rule 1): under `recvim` and `recvimfrom` a line
+  of group chat is recorded as `(blocked by RLV: ...)`
+  (`rlv::Limits::recv_group`), and no handler is handed it. The record
+  does not say that it was blocked, so the commands keep what is to fire
+  beside the records. A notice is never blocked;
+- **what the avatar itself said.** A grid delivers the avatar's own line
+  back, and the session drops it: the line is recorded once, as
+  `chat_out`, and `sent:group` stands for it, as `sent:chat` stands for
+  the avatar's own local chat;
+- **what the bot does not record**: a line of a conference, typing
+  notices, and the grid's messages about who is in a session. A
+  conference is still in the table above: an event for a line the log
+  does not have would be the first of its kind, so it waits for the
+  conferences themselves.
 
 ### `sent`: what the bot sent
 
@@ -293,19 +336,28 @@ In the code: `SessionEvent::GroupChat`, `SessionEvent::GroupNotice`,
 |---|---|---|
 | `sent:im` | An instant message the bot sent an avatar | built (`commands::SentIm`, the `im_out` and `im_auto` records) |
 | `sent:chat` | A line of local chat a `say`, `shout` or `whisper` command handed to the simulator | built (`commands::Said`, noted by `Commands::speak`) |
-| `sent:group` | A line the bot said in a group's chat | raised (`grouplog::Kind::ChatOut`) |
+| `sent:group` | A line a `group chat` command handed to the simulator, in a group's chat | built (`commands::GroupFiring::Said`, the `chat_out` records, `events::sent_group`) |
 
 | Field | Type | Notes |
 |---|---|---|
-| `to` | `Avatar \| Group ?` | Narrowed by the subtype: an `Avatar` on `sent:im`, a `Group` on `sent:group`, absent on `sent:chat` |
+| `to` | `Avatar \| Group ?` | Narrowed by the subtype: an `Avatar` on `sent:im`, a `Group` on `sent:group`, absent on `sent:chat`. In a handler for the family it is the union, whose `kind` says which and which `to.Avatar` and `to.Group` narrow |
 | `text` | `string` | On `sent:chat`, the line as it went out: after RLV has shortened it |
 | `channel` | `channel?` | On `sent:chat`: the channel the line was said on. A line RLV redirects to two channels is two events |
-| `auto` | `bool` | Sent as an automatic response (IM dialog 20); always `false` on `sent:chat` |
-| `by` | `SentBy` | `operator`, `handler`, `rlv`, `bot`. On `sent:chat`, `operator` or `handler` |
+| `auto` | `bool` | Sent as an automatic response (IM dialog 20); always `false` on `sent:chat` and `sent:group` |
+| `by` | `SentBy` | `operator`, `handler`, `rlv`, `bot`. On `sent:chat` and `sent:group`, `operator` or `handler` |
 
-Built: `sent:im` and `sent:chat`. A refused line fires no `sent:chat`,
-and neither does chat that no command said: the bot's replies to RLV
-queries and its answers to dialogs. The volume is no field yet.
+Built: `sent:im`, `sent:chat` and `sent:group`. A refused line fires no
+`sent:chat`, and neither does chat that no command said: the bot's
+replies to RLV queries and its answers to dialogs. The volume is no field
+yet. A `sent:group` fires when the line is handed to the simulator: for
+one that waited while the bot entered the group's session, when the grid
+has let the avatar in, and never for a refused one.
+
+Decided, and built: `to` of the family `sent` is one field, the union,
+and not two fields `to` and `group`. A handler for the family that used
+`$ev.to` as an avatar, in a test, a pause key or a `pause start`, is
+refused by `enable` since `sent:group` was built; `sent:im` in its place,
+or `$ev.to.Avatar`, keeps it as it was.
 
 `sent:im` is what lets a handler keep today's rule that the operator's own
 `im` to an avatar starts that avatar's autoreply pause again (see "Dependent
@@ -1068,14 +1120,24 @@ every handler, without the field `own` and without what RLV hides; the
 events; the type `channel`; and `say`, `shout` and `whisper` in an
 action, with a channel only where the action writes one out.
 
+After that, `add-scripted-group-chat`, which is built: the `group:chat`
+and `group:notice` events for every handler, without what RLV blocks and
+without conferences; the `sent:group` event, and `to` of the family
+`sent` as an `Avatar` or a `Group`; and `group chat` in an action, with
+its group written out or handed over as a `Group`. With it "Messages" is
+built, but for conferences.
+
 Decided to wait for later changes:
 
 - the replacement of the `perms autoaccept` command by scripted handlers
   (question 8);
-- further events for the `handler` command: the `group` events with
-  `sent:group`; `state`, with a rate limit of its own (see "The avatar
-  and its session"); `money` and the session's events; and with them
-  `float`;
+- further events for the `handler` command: `state`, with a rate limit
+  of its own (see "The avatar and its session"); `money` and the
+  session's events; and with them `float`;
+- conferences: the bot drops their lines, so neither the message log nor
+  a `group:chat` event has them;
+- a notice's attachment as an `Item`, and taking it; sending a notice;
+  and a `Group` written by its name in a filter test;
 - the volume of a `sent:chat`, as an enum of its own;
 - whether a line of chat that RLV hides from the handlers is to be
   hidden in the message log too, as a blocked instant message is. It is

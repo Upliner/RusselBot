@@ -102,8 +102,8 @@ fn chat_is_for_the_handler_command() {
         "handler z: made, disabled, for sent:chat"
     );
     // Scenario "Not an event yet".
-    let reason = refused(&mut bot, "handler\tx\tevent\tgroup:chat");
-    assert!(reason.starts_with("`group:chat` is no event; the events are "), "{reason}");
+    let reason = refused(&mut bot, "handler\tx\tevent\tmoney:received");
+    assert!(reason.starts_with("`money:received` is no event; the events are "), "{reason}");
     for name in ["`chat`", "`chat:say`", "`chat:direct`", "`sent:chat`", "`sent:im`"] {
         assert!(reason.contains(name), "{name}: {reason}");
     }
@@ -325,18 +325,19 @@ fn line_of_a_handler() {
 fn a_field_of_the_other_sent_event() {
     // Scenario "A field of the other sent event" of "Sent chat events":
     // `to` is absent and `channel` is `0` for the line, `to` is Jane Doe
-    // and `channel` is absent for the message.
+    // and `channel` is absent for the message. `to` of the family is an
+    // avatar or a group, so a test and a pause key narrow it.
     let lines = [
         "line event sent",
         "line filter add $ev.channel == 0",
         "line action handler line pause reset",
         "line enable",
         "message event sent",
-        "message filter add $ev.to == jane.doe",
+        "message filter add $ev.to.Avatar == jane.doe",
         "message action handler message pause reset",
         "message enable",
         "keyed event sent",
-        "keyed pause key $ev.to",
+        "keyed pause key $ev.to.Avatar",
         "keyed action handler keyed pause reset",
         "keyed enable",
     ];
@@ -346,7 +347,7 @@ fn a_field_of_the_other_sent_event() {
         bot.take_handler_lines(),
         [
             "handler line: acting on sent:chat",
-            "handler keyed: gave up on sent:chat: `$ev.to` is absent"
+            "handler keyed: gave up on sent:chat: `$ev.to.Avatar` is absent"
         ]
     );
     assert_eq!(said(&mut bot), [(0, SAY, "hello".to_string())]);

@@ -96,6 +96,15 @@ for an avatar the restriction excepts, with every line in the chat file,
 and `say $ev.text` repeating `/78 ask 1` on channel 0 where no script
 heard it. The other kinds of chat, `recvemote` and a redirected line are
 unit-tested only.
+Handlers for [group chat](#group-chat) were run there on 2026-12-06 too
+(items 621 to 636): `!help` answered in the group and once after a new
+login, the bot's own answer coming back without firing anything, a line
+said in a group nobody had spoken in once the session was entered, two
+notices passed on by instant message, the operator's `group chat`
+counted through `sent:group`, and a handler quiet under `@recvim=n` from
+a worn object and answering again with an exception for the group, with
+every line in the group file. A stored notice, a refused session and a
+conference are unit-tested only.
 
 [RLV](#rlv) is verified by unit tests and on the local OpenSim
 (`docs/test-rig.md`, items 108 to 124, 2026-11-19), with a script of the
@@ -642,6 +651,15 @@ Configs written for earlier versions still load, but these things changed:
   up, with a line in the log, for every line the bot says. Make it for
   `sent:im` to keep it to instant messages, as `autoreply` and
   `handler NAME pause on sent:im` do.
+* A handler made for the family `sent` is handed the lines the bot says
+  in a group as well, as `sent:group` events, and its `to` is an `Avatar`
+  or a `Group` from now on. One that compares `$ev.to` in a test, has it
+  in its pause key or hands it to `handler NAME pause start` as an avatar
+  is refused by `enable`, with `Avatar | Group` in the error; in the
+  startup script that is a config error. Make it for `sent:im`, or write
+  `$ev.to.Avatar`, to keep it as it was. `autoreply` and
+  `handler NAME pause on sent:im` are made for `sent:im` and are
+  untouched.
 * Inventory offers and scripts' requests for permissions, which the bot
   used to drop unread, are written to the log and wait for
   `rslbot ctl accept`. Nothing is accepted by itself without `perms
@@ -844,7 +862,7 @@ A notice's attachment is named, never taken. A line the grid delivers back
 that the bot said itself, as OpenSim and, by all signs, Second Life do, is
 not recorded twice. Lines of conferences
 (ad-hoc sessions) are not recorded. The bot answers no group message by
-itself. The owners of the [XMPP gateway](#xmpp-gateway) get the group
+itself: only an [event handler](#group-chat) you made does. The owners of the [XMPP gateway](#xmpp-gateway) get the group
 messages from an address for each group, and can speak in a group there,
 once its `groups` channel is switched on (`xmpp enable groups`; see
 "Groups" there); otherwise none is passed to them. Under [RLV](#restrictions) `recvim`, a
@@ -2758,8 +2776,11 @@ rslbot ctl handler greet show
 | `im:system` | An instant message with neither an avatar nor an object behind it |
 | `chat:whisper`, `chat:say`, `chat:shout` | A line of local chat the avatar heard, by its volume: an avatar's, or a script's (`llWhisper`, `llSay`, `llShout`) |
 | `chat:region`, `chat:owner`, `chat:direct`, `chat:debug` | A line a script said to the whole region (`llRegionSay`), to its owner (`llOwnerSay`), to the avatar alone (`llRegionSayTo`), or on the debug channel. See [Local chat](#local-chat) |
+| `group:chat` | A line of the chat of a group the avatar is in. See [Group chat](#group-chat) |
+| `group:notice` | A group notice |
 | `sent:im` | An instant message an `im` command sent, whoever gave it: you, an XMPP owner, or a handler |
 | `sent:chat` | A line of local chat a `say`, `shout` or `whisper` command said, whoever gave it |
+| `sent:group` | A line a `group chat` command said in a group's chat, whoever gave it |
 | `placed` | The bot, [holding a place](#holding-a-place), found the avatar there: in the held region, and seated as it is to be |
 | `request:tp`, `request:tprequest`, `request:friend`, `request:inventory`, `request:group`, `request:script`, `request:experience` | A [request](#permission-requests) began to wait: a teleport offer, an avatar's request to be teleported to the bot, a friendship offer, an inventory offer, an invitation into a group, a script's request for permissions, its request to take part in an experience. See [Requests](#requests) |
 
@@ -2780,11 +2801,13 @@ handler back enable
 ```
 
 `im` stands for the three events that start with it, `chat` for the
-seven, `sent` for `sent:im` and `sent:chat`, and `request` for the seven
+seven, `group` for `group:chat` and `group:notice`, `sent` for `sent:im`,
+`sent:chat` and `sent:group`, and `request` for the seven
 that start with it. An `im` event fires for every message the bot records as `im`
 or `object` in the [IM log](#chat-and-im-logs), at once, without waiting
 for a name. It does not fire for a message RLV `recvim` hides, nor for
-what is not recorded: group chat, typing notices, offers, and the
+what is not recorded there: group chat, which has events of its own,
+typing notices, offers, and the
 automatic responses of other viewers and bots. The reply RLV viewers send
 to a hidden message fires no `sent:im`.
 
@@ -2793,16 +2816,29 @@ to a hidden message fires no `sent:im`.
 | `type` | `string` | every event | The event's full name, such as `im:avatar` |
 | `time` | `time` | every event | When the bot learned of it |
 | `sender` | `Sender` | `im`, `chat` | Who sent the message: an `Avatar` on `im:avatar`, an `Object` on `im:object`, a `System` on `im:system`. On a `chat` event, whoever said the line: any of the three, whatever its kind |
-| `text` | `string` | `im`, `chat`, `sent` | The message, or the line as it was said. On `sent:chat`, the line as it went out |
-| `offline` | `bool` | `im` | `true` for a message stored while the avatar was offline (`fetch_offline_im`) |
-| `sent_at` | `time` | `im` | When such a message was sent; absent otherwise |
+| `sender` | `Avatar` | `group` | Who said the line or sent the notice; absent when the message does not give their UUID, as many a notice does not |
+| `group` | `Group` | `group` | The group whose chat or notice it is |
+| `text` | `string` | `im`, `chat`, `group`, `sent` | The message, the line as it was said, or the notice's text. On `sent:chat`, the line as it went out |
+| `subject`, `attachment` | `string` | `group:notice` | The notice's subject, and the name of the item attached to it; each absent for a notice without one |
+| `offline` | `bool` | `im`, `group:notice` | `true` for a message or a notice stored while the avatar was offline (`fetch_offline_im`) |
+| `sent_at` | `time` | `im`, `group:notice` | When such a message or notice was sent; absent otherwise |
 | `to` | `Avatar` | `sent:im` | The recipient |
+| `to` | `Group` | `sent:group` | The group the line was said in |
 | `channel` | `channel` | `sent:chat` | The channel the line was said on |
-| `auto` | `bool` | `sent` | `true` for an automatic response; always `false` on `sent:chat` |
+| `auto` | `bool` | `sent` | `true` for an automatic response; always `false` on `sent:chat` and `sent:group` |
 | `by` | `SentBy` | `sent` | `operator` for a command of yours, `handler` for one of a handler's action |
 
 A handler for the family `sent` can read both `to` and `channel`: each is
-absent on the event that does not carry it.
+absent on the event that does not carry it. Its `to` is an `Avatar` or a
+`Group`, by the event: `$ev.to.kind` is `avatar` or `group`, and
+`$ev.to.Avatar` and `$ev.to.Group` narrow it as a member's name narrows a
+sender, each absent when `to` is the other. By itself it fits no place
+that asks for an `Avatar` or for a `Group`, and no test compares it:
+`enable` refuses `handler greet pause start $ev.to` in a handler for
+`sent`, and takes it in one for `sent:im`, or as `$ev.to.Avatar`. A
+handler for the family `group` reads what only a notice has, `subject`,
+`attachment`, `offline` and `sent_at`, as fields that are absent on a
+line of chat.
 
 | Type | Fields |
 |---|---|
@@ -3245,12 +3281,14 @@ An action may use:
 |---|---|
 | `im [--type TYPE] AVATAR MESSAGE...` | The avatar is a value of the type `Avatar`, or written out as for `rslbot ctl im`. The message is words and `string` values, joined with single spaces. Without `--type` the message is an automatic response, see [Talking](#talking) |
 | `say WORD...`, `shout WORD...`, `whisper WORD...` | One line of local chat: words and `string` values, joined with single spaces, said as the command of that name says it. The first word of `say`, when it is written out, is read as [the chat bar reads it](#talking): `say /5 open` speaks on channel 5. See [Local chat](#local-chat) |
+| `group chat GROUP MESSAGE...` | One line in a group's chat. The group is a value of the type `Group`, such as `$ev.group`, or written out as for `rslbot ctl group chat`. The message is words and `string` values, joined with single spaces. No other form of `group` is for an action. See [Group chat](#group-chat) |
 | `handler NAME pause start KEY...`, `handler NAME pause reset` | On the handler itself, the one it depends on, and those that depend on that one |
 | `accept $ev`, `decline $ev` | In a handler for a `request` event: accepts or declines the request the event tells of. See [Requests](#requests) |
 
 Every other command is refused when the action is set. A handler for a
-`sent` event may use none of `im`, `say`, `shout` and `whisper`: what it
-sent would fire it, or another handler for a `sent` event, again.
+`sent` event may use none of `im`, `say`, `shout`, `whisper` and
+`group chat`: what it sent would fire it, or another handler for a `sent`
+event, again.
 
 A command of an action is the handler's, not yours. [RLV
 restrictions](#restrictions) apply to it as to what the bot does by
@@ -3451,6 +3489,112 @@ other in chat go on until the [rate limit](#rate-limit) disables the
 handler, 50 lines later. Give a handler that speaks in public a pause
 keyed on the speaker and a lower rate limit, as the one above has.
 
+#### Group chat
+
+A `group:chat` event fires for every line the bot records as `chat` in
+the [group file](#group-chat-and-notices), when the line arrives, and a
+`group:notice` event for every notice. Both carry the group as `group`,
+who said or sent it as `sender` and the line or the notice's text as
+`text`. An action can answer in the group:
+
+```toml
+startup = '''
+handler help event group:chat
+handler help filter add $ev.text == "!help"
+handler help pause period 1m
+handler help pause key $ev.group
+handler help rate limit 10
+handler help action group chat $ev.group I answer !help
+handler help enable
+'''
+```
+
+When somebody says `!help` in the chat of a group the avatar is in, the
+avatar says `I answer !help` there, and no more than once a minute in
+each group.
+
+A notice has its `subject` and the name of its `attachment` as well, each
+absent for a notice without one, `offline`, and `sent_at` for a stored
+one. This handler passes the notices on by instant message:
+
+```toml
+startup = '''
+handler notices event group:notice
+handler notices filter add $ev.offline == false
+handler notices action im "Jane Doe" $ev.group.name has a notice: $ev.subject
+handler notices enable
+'''
+```
+
+The notices the grid stored while the avatar was offline all arrive at
+the login, each with `offline` as `true`, and the test keeps them out.
+OpenSim marks every notice as stored: the bot takes one sent less than a
+minute ago for a live one, as the group file does. A notice without a
+subject gives its firing up, with a line in the log, since the action
+reads `$ev.subject`; `$ev.text` is there on every notice. The attachment
+is named, never taken.
+
+No `group` event fires for:
+
+* **A line RLV blocks.** Under `recvim` a line of group chat is recorded
+  as `(blocked by RLV: recvim)`, and no handler is handed it; with an
+  exception for the group, `recvim:GROUP`, it is heard again. A notice is
+  never blocked. See [Restrictions](#restrictions).
+* **What the avatar itself said.** A grid delivers the avatar's own line
+  back to it; the bot records it once, as `chat_out`, and `sent:group`
+  stands for it, so a handler for `group:chat` never hears what its own
+  action, another handler or you said.
+* Lines of conferences (ad-hoc sessions), which the bot does not record,
+  typing notices and the grid's messages about who is in a session.
+
+`sent:group` fires for every line a `group chat` command hands to the
+simulator, whoever gave the command: you, an XMPP owner through the
+group's address, the web page, or a handler. Its `to` is the group. A
+line that waits while the bot enters the group's session fires when it
+has gone out, and a refused one fires none.
+
+```
+handler count filter add $ev.to.name == Builders
+handler count filter add $ev.by == operator
+```
+
+**The word after `group chat` names the group, and nothing an event
+carries can unless the action hands it over as a `Group`.** Written out,
+the group is what `rslbot ctl group chat` takes: its UUID, or its whole
+name, in quotes when it has several words. It is read when the action is
+carried out, not by `enable`, as the avatar's groups are not known before
+the first login and change afterwards: a name that no group of the avatar
+has, or that two have, is then a refused command. A value has to be a
+`Group`, `$ev.group` in a handler for a `group` event, and names its
+group by the UUID. No word of the message is read for a group:
+
+```
+handler tell action group chat "Night Owls" $ev.sender.name wrote: $ev.text
+handler parrot action group chat $ev.group $ev.text
+```
+
+The first, in a handler for `im:avatar`, says `Jane Doe wrote: hi` in
+`Night Owls` when Jane Doe sends the bot `hi`. The second says `Dancers
+hello` in `Builders` when somebody says `Dancers hello` there, and
+nothing in `Dancers`. The line is checked as `group chat` checks it, so
+one that comes out empty or longer than 1023 bytes is refused and the
+action has failed, and it is held to RLV as the command is: under
+`sendim` nothing is said, unless an exception names the group. In a
+group nobody has spoken in since the login the bot enters the chat
+session first, which takes up to 10 seconds: the action waits for the
+command's answer, its next command starts after that, and the handler's
+other firings wait behind it.
+
+**Every member of a group can fire a handler for `group:chat`**, and a
+group can have many. Test the group and who speaks, `$ev.group` and
+`$ev.sender`, beside what is said, and give a handler that speaks in a
+group a pause and a lower rate limit, as the one above has. Group chat
+has no mark of an automatic response: two bots in one group that answer
+each other go on until the [rate limit](#rate-limit) disables the
+handler, 50 lines later. A test on `$ev.group.name` does not hold for a
+notice of a group the bot does not list, whose name it does not know;
+`$ev.group in $groups` and a test by the UUID need no name.
+
 #### Handlers in the log
 
 ```
@@ -3464,6 +3608,10 @@ handler tp: accept tp #7 refused: unsit, held by Collar <...>
 handler help: acting on chat:say
 handler: said on channel 0: I answer !help and !time
 handler help: say hello refused: sendchat, held by Collar <...>
+handler help: acting on group:chat
+handler help: group chat Builders <...> hello refused: nothing said in "Builders" <...>: sendim, held by Collar <...>
+handler tell: group chat Builders hello refused: the avatar is in no group named "Builders"
+handler notices: gave up on group:notice: `$ev.subject` is absent
 ```
 
 The log has a line for every action a handler starts, for every request
@@ -3476,6 +3624,9 @@ no longer waited when the handler's turn came. A request a handler
 answered has no line of the bot's own: neither that it waits nor
 `control: accept` or `control: decline`. A line of chat an action says
 has the line your own `say` gets, with `handler` in place of `control`.
+A line an action says in a group has no line of the handlers' beside
+`acting on`: it is in the [group log](#group-chat-and-notices) as
+`chat_out`, like your own.
 
 ### Autoreplies
 

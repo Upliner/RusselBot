@@ -8,6 +8,7 @@
 
 use crate::autoreply::{format_duration, parse_duration};
 use crate::commands::{self, whom};
+use crate::grouplog::{self, GroupMessage};
 use crate::payments::MAX_AMOUNT;
 use crate::perms;
 use crate::persist::SitState;
@@ -348,10 +349,45 @@ const CHAT: [Field; 4] = [
     has("sender", Type::Sender),
     has("text", Type::String),
 ];
+/// A line of a group's chat: who said it is absent where the line names
+/// nobody.
+const GROUP_CHAT: [Field; 5] = [
+    has("type", Type::String),
+    has("time", Type::Time),
+    has("group", Type::Group),
+    may("sender", Type::Avatar),
+    has("text", Type::String),
+];
+/// A group notice: what a line has, and what only a notice has. The
+/// sender is absent where the notice does not give their UUID.
+const GROUP_NOTICE: [Field; 9] = [
+    has("type", Type::String),
+    has("time", Type::Time),
+    has("group", Type::Group),
+    may("sender", Type::Avatar),
+    has("text", Type::String),
+    may("subject", Type::String),
+    may("attachment", Type::String),
+    has("offline", Type::Bool),
+    may("sent_at", Type::Time),
+];
+/// The family: what both have, and what a notice has as fields that only
+/// some of them carry.
+const GROUP_HEARD: [Field; 9] = [
+    has("type", Type::String),
+    has("time", Type::Time),
+    has("group", Type::Group),
+    may("sender", Type::Avatar),
+    has("text", Type::String),
+    may("subject", Type::String),
+    may("attachment", Type::String),
+    may("offline", Type::Bool),
+    may("sent_at", Type::Time),
+];
 const SENT_IM: [Field; 6] = [
     has("type", Type::String),
     has("time", Type::Time),
-    has("to", Type::Avatar),
+    narrowed("to", Type::Avatar, Type::Owner),
     has("text", Type::String),
     has("auto", Type::Bool),
     has("by", Type::SentBy),
@@ -364,12 +400,21 @@ const SENT_CHAT: [Field; 6] = [
     has("auto", Type::Bool),
     has("by", Type::SentBy),
 ];
-/// The family: what both have, and what one of them has as a field that
-/// only some of them carry.
+const SENT_GROUP: [Field; 6] = [
+    has("type", Type::String),
+    has("time", Type::Time),
+    narrowed("to", Type::Group, Type::Owner),
+    has("text", Type::String),
+    has("auto", Type::Bool),
+    has("by", Type::SentBy),
+];
+/// The family: what all three have, and what some of them have as a
+/// field that only some of them carry. `to` is the avatar of a `sent:im`
+/// or the group of a `sent:group`.
 const SENT: [Field; 7] = [
     has("type", Type::String),
     has("time", Type::Time),
-    may("to", Type::Avatar),
+    may("to", Type::Owner),
     has("text", Type::String),
     may("channel", Type::Channel),
     has("auto", Type::Bool),
@@ -438,7 +483,7 @@ const REQUEST: [Field; 14] = request_fields(
 /// events, and the families that stand for the events below them. The
 /// `state`, `moved`, `teleport` and `placement` events are not among
 /// them: they are for handlers written in Rust.
-static EVENTS: [EventDef; 24] = [
+static EVENTS: [EventDef; 28] = [
     plain("im", &IM),
     plain("im:avatar", &IM_AVATAR),
     plain("im:object", &IM_OBJECT),
@@ -451,9 +496,13 @@ static EVENTS: [EventDef; 24] = [
     plain("chat:region", &CHAT),
     plain("chat:owner", &CHAT),
     plain("chat:direct", &CHAT),
+    plain("group", &GROUP_HEARD),
+    plain("group:chat", &GROUP_CHAT),
+    plain("group:notice", &GROUP_NOTICE),
     plain("sent", &SENT),
     plain("sent:im", &SENT_IM),
     plain("sent:chat", &SENT_CHAT),
+    plain("sent:group", &SENT_GROUP),
     plain("placed", &PLACED),
     asking("request", &REQUEST),
     asking("request:tp", &REQUEST_AVATAR),
@@ -1004,6 +1053,14 @@ pub struct Group {
 }
 
 impl Group {
+    /// A group with the name the bot knows for it, if it knows one.
+    pub fn new(uuid: Uuid, name: &str) -> Group {
+        Group {
+            uuid,
+            name: known_text(name),
+        }
+    }
+
     fn value(&self) -> Value {
         Value::group(self.uuid, self.name.as_deref().unwrap_or_default())
     }
@@ -1154,6 +1211,48 @@ pub struct SentChat {
     /// The channel it was said on.
     pub channel: i32,
     /// The line as it went out.
+    pub text: String,
+    pub by: SentBy,
+}
+
+/// What a group message the avatar received is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupKind {
+    /// A line of the group's chat.
+    Chat,
+    Notice,
+}
+
+/// A group message the avatar received: `group:chat` or `group:notice`,
+/// by its kind. Never a line the avatar said itself, nor one RLV blocks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupHeard {
+    /// When the bot took the message, in seconds since 1970.
+    pub time: u64,
+    pub kind: GroupKind,
+    /// The group whose chat or notice it is.
+    pub group: Group,
+    /// Who said or sent it; absent where the message does not give their
+    /// UUID.
+    pub sender: Option<Avatar>,
+    pub text: String,
+    /// A notice's subject, where it has one.
+    pub subject: Option<String>,
+    /// The name of the item attached to a notice, where it has one.
+    pub attachment: Option<String>,
+    /// A notice the grid stored while the avatar was offline.
+    pub offline: bool,
+    /// When a stored notice was sent, in seconds since 1970.
+    pub sent_at: Option<u64>,
+}
+
+/// A line a `group chat` command handed to the simulator connection:
+/// `sent:group`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SentGroup {
+    pub time: u64,
+    /// The group the line was said in.
+    pub to: Group,
     pub text: String,
     pub by: SentBy,
 }
@@ -1551,8 +1650,10 @@ impl Request {
 pub enum Event {
     Im(Im),
     Chat(Chat),
+    Group(GroupHeard),
     SentIm(SentIm),
     SentChat(SentChat),
+    SentGroup(SentGroup),
     State(StateChange),
     Moved(Moved),
     Teleport(TeleportEnded),
@@ -1583,8 +1684,13 @@ impl Event {
                 ChatKind::Owner => "chat:owner",
                 ChatKind::Direct => "chat:direct",
             },
+            Event::Group(heard) => match heard.kind {
+                GroupKind::Chat => "group:chat",
+                GroupKind::Notice => "group:notice",
+            },
             Event::SentIm(_) => "sent:im",
             Event::SentChat(_) => "sent:chat",
+            Event::SentGroup(_) => "sent:group",
             Event::State(_) => "state",
             Event::Moved(moved) => match moved.kind {
                 MoveKind::Tp => "moved:tp",
@@ -1614,8 +1720,10 @@ impl Event {
         match self {
             Event::Im(im) => im.time,
             Event::Chat(chat) => chat.time,
+            Event::Group(heard) => heard.time,
             Event::SentIm(sent) => sent.time,
             Event::SentChat(sent) => sent.time,
+            Event::SentGroup(sent) => sent.time,
             Event::State(change) => change.time,
             Event::Moved(moved) => moved.time,
             Event::Teleport(ended) => ended.time,
@@ -1636,6 +1744,24 @@ impl Event {
                 ("sent_at", im.sent_at.map_or(Value::Absent, Value::Time)),
             ],
             Event::Chat(chat) => vec![("sender", chat.sender.value()), ("text", Value::Text(chat.text.clone()))],
+            Event::Group(heard) => {
+                let text = |text: &Option<String>| text.clone().map_or(Value::Absent, Value::Text);
+                let mut fields = vec![
+                    ("group", heard.group.value()),
+                    ("sender", heard.sender.as_ref().map_or(Value::Absent, Avatar::value)),
+                    ("text", Value::Text(heard.text.clone())),
+                ];
+                // What only a notice has is absent on a line of chat.
+                if heard.kind == GroupKind::Notice {
+                    fields.extend([
+                        ("subject", text(&heard.subject)),
+                        ("attachment", text(&heard.attachment)),
+                        ("offline", Value::Bool(heard.offline)),
+                        ("sent_at", heard.sent_at.map_or(Value::Absent, Value::Time)),
+                    ]);
+                }
+                fields
+            }
             Event::SentIm(sent) => vec![
                 ("to", sent.to.value()),
                 ("text", Value::Text(sent.text.clone())),
@@ -1646,6 +1772,13 @@ impl Event {
             Event::SentChat(sent) => vec![
                 ("text", Value::Text(sent.text.clone())),
                 ("channel", Value::Channel(sent.channel)),
+                ("auto", Value::Bool(false)),
+                ("by", Value::Enum(Type::SentBy, sent.by.name())),
+            ],
+            // Nor is what a `group chat` command says.
+            Event::SentGroup(sent) => vec![
+                ("to", sent.to.value()),
+                ("text", Value::Text(sent.text.clone())),
                 ("auto", Value::Bool(false)),
                 ("by", Value::Enum(Type::SentBy, sent.by.name())),
             ],
@@ -1717,6 +1850,45 @@ pub fn chat(message: &Message, known: &dyn Fn(Uuid) -> Option<Names>, time: u64)
         sender: sender(&message.source, known),
         text: message.text.clone(),
     }))
+}
+
+/// The `group` event of a group message the avatar received: a line of
+/// a group's chat or a notice, with the names the message gives; none
+/// for a line the bot said. `known` gives the display name of an avatar
+/// the bot has looked up before; `time` is when the bot took the
+/// message, and a stored notice says when it was sent. Whether the
+/// message fires an event at all is the commands' to say.
+pub fn group(message: &GroupMessage, known: &dyn Fn(Uuid) -> Option<Names>, time: u64) -> Option<Event> {
+    let kind = match message.kind {
+        grouplog::Kind::Chat => GroupKind::Chat,
+        grouplog::Kind::Notice => GroupKind::Notice,
+        grouplog::Kind::ChatOut => return None,
+    };
+    let sender = message
+        .avatar
+        .map(|uuid| Avatar::new(uuid, &message.avatar_name, known(uuid).as_ref()));
+    Some(Event::Group(GroupHeard {
+        time,
+        kind,
+        group: Group::new(message.group, &message.group_name),
+        sender,
+        text: message.text.clone(),
+        subject: known_text(&message.subject),
+        attachment: known_text(&message.attachment),
+        offline: message.offline,
+        sent_at: message.offline.then_some(message.time),
+    }))
+}
+
+/// The `sent:group` event of a line a `group chat` command said, as it
+/// was recorded, for a command of `origin`.
+pub fn sent_group(said: &GroupMessage, origin: commands::Origin, time: u64) -> Event {
+    Event::SentGroup(SentGroup {
+        time,
+        to: Group::new(said.group, &said.group_name),
+        text: said.text.clone(),
+        by: origin.sent_by(),
+    })
 }
 
 /// The `sent:im` event of an instant message an `im` command sent.
@@ -1916,6 +2088,46 @@ pub mod testing {
         sent_chat(&said, 1_700_000_000)
     }
 
+    /// A line Jane said in the chat of `Builders`, as the commands
+    /// record it: without a display name.
+    pub fn line_in_builders(text: &str) -> GroupMessage {
+        GroupMessage {
+            avatar: Some(jane()),
+            display_name: String::new(),
+            ..grouplog::testing::chat(text)
+        }
+    }
+
+    /// A notice Jane sent `Builders`, with this subject and this text.
+    pub fn notice_to_builders(subject: &str, text: &str) -> GroupMessage {
+        GroupMessage {
+            kind: grouplog::Kind::Notice,
+            subject: subject.to_string(),
+            ..line_in_builders(text)
+        }
+    }
+
+    /// The `group` event of a group message the avatar received.
+    pub fn group_of(message: &GroupMessage) -> Event {
+        group(message, &nobody, 1_700_000_000).expect("a message the avatar received")
+    }
+
+    /// The `group:chat` event of a line Jane said in `Builders`.
+    pub fn jane_in_builders(text: &str) -> Event {
+        group_of(&line_in_builders(text))
+    }
+
+    /// The `sent:group` event of a line a command of `origin` said in
+    /// `Builders`.
+    pub fn said_in_builders(text: &str, origin: commands::Origin) -> Event {
+        let said = GroupMessage {
+            kind: grouplog::Kind::ChatOut,
+            avatar_name: String::new(),
+            ..line_in_builders(text)
+        };
+        sent_group(&said, origin, 1_700_000_000)
+    }
+
     pub fn path(text: &str) -> Vec<String> {
         text.split('.').filter(|step| !step.is_empty()).map(str::to_string).collect()
     }
@@ -1958,15 +2170,29 @@ mod tests {
 
     #[test]
     fn only_the_names_of_the_table_are_events() {
-        for name in ["im", "im:avatar", "im:object", "im:system", "sent", "sent:im", "sent:chat", "chat"] {
+        for name in [
+            "im",
+            "im:avatar",
+            "im:object",
+            "im:system",
+            "sent",
+            "sent:im",
+            "sent:chat",
+            "sent:group",
+            "chat",
+            "group",
+            "group:chat",
+            "group:notice",
+        ] {
             assert!(event(name).is_some(), "{name}");
         }
         for name in [
             "request:money",
             "request:",
             "requests",
-            "sent:group",
-            "group:chat",
+            "money:received",
+            "group:conference",
+            "groups",
             "chat:own",
             "im:",
             "",
@@ -2012,8 +2238,10 @@ mod tests {
 
     #[test]
     fn a_sent_event_has_its_fields_with_their_types() {
+        // `to` of the family is an avatar or a group; see "the family
+        // sent" below.
+        assert_eq!(ty("sent:im", "to"), Ok(Type::Avatar));
         for name in ["sent", "sent:im"] {
-            assert_eq!(ty(name, "to"), Ok(Type::Avatar));
             assert_eq!(ty(name, "to.uuid"), Ok(Type::Uuid));
             assert_eq!(ty(name, "text"), Ok(Type::String));
             assert_eq!(ty(name, "auto"), Ok(Type::Bool));
@@ -3808,9 +4036,9 @@ mod tests {
     }
 
     #[test]
-    fn the_family_sent_has_the_fields_of_both_and_each_event_its_own() {
+    fn the_family_sent_has_the_fields_of_all_and_each_event_its_own() {
         // Scenario "A field of the other sent event" of "Sent chat
-        // events", on the records: what one of the two carries is absent
+        // events", on the records: what one of them carries is absent
         // on the other.
         let said = said_on(0, "hello", commands::Origin::Operator);
         assert_eq!(at(&said, "to"), Value::Absent);
@@ -3820,16 +4048,263 @@ mod tests {
         assert_eq!(at(&sent, "to.uuid"), Value::Uuid(jane()));
         assert_eq!(at(&sent, "to.name"), text("Jane Doe"));
         assert_eq!(at(&sent, "channel"), Value::Absent);
-        // A handler for the family reads both, by their types.
-        assert_eq!(ty("sent", "to"), Ok(Type::Avatar));
+        // A handler for the family reads both, by their types: `to` is
+        // an avatar or a group there.
+        assert_eq!(ty("sent", "to"), Ok(Type::Owner));
         assert_eq!(ty("sent", "to.uuid"), Ok(Type::Uuid));
         assert_eq!(ty("sent", "channel"), Ok(Type::Channel));
         for field in ["type", "time", "text", "auto", "by"] {
             assert_eq!(ty("sent", field), ty("sent:im", field), "{field}");
             assert_eq!(ty("sent", field), ty("sent:chat", field), "{field}");
+            assert_eq!(ty("sent", field), ty("sent:group", field), "{field}");
         }
         // One for `sent:im` reads `$ev.to` as it did, and no channel.
         assert_eq!(ty("sent:im", "to"), Ok(Type::Avatar));
+        assert_eq!(ty("sent:im", "to.display_name"), Ok(Type::String));
         assert!(ty("sent:im", "channel").unwrap_err().contains("`channel`"));
+    }
+
+    // ---------------------------------------------------- group messages
+
+    use crate::grouplog::{self, GroupMessage};
+
+    /// 09:00 and 10:00 of one day, in seconds since 1970.
+    const NINE: u64 = 1_796_115_600;
+    const TEN: u64 = NINE + 3600;
+
+    #[test]
+    fn a_line_of_group_chat_names_its_group_and_who_said_it() {
+        // Scenario "Someone speaks in a group" of "Group chat events",
+        // as the record of the event reads.
+        let event = jane_in_builders("anyone around?");
+        assert_eq!(event.name(), "group:chat");
+        assert_eq!(event.time(), 1_700_000_000);
+        assert_eq!(at(&event, "type"), text("group:chat"));
+        assert_eq!(at(&event, "group.name"), text("Builders"));
+        assert_eq!(at(&event, "group.uuid"), Value::Uuid(grouplog::testing::builders()));
+        assert_eq!(at(&event, "sender.name"), text("Jane Doe"));
+        assert_eq!(at(&event, "sender.uuid"), Value::Uuid(jane()));
+        assert_eq!(at(&event, "text"), text("anyone around?"));
+        // What only a notice has is absent on a line.
+        for field in ["subject", "attachment", "offline", "sent_at"] {
+            assert_eq!(at(&event, field), Value::Absent, "{field}");
+        }
+        // A line that names nobody has no sender.
+        let nameless = GroupMessage {
+            avatar: None,
+            avatar_name: String::new(),
+            ..line_in_builders("hello")
+        };
+        let event = group_of(&nameless);
+        assert_eq!(at(&event, "sender"), Value::Absent);
+        assert_eq!(at(&event, "sender.name"), Value::Absent);
+        assert_eq!(at(&event, "group.name"), text("Builders"));
+    }
+
+    #[test]
+    fn a_speaker_the_bot_never_looked_up_has_no_display_name() {
+        // Scenario "Display name not known yet" of "Group chat events".
+        let event = jane_in_builders("hello");
+        assert_eq!(at(&event, "sender.name"), text("Jane Doe"));
+        assert_eq!(at(&event, "sender.display_name"), Value::Absent);
+        // One the bot has looked up carries the name it knows.
+        let known = |id: Uuid| {
+            (id == jane()).then(|| Names {
+                legacy: "Jane Doe".to_string(),
+                display: "JD".to_string(),
+            })
+        };
+        let event = group(&line_in_builders("hello"), &known, 1_700_000_000).unwrap();
+        assert_eq!(at(&event, "sender.display_name"), text("JD"));
+    }
+
+    #[test]
+    fn a_notice_has_its_subject_and_its_text() {
+        // Scenario "Notice" of "Group notice events".
+        let event = group_of(&notice_to_builders("Meeting", "Tonight at eight"));
+        assert_eq!(event.name(), "group:notice");
+        assert_eq!(at(&event, "type"), text("group:notice"));
+        assert_eq!(at(&event, "subject"), text("Meeting"));
+        assert_eq!(at(&event, "text"), text("Tonight at eight"));
+        assert_eq!(at(&event, "offline"), Value::Bool(false));
+        assert_eq!(at(&event, "attachment"), Value::Absent);
+        assert_eq!(at(&event, "sent_at"), Value::Absent);
+        assert_eq!(at(&event, "group.name"), text("Builders"));
+        assert_eq!(at(&event, "sender.name"), text("Jane Doe"));
+    }
+
+    #[test]
+    fn a_notice_names_what_is_attached_to_it() {
+        // Scenario "Notice with an attachment".
+        let notice = GroupMessage {
+            attachment: "Agenda".to_string(),
+            ..notice_to_builders("Meeting", "Tonight at eight")
+        };
+        assert_eq!(at(&group_of(&notice), "attachment"), text("Agenda"));
+    }
+
+    #[test]
+    fn an_empty_subject_and_an_empty_attachment_are_absent() {
+        // Scenario "Notice without a subject", as far as the event goes:
+        // no test on an absent value holds.
+        let event = group_of(&notice_to_builders("", "Tonight at eight"));
+        assert_eq!(at(&event, "subject"), Value::Absent);
+        assert_eq!(at(&event, "attachment"), Value::Absent);
+        assert_eq!(within(&at(&event, "subject"), &text("meeting"), Place::Inside), None);
+        let Event::Group(heard) = event else {
+            panic!("a group event");
+        };
+        assert_eq!((heard.subject, heard.attachment), (None, None));
+    }
+
+    #[test]
+    fn a_stored_notice_says_when_it_was_sent() {
+        // Scenario "Stored notice": sent at 09:00, fetched at 10:00.
+        let stored = GroupMessage {
+            time: NINE,
+            offline: true,
+            ..notice_to_builders("Meeting", "Tonight at eight")
+        };
+        let event = group(&stored, &nobody, TEN).unwrap();
+        assert_eq!(at(&event, "offline"), Value::Bool(true));
+        assert_eq!(at(&event, "sent_at"), Value::Time(NINE));
+        assert_eq!(at(&event, "time"), Value::Time(TEN));
+        assert_eq!(event.time(), TEN);
+    }
+
+    #[test]
+    fn a_notice_that_does_not_name_its_sender_has_none() {
+        // Scenario "Sender not named".
+        let notice = GroupMessage {
+            avatar: None,
+            ..notice_to_builders("Meeting", "Tonight at eight")
+        };
+        let event = group_of(&notice);
+        assert_eq!(at(&event, "sender"), Value::Absent);
+        assert_eq!(at(&event, "group.uuid"), Value::Uuid(grouplog::testing::builders()));
+        // A group the bot does not list has no name, and still a UUID.
+        let unlisted = GroupMessage {
+            group_name: String::new(),
+            ..notice
+        };
+        let event = group_of(&unlisted);
+        assert_eq!(at(&event, "group.name"), Value::Absent);
+        assert_eq!(at(&event, "group.uuid"), Value::Uuid(grouplog::testing::builders()));
+    }
+
+    #[test]
+    fn a_line_the_bot_said_is_no_group_event() {
+        let said = GroupMessage {
+            kind: grouplog::Kind::ChatOut,
+            ..line_in_builders("hi")
+        };
+        assert_eq!(group(&said, &nobody, 1_700_000_000), None);
+    }
+
+    #[test]
+    fn the_group_events_have_their_fields_with_their_types() {
+        assert!(covers("group", "group:notice") && covers("group", "group:chat"));
+        assert!(!covers("group:chat", "group:notice") && !covers("group", "groups:x"));
+        assert!(!covers("group", "sent:group") && !covers("group", "request:group"));
+        for name in ["group", "group:chat", "group:notice"] {
+            assert_eq!(ty(name, ""), Ok(Type::Event), "{name}");
+            assert_eq!(ty(name, "type"), Ok(Type::String), "{name}");
+            assert_eq!(ty(name, "time"), Ok(Type::Time), "{name}");
+            assert_eq!(ty(name, "group"), Ok(Type::Group), "{name}");
+            assert_eq!(ty(name, "group.name"), Ok(Type::String), "{name}");
+            assert_eq!(ty(name, "sender"), Ok(Type::Avatar), "{name}");
+            assert_eq!(ty(name, "sender.display_name"), Ok(Type::String), "{name}");
+            assert_eq!(ty(name, "text"), Ok(Type::String), "{name}");
+        }
+        // What a notice has, the family has as well.
+        for name in ["group", "group:notice"] {
+            assert_eq!(ty(name, "subject"), Ok(Type::String), "{name}");
+            assert_eq!(ty(name, "attachment"), Ok(Type::String), "{name}");
+            assert_eq!(ty(name, "offline"), Ok(Type::Bool), "{name}");
+            assert_eq!(ty(name, "sent_at"), Ok(Type::Time), "{name}");
+        }
+        // A line of chat has none of it.
+        for field in ["subject", "attachment", "offline", "sent_at"] {
+            let reason = ty("group:chat", field).unwrap_err();
+            assert!(reason.contains(&format!("`{field}`")), "{reason}");
+        }
+        let listed = event_names();
+        for name in ["`group`", "`group:chat`", "`group:notice`", "`sent:group`"] {
+            assert!(listed.contains(name), "{listed}");
+        }
+    }
+
+    // ------------------------------------------------- sent group chat
+
+    #[test]
+    fn a_line_said_in_a_group_says_where_it_went_and_by_whom() {
+        let event = said_in_builders("see you at eight", commands::Origin::Operator);
+        assert_eq!(event.name(), "sent:group");
+        assert_eq!(event.time(), 1_700_000_000);
+        assert_eq!(at(&event, "type"), text("sent:group"));
+        assert_eq!(at(&event, "to.name"), text("Builders"));
+        assert_eq!(at(&event, "to.uuid"), Value::Uuid(grouplog::testing::builders()));
+        assert_eq!(at(&event, "text"), text("see you at eight"));
+        assert_eq!(at(&event, "auto"), Value::Bool(false));
+        assert_eq!(at(&event, "by"), Value::Enum(Type::SentBy, "operator"));
+        assert_eq!(at(&event, "channel"), Value::Absent);
+        let held = commands::Origin::Handler(crate::handler::Standing::Held);
+        assert_eq!(at(&said_in_builders("hi", held), "by"), Value::Enum(Type::SentBy, "handler"));
+        // The page's and the exempt command are the operator's.
+        for origin in [commands::Origin::Page, commands::Origin::Exempt] {
+            assert_eq!(at(&said_in_builders("x", origin), "by"), Value::Enum(Type::SentBy, "operator"));
+        }
+        // The row of the table.
+        assert_eq!(ty("sent:group", "to"), Ok(Type::Group));
+        assert_eq!(ty("sent:group", "to.name"), Ok(Type::String));
+        assert_eq!(ty("sent:group", "text"), Ok(Type::String));
+        assert_eq!(ty("sent:group", "auto"), Ok(Type::Bool));
+        assert_eq!(ty("sent:group", "by"), Ok(Type::SentBy));
+        assert!(ty("sent:group", "channel").unwrap_err().contains("`channel`"));
+        // Narrowed from the union, as a sender is: its steps can be
+        // taken, and what only an avatar has reads as absent.
+        assert_eq!(ty("sent:group", "to.kind"), Ok(Type::EntityKind));
+        assert_eq!(at(&event, "to.display_name"), Value::Absent);
+        assert!(covers("sent", "sent:group") && !covers("sent:im", "sent:group"));
+    }
+
+    #[test]
+    fn to_of_a_sent_event_says_which_of_the_two_it_is() {
+        // Scenario "Which of the two" of "Whom a sent event went to", as
+        // the records read.
+        let group = Value::Enum(Type::EntityKind, "group");
+        let in_group = said_in_builders("hi", commands::Origin::Operator);
+        let to_jane = sent_to_jane("hi", false, SentBy::Operator);
+        let said = said_on(0, "hi", commands::Origin::Operator);
+        assert_eq!(ty("sent", "to.kind"), Ok(Type::EntityKind));
+        assert_eq!(at(&in_group, "to.kind"), group);
+        assert_eq!(equal(&at(&in_group, "to.kind"), &group), Some(true));
+        assert_eq!(at(&to_jane, "to.kind"), Value::Enum(Type::EntityKind, "avatar"));
+        assert_eq!(equal(&at(&to_jane, "to.kind"), &group), Some(false));
+        // A line of local chat went to nobody: no test on it holds.
+        assert_eq!(at(&said, "to.kind"), Value::Absent);
+        assert_eq!(equal(&at(&said, "to.kind"), &group), None);
+    }
+
+    #[test]
+    fn a_members_name_narrows_to_of_a_sent_event() {
+        // Scenario "Narrowed to the avatar" of "Whom a sent event went
+        // to".
+        assert_eq!(ty("sent", "to.Avatar"), Ok(Type::Avatar));
+        assert_eq!(ty("sent", "to.Avatar.uuid"), Ok(Type::Uuid));
+        assert_eq!(ty("sent", "to.Group"), Ok(Type::Group));
+        assert_eq!(ty("sent", "to.display_name"), Ok(Type::String));
+        assert!(ty("sent", "to.Object").unwrap_err().contains("`Object`"));
+        let in_group = said_in_builders("hi", commands::Origin::Operator);
+        let to_jane = sent_to_jane("hi", false, SentBy::Operator);
+        assert_eq!(at(&to_jane, "to.Avatar.uuid"), Value::Uuid(jane()));
+        assert_eq!(at(&in_group, "to.Avatar.uuid"), Value::Absent);
+        assert_eq!(at(&in_group, "to.Group.uuid"), Value::Uuid(grouplog::testing::builders()));
+        assert_eq!(at(&to_jane, "to.Group.uuid"), Value::Absent);
+        // A field only an avatar has is absent on a group.
+        assert_eq!(at(&in_group, "to.display_name"), Value::Absent);
+        // The union fits neither an avatar nor a group by itself.
+        assert!(!Type::Owner.fits(Type::Avatar) && !Type::Owner.fits(Type::Group));
+        assert!(Type::Avatar.fits(Type::Owner) && Type::Group.fits(Type::Owner));
     }
 }

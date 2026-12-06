@@ -143,5 +143,5 @@ For a handler made for the family `sent`, `to` SHALL be an `Avatar` or a `Group`
 - **THEN** the value is Jane Doe's UUID for an instant message to her and absent for a line said in `Builders`
 
 #### Scenario: No avatar by itself
-- **WHEN** `greet` for `im:avatar` has the pause key `$ev.sender`, `greet:seen` is for `sent` and has the action `handler greet pause start $ev.to`, and `handler greet enable` is run
+- **WHEN** `greet` for `im:avatar` has the pause key `$ev.sender`, `greet:seen` is for `sent` and has the action `handler greet pause start $ev.to`, and `handler greet:seen enable` is run
 - **THEN** the command is answered with an error naming `greet:seen`, `Avatar | Group` and `Avatar`; with `greet:seen` made for `sent:im` it succeeds

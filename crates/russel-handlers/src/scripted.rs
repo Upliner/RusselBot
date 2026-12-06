@@ -15,7 +15,9 @@ use lists::Lists;
 use russel_core::autoreply::{self, format_duration, parse_duration};
 use russel_core::commands::{self, Origin, Prefix};
 use russel_core::config::Config;
-use russel_core::control::{AutoreplyRequest, FilterOp, HandlerForm, HandlerRequest, ImType, ListRequest, OpKind, Request, Response};
+use russel_core::control::{
+    AutoreplyRequest, FilterOp, GroupRequest, HandlerForm, HandlerRequest, ImType, ListRequest, OpKind, Request, Response,
+};
 use russel_core::events::{self, Event, EventDef, Key, Place, Record, Type, Value};
 use russel_core::handler::{Act, Job, Standing, View};
 use russel_core::startup;
@@ -36,8 +38,9 @@ const AUTOREPLY: &str = "autoreply";
 const MAX_NAME: usize = 32;
 
 /// The commands an action may use, as an error lists them.
-const ACTION_COMMANDS: &str = "an action may use `im`, `say`, `shout` and `whisper`, `accept $ev` and `decline $ev` in a \
-     handler for a request, and `handler NAME pause start` and `handler NAME pause reset` on its own family";
+const ACTION_COMMANDS: &str = "an action may use `im`, `say`, `shout` and `whisper`, `group chat`, `accept $ev` and \
+     `decline $ev` in a handler for a request, and `handler NAME pause start` and `handler NAME pause reset` on its own \
+     family";
 
 /// What stands on the right of `in` and `not in`, as an error says it.
 const LIST_SIDE: &str = "the right of `in` and `not in` is a list's name, `$friends` or `$groups`";
@@ -275,6 +278,9 @@ enum Command {
         volume: u8,
         text: Vec<Word>,
     },
+    /// `group chat GROUP WORD...`: one line in a group's chat. The group
+    /// is written out, a name or a UUID, or a value that is a `Group`.
+    GroupChat { group: Word, text: Vec<Word> },
     /// `handler NAME pause start KEY...`
     PauseStart { handler: String, keys: Vec<Word> },
     /// `handler NAME pause reset`
@@ -314,6 +320,7 @@ impl fmt::Display for Step {
                 }
                 write!(f, " {}", words(text))
             }
+            Command::GroupChat { group, text } => write!(f, "group chat {group} {}", words(text)),
             Command::PauseStart { handler, keys } if keys.is_empty() => write!(f, "handler {handler} pause start"),
             Command::PauseStart { handler, keys } => write!(f, "handler {handler} pause start {}", words(keys)),
             Command::PauseReset { handler } => write!(f, "handler {handler} pause reset"),
@@ -733,6 +740,16 @@ impl Handlers {
                 }
             }
             [said @ ("say" | "shout" | "whisper"), ref rest @ ..] => Handlers::read_say(said, values(rest)?)?,
+            // The group is one word, and the text every word after it:
+            // no word of the text is read for a group.
+            ["group", "chat", ref rest @ ..] => match rest {
+                [group, text @ ..] if !text.is_empty() => Command::GroupChat {
+                    group: Word::read(group)?,
+                    text: values(text)?,
+                },
+                _ => return Err("`group chat` takes a group and a message: `group chat GROUP MESSAGE...`".to_string()),
+            },
+            ["group", form, ..] => return Err(format!("`group {form}` is no command for an action; {ACTION_COMMANDS}")),
             ["handler", target, ref form @ ..] => {
                 if base(target) != base(name) {
                     return Err(format!(
@@ -1144,6 +1161,23 @@ impl Handlers {
                              `sent`, again"
                                 .to_string(),
                         ));
+                    }
+                    for word in text.iter().filter(|word| !matches!(word, Word::Literal(_))) {
+                        Handlers::fits(word, ty(word).map_err(fail)?, Type::String).map_err(fail)?;
+                    }
+                }
+                Command::GroupChat { group, text } => {
+                    if events::covers("sent", handler.event.name) {
+                        return Err(fail(
+                            "a handler for `sent` says nothing: what it said would fire it, or another handler for \
+                             `sent`, again"
+                                .to_string(),
+                        ));
+                    }
+                    // A written group is read when the action is
+                    // carried out: the avatar's groups change.
+                    if !matches!(group, Word::Literal(_)) {
+                        Handlers::fits(group, ty(group).map_err(fail)?, Type::Group).map_err(fail)?;
                     }
                     for word in text.iter().filter(|word| !matches!(word, Word::Literal(_))) {
                         Handlers::fits(word, ty(word).map_err(fail)?, Type::String).map_err(fail)?;
@@ -1746,6 +1780,45 @@ impl Handlers {
                         volume: *volume,
                         text,
                     },
+                    reply,
+                    standing: Standing::Held,
+                })
+            }
+            Command::GroupChat { group, text } => {
+                // A written group goes as it is, a name or a UUID, and
+                // is read when the command is carried out; a value
+                // names its group by the UUID.
+                let (group, shown) = match group {
+                    Word::Literal(word) => (word.clone(), quote(word)),
+                    word => match word.get(&event, &me, &handler.params) {
+                        value @ Value::Record(_) => match events::key(&value) {
+                            Some(Key::Uuid(uuid)) => (uuid.to_string(), value.show()),
+                            _ => return self.give_up(index, &absent(word)),
+                        },
+                        _ => return self.give_up(index, &absent(word)),
+                    },
+                };
+                // The words joined into one line, which is the text and
+                // nothing else: none of it is read for a group.
+                let mut parts = Vec::new();
+                for word in text {
+                    match word.get(&event, &me, &handler.params) {
+                        Value::Text(part) => parts.push(part),
+                        _ => return self.give_up(index, &absent(word)),
+                    }
+                }
+                let text = parts.join(" ");
+                let (reply, answer) = mpsc::channel();
+                let running = handler.running.as_mut()?;
+                running.flight = Some(Flight {
+                    answer,
+                    described: format!("group chat {shown} {text}"),
+                    attempt: step.attempt,
+                    answered: None,
+                });
+                Some(Job {
+                    handler: handler.name.clone(),
+                    request: Request::Group(GroupRequest::Chat { group, text }),
                     reply,
                     standing: Standing::Held,
                 })

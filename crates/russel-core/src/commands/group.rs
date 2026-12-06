@@ -146,6 +146,17 @@ enum Chat {
     Entering { lines: Vec<Line>, deadline: Instant },
 }
 
+/// A group message that is an event for the handlers.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GroupFiring {
+    /// What the avatar received and may read: a line of a group's chat
+    /// that RLV did not block, or a notice.
+    Heard(GroupMessage),
+    /// A line a `group chat` command handed to the simulator connection,
+    /// and whose command it was.
+    Said(GroupMessage, Origin),
+}
+
 /// An invitation waiting for the group's profile and the inviter's UUID.
 struct Inviting {
     request: perms::Request,
@@ -182,6 +193,10 @@ pub(super) struct GroupState {
     inviting: Vec<Inviting>,
     /// Group messages for the message log to take.
     records: Vec<GroupMessage>,
+    /// Those of them that are events for the handlers, as they were
+    /// heard or said: not a line RLV blocked, whose record has another
+    /// text.
+    firing: Vec<GroupFiring>,
     /// The waiting invitations as the page was last told of them.
     invitations_seen: Vec<(Uuid, Uuid)>,
     /// The bot logged in or lost the session since the page was told.
@@ -401,7 +416,7 @@ impl Commands {
         };
         grid.group_chat(group, text, now)?;
         let time = self.wall();
-        self.group.records.push(GroupMessage {
+        let said = GroupMessage {
             time,
             kind: grouplog::Kind::ChatOut,
             group,
@@ -413,7 +428,9 @@ impl Commands {
             attachment: String::new(),
             text: text.to_string(),
             offline: false,
-        });
+        };
+        self.group.firing.push(GroupFiring::Said(said.clone(), origin));
+        self.group.records.push(said);
         if !origin.quiet() {
             self.tell(format!("{}: group chat in {words}: sent", origin.tag()));
         }
@@ -1009,11 +1026,8 @@ impl Commands {
         if !matches!(self.group.sessions.get(&session), Some(Chat::Entering { .. })) {
             self.group.sessions.insert(session, Chat::In);
         }
-        let text = match Origin::Bot.limits(grid.restrictions()).recv_group(from, session, &member.name) {
-            Ok(()) => text.to_string(),
-            Err(refusal) => format!("(blocked by RLV: {})", refusal.rule),
-        };
-        self.group.records.push(GroupMessage {
+        let blocked = Origin::Bot.limits(grid.restrictions()).recv_group(from, session, &member.name);
+        let heard = GroupMessage {
             time: self.wall(),
             kind: grouplog::Kind::Chat,
             group: session,
@@ -1023,12 +1037,24 @@ impl Commands {
             display_name: String::new(),
             subject: String::new(),
             attachment: String::new(),
-            text,
+            text: text.to_string(),
             offline: false,
-        });
+        };
+        // A line RLV blocks is recorded without its text, and is no event.
+        match blocked {
+            Ok(()) => {
+                self.group.firing.push(GroupFiring::Heard(heard.clone()));
+                self.group.records.push(heard);
+            }
+            Err(refusal) => self.group.records.push(GroupMessage {
+                text: format!("(blocked by RLV: {})", refusal.rule),
+                ..heard
+            }),
+        }
     }
 
-    /// A group notice: recorded, never answered.
+    /// A group notice: recorded, and an event for the handlers. RLV
+    /// blocks none.
     pub fn group_notice(&mut self, group: Uuid, sender: Option<Uuid>, name: &str, text: &str, bucket: &[u8], sent_at: Option<u32>) {
         let notice = grouplog::notice(text, bucket);
         let group_name = self.group.groups.get(group).map(|member| member.name.clone()).unwrap_or_default();
@@ -1036,7 +1062,7 @@ impl Commands {
         // one sent a moment ago is a live one.
         let wall = self.wall();
         let sent_at = sent_at.filter(|at| wall.saturating_sub(u64::from(*at)) > STORED_AGE);
-        self.group.records.push(GroupMessage {
+        let heard = GroupMessage {
             time: sent_at.map_or(wall, u64::from),
             kind: grouplog::Kind::Notice,
             group,
@@ -1048,12 +1074,21 @@ impl Commands {
             attachment: notice.attachment,
             text: notice.text,
             offline: sent_at.is_some(),
-        });
+        };
+        self.group.firing.push(GroupFiring::Heard(heard.clone()));
+        self.group.records.push(heard);
     }
 
     /// The group messages recorded since this was last asked.
     pub fn take_group_records(&mut self) -> Vec<GroupMessage> {
         std::mem::take(&mut self.group.records)
+    }
+
+    /// Those of the group messages recorded since this was last asked
+    /// that are events for the handlers, in the order they came: each
+    /// is a `group` or a `sent:group` event.
+    pub fn take_group_firing(&mut self) -> Vec<GroupFiring> {
+        std::mem::take(&mut self.group.firing)
     }
 
     /// The avatar's groups as the bot knows them, UUID and name, in the

@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 mod dialog;
 mod group;
+pub use group::GroupFiring;
 mod pay;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
