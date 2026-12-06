@@ -1,0 +1,164 @@
+# value-lists Specification
+
+## Purpose
+
+Lets the operator keep named lists of values that the filters of event handlers test against with `in` and `not in`, and defines the lists the bot keeps itself: the avatar's friends and its groups.
+
+## Requirements
+
+### Requirement: List command
+The control socket SHALL accept the command `list`. With no argument it SHALL answer with the lists. Otherwise its first argument SHALL be a list's name, followed by one of the forms `type TYPE`, `add VALUE...`, `remove VALUE...`, `clear`, `show` and `delete`. A command with no form, an unknown form or arguments its form does not take SHALL be answered with an error that names the forms, and SHALL change nothing.
+
+#### Scenario: Unknown form
+- **WHEN** `rslbot ctl list trusted append "Jane Doe"` is run
+- **THEN** the command exits with status 1 with a text that lists the forms of `list`
+
+#### Scenario: No form
+- **WHEN** `rslbot ctl list trusted` is run
+- **THEN** the command exits with status 1 and nothing is changed
+
+### Requirement: Where the list command works
+The `list` command SHALL be carried out whether or not the bot is in a region. It SHALL NOT be refused by any RLV restriction and SHALL NOT be the command that `rlv mode override` exempts. It SHALL be accepted through every interface that takes commands, and SHALL be answered by the handlers of `event-handlers`. Every change SHALL be written to the operator log. No list SHALL be saved: a restarted bot has the lists its startup script makes.
+
+#### Scenario: Between logins
+- **WHEN** the bot is between logins and `rslbot ctl list trusted add "Jane Doe"` is run
+- **THEN** the command exits with status 0
+
+#### Scenario: Through XMPP
+- **WHEN** an owner sends `list trusted show` to the control contact
+- **THEN** the owner receives the list's type and its elements
+
+#### Scenario: Override kept
+- **WHEN** `rlv mode override` is in force and `rslbot ctl list` is run
+- **THEN** the override is still in force after it
+
+#### Scenario: Not saved
+- **WHEN** `rslbot ctl list trusted add "John Roe"` is run and the bot is restarted with the same config
+- **THEN** the list `trusted` is as the startup script makes it
+
+#### Scenario: A bot without handlers
+- **WHEN** a bot is made with an empty list of handlers and is given the command `list`
+- **THEN** the command is answered with an error naming `list`
+
+### Requirement: Making and naming a list
+`list NAME type TYPE` and `list NAME add VALUE...` SHALL make the list NAME when there is none. Every other form SHALL be answered with an error for a NAME that names no list. A name SHALL be 1 to 32 letters, digits, `_` and `-`.
+
+#### Scenario: Made by its type
+- **WHEN** `rslbot ctl list trusted type Avatar` is run and there is no list `trusted`
+- **THEN** there is an empty list `trusted` of the type `Avatar`
+
+#### Scenario: No such list
+- **WHEN** `rslbot ctl list trusted show` is run and there is no list `trusted`
+- **THEN** the command exits with status 1 with a text that names `trusted` and `list trusted type`
+
+#### Scenario: Bad name
+- **WHEN** `rslbot ctl list '$friends' add "Jane Doe"` is run
+- **THEN** the command exits with status 1 with a text that says what a name is made of
+
+### Requirement: Type of a list
+A list SHALL have a type, `any` until `list NAME type TYPE` sets one. TYPE SHALL be `string`, `int`, `bool`, `uuid`, `duration`, `amount`, an enum of `bot-events`, `Avatar`, `Object`, `Group`, `Experience` or `any`. The type SHALL change only while the list is empty: for a list with elements, a TYPE other than the one it has SHALL be answered with an error naming `clear`.
+
+#### Scenario: Type set
+- **WHEN** `rslbot ctl list harmless type RequestKind` is run
+- **THEN** `list harmless show` gives the type `RequestKind`
+
+#### Scenario: Fixed while it has elements
+- **WHEN** the list `trusted` of the type `Avatar` holds Jane Doe and `rslbot ctl list trusted type Group` is run
+- **THEN** the command exits with status 1 with a text that names `list trusted clear`, and the type is unchanged
+
+#### Scenario: No such type
+- **WHEN** `rslbot ctl list trusted type time` is run
+- **THEN** the command exits with status 1 with a text that lists the types a list may have
+
+### Requirement: Adding values
+`list NAME add VALUE...` SHALL read every VALUE as the list's type and add those the list does not hold yet, in the order given. A list of the type `any` SHALL keep each word as text. When one VALUE does not read as the type, the command SHALL be answered with an error naming it and the type, and SHALL add nothing. The answer SHALL say how many values were added and how many the list holds.
+
+#### Scenario: Two avatars
+- **WHEN** `rslbot ctl list trusted add "Jane Doe" 11111111-2222-3333-4444-555555555555` is run on the empty list `trusted` of the type `Avatar`
+- **THEN** the list holds the avatar named Jane Doe and the avatar of that UUID, and the answer says that 2 were added
+
+#### Scenario: A value that does not read
+- **WHEN** `rslbot ctl list harmless add anim dance` is run on the list `harmless` of the type `RequestKind`
+- **THEN** the command exits with status 1 with a text that names `dance` and `RequestKind`, and `anim` is not added either
+
+#### Scenario: Added twice
+- **WHEN** `rslbot ctl list harmless add anim` is run and the list holds `anim` already
+- **THEN** the list holds `anim` once, and the answer says that nothing was added
+
+### Requirement: Written forms of a list's values
+A value SHALL be written for a list as it is written on the right of `==` in a filter test (see `event-handlers`, "Filter tests"): an `Avatar` as a UUID or a name, an `Object`, a `Group` and an `Experience` as a UUID, an enum as one of its names. An avatar added by name SHALL be kept as that name and SHALL NOT be looked up on the grid. An avatar by name and the same avatar by UUID SHALL be two elements.
+
+#### Scenario: Name before the first login
+- **WHEN** the startup script has `list trusted type Avatar` and `list trusted add jane.doe` at its head
+- **THEN** both are carried out before the first login, and the list holds the avatar named Jane Doe
+
+#### Scenario: A group by name
+- **WHEN** `rslbot ctl list clubs add Builders` is run on the list `clubs` of the type `Group`
+- **THEN** the command exits with status 1 with a text that says a group is written as its UUID
+
+### Requirement: Removing values and clearing
+`list NAME remove VALUE...` SHALL read every VALUE as `add` does and remove the elements written the same: a UUID removes the element of that UUID, and a name the element of that name. It SHALL answer with how many it removed, and a VALUE the list does not hold SHALL NOT be an error. `list NAME clear` SHALL remove every element and keep the list and its type.
+
+#### Scenario: Removed by name
+- **WHEN** the list `trusted` holds the avatar named Jane Doe and `rslbot ctl list trusted remove jane.doe` is run
+- **THEN** the list is empty and the answer says that 1 was removed
+
+#### Scenario: Not in the list
+- **WHEN** `rslbot ctl list trusted remove "John Roe"` is run and the list does not hold him
+- **THEN** the command exits with status 0 and says that nothing was removed
+
+#### Scenario: Cleared
+- **WHEN** `rslbot ctl list trusted clear` is run on the list of the type `Avatar` with two elements
+- **THEN** the list is empty and its type is still `Avatar`
+
+### Requirement: Showing lists
+`list` with no argument SHALL answer with one line for each list, in the order they were made: its name, its type and how many elements it holds. `list NAME show` SHALL answer with the list's type and its elements, one on a line, in the order they were added. Neither SHALL change anything.
+
+#### Scenario: The lists
+- **WHEN** the lists `trusted` and `harmless` exist and `rslbot ctl list` is run
+- **THEN** the answer has two lines, `trusted` first
+
+#### Scenario: No lists
+- **WHEN** no list exists and `rslbot ctl list` is run
+- **THEN** the command exits with status 0 and says that there are none
+
+#### Scenario: One list
+- **WHEN** the list `trusted` of the type `Avatar` holds Jane Doe by name and one avatar by UUID, and `rslbot ctl list trusted show` is run
+- **THEN** the answer gives `Avatar`, then the name, then the UUID
+
+### Requirement: A list an enabled handler names
+`list NAME delete` SHALL remove the list. While an enabled handler has a filter test that names the list, `delete` and a `type` that would change its type SHALL be answered with an error naming the handler and `handler NAME disable`. `add`, `remove` and `clear` SHALL work at any time, and a filter SHALL read the list as it is when an event arrives.
+
+#### Scenario: Deleted
+- **WHEN** no enabled handler names the list `trusted` and `rslbot ctl list trusted delete` is run
+- **THEN** `rslbot ctl list trusted show` exits with status 1 after it
+
+#### Scenario: In use
+- **WHEN** the enabled handler `tp` has the test `$ev.sender in trusted` and `rslbot ctl list trusted delete` is run
+- **THEN** the command exits with status 1 with a text that names `tp` and `handler tp disable`, and the list is kept
+
+#### Scenario: Changed while in use
+- **WHEN** the enabled handler `tp` has the test `$ev.sender in trusted`, `rslbot ctl list trusted add "John Roe"` is run, and John Roe then offers the avatar a teleport
+- **THEN** the test holds for his offer
+
+### Requirement: Lists the bot keeps
+The bot SHALL keep two lists of its own, written with `$`: `$friends`, of the type `Avatar`, the avatar's friends as `friend-list` knows them; and `$groups`, of the type `Group`, the groups the avatar is in as `groups` last learned them. Their elements SHALL be compared by UUID. The `list` command SHALL NOT make, change or show them: a name with `$` is no list's name.
+
+#### Scenario: A friend
+- **WHEN** Jane Doe is a friend of the avatar and a handler for `request:tp` has the test `$ev.sender in $friends`
+- **THEN** the test holds for her teleport offer and not for John Roe's, who is no friend
+
+#### Scenario: A friendship that ended
+- **WHEN** Jane Doe ends the friendship and then offers the avatar a teleport
+- **THEN** the test `$ev.sender in $friends` does not hold for the offer
+
+#### Scenario: A group of the avatar
+- **WHEN** the avatar is in the group `Builders` and a handler for `request:group` has the test `$ev.group not in $groups`
+- **THEN** the test does not hold for an invitation into `Builders`
+
+### Requirement: A list the bot does not know
+`$groups` SHALL be unknown from a login until the grid has listed the avatar's groups, and `$friends` and `$groups` SHALL both be unknown while there is no session. `event-handlers`, "A membership test that cannot be decided", says what a test on an unknown list does.
+
+#### Scenario: Groups not listed yet
+- **WHEN** an invitation arrives after a login and before the grid has listed the avatar's groups
+- **THEN** neither `$ev.group in $groups` nor `$ev.group not in $groups` holds for it

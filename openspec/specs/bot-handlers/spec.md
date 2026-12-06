@@ -128,7 +128,7 @@ A handler SHALL be able to give a command that no RLV restriction holds, or that
 - **THEN** the message is held back, whatever the handler is set to
 
 ### Requirement: What a handler can ask the bot
-When a handler is handed an event, asked for its next step or given a command, it SHALL be able to ask the bot: the avatar's state (see `bot-events`, "Avatar state"); the region an object is known to be in; whether forced RLV movements are followed (see `rlv-commands`, "RLV persist setting"); and what RLV says of a teleport, a sit, a ground sit or a stand it means to give.
+When a handler is handed an event, asked for its next step or given a command, it SHALL be able to ask the bot: the avatar's state (see `bot-events`, "Avatar state"); the region an object is known to be in; whether forced RLV movements are followed (see `rlv-commands`, "RLV persist setting"); what RLV says of a teleport, a sit, a ground sit or a stand it means to give; whether an avatar is a friend of the avatar and whether a group is one the avatar is in, each answered with yes, no, or that the bot does not know (see `value-lists`, "A list the bot does not know"); and whether the request of a number still waits.
 
 #### Scenario: State without an event
 - **WHEN** a handler is given the command `persist cur cur` while the avatar sits on a prim
@@ -137,6 +137,18 @@ When a handler is handed an event, asked for its next step or given a command, i
 #### Scenario: No state
 - **WHEN** a handler asks for the avatar's state while there is no session
 - **THEN** it is told that the avatar has none
+
+#### Scenario: A friend
+- **WHEN** Jane Doe is a friend of the avatar and a handler that is handed her teleport offer asks whether she is one
+- **THEN** it is told yes, and no for John Roe, who is no friend
+
+#### Scenario: Groups not known
+- **WHEN** a handler asks whether a group is one of the avatar's after a login and before the grid has listed the groups
+- **THEN** it is told that the bot does not know
+
+#### Scenario: A request that was answered
+- **WHEN** request 7 was accepted and a handler then asks whether request 7 waits
+- **THEN** it is told that it does not
 
 ### Requirement: Asking about a step first
 For a step a handler means to give, the bot SHALL answer as `presence-reconciler`, "Steps that RLV restrictions forbid are held back", decides for a step of the bot's own: that nothing holds it; that a restriction would, naming it and a holder, and the persist override setting lets it through; or that a restriction holds it back, and whether only because the bot does not know how far the object is.

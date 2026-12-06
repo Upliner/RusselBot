@@ -105,7 +105,7 @@ The commands SHALL be carried out in the order the script has them, one at a tim
 - **THEN** no script command is carried out after that login
 
 ### Requirement: Setting commands run before the first login
-The setting commands are every `perms` command, every `autoreply` command, every `handler` command, every `xmpp` command, and every `rlv` command other than `rlv cmd`. The setting commands at the head of the script, those in front of its first command that is not a setting command, SHALL be carried out when the bot starts, before it contacts any server and so before the first login. One of them that is refused SHALL stop the bot as a config error (see `bot-config`).
+The setting commands are every `perms` command, every `autoreply` command, every `handler` command, every `list` command, every `xmpp` command, and every `rlv` command other than `rlv cmd`. The setting commands at the head of the script, those in front of its first command that is not a setting command, SHALL be carried out when the bot starts, before it contacts any server and so before the first login. One of them that is refused SHALL stop the bot as a config error (see `bot-config`).
 
 #### Scenario: RLV on from the start
 - **WHEN** the script starts with `rlv mode on`, and an attachment says `@sendim=n` to its owner in the second the avatar arrives
@@ -126,6 +126,14 @@ The setting commands are every `perms` command, every `autoreply` command, every
 #### Scenario: Handler that cannot be enabled
 - **WHEN** the script starts with `handler greet event im:avatar` and `handler greet enable`
 - **THEN** the bot prints an error naming the line of `enable` and `action`, and exits with status 2 without contacting the login server
+
+#### Scenario: Lists from the start
+- **WHEN** the script starts with `list trusted type Avatar`, `list trusted add "Jane Doe"`, `handler tp event request:tp`, `handler tp filter add $ev.sender in trusted`, `handler tp action accept $ev` and `handler tp enable`, and Jane Doe offers the bot a teleport right after the login
+- **THEN** the bot accepts the offer by itself
+
+#### Scenario: A value that does not read
+- **WHEN** the script starts with `list harmless type RequestKind` and `list harmless add dance`
+- **THEN** the bot prints an error naming the line of `add` and `RequestKind`, and exits with status 2 without contacting the login server
 
 #### Scenario: XMPP channels from the start
 - **WHEN** the config has an `[xmpp]` table and the script starts with `xmpp enable groups` and `xmpp disable local`, and a line of a group's chat arrives in the second the grid has told the avatar's groups

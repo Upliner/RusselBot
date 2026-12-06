@@ -166,7 +166,7 @@ A script permission request names its object and, as text only, the object's own
 - **THEN** the offer is accepted by itself all the same
 
 ### Requirement: Deciding a request
-A kind SHALL be auto-accepted for a request when the kind's rule is `all` or one of the rule's entries matches the request, and none of the kind's exceptions matches it. The rules SHALL be asked once, when the request has begun to wait (see "Requests that wait"), by the handler of `bot-handlers` that holds them. A request SHALL be accepted by the rules when every kind the request has is auto-accepted for it, and it SHALL then be accepted whole, with an `accept` command of that handler, which RLV restrictions hold as they hold what the bot does by itself. The rules SHALL NOT accept part of a request: a script permission request of which one kind is not auto-accepted is not accepted by them at all. A request that the rules do not accept SHALL go on waiting for the operator. The bot SHALL NOT send a refusal for a request by itself. A teleport offer from an avatar the bot asked with `requesttp` SHALL be accepted as `avatar-commands` says, whatever the rules and exceptions of `tp` are.
+A kind SHALL be auto-accepted for a request when the kind's rule is `all` or one of the rule's entries matches the request, and none of the kind's exceptions matches it. The rules SHALL be asked once, when the request has begun to wait (see "Requests that wait"), by the handler of `bot-handlers` that holds them. A request SHALL be accepted by the rules when every kind the request has is auto-accepted for it, and it SHALL then be accepted whole, with an `accept` command of that handler, which RLV restrictions hold as they hold what the bot does by itself. The rules SHALL NOT accept part of a request: a script permission request of which one kind is not auto-accepted is not accepted by them at all. A request that the rules do not accept SHALL go on waiting: for the handlers of `event-handlers`, whose turn comes after the rules, and for the operator. The bot SHALL NOT send a refusal for a request unless a `decline` command says so: the operator's, or one of a handler's action (see `event-handlers`, "Answering a request"). A teleport offer from an avatar the bot asked with `requesttp` SHALL be accepted as `avatar-commands` says, whatever the rules and exceptions of `tp` are.
 
 #### Scenario: Listed avatar
 - **WHEN** the rule for `tp` is the list `Jane Doe` and Jane Doe offers the bot a teleport
@@ -199,6 +199,18 @@ A kind SHALL be auto-accepted for a request when the kind's rule is `all` or one
 #### Scenario: Asked once
 - **WHEN** John Roe's teleport offer waits, `rslbot ctl perms autoaccept tp all` is carried out, and the avatar then enters another region
 - **THEN** the offer still waits: the rules are not asked about it again
+
+#### Scenario: Left to a scripted handler
+- **WHEN** the rule for `tp` is an empty list, the handler `tp` of `event-handlers` is for `request:tp` with the test `$ev.sender in $friends` and the action `accept $ev`, and Jane Doe, a friend, offers the bot a teleport
+- **THEN** the rules leave the offer waiting, and the handler `tp` accepts it
+
+#### Scenario: Declined by a scripted handler
+- **WHEN** the rule for `friend` is an empty list, the handler `nofriends` of `event-handlers` is for `request:friend` with the action `decline $ev`, and John Roe offers the bot friendship
+- **THEN** the bot declines the offer as `rslbot ctl decline friend` would
+
+#### Scenario: No refusal without a decline
+- **WHEN** no handler has `decline` in its action and John Roe offers the bot friendship
+- **THEN** the offer waits and John Roe's viewer is told nothing
 
 ### Requirement: Accepting a request
 Accepting a request, by itself or on command, SHALL do what a viewer does when its user accepts the dialog:
