@@ -383,7 +383,13 @@ impl Keeper {
             return;
         };
         match (action, response) {
-            (Action::Teleport, Response::Ok(_)) => self.rec.teleport_arrived(),
+            (Action::Teleport, Response::Ok(_)) if self.rec.in_target_region() => self.rec.teleport_arrived(),
+            // The bot answers a teleport to another region before the
+            // avatar's state names that region. Ended here, the step
+            // would leave the old region to decide from, and the same
+            // teleport would be sent again: the `state` event that names
+            // the new region ends it.
+            (Action::Teleport, Response::Ok(_)) => {}
             (Action::Sit, Response::Ok(_)) => {
                 self.own_seat = object;
                 // The simulator may have shown the avatar seated before

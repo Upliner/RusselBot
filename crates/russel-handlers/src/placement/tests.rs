@@ -324,6 +324,24 @@ fn a_start_in_another_region_teleports_then_sits() {
 }
 
 #[test]
+fn a_teleport_to_another_region_answered_before_the_state_is_not_sent_again() {
+    // The bot answers the teleport when the avatar enters the region,
+    // and asks the handlers before the `state` event names that region.
+    // What the handler is shown then is the new region with no position
+    // yet, or, with a stand-in for the simulator, still the old one.
+    for shown in [None, Some(standing_in("Home"))] {
+        let mut rig = Rig::logged_in(full(), "Home");
+        assert_eq!(rig.acts(), ["tp 128 128 25 Target"]);
+        rig.sight.state = shown.or_else(|| Some(events::avatar_state("Target", None, None, false, Sitting::Standing, "")));
+        rig.answer(Ok("arrived in Target"));
+        assert_eq!(rig.acts(), [] as [String; 0]);
+        rig.see(Some(standing_in("Target")));
+        assert_eq!(rig.acts(), [format!("sit {OBJECT}")]);
+        assert!(!rig.lines().iter().any(|line| line.contains("teleport")));
+    }
+}
+
+#[test]
 fn kicked_while_seated_it_sits_again_after_the_login() {
     let mut rig = Rig::in_place(PERSIST_CFG);
     rig.see(None);

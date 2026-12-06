@@ -1275,3 +1275,24 @@ fn a_ground_sit_is_given_as_a_command_of_the_handler() {
     assert_eq!(asked(&mut bot), [Call::SitGround, Call::SitGround]);
     assert!(!bot.is_manual());
 }
+
+#[test]
+fn a_return_from_another_region_teleports_once() {
+    // Seen on the rig: the bot answered the teleport as the avatar
+    // entered `Target`, before its state named that region, and the
+    // handler teleported to the same place again before the sit.
+    let mut bot = started(full());
+    arrive(&mut bot, "Home");
+    assert_eq!(asked(&mut bot), [Call::Teleport("Target".to_string(), HERE)]);
+    arrive(&mut bot, "Target");
+    assert_eq!(asked(&mut bot), [Call::Sit(object())]);
+    // And so with `home` from manual mode.
+    command(&mut bot, "stand");
+    assert_eq!(asked(&mut bot), [Call::Stand]);
+    arrive(&mut bot, "Home");
+    assert_eq!(asked(&mut bot), []);
+    command(&mut bot, "home");
+    assert_eq!(asked(&mut bot), [Call::Teleport("Target".to_string(), HERE)]);
+    arrive(&mut bot, "Target");
+    assert_eq!(asked(&mut bot), [Call::Sit(object())]);
+}
