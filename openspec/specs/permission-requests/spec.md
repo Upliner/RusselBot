@@ -57,7 +57,24 @@ A script permission request that names an experience SHALL have the kind `experi
 - **THEN** the bot has read a request of kind `tprequest`
 
 ### Requirement: Auto-accept rules
-For every kind the bot SHALL have an auto-accept rule, which is either `all` or a list of entries, and a list of exceptions, which are entries too. An entry SHALL be a UUID or an avatar's name. A name SHALL be accepted as `First Last`, as `first.last`, or as a single word, which stands for last name `Resident`; names SHALL be compared without regard to letter case. Two entries SHALL be the same entry when they are the same UUID or, compared that way, the same name; a name and a UUID SHALL be different entries even when they belong to one avatar. The bot SHALL start with the rules and exceptions its config gives (see `bot-config`), which without a `perms` table are an empty list and no exceptions for every kind. The `perms` commands SHALL change them while the bot runs; such a change SHALL last until the bot process ends, across session losses and logins, and SHALL NOT be written to the config.
+For every kind the bot SHALL have an auto-accept rule, which is either `all` or a list of entries, and a list of exceptions, which are entries too. An entry SHALL be a UUID or an avatar's name. A name SHALL be accepted as `First Last`, as `first.last`, or as a single word, which stands for last name `Resident`; names SHALL be compared without regard to letter case. Two entries SHALL be the same entry when they are the same UUID or, compared that way, the same name; a name and a UUID SHALL be different entries even when they belong to one avatar.
+
+A rule SHALL be kept as handlers of `event-handlers` and lists of `value-lists`, each handler with the action `accept $ev`:
+
+| Kind | Handler | Event | Tests it always has | Test on its entries |
+|---|---|---|---|---|
+| `tp`, `tprequest`, `friend`, `inventory` | `accept-KIND` | the kind's `request` event | none | `$ev.sender.person in accept-KIND` |
+| `anim`, `attach`, `controls`, `camera` | `accept-KIND` | `request:script` | `$ev.kind == KIND` | `$ev.sender.person in accept-KIND` |
+| | `accept-KIND:object` | `request:script` | `$ev.kind == KIND` | `$ev.sender in accept-KIND-objects` |
+| `group` | `accept-group` | `request:group` | `$ev.fee == 0` | `$ev.sender.person in accept-group` |
+| | `accept-group:group` | `request:group` | `$ev.fee == 0` | `$ev.group in accept-group-groups` |
+| `experience` | `accept-experience` | `request:experience` | none | `$ev.sender.person in accept-experience` |
+| | `accept-experience:object` | `request:experience` | none | `$ev.sender in accept-experience-objects` |
+| | `accept-experience:experience` | `request:experience` | none | `$ev.experience in accept-experience-ids` |
+
+The list `accept-KIND` SHALL have the type `Avatar`, a list of objects the type `Object`, `accept-group-groups` the type `Group` and `accept-experience-ids` the type `Experience`. A name entry SHALL be an element of `accept-KIND`, and a UUID entry an element of `accept-KIND` and of every other list of entries the kind has. The rule of `tp`, `tprequest`, `friend`, `inventory`, `group` or `experience` SHALL be `all` when its handler `accept-KIND` has no test on its entries; "Script requests for several permissions" says when that of a script permission is. "Exceptions of a rule" says how exceptions are kept. A handler and a list SHALL be made when a rule first needs them: a kind whose rule and exceptions were never anything but empty SHALL have none.
+
+The bot SHALL start with the rules and exceptions its config gives (see `bot-config`), set up before the first command of the startup script is carried out, which without a `perms` table are an empty list and no exceptions for every kind. The `perms` commands SHALL change them while the bot runs; such a change SHALL last until the bot process ends, across session losses and logins, and SHALL NOT be written to the config.
 
 #### Scenario: No perms table
 - **WHEN** the config has no `perms` table
@@ -71,8 +88,28 @@ For every kind the bot SHALL have an auto-accept rule, which is either `all` or 
 - **WHEN** `rslbot ctl perms autoaccept anim all` has been carried out and the bot is restarted with a config that has no `perms` table
 - **THEN** the rule for `anim` is an empty list
 
+#### Scenario: The handler of a list
+- **WHEN** the config has no `perms` table and `rslbot ctl perms autoaccept tp "Jane Doe"` is run
+- **THEN** `handler list` names `accept-tp`, enabled, `handler accept-tp show` gives the event `request:tp`, the test `$ev.sender.person in accept-tp` and the action `accept $ev`, and `list accept-tp show` gives the type `Avatar` and Jane Doe
+
+#### Scenario: Everyone
+- **WHEN** `rslbot ctl perms autoaccept inventory all` is run
+- **THEN** `handler accept-inventory show` gives the event `request:inventory`, no test and the action `accept $ev`
+
+#### Scenario: A UUID in every list
+- **WHEN** `rslbot ctl perms autoaccept experience 01234567-9abc-defe-dcba-987654321000` is run
+- **THEN** the lists `accept-experience`, `accept-experience-objects` and `accept-experience-ids` each hold that UUID, and the handlers `accept-experience`, `accept-experience:object` and `accept-experience:experience` are enabled
+
+#### Scenario: No rule, no handler
+- **WHEN** the config has no `perms` table and no `perms` command was run
+- **THEN** `handler list` names no handler that starts with `accept-`, and `list` no list that starts with `accept-` or `except-`
+
+#### Scenario: Rules of the config
+- **WHEN** the config says `tp = ["Jane Doe"]` under `[perms.autoaccept]` and the startup script's first line is `handler list`
+- **THEN** that line's answer already names `accept-tp`
+
 ### Requirement: Whom an entry stands for
-An entry SHALL match a request as this table says, and in no other way:
+An entry SHALL match a request as this table says, and in no other way; "Where a rule's handlers accept less" says which of these matches the handlers of a rule leave waiting all the same:
 
 | Request | A UUID entry matches when it is | A name entry matches when it is the name of |
 |---|---|---|
@@ -82,7 +119,7 @@ An entry SHALL match a request as this table says, and in no other way:
 | Inventory offer from an object owned by a group | never | never |
 | Script permission request from an object owned by an avatar | the object's UUID or the owner's UUID | the owner |
 | Script permission request from an object owned by a group | the object's UUID | never |
-| Invitation to a group | the group's UUID or the inviter's UUID | the inviter |
+| Invitation to a group | the group's UUID or the inviter's UUID | the inviter, once the bot has learned who that is (see "Learning the group and the inviter of an invitation") |
 | Request to be teleported to the bot's avatar | the asking avatar's UUID | the asking avatar |
 | Friendship offer | the offering avatar's UUID | the offering avatar |
 | Experience request from an object owned by an avatar | the experience's UUID, the object's UUID or the owner's UUID | the owner |
@@ -142,6 +179,10 @@ An avatar's name SHALL be compared as the grid gives it with the request, normal
 - **WHEN** the rule for `experience` is the list `Jane Doe` and a script in an object John Roe owns asks the avatar to take part in an experience named `Jane Doe`
 - **THEN** the entry does not match the request
 
+#### Scenario: An inviter the grid does not know
+- **WHEN** the rule for `group` is the list `Jane Doe` and an invitation names the inviter `Jane Doe`, of whom the grid finds no avatar
+- **THEN** the entry does not match the request, and the invitation waits
+
 ### Requirement: Learning who is behind a request
 A script permission request names its object and, as text only, the object's owner. Before it decides such a request the bot SHALL ask the simulator who owns the object, and SHALL take the owner to be an avatar with the name the request gave only when the simulator's answer names an avatar as the owner. When the simulator has not answered within 10 seconds the bot SHALL decide the request with the owner unknown: only the object's UUID can then match. An inventory offer from an object owned by an avatar names the owner by UUID only; the bot SHALL look that avatar's name up on the grid before it decides the offer, so that a name entry, and an `accept` command that names the owner, can match it. When the grid has not answered within 10 seconds, or has no service to ask, the bot SHALL decide the offer with the name unknown: only the owner's UUID can then match. Neither lookup SHALL delay the bot's simulator traffic or the answer to any command.
 
@@ -166,7 +207,7 @@ A script permission request names its object and, as text only, the object's own
 - **THEN** the offer is accepted by itself all the same
 
 ### Requirement: Deciding a request
-A kind SHALL be auto-accepted for a request when the kind's rule is `all` or one of the rule's entries matches the request, and none of the kind's exceptions matches it. The rules SHALL be asked once, when the request has begun to wait (see "Requests that wait"), by the handler of `bot-handlers` that holds them. A request SHALL be accepted by the rules when every kind the request has is auto-accepted for it, and it SHALL then be accepted whole, with an `accept` command of that handler, which RLV restrictions hold as they hold what the bot does by itself. The rules SHALL NOT accept part of a request: a script permission request of which one kind is not auto-accepted is not accepted by them at all. A request that the rules do not accept SHALL go on waiting: for the handlers of `event-handlers`, whose turn comes after the rules, and for the operator. The bot SHALL NOT send a refusal for a request unless a `decline` command says so: the operator's, or one of a handler's action (see `event-handlers`, "Answering a request"). A teleport offer from an avatar the bot asked with `requesttp` SHALL be accepted as `avatar-commands` says, whatever the rules and exceptions of `tp` are.
+A request SHALL be accepted by itself when a handler of a rule (see "Auto-accept rules") accepts it: the request's event is the handler's, every test of the handler holds, and its `accept $ev` is carried out, which RLV restrictions hold as they hold what the bot does by itself. The tests of a kind's handlers SHALL hold for a request of that kind when the kind's rule is `all` or one of the rule's entries matches the request, and none of the kind's exceptions matches it, but for what "Script requests for several permissions" and "Where a rule's handlers accept less" say. The handlers SHALL be handed a request once, when it has begun to wait (see "Requests that wait"), in the order they were made among the handlers of `event-handlers`. A request SHALL be accepted whole or not at all: a script permission request of which one kind is not auto-accepted is not accepted by itself. A request that no handler accepts SHALL go on waiting for the operator. The bot SHALL NOT send a refusal for a request unless a `decline` command says so: the operator's, or one of a handler's action (see `event-handlers`, "Answering a request"). A teleport offer from an avatar the bot asked with `requesttp` SHALL be accepted as `avatar-commands` says, whatever the rules and exceptions of `tp` are.
 
 #### Scenario: Listed avatar
 - **WHEN** the rule for `tp` is the list `Jane Doe` and Jane Doe offers the bot a teleport
@@ -202,7 +243,7 @@ A kind SHALL be auto-accepted for a request when the kind's rule is `all` or one
 
 #### Scenario: Left to a scripted handler
 - **WHEN** the rule for `tp` is an empty list, the handler `tp` of `event-handlers` is for `request:tp` with the test `$ev.sender in $friends` and the action `accept $ev`, and Jane Doe, a friend, offers the bot a teleport
-- **THEN** the rules leave the offer waiting, and the handler `tp` accepts it
+- **THEN** no handler of the rules accepts the offer, and the handler `tp` accepts it
 
 #### Scenario: Declined by a scripted handler
 - **WHEN** the rule for `friend` is an empty list, the handler `nofriends` of `event-handlers` is for `request:friend` with the action `decline $ev`, and John Roe offers the bot friendship
@@ -289,7 +330,7 @@ Every request the bot reads SHALL begin to wait, but one that RLV has the bot dr
 - **THEN** the page never lists that request
 
 ### Requirement: Perms autoaccept and revoke commands
-The control socket SHALL take `perms autoaccept <kind> <who>...` and `perms revoke <kind> <who>...`, where `<kind>` is one of the kinds and each `<who>` is one argument holding an entry, a UUID or an avatar's name, or the single argument `all`. They SHALL be carried out whether or not the avatar is connected, and SHALL change the rules as follows:
+The control socket SHALL take `perms autoaccept <kind> <who>...` and `perms revoke <kind> <who>...`, where `<kind>` is one of the kinds and each `<who>` is one argument holding an entry, a UUID or an avatar's name, or the single argument `all`. They SHALL be a short form: each SHALL make the handlers and lists the kind's rule needs when there are none, enable the kind's handlers, and change the rule by what `handler` and `list` commands would do to them, as "Auto-accept rules" keeps a rule. A command that a handler or a list of that name no longer fits SHALL be answered with that handler's or list's own error. They SHALL be carried out whether or not the avatar is connected, and SHALL change the rules as follows:
 
 | Command | Effect | Warning when |
 |---|---|---|
@@ -344,8 +385,16 @@ A command that is carried out SHALL be answered with success and one line for ea
 - **WHEN** `rslbot ctl perms autoaccept tp "Jane Doe"` is run while the bot is waiting to log in again
 - **THEN** the command exits with status 0 and the rule applies from the next login on
 
+#### Scenario: A name that is taken
+- **WHEN** the operator has made the list `accept-tp` with the type `string`, and `rslbot ctl perms autoaccept tp "Jane Doe"` is run
+- **THEN** the command exits with status 1 with the error `list accept-tp add` gives for that value, and no handler `accept-tp` is made
+
+#### Scenario: From everyone to a list
+- **WHEN** the rule for `tp` is `all` and `rslbot ctl perms revoke tp all` and then `rslbot ctl perms autoaccept tp "Jane Doe"` are run
+- **THEN** the handler `accept-tp` has the test `$ev.sender.person in accept-tp` again, and the list holds Jane Doe only
+
 ### Requirement: Perms status command
-`perms status` SHALL take no arguments and SHALL be carried out whether or not the avatar is connected. It SHALL answer with one line for every kind, in the order `tp`, `inventory`, `anim`, `attach`, `controls`, `camera`, `group`, `tprequest`, `friend`, `experience`: the kind, a colon, and the rule as `all`, as `none` for an empty list, or as its entries separated by commas, followed by the word `except` and the exceptions separated by commas when the kind has exceptions. After these it SHALL print one line for every waiting request, oldest first, that starts with `waiting:` and gives the request's kinds, who sent it and, for an inventory offer, what is offered; for an experience request it gives the experience by its UUID and, once known, its name; for an invitation it gives the group by name and UUID, the inviter and, when joining costs L$, the fee.
+`perms status` SHALL take no arguments and SHALL be carried out whether or not the avatar is connected. It SHALL answer with one line for every kind, in the order `tp`, `inventory`, `anim`, `attach`, `controls`, `camera`, `group`, `tprequest`, `friend`, `experience`: the kind, a colon, and the rule as `all`, as `none` for an empty list, or as its entries separated by commas, followed by the word `except` and the exceptions separated by commas when the kind has exceptions. A rule and its exceptions SHALL be read off the handlers and lists of "Auto-accept rules", a UUID that several lists of the kind hold being one entry. When a handler the kind's rule needs is disabled or gone, the kind's line SHALL end with `(off: `, the handler's name and `)`. After these it SHALL print one line for every waiting request, oldest first, that starts with `waiting:` and gives the request's kinds, who sent it and, for an inventory offer, what is offered; for an experience request it gives the experience by its UUID and, once known, its name; for an invitation it gives the group by name and UUID, the inviter and, when joining costs L$, the fee.
 
 #### Scenario: Rules from the config
 - **WHEN** the config says `tp = ["Jane Doe"]` and `anim = "all"` under `[perms.autoaccept]` and `anim = ["01234567-9abc-defe-dcba-987654321000"]` under `[perms.except]`, and `rslbot ctl perms status` is run
@@ -366,6 +415,14 @@ A command that is carried out SHALL be answered with success and one line for ea
 #### Scenario: Waiting friendship offer shown
 - **WHEN** Ann Poe's friendship offer waits and `rslbot ctl perms status` is run
 - **THEN** the answer has a line starting with `waiting:` that names `friend` and Ann Poe with her UUID
+
+#### Scenario: A handler switched off
+- **WHEN** the rule for `tp` is the list `Jane Doe` and `rslbot ctl handler accept-tp disable` is run
+- **THEN** `perms status` prints `tp: Jane Doe (off: accept-tp)`, and Jane Doe's teleport offer waits
+
+#### Scenario: A list changed by hand
+- **WHEN** the rule for `tp` is the list `Jane Doe` and `rslbot ctl list accept-tp add "John Roe"` is run
+- **THEN** `perms status` prints `tp: Jane Doe, John Roe`, and John Roe's teleport offer is accepted
 
 ### Requirement: Accept command
 `accept <kind> [<who>]` SHALL accept one waiting request of that kind. For every kind but `group` that is: without `<who>` the one received last, and with `<who>`, an entry given as one argument, the one received last among those the entry matches (see "Whom an entry stands for"), or, when `<who>` is `#` and a number, the request with that number (see "Numbers of waiting requests"). For `group`, which invitation is accepted, what `<who>` may be, and the further argument `--pay` are said in "Accept group command", and what this requirement says of `<who>` and of more than one `<who>` SHALL NOT apply. The bot SHALL NOT look `<who>` up on the grid. A script permission request SHALL be found under each of its kinds, and accepting it SHALL grant everything it asks for, whichever of its kinds the command named. The command SHALL be answered with an error when the avatar is not connected to a region, when the kind is not one of the kinds, when `<who>` is neither a UUID, a name of one or two words nor `#` and a number, when more than one `<who>` is given, and when no request of that kind waits, or none from `<who>`; the last error SHALL name the kind and `<who>`. It SHALL be answered:
@@ -421,7 +478,7 @@ A request the command accepted SHALL be forgotten. `accept inventory`, `accept t
 - **THEN** the command exits with status 1 naming `anim` and `#7`, and the offer still waits
 
 ### Requirement: Requests appear in the operator log
-The bot SHALL write a line to its operator log for every request it reads, saying who sent it (an avatar with its name and UUID; an object with its name, its UUID where the request gives it, and its owner) and what it asks for (for an inventory offer what is offered, for a script permission request the kinds), and what became of it: that it waits, with the `rslbot ctl accept` command that accepts it, that RLV had the bot drop or accept it, or that it cannot be accepted, with the permission that stands in the way. The line of a request that waits SHALL be written when the handlers have been handed the request's event and have acted on it, and only if the request still waits then. For a request the rules accept, the handler that holds them SHALL write the line in place of the bot: it SHALL start with `autoaccept:`, say who sent the request and what it asks for as the bot's lines do, and say that it was accepted, or, when the `accept` was refused, why. The bot SHALL write a line for every `perms autoaccept`, `perms revoke` and `accept` command of the operator it carries out, saying what changed or what was accepted, and for every such command it refuses, with the reason.
+The bot SHALL write a line to its operator log for every request it reads, saying who sent it (an avatar with its name and UUID; an object with its name, its UUID where the request gives it, and its owner) and what it asks for (for an inventory offer what is offered, for a script permission request the kinds), and what became of it: that it waits, with the `rslbot ctl accept` command that accepts it, that RLV had the bot drop or accept it, or that it cannot be accepted, with the permission that stands in the way. The line of a request that waits SHALL be written when the handlers have been handed the request's event and have acted on it, and only if the request still waits then. For a request that a handler of a rule accepts, the lines `event-handlers`, "Handlers appear in the operator log", asks for SHALL take the place of the bot's: they SHALL start with `handler` and the handler's name, say who sent the request and what it asks for as the bot's lines do, and say that it was accepted, or, when the `accept` was refused, why. The bot SHALL write a line for every `perms autoaccept`, `perms revoke` and `accept` command of the operator it carries out, saying what changed or what was accepted, and for every such command it refuses, with the reason.
 
 #### Scenario: Request that waits
 - **WHEN** a dance ball owned by Jane Doe asks for permission to trigger animations and `anim` is not auto-accepted for it
@@ -429,7 +486,7 @@ The bot SHALL write a line to its operator log for every request it reads, sayin
 
 #### Scenario: Request accepted by rule
 - **WHEN** the rule for `inventory` is `all` and an avatar gives the bot's avatar a notecard
-- **THEN** the log has a line that starts with `autoaccept:`, names the avatar and the notecard and says the offer was accepted, and no line saying that the offer waits
+- **THEN** the log has a line that starts with `handler accept-inventory`, names the avatar and the notecard and says the offer was accepted, and no line saying that the offer waits
 
 #### Scenario: Rule changed
 - **WHEN** `rslbot ctl perms revoke anim all` is carried out
@@ -437,22 +494,22 @@ The bot SHALL write a line to its operator log for every request it reads, sayin
 
 #### Scenario: Accept refused
 - **WHEN** the rule for `tp` is `all`, a chair holds `unsit` while the avatar sits on it, and Jane Doe offers the bot a teleport
-- **THEN** the log has a line that starts with `autoaccept:`, names Jane Doe's offer and `unsit`, and after it the line saying that the offer waits and `rslbot ctl accept tp` accepts it
+- **THEN** the log has a line that starts with `handler accept-tp`, names Jane Doe's offer and `unsit`, and after it the line saying that the offer waits and `rslbot ctl accept tp` accepts it
 
 #### Scenario: One kind of several
 - **WHEN** the rule for `anim` is `all`, the rule for `controls` is an empty list, and a script asks for both in one request
-- **THEN** the log has a line that starts with `autoaccept:` and says `controls` is not auto-accepted for the request, and the line saying that it waits
+- **THEN** the log has no line of a handler for the request, since no handler's tests hold for it, and the line saying that it waits
 
 #### Scenario: Accepted for RLV
 - **WHEN** a collar holds `acceptpermission` and its script asks for permission to take controls
-- **THEN** the log has a line of the bot naming the request and `acceptpermission`, and none that starts with `autoaccept:`
+- **THEN** the log has a line of the bot naming the request and `acceptpermission`, and none of a handler
 
 ### Requirement: RLV restrictions come before the rules
 While RLV restrictions are in force (see `rlv-restrictions`, "When restrictions are in force"), they SHALL be looked at before the auto-accept rules, before the wait for the operator and before the `accept` command, whatever "Deciding a request", "Requests that wait" and "Accept command" say:
 
 - A teleport offer that `tplure` forbids SHALL be dropped when it arrives: it SHALL NOT be accepted, also not as the answer to a `requesttp`, and SHALL NOT wait for the operator. An offer that waits already SHALL NOT be accepted with `accept tp` while `tplure` forbids it, or while the avatar sits and `unsit` is in force, and SHALL keep waiting. An offer that the rules, a `requesttp` or `accepttp` would have the bot accept by itself while the avatar sits and `unsit` is in force SHALL wait for the operator instead.
 - A script permission request with the kind `attach` or `controls` SHALL be dropped while `denypermission` is in force: it SHALL NOT be accepted, by itself or with `accept`, and SHALL NOT wait.
-- A teleport offer for which `accepttp` is held SHALL be accepted by the bot itself, and the kinds `attach` and `controls` SHALL count as auto-accepted while `acceptpermission` is in force, whatever the rules and exceptions of `tp`, `attach` and `controls` are (see `rlv-restrictions`, "Acceptances that RLV switches on").
+- A teleport offer for which `accepttp` is held SHALL be accepted by the bot itself, and a script permission request that asks for nothing but `attach` and `controls` SHALL be accepted by the bot itself while `acceptpermission` is in force, whatever the rules and exceptions of `tp`, `attach` and `controls` are; a request that asks for another permission too is left to the handlers of the rules, which read every permission it asks for (see `rlv-restrictions`, "Acceptances that RLV switches on").
 
 The bot SHALL send no refusal for a request it drops. The rules and exceptions themselves SHALL NOT be changed by any restriction, and `perms status` SHALL show them as they are. Inventory offers SHALL be decided and accepted as they are without RLV. Restrictions SHALL be looked at when a request arrives and when it is to be accepted: a request that waits is not dropped or accepted because a restriction is set or lifted later. While RLV is off none of this SHALL apply.
 
@@ -483,6 +540,10 @@ The bot SHALL send no refusal for a request it drops. The rules and exceptions t
 #### Scenario: Set while a request waits
 - **WHEN** a script's request for controls waits for the operator and a collar then says `@acceptpermission=add` to its owner
 - **THEN** the request still waits, and the same script's next request is granted
+
+#### Scenario: Another permission beside those RLV grants
+- **WHEN** the rule for `anim` is `all`, the rule for `attach` is an empty list, a collar holds `acceptpermission`, and a script asks for permission to trigger animations and to attach in one request
+- **THEN** the request waits, and with the rule for `attach` as `all` too it is accepted
 
 ### Requirement: Learning the group and the inviter of an invitation
 An invitation names its group by UUID only and its inviter by name only, and says what joining costs. Before it decides an invitation the bot SHALL ask the grid for the group's profile (see `groups`, "Asking the grid for a group's profile"), for the group's name, and SHALL look the inviter's name up on the grid, where only an exact match of the full name counts, for the inviter's UUID. It SHALL wait for both for up to 10 seconds and SHALL then decide the invitation with what it has: without the inviter's UUID only the group's UUID and the inviter's name can match an entry, and an invitation whose group's name is not known is shown and named by the group's UUID. The fee of an invitation SHALL be the one the invitation itself gives, as a viewer shows it. Neither lookup SHALL delay the bot's simulator traffic or the answer to any command.
@@ -922,3 +983,90 @@ The fourth field SHALL be `avatar` or `object`, as the sender is, the fifth the 
 #### Scenario: Owner not confirmed
 - **WHEN** the simulator did not say who owns an object whose request names `Jane Doe` as its owner
 - **THEN** the seventh and eighth fields of its line are `?` and the ninth is `Jane Doe`
+
+### Requirement: Script requests for several permissions
+The handler `accept-script`, for `request:script`, SHALL have the test `$ev.permissions in accept-script-kinds`. The list `accept-script-kinds`, of the type `RequestKind`, SHALL hold each of `anim`, `attach`, `controls` and `camera` whose rule is `all`. The handlers `accept-KIND` of those kinds SHALL accept only a request that asks for that one permission. A request for several permissions SHALL so be accepted by itself only when each of them has the rule `all`.
+
+#### Scenario: Both from everyone
+- **WHEN** `perms autoaccept anim all` and `perms autoaccept controls all` were run, and a script asks for permission to trigger animations and to take controls in one request
+- **THEN** the list `accept-script-kinds` holds `anim` and `controls`, and `accept-script` accepts the request
+
+#### Scenario: One permission from everyone
+- **WHEN** the rule for `anim` is `all` and a script asks for permission to trigger animations
+- **THEN** `accept-script` accepts the request
+
+#### Scenario: One of them from a list
+- **WHEN** the rule for `anim` is `all`, the rule for `controls` is the list `Jane Doe`, and a script in an object of Jane Doe asks for both in one request
+- **THEN** the request waits, and a request of the same object for controls alone is accepted by `accept-controls`
+
+#### Scenario: Both from lists
+- **WHEN** the rules for `anim` and `controls` are both the list `Jane Doe` and a script in an object of Jane Doe asks for both in one request
+- **THEN** the request waits
+
+#### Scenario: Back to a list
+- **WHEN** the rule for `anim` is `all` and `rslbot ctl perms revoke anim all` is run
+- **THEN** the list `accept-script-kinds` no longer holds `anim`, and `perms status` prints `anim: none`
+
+### Requirement: Exceptions of a rule
+An exception SHALL be an element of the kind's lists `except-KIND`, `except-KIND-objects`, `except-group-groups` and `except-experience-ids`, as an entry is of its lists of entries. While such a list holds an element, every handler of the kind, and `accept-script` for a kind whose rule is `all`, SHALL have the test that the request's value is `not in` it: `$ev.sender.person`, `$ev.sender`, `$ev.group` or `$ev.experience`. For a list that holds nothing there SHALL be no test.
+
+#### Scenario: Revoked under all
+- **WHEN** the rule for `inventory` is `all` and `rslbot ctl perms revoke inventory "John Roe"` is run
+- **THEN** the list `except-inventory` holds John Roe, the handler `accept-inventory` has the test `$ev.sender.person not in except-inventory`, and a notecard John Roe gives the avatar waits
+
+#### Scenario: Auto-accepted again
+- **WHEN** `rslbot ctl perms autoaccept inventory "John Roe"` is then run
+- **THEN** the list `except-inventory` holds nothing and the handler `accept-inventory` has no test
+
+#### Scenario: One object of a listed owner
+- **WHEN** the rule for `anim` is the list `Jane Doe`, its exceptions list the UUID of one of her objects, and a script in that object asks for permission to trigger animations
+- **THEN** the handlers `accept-anim` and `accept-anim:object` each have the test `$ev.sender not in except-anim-objects`, and the request waits
+
+#### Scenario: An exception under a script permission from everyone
+- **WHEN** the rule for `anim` is `all` and its exceptions list `John Roe`
+- **THEN** the handler `accept-script` has the test `$ev.sender.person not in except-anim`
+
+### Requirement: Where a rule's handlers accept less
+The handlers of a rule SHALL accept no request that the rule's entries and exceptions do not. They SHALL leave waiting these that an entry matches: a request with no avatar behind it, a group's object or one whose owner the grid has not confirmed, once the kind has an exception that is an avatar; and, for `accept-script`, a request whose sender is an exception of any script permission with the rule `all`, also of one the request does not ask for.
+
+#### Scenario: A group's object and no exception
+- **WHEN** the rule for `anim` is `all` without exceptions and a script in an object that a group owns asks for permission to trigger animations
+- **THEN** the request is accepted
+
+#### Scenario: A group's object once an avatar is excepted
+- **WHEN** the rule for `anim` is `all`, its exceptions list `John Roe`, and a script in an object that a group owns asks for permission to trigger animations
+- **THEN** the request waits
+
+#### Scenario: Excepted for another permission
+- **WHEN** the rules for `anim` and `controls` are `all`, the exceptions of `controls` list `John Roe`, and a script in an object of John Roe asks for permission to trigger animations
+- **THEN** the request waits
+
+#### Scenario: Never more than the rule
+- **WHEN** the rule for `anim` is the list `Jane Doe` and a script in an object John Roe owns says in its request that Jane Doe owns it
+- **THEN** the request waits
+
+### Requirement: The rate limit of a rule's handlers
+Each handler of a rule SHALL have the rate limit of `event-handlers`: 50 firings in one minute unless `handler NAME rate` sets another. A handler that reaches it SHALL be disabled as any handler is, the requests it would have accepted SHALL wait, and `perms status` SHALL show the handler as off until `handler NAME enable`, or a `perms autoaccept` for its kind, enables it again.
+
+#### Scenario: A flood of requests
+- **WHEN** the rule for `anim` is `all` and 51 scripts each ask for permission to trigger animations within one minute
+- **THEN** 50 requests are accepted, the last waits, and `perms status` prints `anim: all (off: accept-script)`
+
+#### Scenario: Enabled again by the command
+- **WHEN** `rslbot ctl perms autoaccept anim all` is then run
+- **THEN** the command warns that `anim` was auto-accepted already, the handler `accept-script` is enabled, and `perms status` prints `anim: all`
+
+### Requirement: A rule's handler that the operator changes
+A handler or a list of a rule SHALL be one like any other: the operator MAY add tests and commands to the handler, give it a pause, disable it or delete it, and change the list. The short form SHALL add and remove only the tests that name the kind's own lists, and SHALL make again a handler or a list that is gone when a command needs it.
+
+#### Scenario: A further command
+- **WHEN** the rule for `tp` is the list `Jane Doe`, the operator sets the action of `accept-tp` to `accept $ev` followed by `im $ev.sender "I am here"`, and Jane Doe offers the avatar a teleport
+- **THEN** the avatar arrives where she offered, and she receives `I am here`
+
+#### Scenario: A further test
+- **WHEN** the operator has added the test `$ev.sender in $friends` to `accept-tp` and `rslbot ctl perms autoaccept tp "John Roe"` is run
+- **THEN** the handler still has that test, the list `accept-tp` holds John Roe, and John Roe's offer is accepted only while he is a friend
+
+#### Scenario: Deleted and made again
+- **WHEN** the operator has run `handler accept-tp delete` and `rslbot ctl perms autoaccept tp "Jane Doe"` is run
+- **THEN** the handler `accept-tp` is made as "Auto-accept rules" has it, and the list `accept-tp` holds what it held and Jane Doe

@@ -367,7 +367,7 @@ A `moved` event SHALL carry `by`, a `SentBy`: `operator` for a command of the op
 
 #### Scenario: An offer the rules accept
 - **WHEN** the rule for `tp` is `all`, Jane Doe offers the avatar a teleport, and the acceptance is handed to the simulator
-- **THEN** a `moved:tp` event fires with `by` as `handler`, naming the handler that holds the auto-accept rules
+- **THEN** a `moved:tp` event fires with `by` as `handler`, naming `accept-tp`
 
 #### Scenario: An offer accepted for RLV
 - **WHEN** a collar holds `accepttp`, Jane Doe offers the avatar a teleport, and the acceptance is handed to the simulator

@@ -7,7 +7,7 @@ Defines what the bot offers a handler: a part of the program, written in Rust, t
 ## Requirements
 
 ### Requirement: The handlers of a bot
-A bot SHALL be made with a list of handlers and SHALL keep them, in the order of that list, for as long as it runs. No handler SHALL be added or removed while it runs. `rslbot` SHALL make its bot with the handlers that carry out `event-handlers` and `im-autoreply`, with the handler that holds the placement as `placement-persist` and `presence-reconciler` say, and with the handler that holds the auto-accept rules and accepts requests by them as `permission-requests` says.
+A bot SHALL be made with a list of handlers and SHALL keep them, in the order of that list, for as long as it runs. No handler SHALL be added or removed while it runs. `rslbot` SHALL make its bot with the handlers that carry out `event-handlers`, `im-autoreply` and the auto-accept rules of `permission-requests`, which are one handler of this capability, and with the handler that holds the placement as `placement-persist` and `presence-reconciler` say.
 
 #### Scenario: The program's handlers
 - **WHEN** `rslbot` is started and `rslbot ctl handler list` is run
@@ -27,11 +27,11 @@ A bot SHALL be made with a list of handlers and SHALL keep them, in the order of
 
 #### Scenario: The rules are a handler's
 - **WHEN** `rslbot` is started and `rslbot ctl perms autoaccept tp "Jane Doe"` is run
-- **THEN** the handler that holds the auto-accept rules answers it, with the answer `permission-requests` gives
+- **THEN** the handlers of `event-handlers` answer it, with the answer `permission-requests` gives
 
 #### Scenario: A request the rules accept
 - **WHEN** the rule for `anim` is `all` and a dance ball's script asks for permission to trigger animations
-- **THEN** the handler that holds the rules is handed the `request:script` event and gives the bot the `accept` command that names the request by its number
+- **THEN** the handlers of `event-handlers` are handed the `request:script` event, and for their handler `accept-script` give the bot the `accept` command that names the request by its number
 
 #### Scenario: A bot without the rules
 - **WHEN** a bot is made with an empty list of handlers, its config's `perms` table makes the rule for `tp` `all`, and Jane Doe offers the avatar a teleport
