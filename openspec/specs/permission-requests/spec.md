@@ -166,7 +166,7 @@ A script permission request names its object and, as text only, the object's own
 - **THEN** the offer is accepted by itself all the same
 
 ### Requirement: Deciding a request
-A kind SHALL be auto-accepted for a request when the kind's rule is `all` or one of the rule's entries matches the request, and none of the kind's exceptions matches it. The bot SHALL accept a request by itself when every kind the request has is auto-accepted for it, and it SHALL then accept the whole request. It SHALL NOT accept part of a request: a script permission request of which one kind is not auto-accepted is not accepted by itself at all. A request that is not accepted by itself SHALL wait for the operator (see "Requests that wait"). The bot SHALL NOT send a refusal for a request by itself. A teleport offer from an avatar the bot asked with `requesttp` SHALL be accepted as `avatar-commands` says, whatever the rules and exceptions of `tp` are.
+A kind SHALL be auto-accepted for a request when the kind's rule is `all` or one of the rule's entries matches the request, and none of the kind's exceptions matches it. The rules SHALL be asked once, when the request has begun to wait (see "Requests that wait"), by the handler of `bot-handlers` that holds them. A request SHALL be accepted by the rules when every kind the request has is auto-accepted for it, and it SHALL then be accepted whole, with an `accept` command of that handler, which RLV restrictions hold as they hold what the bot does by itself. The rules SHALL NOT accept part of a request: a script permission request of which one kind is not auto-accepted is not accepted by them at all. A request that the rules do not accept SHALL go on waiting for the operator. The bot SHALL NOT send a refusal for a request by itself. A teleport offer from an avatar the bot asked with `requesttp` SHALL be accepted as `avatar-commands` says, whatever the rules and exceptions of `tp` are.
 
 #### Scenario: Listed avatar
 - **WHEN** the rule for `tp` is the list `Jane Doe` and Jane Doe offers the bot a teleport
@@ -195,6 +195,10 @@ A kind SHALL be auto-accepted for a request when the kind's rule is `all` or one
 #### Scenario: Exception and requesttp
 - **WHEN** the exceptions of `tp` list `Jane Doe`, `rslbot ctl requesttp "Jane Doe"` has been carried out and Jane Doe sends her offer a minute later
 - **THEN** the bot accepts the offer
+
+#### Scenario: Asked once
+- **WHEN** John Roe's teleport offer waits, `rslbot ctl perms autoaccept tp all` is carried out, and the avatar then enters another region
+- **THEN** the offer still waits: the rules are not asked about it again
 
 ### Requirement: Accepting a request
 Accepting a request, by itself or on command, SHALL do what a viewer does when its user accepts the dialog:
@@ -226,7 +230,7 @@ Accepting an inventory offer or a script permission request SHALL NOT move the a
 - **THEN** the avatar stays seated and the bot stays in holding mode
 
 ### Requirement: Requests that wait
-A request that was not accepted by itself SHALL wait until it is accepted with `accept`, declined with `decline` or forgotten. The bot SHALL keep the latest teleport offer of each avatar, the latest request of each avatar to be teleported to the bot's avatar, the latest friendship offer of each avatar, the latest permission request of each script, an experience request among them, and every inventory offer, and for each of these five sorts at least the 100 it received last; when it forgets a request to keep to such a bound it SHALL forget the oldest. A request SHALL be forgotten once it has been accepted or declined, a waiting request to be teleported also when the bot sends that avatar a teleport offer for another reason, `sendtp` among them, and a waiting script permission request also when the same script asks again, whatever becomes of its newer request. All waiting requests SHALL be forgotten when the session ends, and a waiting script permission request also when the avatar leaves the region it was made in. A change of the rules SHALL NOT accept a request that is already waiting.
+Every request the bot reads SHALL begin to wait, but one that RLV has the bot drop or accept (see "RLV restrictions come before the rules") and a teleport offer that answers a `requesttp`. It SHALL wait until it is accepted, by the rules or with `accept`, declined with `decline`, or forgotten. The bot SHALL keep the latest teleport offer of each avatar, the latest request of each avatar to be teleported to the bot's avatar, the latest friendship offer of each avatar, the latest permission request of each script, an experience request among them, and every inventory offer, and for each of these five sorts at least the 100 it received last; when it forgets a request to keep to such a bound it SHALL forget the oldest. A request SHALL be forgotten once it has been accepted or declined, a waiting request to be teleported also when the bot sends that avatar a teleport offer for another reason, `sendtp` among them, and a waiting script permission request also when the same script asks again, whatever becomes of its newer request. All waiting requests SHALL be forgotten when the session ends, and a waiting script permission request also when the avatar leaves the region it was made in. A change of the rules SHALL NOT accept a request that is already waiting.
 
 #### Scenario: Newer request of the same script
 - **WHEN** a script whose permission request waits asks again
@@ -235,6 +239,10 @@ A request that was not accepted by itself SHALL wait until it is accepted with `
 #### Scenario: Newer request that is accepted
 - **WHEN** a script's request for permission to take controls waits, the script then asks for permission to trigger animations, and that request is accepted by itself
 - **THEN** no request of that script waits
+
+#### Scenario: Newer offer that the rules accept
+- **WHEN** Jane Doe's teleport offer waits, `rslbot ctl perms autoaccept tp "Jane Doe"` is carried out, and she sends another offer
+- **THEN** the later offer is accepted by itself, and no teleport offer of Jane Doe waits
 
 #### Scenario: Several offers of one avatar
 - **WHEN** an avatar that is not auto-accepted gives the bot's avatar three items
@@ -263,6 +271,10 @@ A request that was not accepted by itself SHALL wait until it is accepted with `
 #### Scenario: Asked twice
 - **WHEN** Jane Doe asks twice to be teleported to the bot's avatar and neither request is accepted by itself
 - **THEN** one such request of Jane Doe waits, the later one
+
+#### Scenario: Not seen waiting
+- **WHEN** the rule for `anim` is `all`, a page of the web interface shows the waiting requests, and a dance ball's script asks for permission to trigger animations
+- **THEN** the page never lists that request
 
 ### Requirement: Perms autoaccept and revoke commands
 The control socket SHALL take `perms autoaccept <kind> <who>...` and `perms revoke <kind> <who>...`, where `<kind>` is one of the kinds and each `<who>` is one argument holding an entry, a UUID or an avatar's name, or the single argument `all`. They SHALL be carried out whether or not the avatar is connected, and SHALL change the rules as follows:
@@ -397,7 +409,7 @@ A request the command accepted SHALL be forgotten. `accept inventory`, `accept t
 - **THEN** the command exits with status 1 naming `anim` and `#7`, and the offer still waits
 
 ### Requirement: Requests appear in the operator log
-The bot SHALL write a line to its operator log for every request it reads, saying who sent it (an avatar with its name and UUID; an object with its name, its UUID where the request gives it, and its owner) and what it asks for (for an inventory offer what is offered, for a script permission request the kinds), and what became of it: that it was accepted by itself, or that it waits, with the `rslbot ctl accept` command that accepts it, or that it cannot be accepted, with the permission that stands in the way. It SHALL write a line when a request that was to be accepted could not be, with the reason, for every `perms autoaccept`, `perms revoke` and `accept` command it carries out, saying what changed or what was accepted, and for every such command it refuses, with the reason.
+The bot SHALL write a line to its operator log for every request it reads, saying who sent it (an avatar with its name and UUID; an object with its name, its UUID where the request gives it, and its owner) and what it asks for (for an inventory offer what is offered, for a script permission request the kinds), and what became of it: that it waits, with the `rslbot ctl accept` command that accepts it, that RLV had the bot drop or accept it, or that it cannot be accepted, with the permission that stands in the way. The line of a request that waits SHALL be written when the handlers have been handed the request's event and have acted on it, and only if the request still waits then. For a request the rules accept, the handler that holds them SHALL write the line in place of the bot: it SHALL start with `autoaccept:`, say who sent the request and what it asks for as the bot's lines do, and say that it was accepted, or, when the `accept` was refused, why. The bot SHALL write a line for every `perms autoaccept`, `perms revoke` and `accept` command of the operator it carries out, saying what changed or what was accepted, and for every such command it refuses, with the reason.
 
 #### Scenario: Request that waits
 - **WHEN** a dance ball owned by Jane Doe asks for permission to trigger animations and `anim` is not auto-accepted for it
@@ -405,11 +417,23 @@ The bot SHALL write a line to its operator log for every request it reads, sayin
 
 #### Scenario: Request accepted by rule
 - **WHEN** the rule for `inventory` is `all` and an avatar gives the bot's avatar a notecard
-- **THEN** the log has a line naming the avatar and the notecard and saying the offer was accepted by itself
+- **THEN** the log has a line that starts with `autoaccept:`, names the avatar and the notecard and says the offer was accepted, and no line saying that the offer waits
 
 #### Scenario: Rule changed
 - **WHEN** `rslbot ctl perms revoke anim all` is carried out
 - **THEN** the log has a line saying that nothing is auto-accepted for `anim` any more
+
+#### Scenario: Accept refused
+- **WHEN** the rule for `tp` is `all`, a chair holds `unsit` while the avatar sits on it, and Jane Doe offers the bot a teleport
+- **THEN** the log has a line that starts with `autoaccept:`, names Jane Doe's offer and `unsit`, and after it the line saying that the offer waits and `rslbot ctl accept tp` accepts it
+
+#### Scenario: One kind of several
+- **WHEN** the rule for `anim` is `all`, the rule for `controls` is an empty list, and a script asks for both in one request
+- **THEN** the log has a line that starts with `autoaccept:` and says `controls` is not auto-accepted for the request, and the line saying that it waits
+
+#### Scenario: Accepted for RLV
+- **WHEN** a collar holds `acceptpermission` and its script asks for permission to take controls
+- **THEN** the log has a line of the bot naming the request and `acceptpermission`, and none that starts with `autoaccept:`
 
 ### Requirement: RLV restrictions come before the rules
 While RLV restrictions are in force (see `rlv-restrictions`, "When restrictions are in force"), they SHALL be looked at before the auto-accept rules, before the wait for the operator and before the `accept` command, whatever "Deciding a request", "Requests that wait" and "Accept command" say:
@@ -642,14 +666,18 @@ For an invitation, the line "Requests appear in the operator log" asks for SHALL
 - **THEN** the log has a line naming `Builders`, its UUID, Jane Doe and `L$250`, and saying that `rslbot ctl accept group <uuid> --pay 250` accepts it
 
 ### Requirement: Numbers of waiting requests
-The bot SHALL give every request a number when it begins to wait: 1 for the first after the bot starts, and one more for each that follows. A number SHALL NOT be given a second time while the bot process lives, also not after a session was lost. As the `<who>` of `accept` and `decline` of every kind but `group`, `#` followed by a number in digits SHALL name the waiting request with that number when it has the command's kind, and no other request.
+The bot SHALL give every request a number when it begins to wait: 1 for the first after the bot starts, and one more for each that follows. A request the rules accept has begun to wait and has a number as any other. A number SHALL NOT be given a second time while the bot process lives, also not after a session was lost. As the `<who>` of `accept` and `decline` of every kind but `group`, `#` followed by a number in digits SHALL name the waiting request with that number when it has the command's kind, and no other request.
 
 #### Scenario: Counting up
 - **WHEN** the bot has just started, and a teleport offer and then an inventory offer begin to wait
 - **THEN** they have the numbers 1 and 2
 
 #### Scenario: Accepted by rule
-- **WHEN** request 2 was the last to wait, an offer is then accepted by itself, and another then begins to wait
+- **WHEN** request 2 was the last to wait, an offer is then accepted by the rules, and another then begins to wait
+- **THEN** that one has the number 4: the offer the rules accepted was request 3
+
+#### Scenario: Accepted for RLV
+- **WHEN** request 2 was the last to wait, a teleport offer is then accepted because a collar holds `accepttp`, and another request then begins to wait
 - **THEN** that one has the number 3
 
 #### Scenario: After a new login
