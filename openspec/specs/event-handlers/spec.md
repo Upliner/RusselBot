@@ -545,7 +545,7 @@ A membership test SHALL NOT hold, whatever its operator, when LEFT is absent, wh
 - **THEN** the avatar stays, the offer waits, and the operator log names `tp`, `unsit` and the collar
 
 ### Requirement: An action pays nothing
-`accept` in an action SHALL NOT pay. An invitation into a group that costs L$ to join SHALL be refused as `accept group` without `--pay` is (see `permission-requests`, "Invitations with a fee are not accepted by themselves"), and SHALL go on waiting.
+`accept` in an action SHALL NOT pay. An invitation into a group that costs L$ to join SHALL be refused as `accept group` without `--pay` is (see `permission-requests`, "Invitations with a fee are not accepted by themselves"), and SHALL go on waiting. `pay`, `prices` and `payees` SHALL NOT be commands of an action, whatever event the handler is for: each SHALL be answered with an error when the action is set, as "Commands an action may use" says.
 
 #### Scenario: An invitation with a fee
 - **WHEN** the handler `clubs` is for `request:group` with the action `accept $ev`, and Jane Doe invites the avatar into a group that costs L$250 to join
@@ -554,6 +554,10 @@ A membership test SHALL NOT hold, whatever its operator, when LEFT is absent, wh
 #### Scenario: Free invitations only
 - **WHEN** `clubs` has the test `$ev.fee == 0` and the same invitation arrives
 - **THEN** `clubs` does not act on it
+
+#### Scenario: Money back
+- **WHEN** `handler refund event money:received` was run and `handler refund action pay $ev.amount avatar $ev.party.Avatar` is run
+- **THEN** the command is answered with an error naming `pay` and the commands an action may use
 
 ### Requirement: A request that no longer waits
 When the turn of a firing for a `request` event comes and its request no longer waits, the bot SHALL drop the firing before it looks at the pause: it SHALL NOT carry out the action, start a pause, count the firing towards the rate limit or write a line to the operator log. The scripted handlers SHALL have their turn after the handler that holds the auto-accept rules (see `permission-requests`, "Deciding a request").
