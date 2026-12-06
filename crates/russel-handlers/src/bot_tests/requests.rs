@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 /// A line as the startup script and the Console tab take it, as the
 /// line of the control socket.
-fn line(text: &str) -> String {
+pub(super) fn line(text: &str) -> String {
     request_line(&split(text).unwrap())
 }
 
@@ -614,7 +614,7 @@ fn a_teleport_offer_a_handler_accepts_puts_a_holding_bot_in_manual_mode() {
 
 /// The lines of the fenced block of the README that starts with
 /// `first`, comments and blank lines left out.
-fn readme_block(first: &str) -> Vec<&'static str> {
+pub(super) fn readme_block(first: &str) -> Vec<&'static str> {
     let readme: &'static str = include_str!("../../../../README.md");
     let start = readme
         .find(first)

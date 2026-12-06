@@ -11,7 +11,7 @@ what is attached to it, which animations it plays and which sounds it
 triggers. Stands in for watching with a viewer. Start it while the bot is
 seated in Target, then use `rslbot ctl`.
 
-Usage: listen.py [SECONDS] [prim] [wear] [bare] [offer=N] [im=T1,T2,...] [at=X,Y,Z]   (default: 30 seconds)
+Usage: listen.py [SECONDS] [prim] [wear] [bare] [offer=N] [im=T1,T2,...] [text=TEXT] [as=owner|alt] [at=X,Y,Z]   (default: 30 seconds)
 
   prim      rez a box near the bot with the library script DefaultWithTouch,
             which says "Touched." when clicked, and print its UUID; the box
@@ -27,6 +27,9 @@ Usage: listen.py [SECONDS] [prim] [wear] [bare] [offer=N] [im=T1,T2,...] [at=X,Y
   at=X,Y,Z  log in at that place in Target instead of 124, 128, 25
   im=T,...  T seconds after listening starts, send the bot the instant
             message "hello <T>", for each T given
+  text=TEXT send TEXT as each of those instant messages instead
+  as=alt    log in as `Rig Alt`, the rig's third account, instead of as
+            `Rig Owner`
 
 Output lines:
   chat <type> <name>: <text>          im <name> <id>: <text>
@@ -41,9 +44,14 @@ Output lines:
 Chat on channels other than 0 reaches scripts only, so it never shows here."""
 import hashlib, re, socket, struct, sys, time, urllib.request, uuid
 
-FIRST, LAST, PASSWORD = "Rig", "Owner", "rigowner"
+ACCOUNTS = {"owner": ("Rig", "Owner", "rigowner"), "alt": ("Rig", "Alt", "rigalt")}
 LOGIN = "http://127.0.0.1:9000/"
 ARGS = sys.argv[1:]
+WHO = next((a[3:] for a in ARGS if a.startswith("as=")), "owner")
+if WHO not in ACCOUNTS:
+    sys.exit(__doc__)
+FIRST, LAST, PASSWORD = ACCOUNTS[WHO]
+IM_TEXT = next((a[5:] for a in ARGS if a.startswith("text=")), None)
 SECONDS = float(next((a for a in ARGS if a.replace(".", "").isdigit()), 30.0))
 PRIM = "prim" in ARGS
 WEAR = "wear" in ARGS
@@ -319,7 +327,8 @@ while time.time() < deadline:
         print("offered the bot a teleport", flush=True)
         OFFER_AFTER = None
     while IM_AT and time.time() >= started + IM_AT[0]:
-        text = "hello %g" % IM_AT.pop(0)
+        after = IM_AT.pop(0)
+        text = "hello %g" % after if IM_TEXT is None else IM_TEXT
         reply(BOT.bytes, text)
         print("sent im:", text, flush=True)
     mid, payload = backlog.pop(0) if backlog else receive()

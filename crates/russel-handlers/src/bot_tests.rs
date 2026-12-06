@@ -14,6 +14,7 @@ use russel_protocol::session::{self, SessionEvent};
 use std::time::Instant;
 use uuid::Uuid;
 
+mod comparisons;
 mod requests;
 
 /// A bot that has not logged in, with the handlers `rslbot` gives its

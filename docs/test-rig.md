@@ -2232,3 +2232,80 @@ for one request; a request the
 operator answers while an action runs; and the `list` command through
 the XMPP control contact and the Console tab. All of these are
 unit-tested. Nothing of this has been tried on Second Life.
+
+## Filters: numbers, text and `$me`
+
+Run on 2026-12-06 after the filter got its comparisons of numbers, its
+tests on text and `$me` (`add-filter-comparisons`). An operator is to
+notice that a test is shown as it was added, that a handler whose test
+does not hold writes no line, and the name the bot logs in with in an
+answer. The debug build, the avatar standing at 128, 128 in `Target`
+with no seat configured, and the `Asker box` of `Rig Owner` left there
+by earlier runs; `ctl` is `rslbot ctl` on the run's own socket.
+
+Two helpers were extended for it. `listen.py` takes `text=TEXT`, which
+is sent as each instant message of `im=`, and `as=alt`, which logs in as
+`Rig Alt`. `asker.py` takes `as=bot`, which rezzes its boxes as `Sit Bot`
+while the bot does not run, and `name=NAME`, which names them. `Rig Alt`
+was not among the simulator's accounts any more and was made again with
+the `create user` line of [Build and start](#build-and-start). Before
+the bot was started:
+
+```sh
+test-rig/asker.py as=bot 'name=Bot box'    # two boxes of the bot's own, on channels 78 and 79
+test-rig/group.py create Free open
+test-rig/group.py create Dancers fee=250 open
+```
+
+so that one `say /78 ask N` has a box of each owner ask: `Asker box` of
+`Rig Owner` and `Bot box` of `Sit Bot`. The config is `login_url`,
+`user`, `password`, `region = "Target"`, `position = [128.0, 128.0,
+25.0]`, `socket = true`, the three logs, and this startup script:
+
+```toml
+startup = '''
+list trusted type Avatar
+list trusted add "Rig Owner"
+handler club event request:group
+handler club filter add $ev.fee > 100
+handler club action decline $ev
+handler club enable
+handler help event im:avatar
+handler help filter add $ev.text starts "!help"
+handler help filter add $ev.sender in trusted
+handler help action im $ev.sender $me.name can: !help
+handler help enable
+handler mine event request:script
+handler mine filter add $ev.sender.person == $me
+handler mine action accept $ev
+handler mine enable
+'''
+```
+
+| # | Inject | Expected | Result (2026-12-06, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 598 | The start of the bot | The list and the three handlers are made and enabled before the login, the tests with `$me` among them | Pass: `control: handler club: test 1: $ev.fee > 100`, `control: handler help: test 1: $ev.text starts !help`, `control: handler mine: test 1: $ev.sender.person == $me` and `enabled` for each of the three, all before `logging in as Sit Bot` |
+| 599 | An invitation with a fee and a free one: `group.py invite Dancers`; `group.py invite Free`; `ctl group invitations` | `club` declines the invitation into `Dancers` and leaves the one into `Free` waiting | The second half passes; the first cannot be shown here. Groups V2 tells the invited avatar that there is no cost whatever the group's fee is (item 591), so both invitations had `fee` 0: both wait, `group invitations` lists both with `0`, and `club` writes no line, since `$ev.fee > 100` does not hold for them |
+| 600 | The comparison on the amount the grid does give: `ctl handler cheap event request:group`, `filter add '$ev.fee' '<=' 100`, `action decline '$ev'`, `enable`; `ctl decline group <Free>`; `group.py invite Free`; `ctl group invitations` | `cheap` declines the invitation, whose fee is not greater than L$100; `club` still does not | Pass: `handler cheap: test 1: $ev.fee <= 100`; `handler cheap: acting on request:group` and `handler cheap: invitation from Rig Owner <uuid> into "Free" <uuid>: declined`; no line of `club`; the invitation into `Dancers` still waits |
+| 601 | The text and the sender: `listen.py 8 im=2 'text=!help me'` | `help` answers `Rig Owner`, who is on the list, with the name the bot logs in with | Pass: `handler help: acting on im:avatar`; the helper prints `autoresponse Sit Bot ...: Sit Bot can: !help`; `im.tsv` has the `im` row and an `im_auto` row with that text |
+| 602 | A text that only contains it: `listen.py 8 im=2 'text=please !help'` | Not answered: `!help` is not at its start | Pass: the `im` row, no `handler` line and no answer |
+| 603 | Another avatar: `listen.py 8 as=alt im=2 'text=!help'` | Not answered: `Rig Alt` is not on the list | Pass: `im [im] Rig Alt (Rig Alt): !help` and its row in `im.tsv`, no `handler` line and no answer |
+| 604 | The bot's own object: `ctl say /78 ask 16`; `ctl perms waiting` | `mine` grants the script in `Bot box`, and the request of the script in `Asker box` waits | Pass: `permission request (anim) from Asker box <uuid> of Rig Owner <uuid>: waits; ...`, then `handler mine: acting on request:script` and `handler mine: permission request (anim) from Bot box <uuid> of Sit Bot <7e57...b0>: accepted`; `Bot box` says `granted: 16`; `perms waiting` has the request of `Asker box` alone, as request 4 |
+| 605 | Not the bot itself: `ctl handler help disable`; `ctl handler who event im:avatar`, `filter add '$ev.sender' '!=' '$me'`, `filter add '$ev.text' not starts '!'`, `action im '$ev.sender' '$me.name' is a bot.`, `enable`; `ctl im "Sit Bot" note to self`; `listen.py 10 im=2,5 text=hi`; `listen.py 6 im=2 'text=!where'` | The grid hands the bot its own message, and `who` does not act on it; each `hi` of `Rig Owner` is answered; `!where` is not | Pass: `handler who: test 2: $ev.text not starts !`; `im [im_out] Sit Bot (Sit Bot): note to self` and `im [im] Sit Bot (Sit Bot): note to self` with no `handler` line; `handler who: acting on im:avatar` and `autoresponse Sit Bot ...: Sit Bot is a bot.` for each `hi`; the row of `!where` and nothing else |
+| 606 | A session that ends: `ctl handler mine disable`; `ctl handler owned event request:script`, `filter add '$ev.sender.owner' == '$me'`, `action accept '$ev'`, `enable`; `kick user Sit Bot bye` on the console; after the login `ctl say /78 ask 4`; `ctl perms waiting` | The bot logs in again and still knows its avatar: `owned` grants the script in `Bot box` through the owner, and the other waits | Pass: `session lost: kicked: bye ; next login in 10 s`, `login accepted`; `handler owned: permission request (controls) from Bot box <uuid> of Sit Bot <uuid>: accepted` and `granted: 4`; the request of `Asker box` waits as request 6 |
+| 607 | What is refused: `ctl handler who disable`; `ctl handler who filter add '$ev.text' contains ''`; `filter add '$ev.text' '<' b` and `enable`; `filter remove 3`, `filter add '$me.online' == true` and `enable`; `filter add '$ev.text' matches 'h.*'`; `ctl handler who show` | Each refused with status 1 and its reason; `show` gives the tests as they were added | Pass: `the right side of \`contains\` is empty, and every text contains the empty text: the test would say nothing`; `test 3 of \`who\`: \`$ev.text\` is a \`string\`, which has no order: \`<\` compares an \`int\`, an \`amount\`, a \`duration\` or a \`time\``; `test 3 of \`who\`: \`$me.online\`: an \`Avatar\` has no field \`online\``; the error of `matches` lists the fourteen operators; `show` has `1. $ev.sender != $me`, `2. $ev.text not starts !` and `3. $me.online == true`, and `who` is disabled |
+| 608 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-filter-comparisons --strict` | All pass, and the default build runs the tests of before and the new ones | Pass: 2033 tests in the default build, 1 of them ignored (1991 before the change), 892 in `russel-core`, 419 in `russel-handlers`, 125 in `russel-bot`, 90 in `russel-web` and 124 in `russel-xmpp`; 107, 116 and 118 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy` |
+
+Not covered on this rig: an invitation whose fee is above a limit, which
+Groups V2 does not send (item 599), and so the README's handler `club`
+declining one; a comparison of two moments, `$ev.sent_at < $ev.time`,
+which takes a message stored while the avatar was offline; a comparison
+of an `int` or a `duration`, and a parameter of the type `amount` on the
+right; `contains`, `ends` and their `not` forms, and an empty value on
+the right; `$me.display_name`; `$me` in a pause key; an event that
+arrives before the first login, which no session gives; and an object
+owned by a group against `$me`. All of these are unit-tested. The two
+boxes of `Sit Bot` were deleted on the console after the run (`delete
+object name "Bot box"`, and `"Bot box 2"`), since they would make every
+request of [Permission requests](#permission-requests) twice. Nothing of
+this has been tried on Second Life.

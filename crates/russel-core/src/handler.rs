@@ -8,7 +8,7 @@
 
 use crate::commands::Origin;
 use crate::control::{Request, Response};
-use crate::events::{AvatarState, Event};
+use crate::events::{Avatar, AvatarState, Event};
 use crate::rlv::Who;
 use russel_protocol::surroundings::Location;
 use std::sync::mpsc::Sender;
@@ -112,6 +112,11 @@ pub trait View {
     fn member(&self, group: Uuid) -> Option<bool>;
     /// Whether the request of this number still waits.
     fn waits(&self, request: u64) -> bool;
+    /// The bot's own avatar: its UUID as the login gave it, the name the
+    /// bot logs in with, and its display name when the bot knows it.
+    /// `None` until a login has succeeded; a session that ends leaves it
+    /// known.
+    fn me(&self) -> Option<Avatar>;
 }
 
 /// A handler of the bot.
@@ -268,6 +273,8 @@ pub mod testing {
         pub friends: Vec<Option<bool>>,
         pub members: Vec<Option<bool>>,
         pub waits: Vec<bool>,
+        /// The bot's own avatar, as the bot gave it.
+        pub me: Option<Avatar>,
     }
 
     #[derive(Default)]
@@ -310,6 +317,7 @@ pub mod testing {
                 friends: self.avatars.iter().map(|avatar| view.friend(*avatar)).collect(),
                 members: self.groups.iter().map(|group| view.member(*group)).collect(),
                 waits: self.requests.iter().map(|request| view.waits(*request)).collect(),
+                me: view.me(),
             });
         }
     }
@@ -496,6 +504,8 @@ pub mod testing {
         pub groups: Option<Vec<Uuid>>,
         /// The numbers of the requests that wait.
         pub waiting: Vec<u64>,
+        /// The bot's own avatar; `None` before the first login.
+        pub me: Option<Avatar>,
         /// The steps the handler asked about, with their standing.
         pub asked: RefCell<Vec<(Step, Standing)>>,
     }
@@ -539,6 +549,10 @@ pub mod testing {
 
         fn waits(&self, request: u64) -> bool {
             self.waiting.contains(&request)
+        }
+
+        fn me(&self) -> Option<Avatar> {
+            self.me.clone()
         }
     }
 }

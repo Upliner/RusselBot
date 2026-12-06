@@ -17,6 +17,7 @@ use russel_protocol::names::{full_name, Names};
 use russel_protocol::session::{Message, Source};
 use russel_protocol::surroundings::{Location, Sitting};
 use russel_protocol::udp::messages::Vector3;
+use std::cmp::Ordering;
 use std::fmt;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -193,10 +194,19 @@ impl Type {
 
     /// The type a handler parameter can be given by this word.
     pub fn parameter(word: &str) -> Option<Type> {
-        [Type::String, Type::Int, Type::Bool, Type::Duration, Type::Uuid, Type::Any]
-            .into_iter()
-            .find(|ty| ty.name() == word)
+        Type::PARAMETERS.into_iter().find(|ty| ty.name() == word)
     }
+
+    /// The types a handler parameter can have.
+    pub const PARAMETERS: [Type; 7] = [
+        Type::String,
+        Type::Int,
+        Type::Bool,
+        Type::Duration,
+        Type::Uuid,
+        Type::Amount,
+        Type::Any,
+    ];
 
     /// The fields of a record.
     fn fields(self) -> &'static [Field] {
@@ -256,6 +266,18 @@ impl Type {
             self,
             Type::Any | Type::System | Type::Sender | Type::Owner | Type::Event | Type::Item | Type::Request | Type::List(_)
         )
+    }
+
+    /// Whether the type is a union: a value of it is a value of one of
+    /// its members.
+    pub fn union(self) -> bool {
+        !self.members().is_empty()
+    }
+
+    /// Whether the values of this type have an order, which `<`, `<=`,
+    /// `>` and `>=` compare by: numbers, sums, spans and moments.
+    pub fn ordered(self) -> bool {
+        matches!(self, Type::Int | Type::Amount | Type::Duration | Type::Time)
     }
 
     /// The type of the values of a list.
@@ -444,35 +466,48 @@ impl EventDef {
     /// path is the event itself. The error names the step that no value
     /// there has.
     pub fn resolve(&self, path: &[String]) -> Result<Type, String> {
-        let mut at = (self.ty, None);
-        for step in path {
-            let (ty, of) = at;
-            let whole = matches!(ty, Type::Event | Type::Request);
-            let fields = match whole {
-                true => self.fields,
-                false => ty.fields(),
-            };
-            let field = fields.iter().find(|field| field.name == step);
-            at = match field {
-                Some(field) => (field.ty, field.of),
-                None => {
-                    let union = if ty.members().is_empty() { of } else { Some(ty) };
-                    match union.and_then(|union| union_step(union, step)) {
-                        Some(found) => (found, None),
-                        None if whole => return Err(format!("{} `{}` event has no field `{step}`", an(self.name), self.name)),
-                        None if fields.is_empty() && union.is_none() => {
-                            return Err(format!("{} `{ty}` has no fields, so no `{step}`", article(ty)))
-                        }
-                        None => {
-                            let ty = union.unwrap_or(ty);
-                            return Err(format!("{} `{ty}` has no field `{step}`", article(ty)));
-                        }
+        let Some((first, rest)) = path.split_first() else {
+            return Ok(self.ty);
+        };
+        match self.fields.iter().find(|field| field.name == first) {
+            Some(field) => walk(field.ty, field.of, rest),
+            None => Err(format!("{} `{}` event has no field `{first}`", an(self.name), self.name)),
+        }
+    }
+}
+
+/// The type of the value at `path` from a value of the type `from`; an
+/// empty path is that value itself. The error names the step that no
+/// value there has.
+pub fn resolve(from: Type, path: &[String]) -> Result<Type, String> {
+    walk(from, None, path)
+}
+
+/// Walks `path` over the fields of the type `from`. `of` is the union an
+/// event narrowed the value from, whose steps can still be taken.
+fn walk(from: Type, of: Option<Type>, path: &[String]) -> Result<Type, String> {
+    let mut at = (from, of);
+    for step in path {
+        let (ty, of) = at;
+        let fields = ty.fields();
+        at = match fields.iter().find(|field| field.name == step) {
+            Some(field) => (field.ty, field.of),
+            None => {
+                let union = if ty.union() { Some(ty) } else { of };
+                match union.and_then(|union| union_step(union, step)) {
+                    Some(found) => (found, None),
+                    None if fields.is_empty() && union.is_none() => {
+                        return Err(format!("{} `{ty}` has no fields, so no `{step}`", article(ty)))
+                    }
+                    None => {
+                        let ty = union.unwrap_or(ty);
+                        return Err(format!("{} `{ty}` has no field `{step}`", article(ty)));
                     }
                 }
-            };
-        }
-        Ok(at.0)
+            }
+        };
     }
+    Ok(at.0)
 }
 
 /// `a` or `an` in front of an event's name.
@@ -679,6 +714,44 @@ pub fn equal(left: &Value, right: &Value) -> Option<bool> {
     Some(same)
 }
 
+/// Which of two values is the smaller: of two numbers and two sums the
+/// lesser, of two spans the shorter, of two moments the earlier. `None`
+/// when one of them is absent, when the two are of different types, and
+/// for a type that has no order: no comparison holds then.
+pub fn order(left: &Value, right: &Value) -> Option<Ordering> {
+    match (left, right) {
+        (Value::Int(left), Value::Int(right)) => Some(left.cmp(right)),
+        (Value::Amount(left), Value::Amount(right)) => Some(left.cmp(right)),
+        (Value::Duration(left), Value::Duration(right)) => Some(left.cmp(right)),
+        (Value::Time(left), Value::Time(right)) => Some(left.cmp(right)),
+        _ => None,
+    }
+}
+
+/// Where in a text another is looked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// Anywhere in it.
+    Inside,
+    Start,
+    End,
+}
+
+/// Whether the text `part` is in `text` at `place`, compared letter for
+/// letter. `None` when one of them is absent or no text, and when `part`
+/// is the empty text, which every text contains: no test holds then,
+/// with `not` or without.
+pub fn within(text: &Value, part: &Value, place: Place) -> Option<bool> {
+    match (text, part) {
+        (Value::Text(text), Value::Text(part)) if !part.is_empty() => Some(match place {
+            Place::Inside => text.contains(part.as_str()),
+            Place::Start => text.starts_with(part.as_str()),
+            Place::End => text.ends_with(part.as_str()),
+        }),
+        _ => None,
+    }
+}
+
 /// A value in the form a pause key is kept in, which can be hashed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Key {
@@ -858,7 +931,8 @@ impl Avatar {
         }
     }
 
-    fn value(&self) -> Value {
+    /// The avatar as the value a filter, a pause key and an action read.
+    pub fn value(&self) -> Value {
         let name = self.name.as_deref().unwrap_or_default();
         let names = self.display_name.as_ref().map(|display| Names {
             legacy: name.to_string(),
@@ -1862,18 +1936,21 @@ mod tests {
     }
 
     #[test]
-    fn parameters_have_the_six_types() {
+    fn parameters_have_the_seven_types() {
         for (word, ty) in [
             ("string", Type::String),
             ("int", Type::Int),
             ("bool", Type::Bool),
             ("duration", Type::Duration),
             ("uuid", Type::Uuid),
+            ("amount", Type::Amount),
             ("any", Type::Any),
         ] {
             assert_eq!(Type::parameter(word), Some(ty));
+            assert!(Type::PARAMETERS.contains(&ty), "{word}");
         }
-        for word in ["time", "Avatar", "float", "String", ""] {
+        assert_eq!(Type::PARAMETERS.len(), 7);
+        for word in ["time", "Avatar", "float", "channel", "Amount", "String", ""] {
             assert_eq!(Type::parameter(word), None, "{word}");
         }
     }
@@ -3110,5 +3187,191 @@ mod tests {
         // `accept group` names an invitation by its group.
         let invited = request(&invitation(Some(jane()), Some("Builders"), 0), &[], &nobody);
         assert_eq!(invited.command_words(), Some(("group".to_string(), builders().to_string())));
+    }
+
+    // ------------------------------------------------- order and text
+
+    #[test]
+    fn four_types_have_an_order() {
+        for ty in [Type::Int, Type::Amount, Type::Duration, Type::Time] {
+            assert!(ty.ordered(), "{ty}");
+        }
+        // Scenario "A type without an order" of "Order of values", on
+        // the types alone.
+        for ty in [
+            Type::String,
+            Type::Bool,
+            Type::Uuid,
+            Type::Any,
+            Type::EntityKind,
+            Type::SentBy,
+            Type::RequestKind,
+            Type::ItemType,
+            Type::Avatar,
+            Type::Object,
+            Type::Group,
+            Type::Experience,
+            Type::System,
+            Type::Sender,
+            Type::Owner,
+            Type::Item,
+            Type::Event,
+            Type::Request,
+            KINDS,
+        ] {
+            assert!(!ty.ordered(), "{ty}");
+        }
+    }
+
+    #[test]
+    fn of_two_values_of_a_type_with_an_order_one_is_the_smaller() {
+        use Ordering::{Equal, Greater, Less};
+        // Scenario "Amounts": L$250 is more than L$100, and L$100 is not.
+        assert_eq!(order(&Value::Amount(250), &Value::Amount(100)), Some(Greater));
+        assert_eq!(order(&Value::Amount(100), &Value::Amount(100)), Some(Equal));
+        assert_eq!(order(&Value::Amount(0), &Value::Amount(100)), Some(Less));
+        // Scenario "Spans": 90s is shorter than 2m, and 2m is not.
+        let (short, long) = (read(Type::Duration, "90s").unwrap(), read(Type::Duration, "2m").unwrap());
+        assert_eq!(order(&short, &long), Some(Less));
+        assert_eq!(order(&long, &long), Some(Equal));
+        assert_eq!(order(&long, &short), Some(Greater));
+        // Scenario "Moments": a message stored an hour before it was
+        // handed over was sent the earlier.
+        let handed = 1_700_000_000;
+        assert_eq!(order(&Value::Time(handed - 3600), &Value::Time(handed)), Some(Less));
+        assert_eq!(order(&Value::Time(handed), &Value::Time(handed)), Some(Equal));
+        // Numbers, below nought too.
+        assert_eq!(order(&Value::Int(-3), &Value::Int(2)), Some(Less));
+        assert_eq!(order(&Value::Int(7), &Value::Int(7)), Some(Equal));
+    }
+
+    #[test]
+    fn what_cannot_be_put_in_order_is_not_decided() {
+        let numbers = [
+            Value::Int(1),
+            Value::Amount(1),
+            Value::Duration(Duration::from_secs(1)),
+            Value::Time(1),
+        ];
+        // An absent side, whichever it is.
+        for value in &numbers {
+            assert_eq!(order(value, &Value::Absent), None, "{value:?}");
+            assert_eq!(order(&Value::Absent, value), None, "{value:?}");
+        }
+        assert_eq!(order(&Value::Absent, &Value::Absent), None);
+        // Two values of different types: no number is cast to another.
+        for (place, left) in numbers.iter().enumerate() {
+            for (other, right) in numbers.iter().enumerate() {
+                assert_eq!(order(left, right).is_some(), place == other, "{left:?} {right:?}");
+            }
+        }
+        // And what has no order: texts, truths, UUIDs, names, records.
+        let avatar = Value::avatar(jane(), "Jane Doe", None);
+        for value in [
+            text("a"),
+            Value::Bool(true),
+            Value::Uuid(jane()),
+            Value::Enum(Type::EntityKind, "avatar"),
+            Value::Name("jane doe".into()),
+            Value::List(vec![Value::Int(1)]),
+            avatar,
+        ] {
+            assert_eq!(order(&value, &value), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_is_looked_for_in_another_letter_for_letter() {
+        let found = |whole: &str, part: &str, place: Place| within(&text(whole), &text(part), place);
+        assert_eq!(found("come home now", "home", Place::Inside), Some(true));
+        assert_eq!(found("hello", "home", Place::Inside), Some(false));
+        assert_eq!(found("!help me", "!help", Place::Start), Some(true));
+        assert_eq!(found("please !help", "!help", Place::Start), Some(false));
+        assert_eq!(found("where are you?", "?", Place::End), Some(true));
+        assert_eq!(found("hello", "?", Place::End), Some(false));
+        // The whole text is in itself, at its start and at its end.
+        for place in [Place::Inside, Place::Start, Place::End] {
+            assert_eq!(found("hello", "hello", place), Some(true), "{place:?}");
+            // Letter for letter: no case is folded, no space is dropped.
+            assert_eq!(found("help me", "Help", place), Some(false), "{place:?}");
+            assert_eq!(found("HELP", "help", place), Some(false), "{place:?}");
+            assert_eq!(found("help", " help", place), Some(false), "{place:?}");
+            assert_eq!(found("stra\u{df}e", "strasse", place), Some(false), "{place:?}");
+            // A part longer than the text is not in it.
+            assert_eq!(found("hi", "high", place), Some(false), "{place:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_test_is_not_decided_without_both_texts() {
+        for place in [Place::Inside, Place::Start, Place::End] {
+            // An absent side.
+            assert_eq!(within(&Value::Absent, &text("a"), place), None, "{place:?}");
+            assert_eq!(within(&text("a"), &Value::Absent, place), None, "{place:?}");
+            assert_eq!(within(&Value::Absent, &Value::Absent, place), None, "{place:?}");
+            // The empty text, which every text contains, on the right.
+            assert_eq!(within(&text("hello"), &text(""), place), None, "{place:?}");
+            assert_eq!(within(&text(""), &text(""), place), None, "{place:?}");
+            // An empty text on the left is a text like any other.
+            assert_eq!(within(&text(""), &text("a"), place), Some(false), "{place:?}");
+            // What is no text is not read as one.
+            assert_eq!(within(&Value::Int(12), &text("1"), place), None, "{place:?}");
+            assert_eq!(within(&text("12"), &Value::Int(1), place), None, "{place:?}");
+            assert_eq!(within(&Value::avatar(jane(), "Jane Doe", None), &text("Jane"), place), None);
+        }
+    }
+
+    // ------------------------------------------------- an amount, a path
+
+    #[test]
+    fn a_parameter_can_be_an_amount() {
+        // Scenario "An amount" of "Parameters", on the value alone.
+        let ty = Type::parameter("amount").expect("a type of a parameter");
+        let limit = read(ty, "100").unwrap();
+        assert_eq!(limit, Value::Amount(100));
+        assert_eq!(limit.show(), "100");
+        let error = read(ty, "-5").unwrap_err();
+        assert!(error.contains("`amount`") && error.contains("`-5`"), "{error}");
+    }
+
+    #[test]
+    fn a_path_is_walked_over_a_type_as_over_an_event() {
+        let on = |ty: Type, at: &str| resolve(ty, &path(at));
+        assert_eq!(on(Type::Avatar, ""), Ok(Type::Avatar));
+        assert_eq!(on(Type::Avatar, "uuid"), Ok(Type::Uuid));
+        assert_eq!(on(Type::Avatar, "name"), Ok(Type::String));
+        assert_eq!(on(Type::Avatar, "display_name"), Ok(Type::String));
+        // What an avatar does not have, by its name.
+        for field in ["online", "state", "person", "kind", "Avatar"] {
+            let error = on(Type::Avatar, field).unwrap_err();
+            assert!(error.contains(&format!("`{field}`")) && error.contains("`Avatar`"), "{error}");
+        }
+        let error = on(Type::Avatar, "name.length").unwrap_err();
+        assert!(error.contains("`length`") && error.contains("`string`"), "{error}");
+        // The same walk as from a field of an event.
+        assert_eq!(on(Type::Sender, "person.uuid"), ty("im", "sender.person.uuid"));
+        assert_eq!(on(Type::Object, "owner.kind"), ty("im:object", "sender.owner.kind"));
+        assert_eq!(on(Type::Object, "owner.colour"), ty("im:object", "sender.owner.colour"));
+        assert!(Type::Sender.union() && Type::Owner.union() && !Type::Avatar.union());
+    }
+
+    #[test]
+    fn an_avatar_is_a_value_with_its_fields() {
+        let me = Avatar {
+            uuid: jane(),
+            name: Some("Russel Bot".into()),
+            display_name: None,
+        };
+        let value = me.value();
+        assert_eq!(value.at(&path("uuid")), Value::Uuid(jane()));
+        assert_eq!(value.at(&path("name")), text("Russel Bot"));
+        assert_eq!(value.at(&path("display_name")), Value::Absent);
+        assert_eq!(equal(&value, &Value::avatar(jane(), "", None)), Some(true));
+        assert_eq!(key(&value), Some(Key::Uuid(jane())));
+        let shown = Avatar {
+            display_name: Some("Russ".into()),
+            ..me
+        };
+        assert_eq!(shown.value().at(&path("display_name")), text("Russ"));
     }
 }

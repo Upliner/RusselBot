@@ -81,6 +81,12 @@ accepted and a stranger's left waiting, a script's permissions accepted
 by a list of harmless ones, a friendship offer declined, and the rules
 of `perms autoaccept` coming first. An invitation with a fee, `$groups`
 and a handler held back by RLV are unit-tested only.
+The [comparisons](#comparisons), the [tests on text](#tests-on-text) and
+[`$me`](#the-bots-own-avatar) were run there on 2026-12-06 too (items 598
+to 608): `!help` answered for one avatar and not for another, a script in
+the bot's own object granted while another's waited, the bot's name sent
+in an answer, and `$me` kept through a lost session. A fee above a limit
+and a comparison of two moments are unit-tested only.
 
 [RLV](#rlv) is verified by unit tests and on the local OpenSim
 (`docs/test-rig.md`, items 108 to 124, 2026-11-19), with a script of the
@@ -2673,10 +2679,12 @@ instant message, once in two hours for each avatar.
 |---|---|
 | `handler NAME event EVENT` | Makes the handler `NAME`, disabled, when there is none, and sets the event it is for |
 | `handler NAME action COMMAND...` | Sets what it does: one command, or several, see [Actions](#actions) |
-| `handler NAME param add PARAM [TYPE]` | Gives it a parameter. `TYPE` is `string`, `int`, `bool`, `duration`, `uuid`, or `any` when it is left out |
+| `handler NAME param add PARAM [TYPE]` | Gives it a parameter. `TYPE` is `string`, `int`, `bool`, `duration`, `uuid`, `amount`, or `any` when it is left out |
 | `handler NAME param set PARAM VALUE...` | Sets the parameter's value: the words joined with single spaces, read as its type |
 | `handler NAME filter add LEFT == RIGHT`, `handler NAME filter add LEFT != RIGHT` | Adds a test; see [Filters](#filters) |
 | `handler NAME filter add LEFT in LIST`, `handler NAME filter add LEFT not in LIST` | Adds a test against a [list](#lists); see [Membership tests](#membership-tests) |
+| `handler NAME filter add LEFT < RIGHT`, and likewise with `<=`, `>` and `>=` | Adds a test that compares two numbers; see [Comparisons](#comparisons) |
+| `handler NAME filter add LEFT contains RIGHT`, and likewise with `starts` and `ends`, each alone or after `not` | Adds a test on a text; see [Tests on text](#tests-on-text) |
 | `handler NAME filter remove N`, `handler NAME filter clear` | Removes the test `show` gives the number `N`, or all of them |
 | `handler NAME pause period DURATION` | How long the handler does not act again after it has acted; `0`, which a new handler has, for no pause |
 | `handler NAME pause key VALUE...` | The values that have a pause each; see [Pauses](#pauses) |
@@ -2780,8 +2788,8 @@ otherwise, so `$ev.sender.Avatar.uuid` is the UUID of an avatar only.
 #### Values
 
 In a test, a pause key and an action, an argument that is `$ev`,
-`$ev.FIELD` or `$params.PARAM` stands for a value. Any other word that
-starts with `$` and a letter is refused. `$friends` and `$groups` are no
+`$ev.FIELD`, `$params.PARAM`, `$me` or `$me.FIELD` stands for a value. Any
+other word that starts with `$` and a letter is refused. `$friends` and `$groups` are no
 values but lists the bot keeps: they stand on the right of `in` and
 `not in` and nowhere else, so `im $friends hello` is refused.
 
@@ -2800,8 +2808,17 @@ sender may be an object. In a handler for `im:avatar` the sender is an
 under every event. A parameter added without a type is `any` and fits no
 place that asks for a type.
 
+`$me` is the bot's own avatar, an `Avatar` like any other: `$me.uuid` is
+the UUID the login gave, `$me.name` the name the bot logs in with, as the
+config writes it, and `$me.display_name` its display name, once the bot
+has looked its own avatar up. The bot knows its avatar from its first
+login on and keeps knowing it when a session ends. A test, a pause key
+and an action read `$me` as it was when their event arrived. See [The
+bot's own avatar](#the-bots-own-avatar).
+
 A value can be absent: a display name the bot has not learned, the owner
-of an avatar. A test that reads an absent value does not hold, whatever
+of an avatar, `$me` before the first login. A test that reads an absent
+value does not hold, whatever
 its operator, and nothing is logged. An action or a pause key that reads
 one gives that firing up, with a line in the log that names the value;
 nothing is sent in its place and the handler stays enabled.
@@ -2809,8 +2826,18 @@ nothing is sent in its place and the handler stays enabled.
 #### Filters
 
 A handler acts on an event only when every test of its filter holds, and
-on every event it is handed when it has none. A test is one comparison
-with `==` or `!=`:
+on every event it is handed when it has none. A test has a value on its
+left, an operator, and a value or a word on its right:
+
+| Operator | Left | Right | Holds when |
+|---|---|---|---|
+| `==`, `!=` | A value that can be compared, see below | A value of the same type, or a word, read as that type | The two are equal; with `!=`, when they are not |
+| `in`, `not in` | A value, or a list of values | A list | The value is in the list, or is not; see [Membership tests](#membership-tests) |
+| `<`, `<=`, `>`, `>=` | An `int`, an `amount`, a `duration` or a `time` | A value of the same type, or a word, read as that type | The left side is smaller, not greater, greater, or not smaller; see [Comparisons](#comparisons) |
+| `contains`, `starts`, `ends` | A `string` | A `string`, or a word, taken as it is | The text on the right is in the one on the left, at its start, or at its end; see [Tests on text](#tests-on-text) |
+| `not contains`, `not starts`, `not ends` | A `string` | The same | It is not |
+
+The simplest test is one comparison with `==` or `!=`:
 
 ```
 handler greet filter add $ev.offline == false
@@ -2831,10 +2858,15 @@ handler greet:pause filter add $ev.by == operator
 * Text is compared letter for letter. An avatar, an object and a group are
   compared by UUID; an avatar written by name by the name the event
   carries, in any letter case. An object without a UUID equals nothing.
-* A `Sender` is not compared: `$ev.sender == "Jane Doe"` in a handler for
-  `im` is refused by `enable`. `$ev.sender.Avatar` is Jane Doe herself and
-  no object of hers; `$ev.sender.person` is Jane Doe and everything she
-  owns.
+* A `Sender` is not compared with a word: `$ev.sender == "Jane Doe"` in a
+  handler for `im` is refused by `enable`. `$ev.sender.Avatar` is Jane Doe
+  herself and no object of hers; `$ev.sender.person` is Jane Doe and
+  everything she owns.
+* A `Sender`, and the owner of an object, is compared with a value that is
+  one of the things it can be: `$ev.sender != $me` holds for every avatar
+  but the bot's own and for every object, and `$ev.sender.owner == $me`
+  for an object the bot's avatar owns and for none a group owns. Only that
+  way round: `$me == $ev.sender` is refused.
 * A name is compared only where the bot knows it. An avatar's instant
   message carries its name. An object's message does not carry its
   owner's, and an `im` to a UUID not the recipient's: the bot knows those
@@ -2843,6 +2875,132 @@ handler greet:pause filter add $ev.by == operator
   whatever its operator. A UUID on the right always works.
 
 `show` numbers the tests, and `filter remove N` takes the number.
+
+#### Comparisons
+
+`<`, `<=`, `>` and `>=` compare two values of one type that has an order:
+an `int`, an `amount`, a `duration` or a `time`. Of two numbers the lesser
+is the smaller, of two spans the shorter, of two moments the earlier.
+
+```
+handler club filter add $ev.fee > 100
+handler club filter add $ev.fee <= $params.limit
+handler late filter add $ev.sent_at < $ev.time
+handler late filter add $params.wait >= 2m
+```
+
+* The right side is a value of the left side's type, or a word, which is
+  read as that type: `100` as an `amount` beside `$ev.fee`, `2m` as a
+  `duration`. A `time` has no written form, so it is compared with another
+  `time` only: `$ev.sent_at < $ev.time` holds for a message that was
+  stored before the bot was handed it.
+* The two sides have one type. An `int` is not compared with an `amount`:
+  a parameter that is to stand beside `$ev.fee` has the type `amount`.
+* Nothing else has an order: `$ev.text < b` is refused by `enable`, and so
+  is a comparison of a `bool`, a `uuid`, a kind or an avatar.
+* A comparison with an absent value does not hold: `$ev.fee >= 0` in a
+  handler for `request` holds for an invitation into a group and for no
+  other request, since no other has a fee.
+
+This handler declines every invitation into a group that costs more than
+L$100 to join, and leaves the others waiting:
+
+```toml
+startup = '''
+handler club event request:group
+handler club param add limit amount
+handler club param set limit 100
+handler club filter add $ev.fee > $params.limit
+handler club action decline $ev
+handler club enable
+'''
+```
+
+#### Tests on text
+
+`contains`, `starts` and `ends` test whether the text on the right is in
+the text on the left, at its start, or at its end. With `not` in front a
+test holds when it is not.
+
+```
+handler help filter add $ev.text starts "!help"
+handler help filter add $ev.text contains home
+handler help filter add $ev.text ends "?"
+handler help filter add $ev.text not starts "!"
+handler help filter add $ev.sender.name starts "Jane "
+```
+
+* Both sides are a `string`: a value, or on the right a word, which is
+  taken as it is. A name is text through its field: `$ev.sender.name
+  starts "Jane "`, and not `$ev.sender starts Jane`, which `enable`
+  refuses.
+* Text is compared letter for letter: `$ev.text contains Help` does not
+  hold for `help me`.
+* Every text contains the empty text, so `filter add` refuses one written
+  on the right: `$ev.text contains ""`. A value on the right that is empty
+  when the event arrives, such as a parameter set to `""`, holds under
+  none of the six.
+* With an absent text on either side a test does not hold, with `not` or
+  without: `$ev.sender.display_name not contains x` does not hold for an
+  avatar whose display name the bot does not know.
+
+**A test on text chooses among messages, not among senders.** Anyone who
+can send the avatar an instant message can write `!help`, and a handler
+whose only test is on `$ev.text` acts for all of them. Put a test on the
+sender beside it:
+
+```toml
+startup = '''
+# Those who may ask.
+list trusted type Avatar
+list trusted add "Jane Doe"
+handler help event im:avatar
+handler help filter add $ev.text starts "!help"
+handler help filter add $ev.sender in trusted
+handler help action im $ev.sender Commands: !help
+handler help enable
+'''
+```
+
+This handler answers Jane Doe's `!help me`, and neither her `hi` nor John
+Roe's `!help`.
+
+#### The bot's own avatar
+
+`$me` is the avatar the bot logs in: an `Avatar`, with `$me.uuid`,
+`$me.name` and `$me.display_name`. It stands wherever a value may: in a
+test, in a pause key, and in an action.
+
+```toml
+startup = '''
+handler mine event request:script
+handler mine filter add $ev.sender.person == $me
+handler mine action accept $ev
+handler mine enable
+handler who event im:avatar
+handler who filter add $ev.sender != $me
+handler who pause period 1h
+handler who pause key $ev.sender
+handler who action im $ev.sender $me.name is a bot.
+handler who enable
+'''
+```
+
+`mine` grants the scripts in the bot's own objects what they ask for, and
+leaves the scripts in everyone else's waiting. `who` tells every avatar
+that writes to the bot what it is, once an hour, and never the bot
+itself.
+
+* `$me` is compared by UUID, as every avatar is. `$me.name` is the name as
+  the config writes it, which may differ in letter case from the one the
+  grid gives; only a test on the text of the name sees that.
+* The bot learns its UUID from its first login. Until then `$me` is
+  absent: a test that reads it does not hold, and an action that reads it
+  gives its firing up. `enable` does not need it, so the startup script
+  can set such handlers up before the first login. A session that ends
+  leaves `$me` as it is.
+* `$me` has the fields of an `Avatar` and no others: `$me.online` and
+  `$me.state` are refused by `enable`.
 
 #### Membership tests
 

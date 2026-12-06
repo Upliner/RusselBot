@@ -15,10 +15,11 @@ use lists::Lists;
 use russel_core::autoreply::{self, format_duration, parse_duration};
 use russel_core::commands::Origin;
 use russel_core::config::Config;
-use russel_core::control::{AutoreplyRequest, FilterOp, HandlerForm, HandlerRequest, ImType, ListRequest, Request, Response};
-use russel_core::events::{self, Event, EventDef, Key, Record, Type, Value};
+use russel_core::control::{AutoreplyRequest, FilterOp, HandlerForm, HandlerRequest, ImType, ListRequest, OpKind, Request, Response};
+use russel_core::events::{self, Event, EventDef, Key, Place, Record, Type, Value};
 use russel_core::handler::{Act, Job, Standing, View};
 use russel_core::startup;
+use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -50,6 +51,8 @@ enum Word {
     Ev(Vec<String>),
     /// `$params.NAME`
     Param(String),
+    /// `$me`, the bot's own avatar, and the path of fields after it.
+    Me(Vec<String>),
 }
 
 impl Word {
@@ -59,18 +62,25 @@ impl Word {
         let no_value = || match Listed::kept(text) {
             // A list is no value: no command takes one.
             Some(_) => format!("`{text}` is a list the bot keeps and no value: it stands on the right of `in` and `not in` only"),
-            None => format!("`{text}` is no value: a value is `$ev`, `$ev.FIELD` or `$params.PARAM`"),
+            None => format!("`{text}` is no value: a value is `$ev`, `$ev.FIELD`, `$params.PARAM`, `$me` or `$me.FIELD`"),
         };
         let named = |step: &str| !step.is_empty() && step.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        if text == "$ev" {
-            return Ok(Word::Ev(Vec::new()));
+        // A root alone, or a root and a path of fields.
+        let rooted = |root: &str| match text.strip_prefix(root)? {
+            "" => Some(Ok(Vec::new())),
+            rest => {
+                let steps: Vec<&str> = rest.strip_prefix('.')?.split('.').collect();
+                Some(match steps.iter().all(|step| named(step)) {
+                    true => Ok(steps.into_iter().map(str::to_string).collect()),
+                    false => Err(no_value()),
+                })
+            }
+        };
+        if let Some(path) = rooted("$ev") {
+            return path.map(Word::Ev);
         }
-        if let Some(path) = text.strip_prefix("$ev.") {
-            let steps: Vec<&str> = path.split('.').collect();
-            return match steps.iter().all(|step| named(step)) {
-                true => Ok(Word::Ev(steps.into_iter().map(str::to_string).collect())),
-                false => Err(no_value()),
-            };
+        if let Some(path) = rooted("$me") {
+            return path.map(Word::Me);
         }
         if let Some(name) = text.strip_prefix("$params.") {
             return match named(name) {
@@ -88,7 +98,7 @@ impl Word {
     /// Reads an argument that has to be a value.
     fn value(text: &str, what: &str) -> Result<Word, String> {
         match Word::read(text)? {
-            Word::Literal(_) => Err(format!("`{text}` is no value: {what} is `$ev.FIELD` or `$params.PARAM`")),
+            Word::Literal(_) => Err(format!("`{text}` is no value: {what} is `$ev.FIELD`, `$params.PARAM` or `$me`")),
             word => Ok(word),
         }
     }
@@ -102,14 +112,18 @@ impl Word {
                 Some(param) => Ok(param.ty),
                 None => Err(format!("`{self}`: the handler has no parameter `{name}`")),
             },
+            Word::Me(path) => events::resolve(Type::Avatar, path).map_err(|reason| format!("`{self}`: {reason}")),
             Word::Literal(_) => Err(format!("`{self}` is a word and has no type")),
         }
     }
 
-    /// The value this stands for at a firing.
-    fn get(&self, event: &Record, params: &[Param]) -> Value {
+    /// The value this stands for at a firing: `event` is the record of
+    /// the event and `me` the bot's own avatar as it was when the event
+    /// arrived.
+    fn get(&self, event: &Record, me: &Value, params: &[Param]) -> Value {
         match self {
             Word::Ev(path) => event.at(path),
+            Word::Me(path) => me.at(path),
             Word::Param(name) => {
                 let param = params.iter().find(|param| param.name == *name);
                 param.and_then(|param| param.value.clone()).unwrap_or(Value::Absent)
@@ -126,6 +140,8 @@ impl fmt::Display for Word {
             Word::Ev(path) if path.is_empty() => f.write_str("$ev"),
             Word::Ev(path) => write!(f, "$ev.{}", path.join(".")),
             Word::Param(name) => write!(f, "$params.{name}"),
+            Word::Me(path) if path.is_empty() => f.write_str("$me"),
+            Word::Me(path) => write!(f, "$me.{}", path.join(".")),
         }
     }
 }
@@ -198,7 +214,7 @@ impl fmt::Display for Listed {
 /// The right side of a test as it was added.
 #[derive(Debug, Clone, PartialEq)]
 enum Right {
-    /// Of `==` and `!=`: a word or a value.
+    /// Of every other operator: a word or a value.
     Word(Word),
     /// Of `in` and `not in`.
     List(Listed),
@@ -227,7 +243,7 @@ impl fmt::Display for Test {
 enum Against {
     /// A written right side, read as the left side's type.
     Written(Value),
-    /// A value of the event or a parameter.
+    /// A value of the event, a parameter or the bot's own avatar.
     Value(Word),
     /// A list, read when the event arrives.
     List(Listed),
@@ -309,11 +325,14 @@ struct Answer {
 }
 
 /// An event that fired, as the handlers keep it: its full name, the
-/// record their filters, pause keys and actions read, and for a
-/// `request` event what answers the request.
+/// record their filters, pause keys and actions read, the bot's own
+/// avatar as it was when the event arrived, which they read as `$me`,
+/// and for a `request` event what answers the request.
 struct Fired {
     name: &'static str,
     record: Record,
+    /// Absent before the first login.
+    me: Value,
     request: Option<Answer>,
 }
 
@@ -424,6 +443,32 @@ impl Handler {
             )),
             false => Ok(()),
         }
+    }
+}
+
+/// Whether a test of `op` holds for these two sides. It holds only when
+/// what the operator asks for is decided: an absent side, an empty text
+/// on the right of a test on text and two values that cannot be put in
+/// order decide nothing, so the test does not hold, with `not` or
+/// without. A membership test is read against its list, not here.
+fn decided(op: FilterOp, left: &Value, right: &Value) -> bool {
+    let equal = |wanted: bool| events::equal(left, right) == Some(wanted);
+    let order = |wanted: &[Ordering]| events::order(left, right).is_some_and(|order| wanted.contains(&order));
+    let within = |place: Place, wanted: bool| events::within(left, right, place) == Some(wanted);
+    match op {
+        FilterOp::Eq => equal(true),
+        FilterOp::Ne => equal(false),
+        FilterOp::Lt => order(&[Ordering::Less]),
+        FilterOp::Le => order(&[Ordering::Less, Ordering::Equal]),
+        FilterOp::Gt => order(&[Ordering::Greater]),
+        FilterOp::Ge => order(&[Ordering::Greater, Ordering::Equal]),
+        FilterOp::Contains => within(Place::Inside, true),
+        FilterOp::Starts => within(Place::Start, true),
+        FilterOp::Ends => within(Place::End, true),
+        FilterOp::NotContains => within(Place::Inside, false),
+        FilterOp::NotStarts => within(Place::Start, false),
+        FilterOp::NotEnds => within(Place::End, false),
+        FilterOp::In | FilterOp::NotIn => false,
     }
 }
 
@@ -736,7 +781,10 @@ impl Handlers {
         let ty = match ty {
             None => Type::Any,
             Some(word) => Type::parameter(word).ok_or_else(|| {
-                format!("`{word}` is no type of a parameter; the types are `string`, `int`, `bool`, `duration`, `uuid` and `any`")
+                format!(
+                    "`{word}` is no type of a parameter; the types are `string`, `int`, `bool`, `duration`, `uuid`, `amount` \
+                     and `any`"
+                )
             })?,
         };
         if handler.params.iter().any(|known| known.name == param) {
@@ -763,11 +811,20 @@ impl Handlers {
         Ok(format!("handler {name}: {param} = {value}"))
     }
 
-    /// `handler NAME filter add LEFT ==|!= RIGHT`, or `LEFT in|not in
-    /// LIST`
+    /// `handler NAME filter add LEFT OP RIGHT`: a list on the right of
+    /// `in` and `not in`, a word or a value on the right of every other
+    /// operator.
     fn filter_add(&mut self, index: usize, left: &str, op: FilterOp, right: &str) -> Result<String, String> {
         let handler = &mut self.list[index];
         handler.open("its filter")?;
+        // Every text contains the empty one: such a test would say
+        // nothing, and its `not` form would never hold.
+        if op.kind() == OpKind::Text && right.is_empty() {
+            return Err(format!(
+                "the right side of `{}` is empty, and every text contains the empty text: the test would say nothing",
+                op.name()
+            ));
+        }
         let test = Test {
             left: Word::value(left, "the left side of a test")?,
             op,
@@ -966,36 +1023,11 @@ impl Handlers {
                     Against::List(list.clone())
                 }
                 Right::Word(right) => {
-                    if left == Type::Sender {
-                        return Err(fail(format!(
-                            "`{0}` is a `Sender`, which is compared through `{0}.Avatar` or `{0}.person`",
-                            test.left
-                        )));
-                    }
-                    if left.element().is_some() {
-                        return Err(fail(format!(
-                            "`{0}` is a list of values, which only `in` and `not in` test: `{0} in LIST`",
-                            test.left
-                        )));
-                    }
-                    if !left.comparable() {
-                        return Err(fail(format!("`{}` is {}, which no test compares", test.left, a_type(left))));
-                    }
-                    match right {
-                        Word::Literal(word) => Against::Written(events::read(left, word).map_err(fail)?),
-                        value => {
-                            let right = ty(value).map_err(fail)?;
-                            if right != left {
-                                return Err(fail(format!(
-                                    "`{}` is {} and `{value}` {}; the two sides of a test have one type",
-                                    test.left,
-                                    a_type(left),
-                                    a_type(right)
-                                )));
-                            }
-                            Against::Value(value.clone())
-                        }
-                    }
+                    let right_ty = match right {
+                        Word::Literal(_) => None,
+                        value => Some(ty(value).map_err(fail)?),
+                    };
+                    Handlers::check_sides(test, left, right_ty).map_err(fail)?
                 }
             };
             checks.push(Check {
@@ -1032,6 +1064,104 @@ impl Handlers {
             }
         }
         Ok(checks)
+    }
+
+    /// Checks a test of an operator other than `in` and `not in`, whose
+    /// left side has the type `left`, and whose right side is a value of
+    /// the type `right` or, with `None`, a written word. Returns what the
+    /// left side is compared with from now on.
+    fn check_sides(test: &Test, left: Type, right: Option<Type>) -> Result<Against, String> {
+        let Right::Word(word) = &test.right else {
+            unreachable!("a list stands on the right of `in` and `not in` only");
+        };
+        let op = test.op.name();
+        // A value on the right goes in as it is; a word is read as a type.
+        let value = || Against::Value(word.clone());
+        let written = |ty: Type| match word {
+            Word::Literal(text) => events::read(ty, text).map(Against::Written),
+            _ => unreachable!("a value has a type"),
+        };
+        let two_types = |right: Type| {
+            format!(
+                "`{}` is {} and `{word}` {}; the two sides of a test have one type",
+                test.left,
+                a_type(left),
+                a_type(right)
+            )
+        };
+        let listed = || {
+            format!(
+                "`{0}` is a list of values, which only `in` and `not in` test: `{0} in LIST`",
+                test.left
+            )
+        };
+        match test.op.kind() {
+            OpKind::Membership => unreachable!("a membership test has a list on its right"),
+            OpKind::Equality => {
+                // A union against a value of one of its members: a
+                // `Sender` equals an `Avatar` when it is that avatar. A
+                // union has no written form, so a word keeps the errors
+                // below.
+                if let Some(right) = right.filter(|_| left.union()) {
+                    return match right != left && right.fits(left) {
+                        true => Ok(value()),
+                        false => Err(format!(
+                            "`{}` is {} and `{word}` {}; {} is compared with a value that is one of its members, such as `$me`",
+                            test.left,
+                            a_type(left),
+                            a_type(right),
+                            a_type(left)
+                        )),
+                    };
+                }
+                if left == Type::Sender {
+                    return Err(format!(
+                        "`{0}` is a `Sender`, which is compared through `{0}.Avatar` or `{0}.person`",
+                        test.left
+                    ));
+                }
+                if left.element().is_some() {
+                    return Err(listed());
+                }
+                if !left.comparable() {
+                    return Err(format!("`{}` is {}, which no test compares", test.left, a_type(left)));
+                }
+                match right {
+                    None => written(left),
+                    Some(right) if right != left => Err(two_types(right)),
+                    Some(_) => Ok(value()),
+                }
+            }
+            OpKind::Order => {
+                if left.element().is_some() {
+                    return Err(listed());
+                }
+                if !left.ordered() {
+                    return Err(format!(
+                        "`{}` is {}, which has no order: `{op}` compares an `int`, an `amount`, a `duration` or a `time`",
+                        test.left,
+                        a_type(left)
+                    ));
+                }
+                match right {
+                    // A `time` has no written form, and `read` says so.
+                    None => written(left),
+                    Some(right) if right != left => Err(two_types(right)),
+                    Some(_) => Ok(value()),
+                }
+            }
+            OpKind::Text => {
+                // Both sides are a `string`; `any` is none.
+                Handlers::fits(&test.left, left, Type::String).map_err(|reason| format!("{reason}: `{op}` tests a text"))?;
+                match right {
+                    None => written(Type::String),
+                    Some(right) => {
+                        Handlers::fits(word, right, Type::String).map_err(|reason| format!("{reason}: `{op}` tests a text"))?;
+                        Ok(value())
+                    }
+                }
+            }
+        }
     }
 
     /// Checks a membership test: the list exists and has a type other
@@ -1243,6 +1373,9 @@ impl Handlers {
             return;
         };
         let name = event.name();
+        // The bot's own avatar as it is now: every test, pause key and
+        // action of this event reads this one.
+        let me = view.me().map_or(Value::Absent, |me| me.value());
         for index in 0..self.list.len() {
             if !self.active(index) {
                 continue;
@@ -1252,14 +1385,13 @@ impl Handlers {
                 continue;
             }
             let holds = |check: &Check| {
-                let left = check.left.get(&record, &handler.params);
+                let left = check.left.get(&record, &me, &handler.params);
                 let right = match &check.right {
                     Against::Written(value) => value.clone(),
-                    Against::Value(word) => word.get(&record, &handler.params),
+                    Against::Value(word) => word.get(&record, &me, &handler.params),
                     Against::List(list) => return self.is_member(&left, list, check.op == FilterOp::In, view),
                 };
-                // An absent value holds under no operator.
-                events::equal(&left, &right) == Some(check.op == FilterOp::Eq)
+                decided(check.op, &left, &right)
             };
             if handler.checks.iter().all(holds) {
                 let request = match event {
@@ -1271,8 +1403,9 @@ impl Handlers {
                     }),
                     _ => None,
                 };
-                let record = record.clone();
-                self.list[index].waiting.push_back(Fired { name, record, request });
+                let (record, me) = (record.clone(), me.clone());
+                let fired = Fired { name, record, me, request };
+                self.list[index].waiting.push_back(fired);
             }
         }
     }
@@ -1390,7 +1523,7 @@ impl Handlers {
         let handler = &mut self.list[index];
         let mut keys = Vec::new();
         for word in &handler.key {
-            match events::key(&word.get(&event.record, &handler.params)) {
+            match events::key(&word.get(&event.record, &event.me, &handler.params)) {
                 Some(key) => keys.push(key),
                 None => {
                     let line = format!("handler {}: gave up on {}: `{word}` is absent", handler.name, event.name);
@@ -1442,13 +1575,13 @@ impl Handlers {
             handler.start_pause(keys, now);
             return None;
         };
-        let event = running.event.record.clone();
+        let (event, me) = (running.event.record.clone(), running.event.me.clone());
         let absent = |word: &Word| format!("`{word}` is absent");
         match &step.command {
             Command::Im { kind, to, text } => {
                 let (to, shown) = match to {
                     Word::Literal(word) => (word.clone(), word.clone()),
-                    word => match word.get(&event, &handler.params) {
+                    word => match word.get(&event, &me, &handler.params) {
                         value @ Value::Record(_) => match events::key(&value) {
                             Some(Key::Uuid(uuid)) => (uuid.to_string(), value.show()),
                             _ => return self.give_up(index, &absent(word)),
@@ -1458,7 +1591,7 @@ impl Handlers {
                 };
                 let mut parts = Vec::new();
                 for word in text {
-                    match word.get(&event, &handler.params) {
+                    match word.get(&event, &me, &handler.params) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -1484,7 +1617,7 @@ impl Handlers {
                 })
             }
             Command::PauseStart { handler: target, keys } => {
-                let values: Vec<Value> = keys.iter().map(|word| word.get(&event, &handler.params)).collect();
+                let values: Vec<Value> = keys.iter().map(|word| word.get(&event, &me, &handler.params)).collect();
                 if let Some(place) = values.iter().position(Value::is_absent) {
                     return self.give_up(index, &absent(&keys[place]));
                 }

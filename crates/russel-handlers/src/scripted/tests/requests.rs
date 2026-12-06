@@ -11,11 +11,11 @@ fn ball() -> Uuid {
     Uuid::from_bytes([0xBA; 16])
 }
 
-fn builders() -> Uuid {
+pub(super) fn builders() -> Uuid {
     Uuid::from_bytes([0xB1; 16])
 }
 
-fn dancers() -> Uuid {
+pub(super) fn dancers() -> Uuid {
     Uuid::from_bytes([0xD1; 16])
 }
 
@@ -30,7 +30,7 @@ fn avatar(id: Uuid, name: &str) -> perms::Sender {
     }
 }
 
-fn jane_doe() -> perms::Sender {
+pub(super) fn jane_doe() -> perms::Sender {
     avatar(jane(), "Jane Doe")
 }
 
@@ -39,14 +39,14 @@ fn john_roe() -> perms::Sender {
 }
 
 /// Jane Doe as the owner of an object, confirmed by the grid.
-fn janes_own() -> perms::Owner {
+pub(super) fn janes_own() -> perms::Owner {
     perms::Owner::Avatar {
         id: Some(jane()),
         name: Some("Jane Doe".to_string()),
     }
 }
 
-fn ball_of(owner: perms::Owner) -> perms::Sender {
+pub(super) fn ball_of(owner: perms::Owner) -> perms::Sender {
     perms::Sender::Object {
         id: Some(ball()),
         name: "Dance Ball".to_string(),
@@ -54,7 +54,7 @@ fn ball_of(owner: perms::Owner) -> perms::Sender {
     }
 }
 
-fn tp() -> Ask {
+pub(super) fn tp() -> Ask {
     Ask::Tp {
         lure: Uuid::nil(),
         text: String::new(),
@@ -79,11 +79,11 @@ fn notecard() -> Ask {
     }
 }
 
-const ANIM: i32 = 0x10;
+pub(super) const ANIM: i32 = 0x10;
 const ATTACH: i32 = 0x20;
 const CONTROLS: i32 = 0x4;
 
-fn script(mask: i32) -> Ask {
+pub(super) fn script(mask: i32) -> Ask {
     Ask::Script {
         object: ball(),
         item: Uuid::nil(),
@@ -123,24 +123,24 @@ fn invitation(group: Uuid, found: bool, fee: i32) -> perms::Request {
 
 impl Rig {
     /// A request of this sender begins to wait, and its event fires.
-    fn asked(&mut self, sender: perms::Sender, ask: Ask) {
+    pub(super) fn asked(&mut self, sender: perms::Sender, ask: Ask) {
         let event = self.waits(perms::Request::new(sender, ask), &[]);
         self.fire(&event);
     }
 
-    fn invited(&mut self, group: Uuid, found: bool, fee: i32) {
+    pub(super) fn invited(&mut self, group: Uuid, found: bool, fee: i32) {
         let event = self.waits(invitation(group, found, fee), &[]);
         self.fire(&event);
     }
 
     /// Whether a handler answered a request since the last look.
-    fn acted(&mut self) -> bool {
+    pub(super) fn acted(&mut self) -> bool {
         !self.answered().is_empty()
     }
 
     /// Makes the handler `name` for `event` with these tests, whose
     /// action accepts the request, and enables it.
-    fn accepting(&mut self, name: &str, event: &str, tests: &[&str]) {
+    pub(super) fn accepting(&mut self, name: &str, event: &str, tests: &[&str]) {
         self.ok(&format!("{name} event {event}"));
         for test in tests {
             self.ok(&format!("{name} filter add {test}"));
@@ -167,7 +167,7 @@ fn trusting() -> Rig {
     rig
 }
 
-fn answer(handler: &str, command: &str) -> (String, String) {
+pub(super) fn answer(handler: &str, command: &str) -> (String, String) {
     (handler.to_string(), command.to_string())
 }
 
@@ -790,7 +790,7 @@ fn accept_and_decline_take_the_request_and_nothing_else() {
         "tp action accept $ev --pay 250",
         "tp action accept $ev tp",
         "tp action accept #7",
-        "tp action accept $me",
+        "tp action accept $mine",
     ] {
         let reason = rig.err(line);
         assert!(

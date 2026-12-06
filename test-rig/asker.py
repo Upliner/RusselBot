@@ -40,13 +40,28 @@ delete them on the OpenSim console with `delete object name "Asker box"`
 and `delete object name "Asker box 2"`, or every request is made twice.
 `nobox` rezzes none, for a run that only gives.
 
-Usage: asker.py [SECONDS] [give=N] [nobox]   (default: 0 seconds)"""
+With `as=bot` the helper logs in as `Sit Bot` instead, while the bot does
+not run, and with `as=alt` as `Rig Alt`: the boxes are that avatar's then.
+`name=NAME` names them NAME and `NAME 2`, so that `as=bot name="Bot box"`
+leaves two boxes of the bot's own beside those of `Rig Owner`, on the
+same two channels: one `say /78 ask 16` has a box of each owner ask.
+
+Usage: asker.py [SECONDS] [give=N] [nobox] [as=owner|alt|bot] [name=NAME]   (default: 0 seconds)"""
 import hashlib, re, socket, struct, sys, time, urllib.request, uuid
 
-FIRST, LAST, PASSWORD = "Rig", "Owner", "rigowner"
+ACCOUNTS = {
+    "owner": ("Rig", "Owner", "rigowner"),
+    "alt": ("Rig", "Alt", "rigalt"),
+    "bot": ("Sit", "Bot", "secret"),
+}
 LOGIN = "http://127.0.0.1:9000/"
 REGION = "Target"
 ARGS = sys.argv[1:]
+WHO = next((a[3:] for a in ARGS if a.startswith("as=")), "owner")
+if WHO not in ACCOUNTS:
+    sys.exit(__doc__)
+FIRST, LAST, PASSWORD = ACCOUNTS[WHO]
+NAME = next((a[5:] for a in ARGS if a.startswith("name=")), "Asker box")
 SECONDS = float(next((a for a in ARGS if a.replace(".", "").isdigit()), 0.0))
 GIVE_AFTER = next((float(a[5:]) for a in ARGS if a.startswith("give=")), None)
 BOXES = "nobox" not in ARGS
@@ -58,7 +73,7 @@ default
 {
     state_entry()
     {
-        if (llGetObjectName() == "Asker box 2") channel = 79;
+        if (llGetSubString(llGetObjectName(), -2, -1) == " 2") channel = 79;
         llListen(channel, "", NULL_KEY, "");
     }
     on_rez(integer start)
@@ -298,7 +313,7 @@ def make_box(name, east):
 
 
 if BOXES:
-    for name, east in (("Asker box", 1.0), ("Asker box 2", 2.0)):
+    for name, east in ((NAME, 1.0), (NAME + " 2", 2.0)):
         box = make_box(name, east)
         print("%s %s rezzed in %s at %.1f, %.1f, %.1f" % (name, box[1], REGION, position[0] + east, position[1], position[2] - 0.5),
               flush=True)

@@ -17,7 +17,9 @@ such a handler too, and has added the `request` events it is handed. The
 change `add-scripted-requests` has made those events ones a scripted
 handler can be made for, and has built the lists, `in` and `not in`, and
 `accept $ev` and `decline $ev`; `openspec/specs/value-lists` specifies
-the lists. Everything else here is design, for later changes.
+the lists. The change `add-filter-comparisons` has built the rest of the
+operators of "Filters", the comparisons of numbers and the tests on
+text, and `$me`. Everything else here is design, for later changes.
 
 Built:
 
@@ -50,9 +52,16 @@ Built:
   always fires, and that an event a handler written in Rust raises goes
   to every handler that wants it.
 - The `--type` option of `im`, with its three values.
-- Of "Filters": tests with `==` and `!=`; `in` and `not in`, with a value
+- Of "Filters": every operator of the table of "Operators". Tests with
+  `==` and `!=`, a union on the left among them when the right side is a
+  `$` value of one of its members; `in` and `not in`, with a value
   or a list of values on the left and, on the right, a list the operator
-  made or one the bot keeps, `$friends` and `$groups`; `filter add`,
+  made or one the bot keeps, `$friends` and `$groups`; `<`, `<=`, `>` and
+  `>=` for the types that have an order and that an event or a parameter
+  carries, `int`, `amount`, `duration` and `time`; `contains`, `starts`
+  and `ends`, each alone or after `not`, with an empty text on the right
+  refused when it is written and holding under no operator when a `$`
+  value gives it; `filter add`,
   `filter remove N` and `filter clear`; a written right side read as the
   left side's type; a test on an absent field, or on a list the bot does
   not know, that never holds; the filter before the pause; the pause
@@ -60,6 +69,8 @@ Built:
   of a list among them; a handler's structure changed only while it is
   disabled.
 - The `list` command and the lists (`docs/objects.md`, "Lists").
+- `$me`, the bot's own avatar, with the fields of an `Avatar`
+  (`docs/objects.md`, "`$me`"), and `amount` as a type of a parameter.
 - `accept $ev` and `decline $ev` in an action, carried out as the
   `accept` and `decline` commands, which never pay; a firing dropped when
   its request no longer waits; the rules of `perms autoaccept` asked
@@ -74,8 +85,9 @@ Built:
   with `try` (7).
 
 Not built: every other event of this document, `sent:chat` and
-`sent:group` among them; `state` for the `handler` command; the
-comparisons of numbers and the tests on text; any command but `im`,
+`sent:group` among them; `state` for the `handler` command; the types
+`float` and `channel`, which no built event carries, and so the
+comparisons of them; `$me.state` and `$me.online`; any command but `im`,
 `accept`, `decline` and the two `handler` forms in an action; an
 interface of its own for a handler's payments; and what "The changes"
 lists as waiting.
@@ -629,6 +641,19 @@ left side's type, so `$ev.amount >= 100` reads an `amount` and
 
 The first change needs `==` alone, for `$ev.offline == false`.
 
+All of the table is built. Of the numbers, `int`, `amount`, `duration`
+and `time` are: `float` and `channel` come with the first event that
+carries one (`state`, `dialog`). `$ev.fee` of `request:group` is the one
+number of a built event that a comparison has a use for, and since
+`accept $ev` never pays, that use is `decline $ev` and telling someone;
+the comparisons are there for `money`, `state` and `distance`.
+
+`==` and `!=` take a union on the left when the right side is a `$`
+value of one of its members: `$ev.sender != $me`, and
+`$ev.sender.owner == $me` for the owner of an object. A union against a
+literal stays refused, since a union has no literal, and so does the
+reverse, a member on the left and a union on the right.
+
 A test on text chooses among messages, not among senders.
 `filter add $ev.text == "!home"` by itself lets everyone who can message
 the avatar fire the handler, so a handler that acts on a text wants a test
@@ -687,7 +712,12 @@ the action hands it on it stays a `string` that no command reads again
   listed the groups, a test on `$groups` does not hold, `not in` included
   (see `docs/objects.md`).
 - **An empty literal on the right of a text test is refused** when the
-  test is added, since every text contains it.
+  test is added, since every text contains it. A `$` value on the right
+  can still be the empty text when an event arrives, a parameter set to
+  `""` or a field of the event: the test does not hold then, with `not`
+  or without.
+- **A `not` form fails closed too.** `not contains` on an absent text
+  does not hold, as `!=` and `not in` do not.
 
 ## Dependent handlers
 
@@ -983,12 +1013,21 @@ them; the `list` command; `in` and `not in`, with `$friends` and
 `$groups`; and `accept $ev` and `decline $ev` in an action. The handler
 that holds the rules is unchanged and comes first.
 
+After that, `add-filter-comparisons`, which is built: `<`, `<=`, `>` and
+`>=`; `contains`, `starts` and `ends` with their `not` forms; `$me`; a
+union on the left of `==` and `!=` against a `$` value of one of its
+members; and `amount` as a type of a parameter. It finishes the filter
+language as "Filters" has it, but for `float` and `channel`.
+
 Decided to wait for later changes:
 
 - the replacement of the `perms autoaccept` command by scripted handlers
   (question 8);
-- `$me`, the comparisons of numbers and the tests on text;
-- `state` for the `handler` command (see "The avatar and its session");
+- further events for the `handler` command: `state`, with a rate limit of
+  its own (see "The avatar and its session"), `chat`, `money` and the
+  session's events; and with them `float` and `channel`;
+- further commands for an action;
+- `$me.state` and `$me.online`, and `$nearby` (`docs/objects.md`);
 - `handler NAME filter expression ...`;
 - a test that a field is present or absent. Since a test on an absent
   field never holds, no operator of "Filters" can say it;

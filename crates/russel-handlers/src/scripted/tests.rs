@@ -186,6 +186,7 @@ impl Rig {
     }
 }
 
+mod comparisons;
 mod lists;
 mod requests;
 
@@ -373,7 +374,7 @@ fn parameters_that_exist_and_that_do_not() {
     assert!(reason.contains("`text`") && reason.contains("param add"), "{reason}");
     assert!(rig
         .err("greet param add when time")
-        .contains("`string`, `int`, `bool`, `duration`, `uuid` and `any`"));
+        .contains("`string`, `int`, `bool`, `duration`, `uuid`, `amount` and `any`"));
     assert!(rig.err("greet param add a.b string").contains("letters, digits"));
     assert!(rig.ok("greet show").contains("\n  message (string): no value\n"));
 }
@@ -451,7 +452,9 @@ fn a_handler_is_deleted_with_those_that_depend_on_it() {
 // ------------------------------------------------ values in a command
 
 #[test]
-fn a_dollar_word_is_one_of_the_three_forms() {
+fn a_dollar_word_is_one_of_the_forms() {
+    assert_eq!(Word::read("$me"), Ok(Word::Me(vec![])));
+    assert_eq!(Word::read("$me.display_name"), Ok(Word::Me(path("display_name"))));
     assert_eq!(Word::read("$ev"), Ok(Word::Ev(vec![])));
     assert_eq!(Word::read("$ev.sender.person.uuid"), Ok(Word::Ev(path("sender.person.uuid"))));
     assert_eq!(Word::read("$params.message"), Ok(Word::Param("message".to_string())));
@@ -465,7 +468,10 @@ fn a_dollar_word_is_one_of_the_three_forms() {
         "$params.",
         "$params.a.b",
         "$evil",
-        "$me",
+        "$mine",
+        "$me.",
+        "$me..name",
+        "$meow.name",
         "$ev.a-b",
     ] {
         let reason = Word::read(word).unwrap_err();
@@ -691,7 +697,7 @@ fn what_a_test_cannot_compare_is_refused() {
     rig.set(&["greet filter clear", "greet filter add $ev == x"]);
     assert!(rig.err("greet enable").contains("`event`"));
     // The operators of a later change, and a left side that is a word.
-    let reason = rig.err("greet filter add $ev.text contains help");
+    let reason = rig.err("greet filter add $ev.text matches \"h.*\"");
     assert!(reason.contains("==") && reason.contains("!="), "{reason}");
     assert!(rig.err("greet filter add $ev.text ==").contains("=="));
     assert!(rig.err("greet filter add hello == $ev.text").contains("left side"));

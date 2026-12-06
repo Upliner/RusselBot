@@ -105,6 +105,9 @@ pub struct Bot {
     sight: Option<events::AvatarState>,
     /// The balance has been asked for since the last login.
     balance_asked: bool,
+    /// The avatar the last successful login was for: none before the
+    /// first one, and kept when a session ends.
+    me: Option<Uuid>,
     /// Stands in for a session's view of the world, which tests have none of.
     #[cfg(any(test, feature = "testing"))]
     world: Option<Box<dyn World>>,
@@ -511,6 +514,7 @@ impl Bot {
             landed: false,
             sight: None,
             balance_asked: false,
+            me: None,
             handlers: Set::new(handlers),
             #[cfg(any(test, feature = "testing"))]
             handler_lines: Vec::new(),
@@ -682,7 +686,6 @@ impl Bot {
                 );
                 self.reconciler.login_accepted();
                 self.inventory.root = info.inventory_root;
-                self.inventory.agent = info.agent_id;
                 if info.inventory_root.is_none() {
                     debug!("the login gave no inventory root folder");
                 }
@@ -691,6 +694,7 @@ impl Bot {
                 let generation = self.next_generation;
                 let session = Session::new(net, &info, &name, cfg.scan_distance, cfg.fetch_offline_im, generation, now);
                 self.session = Some(session);
+                self.logged_in_as(info.agent_id);
                 self.balance_asked = false;
                 self.commands.groups_session_began();
                 self.commands.dialogs_session_began();
@@ -712,6 +716,13 @@ impl Bot {
                 info!("next login in {}", seconds(delay));
             }
         }
+    }
+
+    /// A login was accepted for this avatar. The bot knows its own
+    /// avatar from now on, with a session and without one.
+    fn logged_in_as(&mut self, agent: Uuid) {
+        self.inventory.agent = agent;
+        self.me = Some(agent);
     }
 
     pub fn drop_session(&mut self) {
@@ -2371,6 +2382,24 @@ impl handler::View for Bot {
 
     fn waits(&self, request: u64) -> bool {
         self.commands.request_waits(request)
+    }
+
+    fn me(&self) -> Option<events::Avatar> {
+        // The stand-in is a simulator the bot has logged in to, as its
+        // own agent.
+        #[cfg(any(test, feature = "testing"))]
+        let uuid = self.grid.as_ref().map(|grid| grid.own).or(self.me)?;
+        #[cfg(not(any(test, feature = "testing")))]
+        let uuid = self.me?;
+        // The name the bot logs in with; the display name where the bot
+        // has looked its own avatar up.
+        let name = format!("{} {}", self.config.first_name, self.config.last_name);
+        let known = self.recorder.known(uuid, Instant::now()).or_else(|| self.commands.names_of(uuid));
+        Some(events::Avatar {
+            uuid,
+            name: Some(name),
+            display_name: known.map(|names| names.display).filter(|display| !display.is_empty()),
+        })
     }
 }
 
@@ -5539,6 +5568,65 @@ mod tests {
         let _answer = send(&mut bot, "accept	inventory	#2");
         bot.service_handlers(Instant::now());
         assert_eq!(got.seen().waits, [false, false]);
+    }
+
+    #[test]
+    fn a_handler_is_told_the_bots_own_avatar_from_the_first_login_on() {
+        // Scenario "No avatar before the first login" of "What a handler
+        // can ask the bot": the bot does not know it yet.
+        let (handler, got) = recording("recorder", &REQUESTS);
+        let mut bot = bot_with(full(), vec![handler]);
+        let now = Instant::now();
+        bot.service_handlers(now);
+        assert_eq!(got.seen().me, None);
+        // Scenario "Its own avatar": the UUID the login gave and the name
+        // the bot logs in with.
+        let agent = Uuid::from_bytes([0xA9; 16]);
+        bot.logged_in_as(agent);
+        bot.service_handlers(now);
+        let me = events::Avatar {
+            uuid: agent,
+            name: Some(format!("{} {}", bot.config.first_name, bot.config.last_name)),
+            display_name: None,
+        };
+        assert_eq!(got.seen().me, Some(me.clone()));
+        assert_eq!(bot.agent(), agent);
+        // And again after that session was lost.
+        bot.drop_session();
+        bot.service_handlers(now);
+        assert_eq!(got.seen().me, Some(me.clone()));
+        // The display name is there once the bot has looked its own
+        // avatar up; the name stays the one of the config.
+        let names = names::Names {
+            legacy: "sit bot".into(),
+            display: "Sitter".into(),
+        };
+        bot.names_resolved(vec![(agent, names)], Vec::new(), now);
+        bot.service_handlers(now);
+        let shown = events::Avatar {
+            display_name: Some("Sitter".into()),
+            ..me
+        };
+        assert_eq!(got.seen().me, Some(shown));
+        // A later login is for the avatar it says.
+        let other = Uuid::from_bytes([0xAA; 16]);
+        bot.logged_in_as(other);
+        bot.service_handlers(now);
+        assert_eq!(got.seen().me.map(|me| me.uuid), Some(other));
+    }
+
+    #[test]
+    fn on_the_stand_in_grid_the_bots_own_avatar_is_its_agent() {
+        let (mut bot, got) = recorded_by(full(), &REQUESTS);
+        let own = bot.grid_mut().own;
+        hear(&mut bot, janes_offer(1));
+        let me = got.seen().me.expect("the bot's own avatar");
+        assert_eq!(me.uuid, own);
+        assert_eq!(me.name, Some(format!("{} {}", bot.config.first_name, bot.config.last_name)));
+        // A simulator that does not answer leaves it known.
+        bot.grid_mut().offline = true;
+        bot.service_handlers(Instant::now());
+        assert_eq!(got.seen().me, Some(me));
     }
 
     #[test]

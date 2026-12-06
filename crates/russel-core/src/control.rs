@@ -99,6 +99,8 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl handler NAME param set PARAM VALUE...
        rslbot ctl handler NAME filter add LEFT == | != RIGHT
        rslbot ctl handler NAME filter add LEFT in | not in LIST
+       rslbot ctl handler NAME filter add LEFT < | <= | > | >= RIGHT
+       rslbot ctl handler NAME filter add LEFT [not] contains|starts|ends RIGHT
        rslbot ctl handler NAME filter remove N
        rslbot ctl handler NAME filter clear
        rslbot ctl handler NAME pause period DURATION
@@ -297,15 +299,24 @@ request, which answer that request and never pay a fee, and `handler NAME
 pause start` and `pause reset` on its own handler and those that depend
 on it. In an action, a test and a
 pause key, `$ev.FIELD` stands for a value of the event, such as
-`$ev.sender` and `$ev.text`, and `$params.PARAM` for a parameter, which
+`$ev.sender` and `$ev.text`, `$me` for the bot's own avatar, with
+`$me.uuid`, `$me.name` and `$me.display_name`, which it knows from its
+first login on, and `$params.PARAM` for a parameter, which
 `param add` makes, with the TYPE `string`, `int`, `bool`, `duration`,
-`uuid` or `any`, and `param set` gives a value. A value is one argument
-whatever it holds, and its type has to be the one the command takes.
-`filter add` adds a test every event has to pass, such as
-`$ev.offline == false` or `$ev.sender != jane.doe`. `LEFT in LIST` holds
+`uuid`, `amount` or `any`, and `param set` gives a value. A value is one
+argument whatever it holds, and its type has to be the one the command
+takes. `filter add` adds a test every event has to pass, such as
+`$ev.offline == false`, `$ev.sender != jane.doe` or `$ev.sender != $me`.
+`LEFT in LIST` holds
 when the value is in a list, and `LEFT not in LIST` when it is not: LIST
 is a list made with `list`, `$friends` (the avatar's friends) or `$groups`
-(the groups it is in). `filter remove` takes
+(the groups it is in). `<`, `<=`, `>` and `>=` compare two values of one
+type that has an order, an `int`, an `amount`, a `duration` or a `time`,
+as in `$ev.fee > 100`. `contains`, `starts` and `ends`, each alone or
+after `not`, test a text letter for letter, as in
+`$ev.text starts \"!help\"`; anyone can send such a text, so a test on the
+sender belongs beside it. A test on a value that is absent does not hold.
+`filter remove` takes
 the number `show` gives a test. `pause period` is how long the handler
 does not act again after it has acted, and `pause key` the values that
 have a pause each, such as `$ev.sender`; `pause start` starts a pause by
@@ -806,25 +817,105 @@ pub enum FilterOp {
     In,
     /// `not in`
     NotIn,
+    /// `<`
+    Lt,
+    /// `<=`
+    Le,
+    /// `>`
+    Gt,
+    /// `>=`
+    Ge,
+    /// `contains`
+    Contains,
+    /// `starts`
+    Starts,
+    /// `ends`
+    Ends,
+    /// `not contains`
+    NotContains,
+    /// `not starts`
+    NotStarts,
+    /// `not ends`
+    NotEnds,
+}
+
+/// What an operator of a filter test asks of its two sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpKind {
+    /// `==` and `!=`: whether two values are equal.
+    Equality,
+    /// `in` and `not in`: whether a value is in a list.
+    Membership,
+    /// `<`, `<=`, `>` and `>=`: which of two values is the smaller.
+    Order,
+    /// `contains`, `starts` and `ends`, alone or after `not`: whether a
+    /// text is in another.
+    Text,
 }
 
 impl FilterOp {
-    /// The operators, as an error lists them.
-    pub const NAMES: &'static str = "`==`, `!=`, `in` and `not in`";
+    /// Every operator, in the order an error lists them.
+    pub const ALL: [FilterOp; 14] = [
+        FilterOp::Eq,
+        FilterOp::Ne,
+        FilterOp::In,
+        FilterOp::NotIn,
+        FilterOp::Lt,
+        FilterOp::Le,
+        FilterOp::Gt,
+        FilterOp::Ge,
+        FilterOp::Contains,
+        FilterOp::Starts,
+        FilterOp::Ends,
+        FilterOp::NotContains,
+        FilterOp::NotStarts,
+        FilterOp::NotEnds,
+    ];
 
-    /// The operator as it is written.
+    /// The operators, as an error lists them.
+    pub const NAMES: &'static str = "`==`, `!=`, `in`, `not in`, `<`, `<=`, `>`, `>=`, `contains`, `starts`, `ends`, \
+         `not contains`, `not starts` and `not ends`";
+
+    /// The operator as it is written: one word, or `not` and one more.
     pub fn name(self) -> &'static str {
         match self {
             FilterOp::Eq => "==",
             FilterOp::Ne => "!=",
             FilterOp::In => "in",
             FilterOp::NotIn => "not in",
+            FilterOp::Lt => "<",
+            FilterOp::Le => "<=",
+            FilterOp::Gt => ">",
+            FilterOp::Ge => ">=",
+            FilterOp::Contains => "contains",
+            FilterOp::Starts => "starts",
+            FilterOp::Ends => "ends",
+            FilterOp::NotContains => "not contains",
+            FilterOp::NotStarts => "not starts",
+            FilterOp::NotEnds => "not ends",
+        }
+    }
+
+    /// What the operator asks of its two sides.
+    pub fn kind(self) -> OpKind {
+        match self {
+            FilterOp::Eq | FilterOp::Ne => OpKind::Equality,
+            FilterOp::In | FilterOp::NotIn => OpKind::Membership,
+            FilterOp::Lt | FilterOp::Le | FilterOp::Gt | FilterOp::Ge => OpKind::Order,
+            FilterOp::Contains | FilterOp::Starts | FilterOp::Ends | FilterOp::NotContains | FilterOp::NotStarts | FilterOp::NotEnds => {
+                OpKind::Text
+            }
         }
     }
 
     /// Whether the operator asks for a list on its right.
     pub fn membership(self) -> bool {
-        matches!(self, FilterOp::In | FilterOp::NotIn)
+        self.kind() == OpKind::Membership
+    }
+
+    /// The operator these words write: one word, or `not` and one more.
+    fn written(words: &[&str]) -> Option<FilterOp> {
+        FilterOp::ALL.into_iter().find(|op| op.name().split(' ').eq(words.iter().copied()))
     }
 }
 
@@ -847,7 +938,8 @@ pub enum HandlerForm {
         param: String,
         value: String,
     },
-    /// `filter add LEFT ==|!= RIGHT`, or `filter add LEFT in|not in LIST`
+    /// `filter add LEFT OP RIGHT`: a value or a word on the right, and a
+    /// list on the right of `in` and `not in`.
     FilterAdd {
         left: String,
         op: FilterOp,
@@ -880,9 +972,14 @@ pub enum HandlerForm {
 
 /// The forms of `handler`, as an error lists them.
 pub const HANDLER_FORMS: &str = "`handler` takes `list`, or a handler's name and one of `event EVENT`, `action COMMAND...`, \
-     `param add PARAM [TYPE]`, `param set PARAM VALUE...`, `filter add LEFT ==|!=|in|not in RIGHT`, `filter remove N`, \
+     `param add PARAM [TYPE]`, `param set PARAM VALUE...`, `filter add LEFT ==|!=|in|not in|<|<=|>|>=|[not] contains|[not] starts|[not] ends RIGHT`, `filter remove N`, \
      `filter clear`, `pause period DURATION`, `pause key VALUE...`, `pause start [KEY...]`, `pause reset`, \
      `pause on EVENT [KEY...]`, `rate period DURATION`, `rate limit NUMBER`, `enable`, `disable`, `delete` or `show`";
+
+/// What `handler NAME filter add` takes, as an error says it.
+const FILTER_ADD: &str = "a test with one of the operators `==`, `!=`, `in`, `not in`, `<`, `<=`, `>`, `>=`, `contains`, `starts`, \
+     `ends`, `not contains`, `not starts` and `not ends`: `handler NAME filter add LEFT OP RIGHT`, with a list on the right \
+     of `in` and `not in`: `handler NAME filter add LEFT in LIST`; a value of several words has to be quoted";
 
 /// Reads the arguments of `handler`.
 fn handler_request(mut fields: Vec<String>) -> Result<HandlerRequest, String> {
@@ -930,34 +1027,22 @@ fn handler_request(mut fields: Vec<String>) -> Result<HandlerRequest, String> {
             )
         }
         ["param", ..] => return takes("param", "`add PARAM [TYPE]` or `set PARAM VALUE...`"),
-        ["filter", "add", left, op @ ("==" | "!=" | "in"), right] => HandlerForm::FilterAdd {
-            left: text(left),
-            op: match op {
-                "==" => FilterOp::Eq,
-                "!=" => FilterOp::Ne,
-                _ => FilterOp::In,
+        // An operator is one word, or `not` and one more: a right side
+        // that is the word `not` makes five words, and is no operator.
+        ["filter", "add", left, ref op @ .., right] => match FilterOp::written(op) {
+            Some(op) => HandlerForm::FilterAdd {
+                left: text(left),
+                op,
+                right: text(right),
             },
-            right: text(right),
+            None => return takes("filter add", FILTER_ADD),
         },
-        // `not in` is two words.
-        ["filter", "add", left, "not", "in", right] => HandlerForm::FilterAdd {
-            left: text(left),
-            op: FilterOp::NotIn,
-            right: text(right),
-        },
-        ["filter", "add", ..] => {
-            return takes(
-                "filter add",
-                "a test with one of the operators `==`, `!=`, `in` and `not in`: `handler NAME filter add LEFT == RIGHT`, \
-                 `handler NAME filter add LEFT != RIGHT`, `handler NAME filter add LEFT in LIST` or \
-                 `handler NAME filter add LEFT not in LIST`; a value of several words has to be quoted",
-            )
-        }
+        ["filter", "add", ..] => return takes("filter add", FILTER_ADD),
         ["filter", "remove", number] => HandlerForm::FilterRemove(text(number)),
         ["filter", "remove", ..] => return takes("filter remove", "1 argument, the number of a test as `show` gives it"),
         ["filter", "clear"] => HandlerForm::FilterClear,
         ["filter", "clear", ..] => return takes("filter clear", "no arguments"),
-        ["filter", ..] => return takes("filter", "`add LEFT ==|!=|in|not in RIGHT`, `remove N` or `clear`"),
+        ["filter", ..] => return takes("filter", "`add LEFT OP RIGHT`, `remove N` or `clear`"),
         ["pause", "period", period] => HandlerForm::PausePeriod(text(period)),
         ["pause", "period", ..] => return takes("pause period", "1 argument, a duration such as `30m` or `2h`"),
         ["pause", "key", ref values @ ..] if !values.is_empty() => HandlerForm::PauseKey(texts(values)),
@@ -3210,24 +3295,32 @@ mod tests {
             ("handler greet param add", "`handler NAME param add PARAM [TYPE]`"),
             ("handler greet param add a string more", "`handler NAME param add PARAM [TYPE]`"),
             ("handler greet param set message", "`handler NAME param set PARAM VALUE...`"),
-            ("handler greet filter", "`add LEFT ==|!=|in|not in RIGHT`, `remove N` or `clear`"),
+            ("handler greet filter", "`add LEFT OP RIGHT`, `remove N` or `clear`"),
             (
-                "handler greet filter add $ev.text contains help",
-                "`handler NAME filter add LEFT != RIGHT`",
+                "handler greet filter add $ev.text matches \"h.*\"",
+                "`handler NAME filter add LEFT OP RIGHT`",
             ),
             // Scenario "Operator of a later change" of "Filter tests".
-            ("handler greet filter add $ev.text contains help", FilterOp::NAMES),
+            ("handler greet filter add $ev.text matches \"h.*\"", FilterOp::NAMES),
             (
-                "handler greet filter add $ev.text contains help",
-                "`handler NAME filter add LEFT not in LIST`",
+                "handler greet filter add $ev.text matches \"h.*\"",
+                "`handler NAME filter add LEFT in LIST`",
             ),
+            // `not` goes before `in`, `contains`, `starts` and `ends` only,
+            // and an operator is written in lower case.
+            ("handler greet filter add $ev.text not == hello", FilterOp::NAMES),
+            ("handler greet filter add $ev.fee not < 100", FilterOp::NAMES),
+            ("handler greet filter add $ev.text Contains help", FilterOp::NAMES),
+            ("handler greet filter add $ev.text not contains", FilterOp::NAMES),
+            ("handler greet filter add $ev.text starts a b", "has to be quoted"),
+            ("handler greet filter add $ev.fee <", "LEFT OP RIGHT"),
             ("handler greet filter add $ev.sender not trusted", FilterOp::NAMES),
             ("handler greet filter add $ev.sender not in", FilterOp::NAMES),
             ("handler greet filter add $ev.sender in a b", "has to be quoted"),
             ("handler greet filter add $ev.sender not in a b", "has to be quoted"),
             ("handler greet filter add $ev.sender In trusted", FilterOp::NAMES),
             ("handler greet filter add $ev.text == a b", "has to be quoted"),
-            ("handler greet filter add $ev.text ==", "LEFT == RIGHT"),
+            ("handler greet filter add $ev.text ==", "LEFT OP RIGHT"),
             ("handler greet filter remove", "the number of a test"),
             ("handler greet filter clear all", "no arguments"),
             ("handler greet pause", "`period DURATION`, `key VALUE...`"),
@@ -3258,6 +3351,8 @@ mod tests {
             "handler NAME param set PARAM VALUE...",
             "handler NAME filter add LEFT == | != RIGHT",
             "handler NAME filter add LEFT in | not in LIST",
+            "handler NAME filter add LEFT < | <= | > | >= RIGHT",
+            "handler NAME filter add LEFT [not] contains|starts|ends RIGHT",
             "handler NAME filter remove N",
             "handler NAME filter clear",
             "handler NAME pause period DURATION",
@@ -3276,17 +3371,48 @@ mod tests {
         let flowed = CTL_USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(flowed.contains("`handler` sets up event handlers"));
         assert!(flowed.contains("A shell needs the `$` quoted"));
+        assert!(flowed.contains("`$me` for the bot's own avatar"));
+        assert!(flowed.contains("`uuid`, `amount` or `any`"));
+        assert!(flowed.contains("a test on the sender belongs beside it"));
         assert!(flowed.contains("`regular` as a plain instant message, `autoresponse` as an automatic response"));
     }
 
     #[test]
     fn the_operators_of_a_test_are_written_as_they_are_named() {
-        let ops = [FilterOp::Eq, FilterOp::Ne, FilterOp::In, FilterOp::NotIn];
-        assert_eq!(ops.map(FilterOp::name), ["==", "!=", "in", "not in"]);
-        assert_eq!(ops.map(FilterOp::membership), [false, false, true, true]);
-        for op in ops {
-            assert!(FilterOp::NAMES.contains(&format!("`{}`", op.name())), "{}", op.name());
-            assert!(HANDLER_FORMS.contains("`filter add LEFT ==|!=|in|not in RIGHT`"));
+        let names = [
+            "==",
+            "!=",
+            "in",
+            "not in",
+            "<",
+            "<=",
+            ">",
+            ">=",
+            "contains",
+            "starts",
+            "ends",
+            "not contains",
+            "not starts",
+            "not ends",
+        ];
+        assert_eq!(FilterOp::ALL.map(FilterOp::name), names);
+        let (equal, member, order, text) = (OpKind::Equality, OpKind::Membership, OpKind::Order, OpKind::Text);
+        assert_eq!(
+            FilterOp::ALL.map(FilterOp::kind),
+            [equal, equal, member, member, order, order, order, order, text, text, text, text, text, text]
+        );
+        for op in FilterOp::ALL {
+            assert_eq!(op.membership(), matches!(op, FilterOp::In | FilterOp::NotIn), "{}", op.name());
+            // Every text that lists the operators names it.
+            let named = format!("`{}`", op.name());
+            assert!(FilterOp::NAMES.contains(&named), "{}", op.name());
+            assert!(FILTER_ADD.contains(&named), "{}", op.name());
+            let word = op.name().trim_start_matches("not ");
+            let forms = HANDLER_FORMS.split_once("`filter add LEFT ").expect("the form `filter add`").1;
+            let forms = forms.split_once(" RIGHT`").expect("the end of the form").0;
+            let listed = |form: &str| form == op.name() || form.strip_prefix("[not] ") == Some(word);
+            let listed = forms.split('|').any(listed);
+            assert!(listed, "{}: {forms}", op.name());
             // Each is read back from the line that writes it.
             let line = format!("handler greet filter add $ev.sender {} trusted", op.name());
             let read = on(
@@ -3299,6 +3425,47 @@ mod tests {
             );
             assert_eq!(typed(&line), read, "{line}");
         }
+    }
+
+    #[test]
+    fn the_word_not_on_the_right_is_no_part_of_the_operator() {
+        // Five words: the operator is one of them, and `not` the right
+        // side.
+        for (line, op) in [
+            ("$ev.text contains not", FilterOp::Contains),
+            ("$ev.text == not", FilterOp::Eq),
+            ("$ev.sender in not", FilterOp::In),
+        ] {
+            let read = on(
+                "greet",
+                HandlerForm::FilterAdd {
+                    left: line.split(' ').next().unwrap().to_string(),
+                    op,
+                    right: "not".into(),
+                },
+            );
+            assert_eq!(typed(&format!("handler greet filter add {line}")), read, "{line}");
+        }
+        // Six words: `not` and the word after it are the operator.
+        let read = on(
+            "greet",
+            HandlerForm::FilterAdd {
+                left: "$ev.text".into(),
+                op: FilterOp::NotContains,
+                right: "not".into(),
+            },
+        );
+        assert_eq!(typed("handler greet filter add $ev.text not contains not"), read);
+        // An empty right side is an argument like any other.
+        let read = on(
+            "greet",
+            HandlerForm::FilterAdd {
+                left: "$ev.text".into(),
+                op: FilterOp::Starts,
+                right: String::new(),
+            },
+        );
+        assert_eq!(typed("handler greet filter add $ev.text starts \"\""), read);
     }
 
     // ---------------------------------------------------------------- list

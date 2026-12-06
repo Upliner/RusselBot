@@ -12,7 +12,8 @@ change `add-pluggable-handlers` has built what the `state` event carries,
 for handlers written in Rust (`openspec/specs/bot-handlers`), and the
 change `add-placement-handler` what the `moved` and `placement` events
 carry, for the same handlers. The change `add-scripted-requests` has made the
-types of a request types a filter knows, and has built the lists.
+types of a request types a filter knows, and has built the lists. The
+change `add-filter-comparisons` has built "Order and text" and `$me`.
 Everything else here is design, for later changes.
 
 Built:
@@ -20,6 +21,9 @@ Built:
 - The scalars `string`, `int`, `bool`, `uuid`, `duration`, `time`,
   `amount` and `any`, with their written forms. An `amount` is compared
   with an `amount` only, never with an `int`.
+- The type `amount` of a handler parameter, beside `string`, `int`,
+  `bool`, `duration`, `uuid` and `any`: what stands on the right of
+  `$ev.fee <= $params.limit`.
 - The enums `EntityKind`, `SentBy`, `RequestKind` and `ItemType`. The
   names of the last two are read off `perms::Kind` and
   `inventory::type_name`.
@@ -27,10 +31,16 @@ Built:
   of a `request` event are lists of `RequestKind`. A filter reads one on
   the left of `in` and `not in` only.
 - "Optional fields", "Unions and subtypes" and "Equality" as they stand,
-  for the types below.
+  for the types below. `==` and `!=` take a union on their left when the
+  right side is a `$` value of one of its members.
+- "Order and text" as it stands, for the types that are built: the order
+  of `int`, `amount`, `duration` and `time`, and the three tests on a
+  `string` with their `not` forms.
 - Of "Literals and `$` values": `$ev` and `$params`, a value put in as
   one argument that is never read again as text, and its type checked
   against the argument's.
+- `$me`, the bot's own avatar, of the type `Avatar`, with `uuid`, `name`
+  and `display_name` (see "`$me`").
 - `Avatar`; `Object` with `uuid`, `name`, `owner` and `claimed_owner`;
   `Group`; `System`; and `Sender` with `kind`, `name`, `uuid` and
   `person`.
@@ -53,9 +63,10 @@ Built:
   its fields are. An `Experience` is written and compared by its UUID.
 - "Lists" and "Lists the bot keeps" as they stand.
 
-Not built: `float` and `channel`; a `list<T>` as a handler parameter or
-as an argument of a command; the other enums; "Order and text"; casts;
-`$me` and `$nearby`; `state` and `online` of an `Avatar`; `AvatarState`,
+Not built: `float` and `channel`, and so their order; a `list<T>` as a
+handler parameter or as an argument of a command; the other enums; casts;
+`$me.state` and `$me.online`; `$nearby`; `state` and `online` of an
+`Avatar`; `AvatarState`,
 `Vector` and `Sitting` as types a filter knows; `placement` and
 `distance` of an `Object`; `Location`, the held placement and
 `PlacementMode` as types a filter knows; `Dialog` and `Transaction`.
@@ -198,6 +209,15 @@ the right is refused, since every text contains it. They are for no other
 type. A name is tested as text through its field,
 `$ev.sender.name starts "Jane "`, not on the `Avatar`.
 
+Built, in `events::order` and `events::within`, beside `events::equal`.
+Each of the three says yes, no, or that it is not decided, and a test
+holds only on a yes or a no that its operator asks for. Not decided is an
+absent side, two values of different types, and for text an empty text on
+the right, which a `$` value can still give when an event arrives: so
+`not contains` on an absent text and on an empty parameter does not hold
+either. `float` and `channel` join the types with an order when an event
+carries one.
+
 ### Literals and `$` values
 
 An argument written out in a command is an untyped word. The parameter reads
@@ -230,6 +250,19 @@ Decided: `$me.state` is where the avatar is and how it sits (see
 otherwise. `$me.online` is true while there is a session and false
 otherwise, and never null. Both are for later changes; what is built of
 them is the `state` event, which carries the same `AvatarState`.
+
+Built: `$me`, `$me.uuid`, `$me.name` and `$me.display_name`, wherever a
+value may stand: on either side of a test, in a pause key and in an
+action. `uuid` is the one the login gave. `name` is the name the bot logs
+in with, as the config writes it, so it is there before any lookup;
+`$me` is compared by UUID, and only a test on the text of the name sees
+a difference in letter case from the grid's. `display_name` is present
+when the bot has looked its own avatar up. `$me` is null until the first
+login has succeeded and stays known when a session ends. The bot is
+asked for it once for each event (`handler::View::me`), and the tests,
+the pause key and the action of that event read that one value, as they
+read the event. `$me.state` and `$me.online` are refused by `enable` as
+fields an `Avatar` does not have.
 
 ## Lists
 
