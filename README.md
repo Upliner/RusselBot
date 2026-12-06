@@ -2793,6 +2793,13 @@ rslbot ctl handler greet show
 | `money:received`, `money:spent`, `money:paid`, `money:failed`, `money:unconfirmed` | A [transaction](#payments) the bot recorded, by its kind: the avatar was paid, it paid and not by `pay`, the bot's payment was confirmed, a transaction failed, the bot's payment was neither confirmed nor refused in time. See [Money](#money) |
 | `dialog:buttons`, `dialog:text` | A [script dialog](#script-dialogs) began to wait: a menu of buttons, or a box to type into. See [Dialogs](#dialogs) |
 | `dialog_closed:answered`, `dialog_closed:ignored` | A dialog was answered or ignored, by you, an XMPP owner, the page or a handler |
+| `session:login`, `session:lost` | The avatar is in a region after a login; a session ended that the bot did not end. See [The avatar and its session](#the-avatar-and-its-session) |
+| `region:entered`, `region:left` | The avatar arrived in a region, after a login too; it left one for another |
+| `teleport:arrived`, `teleport:failed` | A teleport inside the region finished; a teleport failed |
+| `sit:seated`, `sit:stood`, `sit:failed` | The simulator confirmed a sit on an object; the avatar, seated before, stood up; a sit the bot asked for failed |
+| `attachment:attached`, `attachment:detached` | An item came on the avatar; an item went from it |
+| `friend:begun`, `friend:ended`, `friend:online`, `friend:offline` | An avatar accepted the avatar's offer of friendship; a friend ended the friendship; a friend came online; a friend went offline |
+| `alert` | The simulator sent a text for the avatar's user to read, such as that the region restarts |
 
 `placed` fires once for each time the avatar comes to be in its place:
 after a login, after a `persist` or `home` that changed what is held, and
@@ -2815,7 +2822,8 @@ seven, `group` for `group:chat` and `group:notice`, `sent` for `sent:im`,
 `sent:chat` and `sent:group`, `request` for the seven
 that start with it, `money` for the five, `dialog` for `dialog:buttons`
 and `dialog:text`, and `dialog_closed` for its two, which are no `dialog`
-events. An `im` event fires for every message the bot records as `im`
+events. `session`, `region`, `teleport`, `sit`, `attachment` and `friend`
+each stand for the events that start with them. An `im` event fires for every message the bot records as `im`
 or `object` in the [IM log](#chat-and-im-logs), at once, without waiting
 for a name. It does not fire for a message RLV `recvim` hides, nor for
 what is not recorded there: group chat, which has events of its own,
@@ -2842,6 +2850,7 @@ to a hidden message fires no `sent:im`.
 | `kind`, `amount`, `balance`, `party`, `object`, `text`, `code` | | `money` | See [Money](#money) |
 | `number`, `object`, `text`, `channel`, `kind`, `buttons` | | `dialog` | See [Dialogs](#dialogs) |
 | `dialog`, `answer`, `by` | | `dialog_closed` | See [Dialogs](#dialogs) |
+| `region`, `reason`, `object`, `requested`, `item`, `point`, `avatar`, `text` | | `session`, `region`, `teleport`, `sit`, `attachment`, `friend`, `alert` | See [The avatar and its session](#the-avatar-and-its-session) |
 
 A handler for the family `sent` can read both `to` and `channel`: each is
 absent on the event that does not carry it. Its `to` is an `Avatar` or a
@@ -3971,6 +3980,110 @@ Cautions:
   values](#one-of-a-lists-values)).
 * **A menu sent again is another dialog**: the handler acts on the newer
   one, and the firing for the one it replaced is dropped.
+
+#### The avatar and its session
+
+These events tell what happened to the avatar itself. They fire whatever
+caused it: the simulator, another avatar, you, an XMPP owner, a forced
+RLV command, a handler, or a step the bot takes by itself, such as
+sitting the avatar back on its seat. None of them carries `by`, and
+`enable` refuses a test on `$ev.by` in a handler for them.
+
+| Event | Fires | Fields |
+|---|---|---|
+| `session:login` | When the avatar is in a region for the first time after a login, before `region:entered` | `region`, a `string`: the region's name |
+| `session:lost` | When a session ends that the bot did not end itself: the avatar was logged off the grid, the simulator went away. Not when the bot stops | `reason`, a `string` |
+| `region:entered` | Each time the avatar has arrived in a region: after a login, a teleport to another region or a crossing | `region`, a `string` |
+| `region:left` | When the avatar leaves a region for another; not when the session is lost | none |
+| `teleport:arrived` | When a teleport inside the region has finished; one to another region fires `region:left` and `region:entered` instead | none |
+| `teleport:failed` | When the grid says a teleport failed | `reason`, a `string` |
+| `sit:seated` | Each time the simulator confirms a sit on an object, a sit on the same seat again among them | `object`, a `uuid`: the prim the simulator named, which in a linkset may be another than the one asked for; `requested`, a `uuid`: the object the bot asked to sit on, absent for a sit that was not the bot's own, such as one a script forced |
+| `sit:stood` | When the avatar, which was seated on an object, no longer is; not after a sit on the ground, which fires no `sit` event | none |
+| `sit:failed` | When a sit the bot asked for fails | `reason`, a `string` |
+| `attachment:attached` | When an item of the inventory shows on the avatar that the bot did not know to be on it: one for each attachment at a login | `item`, a `uuid`: the inventory item; `point`, an `int`: the attachment point's number, as `attach` takes it |
+| `attachment:detached` | When such an item is gone from it, by `detach` or by its own script | `item`, `point` |
+| `friend:begun` | When an avatar accepts the avatar's offer of friendship (`addfriend`); not for an offer the bot accepts, which is a `request:friend` | `avatar`, an `Avatar` |
+| `friend:ended` | When a friend ends the friendship | `avatar` |
+| `friend:online` | When the simulator says a friend that shows its status came online: one for each such friend at a login | `avatar` |
+| `friend:offline` | When it says such a friend went offline | `avatar` |
+| `alert` | For every text the simulator sends for the avatar's user to read, as the log writes `simulator alert: ...` | `text`, a `string` |
+
+A handler made for a family reads what only some of its events carry as
+a field that is absent on the others: `$ev.reason` of `teleport` is
+absent on `teleport:arrived`, and `$ev.object` of `sit` on `sit:stood`.
+The bot remembers what the avatar wears from region to region, so the
+other region, which shows the attachments again, fires no event for
+what stayed on. It forgets that, whether the avatar was seated and who
+was online when the session ends, and fires nothing for it. A friend's
+`$ev.avatar.name` is there only when the bot has met the avatar before.
+
+This handler tells your own account, here `Rig Owner`, when the
+simulator announces a restart of the region:
+
+```toml
+startup = '''
+handler restart event alert
+handler restart filter add $ev.text contains restart
+handler restart action im "Rig Owner" $ev.text
+handler restart enable
+'''
+```
+
+This one greets a friend who comes online, at most once an hour for each
+friend:
+
+```toml
+startup = '''
+handler welcome event friend:online
+handler welcome pause key $ev.avatar
+handler welcome pause period 1h
+handler welcome action im $ev.avatar "Welcome back"
+handler welcome enable
+'''
+```
+
+And this one says a line in local chat after each login, and none after
+a teleport:
+
+```toml
+startup = '''
+handler hello event session:login
+handler hello action say back in $ev.region
+handler hello enable
+'''
+```
+
+Cautions:
+
+* **A login fires many events at once**: one `friend:online` for each
+  friend online and one `attachment:attached` for each attachment worn.
+  A handler that acts on every one of them reaches the [rate
+  limit](#rate-limit) with more than 50 and is disabled, and the log
+  says `handler count: disabled by its rate limit of 50 in 1m; ...`.
+  Give it a pause keyed by `$ev.avatar`, a filter, or a `handler NAME
+  rate limit` of its own.
+* **A handler for `session:lost` can send nothing**: the avatar is not
+  connected. Its `im` is refused, the log says
+  `handler lost: im Rig Owner lost refused: the avatar is not connected to a region`,
+  and the handler stays enabled. It can still reset a pause with
+  `handler NAME pause reset`, and a handler written in Rust can act on it.
+  **Nor can one for `region:left`**: the avatar is between two regions
+  when it fires, and a `say` or an `im` is refused the same way. Act on
+  the `region:entered` that follows instead.
+* **`session:login` and `region:entered` both fire after a login**, in
+  that order: make a handler for the first to hear of logins, for the
+  second to hear of every arrival.
+* **`sit:seated` fires for each confirmation**, a second sit on the same
+  seat among them. A pause keyed by `$ev.object` keeps a handler to the
+  changes.
+* **An attachment that goes while the avatar changes region is not
+  reported as gone**, by the grid nor by a viewer: no
+  `attachment:detached` fires for it, and the bot counts it as worn until
+  the session ends.
+* **These events fire for what a handler caused.** A handler that
+  accepts a teleport offer with `accept $ev` fires `region:left` and
+  `region:entered` when the avatar arrives. No command of an action moves
+  the avatar, attaches anything or ends a friendship, so nothing loops.
 
 #### Handlers in the log
 

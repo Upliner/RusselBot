@@ -219,6 +219,11 @@ pub enum SessionEvent {
     FriendshipEnded(Uuid),
     /// An avatar accepted the avatar's offer of friendship.
     FriendshipBegun(Uuid),
+    /// A notice of the simulator made this friend count as online.
+    FriendOnline(Uuid),
+    /// A notice of the simulator made this friend, which counted as
+    /// online, count as offline.
+    FriendOffline(Uuid),
     /// The groups the avatar is in, as the grid listed them, in either of
     /// the ways it lists them.
     Groups(Vec<Membership>),
@@ -2408,8 +2413,14 @@ impl<N: Net> Session<N> {
             }
             Incoming::DisableSimulator => self.lose("the simulator closed the connection"),
             Incoming::AvatarsHere(avatars) => self.sim.coarse = Some(avatars),
-            Incoming::FriendsOnline(ids) => self.friends.online(&ids),
-            Incoming::FriendsOffline(ids) => self.friends.offline(&ids),
+            Incoming::FriendsOnline(ids) => {
+                let came = self.friends.online(&ids);
+                self.events.extend(came.into_iter().map(SessionEvent::FriendOnline));
+            }
+            Incoming::FriendsOffline(ids) => {
+                let went = self.friends.offline(&ids);
+                self.events.extend(went.into_iter().map(SessionEvent::FriendOffline));
+            }
             Incoming::FriendshipEnded(id) => {
                 if self.friends.ended(id) {
                     self.events.push(SessionEvent::FriendshipEnded(id));
@@ -7024,6 +7035,23 @@ mod tests {
     }
 
     #[test]
+    fn notices_that_change_a_friends_status_are_reported() {
+        let mut rig = Rig::friended();
+        let (jane, john, stranger) = (object(0x1A), object(0x2B), object(0x99));
+        rig.events();
+        // Jane shows her status, John hides his, the stranger is none.
+        rig.receive(messages::ONLINE_NOTIFICATION, &wire::friend_notification(&[jane, john, stranger]));
+        assert_eq!(rig.events(), [SessionEvent::FriendOnline(jane)]);
+        // A notice that changes nothing.
+        rig.receive(messages::ONLINE_NOTIFICATION, &wire::friend_notification(&[jane]));
+        assert_eq!(rig.events(), []);
+        rig.receive(messages::OFFLINE_NOTIFICATION, &wire::friend_notification(&[jane, john, stranger]));
+        assert_eq!(rig.events(), [SessionEvent::FriendOffline(jane)]);
+        rig.receive(messages::OFFLINE_NOTIFICATION, &wire::friend_notification(&[jane]));
+        assert_eq!(rig.events(), []);
+    }
+
+    #[test]
     fn friendships_that_end_or_begin_are_reported() {
         let mut rig = Rig::friended();
         let (jane, ann, bob) = (object(0x1A), object(0x3C), object(0x4D));
@@ -7043,6 +7071,7 @@ mod tests {
         assert_eq!(rig.status(ann), Some(Status::Offline));
         rig.receive(messages::ONLINE_NOTIFICATION, &wire::friend_notification(&[ann]));
         assert_eq!(rig.status(ann), Some(Status::Online));
+        assert_eq!(rig.events(), [SessionEvent::FriendOnline(ann)]);
 
         // Bob's offer is reported and not answered: it makes no friend.
         let offer = wire::improved_instant_message(bob, "Bob Poe", 38, object(0x78), None, "Be my friend?");

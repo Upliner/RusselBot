@@ -74,8 +74,8 @@ fn money_is_for_the_handler_command() {
 fn a_name_that_is_no_event_lists_the_money_events_too() {
     // Scenario "Not an event yet" of "Event names", as it is now.
     let mut rig = Rig::new();
-    let reason = rig.err("x event session:login");
-    assert!(reason.starts_with("`session:login` is no event; the events are "), "{reason}");
+    let reason = rig.err("x event session:logout");
+    assert!(reason.starts_with("`session:logout` is no event; the events are "), "{reason}");
     for name in [
         "`money`",
         "`money:received`",

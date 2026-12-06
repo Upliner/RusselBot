@@ -30,8 +30,11 @@ the `group` events and `sent:group`, `to` of the family `sent` as an
 of `payments.perms`, and `by` of the `money` events. The change
 `add-scripted-dialogs` has built the `dialog` and `dialog_closed` events,
 the dialog as a value, `contains` with a list on its left, and `dialog
-answer $ev` and `dialog ignore $ev` in an action. Everything else here
-is design, for later changes.
+answer $ev` and `dialog ignore $ev` in an action. The change
+`add-session-events` has built the events of the avatar and its session,
+`session`, `region`, `sit`, `attachment`, `friend` and `alert`, and has
+opened `teleport` to the `handler` command. Everything else here is
+design, for later changes.
 
 Built:
 
@@ -84,10 +87,21 @@ Built:
   command does not accept its name, and no filter can read what it
   carries (see "The avatar and its session").
 - The `moved:tp`, `moved:sit` and `moved:stand` events, with `by`, `to`
-  and `object`, and `teleport:arrived` and `teleport:failed`, with
-  `reason`: for handlers written in Rust only, as `state` is (see
-  "`moved`: a command moved the avatar" and "The avatar and its
-  session"). The families `moved` and `teleport` stand for them.
+  and `object`: for handlers written in Rust only, as `state` is (see
+  "`moved`: a command moved the avatar"). The family `moved` stands for
+  them.
+- The events of the avatar and its session, for every handler (see "The
+  avatar and its session"): `session:login`, with `region`, and
+  `session:lost`, with `reason`; `region:entered`, with `region`, and
+  `region:left`; `teleport:arrived`, and `teleport:failed`, with
+  `reason`; `sit:seated`, with `object` and `requested`, `sit:stood`, and
+  `sit:failed`, with `reason`; `attachment:attached` and
+  `attachment:detached`, with `item` and `point`; `friend:begun`,
+  `friend:ended`, `friend:online` and `friend:offline`, with `avatar`;
+  and `alert`, with `text`. The families `session`, `region`,
+  `teleport`, `sit`, `attachment` and `friend` stand for them, and a
+  handler made for one reads a field that only some of its events carry
+  as an optional one. None carries `by`.
 - The `placement` event, which the handler that holds the placement
   raises, for handlers written in Rust only; and the `placed` event, which
   it raises too and which the `handler` command accepts: the first event
@@ -104,9 +118,10 @@ Built:
   exceptions to rule 5, `by` of `sent:im` and of `moved`, that `state`
   always fires, that an event a handler written in Rust raises goes
   to every handler that wants it, that the `money` event of a
-  handler's payment fires, with `by` as `handler`, and that the
+  handler's payment fires, with `by` as `handler`, that the
   `dialog_closed` event of a handler's answer or ignore fires, with `by`
-  as `handler`.
+  as `handler`, and that the events of the avatar and its session fire
+  whatever caused them, as `state` does.
 - `pay` in an action, for the interface `handler` of `payments.perms`,
   refused by `enable` in a handler for a `money` event other than
   `money:received`; a handler's `pay` waits its turn while a payment is
@@ -167,7 +182,8 @@ Built:
   commands of an action, and `accept $ev` pays no fee.
 
 Not built: every other event of this document, a line of a conference
-as a `group:chat` event among them; `state` for the `handler` command;
+as a `group:chat` event and `session:logout` among them; `state`,
+`moved` and `placement` for the `handler` command;
 the type `float`, which no built event carries, and so its comparisons;
 the volume of a `sent:chat`; a notice's attachment as an `Item`;
 `$me.state` and `$me.online`; any command but `im`, `say`, `shout`,
@@ -259,7 +275,12 @@ matches something the bot already does for the operator.
      its own teleport from the operator's.
    - `state` always fires. It says what is, not what was done, and a
      handler that holds the avatar somewhere has to see where its own
-     command left it.
+     command left it. So do the events of the avatar and its session
+     (`session`, `region`, `teleport`, `sit`, `attachment`, `friend` and
+     `alert`), which say what the simulator confirmed. No command of an
+     action moves the avatar, attaches anything or ends a friendship
+     yet; the change that brings one has to keep an action from firing
+     itself.
    - The `money` event of a payment that a handler's `pay` made fires,
      with `by` as `handler`. A handler for a `money` event other than
      `money:received` may not pay, so that no payment fires a payment
@@ -636,28 +657,92 @@ Decided, and built: no `money` event fires for
 
 ## The avatar and its session
 
-All of these are known to the bot today and steer the reconciler; none is
-handed to a module.
+The bot knows all of these from the session and acts on them; the
+reconciler, the placement, RLV and the commands get what they got before
+the events were built, in the same order. None is handed to a module.
 
 | Type | Fires for | Fields | Status |
 |---|---|---|---|
-| `session:login` | The avatar is in a region after a login | `region: string` | raised (`RegionEntered` after a login) |
-| `session:lost` | The session ended by itself | `reason: string` | raised (`Lost`) |
-| `session:logout` | The logout was confirmed | | raised (`LoggedOut`) |
-| `region:entered` | The avatar arrived in a region | `region: string` | raised (`RegionEntered`) |
-| `region:left` | The avatar left a region for another | | raised (`RegionLeft`) |
-| `teleport:arrived` | A teleport inside the region finished | | built (`TeleportArrived`), for handlers written in Rust |
-| `teleport:failed` | The grid reported that a teleport failed | `reason: string` | built (`TeleportFailed`), for handlers written in Rust |
-| `sit:seated` | The simulator confirmed a sit | `object: uuid`, `requested: uuid?` | raised (`Seated`) |
-| `sit:stood` | The avatar is no longer seated on an object | | raised (`Standing`) |
-| `sit:failed` | | `reason: string` | raised (`SitFailed`) |
-| `attachment:attached` | An object of the inventory shows on the avatar | `item: uuid`, `point: int` | raised (`Attached`) |
-| `attachment:detached` | | `item: uuid`, `point: int` | raised (`Detached`) |
-| `friend:begun` | An avatar accepted the bot's offer of friendship | `avatar: Avatar` | raised (`FriendshipBegun`) |
-| `friend:ended` | A friend ended the friendship | `avatar: Avatar` | raised (`FriendshipEnded`) |
-| `friend:online` | A friend came online | `avatar: Avatar` | inside (`Friends::online`) |
-| `friend:offline` | | `avatar: Avatar` | inside (`Friends::offline`) |
-| `alert` | Text the simulator sent for the user to read, such as that the region restarts | `text: string` | raised (`Alert`) |
+| `session:login` | The avatar is in a region for the first time after a login | `region: string` | built (`RegionEntered` after a login), for every handler |
+| `session:lost` | A session ended that the bot did not end itself | `reason: string` | built (`Lost`), for every handler |
+| `session:logout` | The logout was confirmed | | not built: the bot exits on it, and nothing would carry out what a handler does |
+| `region:entered` | The avatar arrived in a region: after a login, a teleport to another region or a crossing | `region: string` | built (`RegionEntered`), for every handler |
+| `region:left` | The avatar left a region for another | | built (`RegionLeft`), for every handler |
+| `teleport:arrived` | A teleport inside the region finished | | built (`TeleportArrived`), for every handler |
+| `teleport:failed` | The grid reported that a teleport failed | `reason: string` | built (`TeleportFailed`), for every handler |
+| `sit:seated` | The simulator confirmed a sit on an object | `object: uuid`, `requested: uuid?` | built (`Seated`), for every handler |
+| `sit:stood` | The avatar, which was seated on an object, no longer is | | built (`Standing`, after a `sit:seated`), for every handler |
+| `sit:failed` | A sit the bot asked for failed | `reason: string` | built (`SitFailed`), for every handler |
+| `attachment:attached` | An item of the inventory shows on the avatar that the bot did not know to be on it | `item: uuid`, `point: int` | built (`Attached`), for every handler |
+| `attachment:detached` | An item the bot knew to be on the avatar is gone from it | `item: uuid`, `point: int` | built (`Detached`), for every handler |
+| `friend:begun` | An avatar accepted the avatar's offer of friendship | `avatar: Avatar` | built (`FriendshipBegun`), for every handler |
+| `friend:ended` | A friend ended the friendship | `avatar: Avatar` | built (`FriendshipEnded`), for every handler |
+| `friend:online` | A notice of the simulator made a friend count as online | `avatar: Avatar` | built (`FriendOnline`, from `Friends::online`), for every handler |
+| `friend:offline` | A notice made a friend that counted as online count as offline | `avatar: Avatar` | built (`FriendOffline`, from `Friends::offline`), for every handler |
+| `alert` | Text the simulator sent for the user to read, such as that the region restarts or why a sit was refused | `text: string` | built (`Alert`), for every handler |
+
+Every one of them has `type` and `time`, and so does each family. A
+handler made for a family reads what only some of its events carry as
+an optional field: `region` and `reason` of `session`, `region` of
+`region`, `reason` of `teleport`, and `object`, `requested` and `reason`
+of `sit`. `requested` of `sit:seated` is absent for a sit that was not
+the bot's own, such as one a script forced. `point` is the attachment
+point's number, as `attach` takes it. A friend's `avatar` has the UUID,
+and the names only where the bot has looked the avatar up before. None
+of them carries `by`, and `enable` refuses a test on `$ev.by`.
+
+In the code: `events::SessionChange`, `RegionChange`, `TeleportEnded`,
+`SitChange`, `AttachmentChange`, `FriendChange` and `Alert`, fired at the
+end of the arms of `Bot::apply`, after the bot has done what it does
+about the session's event.
+
+Decided, and built:
+
+- **A login is the first arrival.** The session raises the same
+  `RegionEntered` for a login and for any other arrival. The bot sets a
+  flag when it makes a session and when it drops one, and the first
+  `RegionEntered` after it fires `session:login` and then
+  `region:entered`; every later one fires `region:entered` alone. A
+  teleport inside the region fires `teleport:arrived` and neither.
+- **Stood means seated before.** The session raises `Standing` once after
+  the avatar is first described in a simulator, whether it was seated
+  before or not. The bot remembers whether the last `sit` event it fired
+  was `sit:seated`, and fires `sit:stood` only then. A sit on the ground
+  fires no `sit` event, and `sit:seated` fires again for each
+  confirmation of the simulator, a second sit on the same seat among
+  them.
+- **An attachment is new once.** A new simulator starts with nothing
+  described, so the session reports every attachment again after each
+  arrival in another region, and none as gone on leaving. The bot keeps
+  the items it fired `attachment:attached` for: `Attached` fires for an
+  item that is not among them, `Detached` for one that is. One that goes
+  while the avatar changes region is never reported as gone, and counts
+  as worn until the session ends; a viewer shows nothing of it either.
+- **Friends count as online by the notices.** `Friends::online` and
+  `Friends::offline` return the friends whose status a notice changed,
+  and the session raises an event for each. A friend that hides its
+  status stays `Unknown` and fires nothing, nor does a notice that
+  repeats what is known. The notices after a login fire like any other,
+  as a viewer shows a line for each (rule 1 of "What a handler sees"): a
+  login can fire one `friend:online` for each friend online and one
+  `attachment:attached` for each attachment worn, more than the rate
+  limit of 50 in a minute lets a handler act on.
+- **Everything is forgotten with the session, without an event.** A lost
+  session fires `session:lost` and no `region:left`, `sit:stood`,
+  `attachment:detached` or `friend:offline`. One lost while the bot logs
+  out fires nothing, and a confirmed logout fires nothing: the bot exits
+  then. A handler for `session:lost` can send nothing, since the avatar
+  is not connected; its `im` is refused with a line in the operator log.
+  Nor can one for `region:left`, which fires while the avatar is between
+  two regions (seen on the rig: `say` refused as not connected).
+- **Whatever caused them.** The simulator, another avatar, the operator,
+  a forced RLV command, a handler's command or a step the bot takes by
+  itself: each of these events says what the simulator confirmed, and
+  fires for all of them.
+
+Not built: an attachment as an `Item` with its name, the seat as an
+`Object`, a `friend:begun` for an offer the bot accepts (that is a
+`request:friend` event), and a short form of `perms autoaccept`.
 
 ### `state`: where the avatar is and how it sits
 
@@ -705,7 +790,8 @@ Built: `teleport:arrived` and `teleport:failed` fire whoever asked for
 the teleport: the operator, a forced RLV command, a handler, or an offer
 the bot accepted. An arrival in another region fires no
 `teleport:arrived`: it shows as a `state` whose region is not the old
-one. In the code: `events::TeleportEnded`.
+one, and as `region:left` and `region:entered`. In the code:
+`events::TeleportEnded`.
 
 ### `moved`: a command moved the avatar
 
@@ -1310,13 +1396,31 @@ LABEL [INDEX]` and `dialog ignore $ev` in an action, with a firing whose
 dialog no longer waits dropped, while `enable` refuses both to a handler
 for a `dialog_closed` event. With it "Requests" is built.
 
+After that, `add-session-events`, which is built: the events of the
+avatar and its session for every handler, `session:login` and
+`session:lost`, `region:entered` and `region:left`, `sit:seated`,
+`sit:stood` and `sit:failed`, `attachment:attached` and
+`attachment:detached`, `friend:begun`, `friend:ended`, `friend:online`
+and `friend:offline`, and `alert`, with their families; and
+`teleport:arrived` and `teleport:failed` for the `handler` command. They
+fire whatever caused them and carry no `by`. The session says which
+friends a notice made online or offline; the bot keeps what tells a
+login, a stood-up avatar and a new attachment from what the session
+raises. With it the events of "The avatar and its session" are built,
+but for `session:logout`, `state`, `moved` and `placement`.
+
 Decided to wait for later changes:
 
 - the replacement of the `perms autoaccept` command by scripted handlers
   (question 8);
 - further events for the `handler` command: `state`, with a rate limit
-  of its own (see "The avatar and its session"), and the session's
-  events; and with them `float`;
+  of its own, `moved` and `placement` (see "The avatar and its
+  session"), and with them `float` and `Location`;
+- `session:logout`, which nothing could act on since the bot exits on
+  it;
+- commands of an action that move the avatar, attach anything or end a
+  friendship, with the rule that keeps such an action from firing itself;
+- an attachment as an `Item` with its name, and the seat as an `Object`;
 - a share of an amount, or a sum worked out from one, in an action,
   which needs arithmetic the language does not have (question 9); a
   limit, a whitelist or a period for the handlers' payments alone; a fee

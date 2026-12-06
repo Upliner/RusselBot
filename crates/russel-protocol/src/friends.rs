@@ -41,22 +41,33 @@ impl Friends {
     }
 
     /// The simulator says these avatars came online; strangers are no
-    /// concern.
-    pub fn online(&mut self, ids: &[Uuid]) {
-        self.set_online(ids, true);
+    /// concern. Returns the friends that count as online now and did
+    /// not before, in the notice's order.
+    pub fn online(&mut self, ids: &[Uuid]) -> Vec<Uuid> {
+        self.set_online(ids, true)
     }
 
-    /// The simulator says these avatars went offline.
-    pub fn offline(&mut self, ids: &[Uuid]) {
-        self.set_online(ids, false);
+    /// The simulator says these avatars went offline. Returns the
+    /// friends that counted as online and now count as offline.
+    pub fn offline(&mut self, ids: &[Uuid]) -> Vec<Uuid> {
+        self.set_online(ids, false)
     }
 
-    fn set_online(&mut self, ids: &[Uuid], online: bool) {
+    /// Sets what the notice says and returns the friends whose `status`
+    /// it changed: none that hides its status, whose status stays
+    /// `Unknown`, and none that the notice tells nothing new of.
+    fn set_online(&mut self, ids: &[Uuid], online: bool) -> Vec<Uuid> {
+        let mut changed = Vec::new();
         for id in ids {
+            let before = self.status(*id);
             if let Some(friend) = self.0.get_mut(id) {
                 friend.online = online;
             }
+            if self.status(*id) != before && !changed.contains(id) {
+                changed.push(*id);
+            }
         }
+        changed
     }
 
     /// `id` ended the friendship. Returns whether it was a friend.
@@ -198,5 +209,26 @@ mod tests {
         // Rights of a stranger change nothing.
         friends.rights_changed(stranger(), SEE_ONLINE);
         assert!(!friends.is_friend(stranger()));
+    }
+
+    #[test]
+    fn a_notice_says_which_friends_it_changed() {
+        const NONE: [Uuid; 0] = [];
+        let mut friends = Friends::new(&[(jane(), SEE_ONLINE), (john(), 0), (ann(), SEE_ONLINE)]);
+        // A friend that comes online.
+        assert_eq!(friends.online(&[jane()]), [jane()]);
+        // One that is online already.
+        assert_eq!(friends.online(&[jane()]), NONE);
+        // A stranger, and a friend that hides its status.
+        assert_eq!(friends.online(&[stranger()]), NONE);
+        assert_eq!(friends.online(&[john()]), NONE);
+        assert_eq!(friends.status(john()), Some(Status::Unknown));
+        // Several in one notice, in its order, each once.
+        assert_eq!(friends.online(&[ann(), jane(), stranger(), ann()]), [ann()]);
+        // Going offline: only those that counted as online.
+        assert_eq!(friends.offline(&[jane(), john(), stranger()]), [jane()]);
+        assert_eq!(friends.offline(&[jane()]), NONE);
+        assert_eq!(friends.offline(&[ann()]), [ann()]);
+        assert_eq!(friends.online(&[]), NONE);
     }
 }

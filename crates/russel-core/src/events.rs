@@ -561,11 +561,66 @@ const DIALOG_CLOSED: [Field; 5] = [
     has("by", Type::SentBy),
 ];
 
+/// `teleport:arrived` carries nothing of its own, `teleport:failed` the
+/// grid's reason.
+const TELEPORT_ARRIVED: [Field; 2] = [has("type", Type::String), has("time", Type::Time)];
+const TELEPORT_FAILED: [Field; 3] = [has("type", Type::String), has("time", Type::Time), has("reason", Type::String)];
+const TELEPORT: [Field; 3] = [has("type", Type::String), has("time", Type::Time), may("reason", Type::String)];
+
+/// The region of a login, and why a session was lost.
+const SESSION_LOGIN: [Field; 3] = [has("type", Type::String), has("time", Type::Time), has("region", Type::String)];
+const SESSION_LOST: [Field; 3] = [has("type", Type::String), has("time", Type::Time), has("reason", Type::String)];
+const SESSION: [Field; 4] = [
+    has("type", Type::String),
+    has("time", Type::Time),
+    may("region", Type::String),
+    may("reason", Type::String),
+];
+
+/// The region the avatar arrived in; leaving one carries nothing of its
+/// own.
+const REGION_ENTERED: [Field; 3] = [has("type", Type::String), has("time", Type::Time), has("region", Type::String)];
+const REGION_LEFT: [Field; 2] = [has("type", Type::String), has("time", Type::Time)];
+const REGION: [Field; 3] = [has("type", Type::String), has("time", Type::Time), may("region", Type::String)];
+
+/// The prim the avatar sits on and the object the bot asked for, which
+/// is absent for a sit that was not the bot's; why a sit failed.
+const SIT_SEATED: [Field; 4] = [
+    has("type", Type::String),
+    has("time", Type::Time),
+    has("object", Type::Uuid),
+    may("requested", Type::Uuid),
+];
+const SIT_STOOD: [Field; 2] = [has("type", Type::String), has("time", Type::Time)];
+const SIT_FAILED: [Field; 3] = [has("type", Type::String), has("time", Type::Time), has("reason", Type::String)];
+const SIT: [Field; 5] = [
+    has("type", Type::String),
+    has("time", Type::Time),
+    may("object", Type::Uuid),
+    may("requested", Type::Uuid),
+    may("reason", Type::String),
+];
+
+/// Every `attachment` event has the inventory item and the attachment
+/// point's number.
+const ATTACHMENT: [Field; 4] = [
+    has("type", Type::String),
+    has("time", Type::Time),
+    has("item", Type::Uuid),
+    has("point", Type::Int),
+];
+
+/// Every `friend` event has the friend.
+const FRIEND: [Field; 3] = [has("type", Type::String), has("time", Type::Time), has("avatar", Type::Avatar)];
+
+/// The simulator's text.
+const ALERT: [Field; 3] = [has("type", Type::String), has("time", Type::Time), has("text", Type::String)];
+
 /// Every name a handler can be made for with the `handler` command: the
 /// events, and the families that stand for the events below them. The
-/// `state`, `moved`, `teleport` and `placement` events are not among
-/// them: they are for handlers written in Rust.
-static EVENTS: [EventDef; 40] = [
+/// `state`, `moved` and `placement` events are not among them: they are
+/// for handlers written in Rust.
+static EVENTS: [EventDef; 62] = [
     plain("im", &IM),
     plain("im:avatar", &IM_AVATAR),
     plain("im:object", &IM_OBJECT),
@@ -606,6 +661,28 @@ static EVENTS: [EventDef; 40] = [
     plain("dialog_closed", &DIALOG_CLOSED),
     plain("dialog_closed:answered", &DIALOG_CLOSED),
     plain("dialog_closed:ignored", &DIALOG_CLOSED),
+    plain("teleport", &TELEPORT),
+    plain("teleport:arrived", &TELEPORT_ARRIVED),
+    plain("teleport:failed", &TELEPORT_FAILED),
+    plain("session", &SESSION),
+    plain("session:login", &SESSION_LOGIN),
+    plain("session:lost", &SESSION_LOST),
+    plain("region", &REGION),
+    plain("region:entered", &REGION_ENTERED),
+    plain("region:left", &REGION_LEFT),
+    plain("sit", &SIT),
+    plain("sit:seated", &SIT_SEATED),
+    plain("sit:stood", &SIT_STOOD),
+    plain("sit:failed", &SIT_FAILED),
+    plain("attachment", &ATTACHMENT),
+    plain("attachment:attached", &ATTACHMENT),
+    plain("attachment:detached", &ATTACHMENT),
+    plain("friend", &FRIEND),
+    plain("friend:begun", &FRIEND),
+    plain("friend:ended", &FRIEND),
+    plain("friend:online", &FRIEND),
+    plain("friend:offline", &FRIEND),
+    plain("alert", &ALERT),
 ];
 
 /// The event or family of this name.
@@ -1484,6 +1561,106 @@ pub struct TeleportEnded {
     pub failed: Option<String>,
 }
 
+/// What a session tells of the avatar's login and of its end.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SessionKind {
+    /// The avatar is in a region for the first time after a login:
+    /// `session:login`, with the region's name.
+    Login { region: String },
+    /// A session ended that the bot did not end itself: `session:lost`,
+    /// with why.
+    Lost { reason: String },
+}
+
+/// `session:login` or `session:lost`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionChange {
+    pub time: u64,
+    pub kind: SessionKind,
+}
+
+/// The avatar arrived in a region or left one for another.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RegionKind {
+    /// `region:entered`, with the region's name.
+    Entered { region: String },
+    /// `region:left`.
+    Left,
+}
+
+/// `region:entered` or `region:left`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RegionChange {
+    pub time: u64,
+    pub kind: RegionKind,
+}
+
+/// What became of a sit on an object.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SitChangeKind {
+    /// The simulator confirmed a sit: `sit:seated`, on the prim it named,
+    /// with the object the bot asked for when the sit was the bot's.
+    Seated { object: Uuid, requested: Option<Uuid> },
+    /// The avatar, which was seated on an object, no longer is:
+    /// `sit:stood`.
+    Stood,
+    /// A sit the bot asked for failed: `sit:failed`, with why.
+    Failed { reason: String },
+}
+
+/// `sit:seated`, `sit:stood` or `sit:failed`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SitChange {
+    pub time: u64,
+    pub kind: SitChangeKind,
+}
+
+/// Whether an item came on the avatar or went from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentKind {
+    Attached,
+    Detached,
+}
+
+/// `attachment:attached` or `attachment:detached`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttachmentChange {
+    pub time: u64,
+    pub kind: AttachmentKind,
+    /// The inventory item.
+    pub item: Uuid,
+    /// The attachment point's number.
+    pub point: u8,
+}
+
+/// What happened to a friendship, or to a friend's status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FriendKind {
+    /// An avatar accepted the avatar's offer of friendship.
+    Begun,
+    /// A friend ended the friendship.
+    Ended,
+    /// A notice made the friend count as online.
+    Online,
+    /// A notice made the friend count as offline.
+    Offline,
+}
+
+/// `friend:begun`, `friend:ended`, `friend:online` or `friend:offline`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FriendChange {
+    pub time: u64,
+    pub kind: FriendKind,
+    pub avatar: Avatar,
+}
+
+/// Text the simulator sent for the avatar's user to read: `alert`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Alert {
+    pub time: u64,
+    pub text: String,
+}
+
 /// Whether the bot works towards the placement it holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlacementMode {
@@ -1870,6 +2047,12 @@ pub enum Event {
     Money(Money),
     Dialog(DialogShown),
     DialogClosed(DialogClosed),
+    Session(SessionChange),
+    Region(RegionChange),
+    Sit(SitChange),
+    Attachment(AttachmentChange),
+    Friend(FriendChange),
+    Alert(Alert),
 }
 
 impl Event {
@@ -1933,6 +2116,30 @@ impl Event {
                 Some(_) => "dialog_closed:answered",
                 None => "dialog_closed:ignored",
             },
+            Event::Session(change) => match change.kind {
+                SessionKind::Login { .. } => "session:login",
+                SessionKind::Lost { .. } => "session:lost",
+            },
+            Event::Region(change) => match change.kind {
+                RegionKind::Entered { .. } => "region:entered",
+                RegionKind::Left => "region:left",
+            },
+            Event::Sit(change) => match change.kind {
+                SitChangeKind::Seated { .. } => "sit:seated",
+                SitChangeKind::Stood => "sit:stood",
+                SitChangeKind::Failed { .. } => "sit:failed",
+            },
+            Event::Attachment(change) => match change.kind {
+                AttachmentKind::Attached => "attachment:attached",
+                AttachmentKind::Detached => "attachment:detached",
+            },
+            Event::Friend(change) => match change.kind {
+                FriendKind::Begun => "friend:begun",
+                FriendKind::Ended => "friend:ended",
+                FriendKind::Online => "friend:online",
+                FriendKind::Offline => "friend:offline",
+            },
+            Event::Alert(_) => "alert",
         }
     }
 
@@ -1954,6 +2161,12 @@ impl Event {
             Event::Money(money) => money.time,
             Event::Dialog(shown) => shown.time,
             Event::DialogClosed(closed) => closed.time,
+            Event::Session(change) => change.time,
+            Event::Region(change) => change.time,
+            Event::Sit(change) => change.time,
+            Event::Attachment(change) => change.time,
+            Event::Friend(change) => change.time,
+            Event::Alert(alert) => alert.time,
         }
     }
 
@@ -2024,8 +2237,31 @@ impl Event {
                 ("answer", closed.answer.clone().map_or(Value::Absent, Value::Text)),
                 ("by", Value::Enum(Type::SentBy, closed.by.name())),
             ],
+            Event::Teleport(ended) => match &ended.failed {
+                Some(reason) => vec![("reason", Value::Text(reason.clone()))],
+                None => Vec::new(),
+            },
+            Event::Session(change) => match &change.kind {
+                SessionKind::Login { region } => vec![("region", Value::Text(region.clone()))],
+                SessionKind::Lost { reason } => vec![("reason", Value::Text(reason.clone()))],
+            },
+            Event::Region(change) => match &change.kind {
+                RegionKind::Entered { region } => vec![("region", Value::Text(region.clone()))],
+                RegionKind::Left => Vec::new(),
+            },
+            Event::Sit(change) => match &change.kind {
+                SitChangeKind::Seated { object, requested } => vec![
+                    ("object", Value::Uuid(*object)),
+                    ("requested", requested.map_or(Value::Absent, Value::Uuid)),
+                ],
+                SitChangeKind::Stood => Vec::new(),
+                SitChangeKind::Failed { reason } => vec![("reason", Value::Text(reason.clone()))],
+            },
+            Event::Attachment(change) => vec![("item", Value::Uuid(change.item)), ("point", Value::Int(i64::from(change.point)))],
+            Event::Friend(change) => vec![("avatar", change.avatar.value())],
+            Event::Alert(alert) => vec![("text", Value::Text(alert.text.clone()))],
             // The table of the events has no types for what they carry.
-            Event::State(_) | Event::Moved(_) | Event::Teleport(_) | Event::Placement(_) => return None,
+            Event::State(_) | Event::Moved(_) | Event::Placement(_) => return None,
         };
         let mut all = vec![("type", Value::Text(self.name().to_string())), ("time", Value::Time(self.time()))];
         all.extend(fields);
@@ -2587,6 +2823,85 @@ pub mod testing {
     /// The `dialog_closed` event of a dialog closed so, by `by`.
     pub fn closed(dialog: &dialogs::Dialog, closing: dialogs::Closing, by: SentBy) -> Event {
         dialog_closed(dialog, &closing, by, &nobody, 1_700_000_000)
+    }
+
+    /// `session:login` in `region`.
+    pub fn login(region: &str) -> Event {
+        Event::Session(SessionChange {
+            time: 1_700_000_000,
+            kind: SessionKind::Login {
+                region: region.to_string(),
+            },
+        })
+    }
+
+    /// `session:lost` for `reason`.
+    pub fn lost(reason: &str) -> Event {
+        Event::Session(SessionChange {
+            time: 1_700_000_000,
+            kind: SessionKind::Lost {
+                reason: reason.to_string(),
+            },
+        })
+    }
+
+    /// `region:entered` of `region`.
+    pub fn entered(region: &str) -> Event {
+        Event::Region(RegionChange {
+            time: 1_700_000_000,
+            kind: RegionKind::Entered {
+                region: region.to_string(),
+            },
+        })
+    }
+
+    /// `region:left`.
+    pub fn left() -> Event {
+        Event::Region(RegionChange {
+            time: 1_700_000_000,
+            kind: RegionKind::Left,
+        })
+    }
+
+    /// A `sit` event of this kind.
+    pub fn sit(kind: SitChangeKind) -> Event {
+        Event::Sit(SitChange { time: 1_700_000_000, kind })
+    }
+
+    /// `teleport:arrived`, or `teleport:failed` for a reason.
+    pub fn teleport(failed: Option<&str>) -> Event {
+        Event::Teleport(TeleportEnded {
+            time: 1_700_000_000,
+            failed: failed.map(str::to_string),
+        })
+    }
+
+    /// An `attachment` event of this kind for `item` on `point`.
+    pub fn attachment(kind: AttachmentKind, item: Uuid, point: u8) -> Event {
+        Event::Attachment(AttachmentChange {
+            time: 1_700_000_000,
+            kind,
+            item,
+            point,
+        })
+    }
+
+    /// A `friend` event of this kind for `avatar`, whose names the bot
+    /// does not know.
+    pub fn friend_event(kind: FriendKind, avatar: Uuid) -> Event {
+        Event::Friend(FriendChange {
+            time: 1_700_000_000,
+            kind,
+            avatar: Avatar::new(avatar, "", None),
+        })
+    }
+
+    /// `alert` with `text`.
+    pub fn alert(text: &str) -> Event {
+        Event::Alert(Alert {
+            time: 1_700_000_000,
+            text: text.to_string(),
+        })
     }
 }
 
@@ -3187,13 +3502,6 @@ mod tests {
         })
     }
 
-    fn teleport(failed: Option<&str>) -> Event {
-        Event::Teleport(TeleportEnded {
-            time: 1_700_000_000,
-            failed: failed.map(str::to_string),
-        })
-    }
-
     #[test]
     fn the_families_moved_and_teleport_stand_for_their_events() {
         let names = [MoveKind::Tp, MoveKind::Sit, MoveKind::Stand].map(|kind| moved(kind).name());
@@ -3230,20 +3538,12 @@ mod tests {
             ["holding", "manual"]
         );
         // No filter can read these, and no handler can be made for them.
-        for event in [placement, moved(MoveKind::Tp), teleport(None), teleport(Some("no"))] {
+        for event in [placement, moved(MoveKind::Tp)] {
             assert_eq!(event.record(), None, "{}", event.name());
             assert_eq!(event.time(), 1_700_000_000);
         }
         let listed = event_names();
-        for name in [
-            "moved",
-            "moved:tp",
-            "moved:sit",
-            "moved:stand",
-            "teleport",
-            "teleport:arrived",
-            "placement",
-        ] {
+        for name in ["moved", "moved:tp", "moved:sit", "moved:stand", "placement"] {
             assert!(super::event(name).is_none(), "{name}");
             assert!(!listed.contains(&format!("`{name}`")), "{listed}");
         }
@@ -5322,5 +5622,255 @@ mod tests {
             panic!("a dialog_closed event: {empty:?}")
         };
         assert_eq!((closed.answer.as_deref(), closed.by), (Some(""), SentBy::Operator));
+    }
+
+    // ---------------------------------------- the avatar's own events
+
+    /// The events of `add-session-events`, families first.
+    const OWN_EVENTS: [&str; 22] = [
+        "teleport",
+        "teleport:arrived",
+        "teleport:failed",
+        "session",
+        "session:login",
+        "session:lost",
+        "region",
+        "region:entered",
+        "region:left",
+        "sit",
+        "sit:seated",
+        "sit:stood",
+        "sit:failed",
+        "attachment",
+        "attachment:attached",
+        "attachment:detached",
+        "friend",
+        "friend:begun",
+        "friend:ended",
+        "friend:online",
+        "friend:offline",
+        "alert",
+    ];
+
+    fn field(event: &str, name: &str) -> Field {
+        let def = super::event(event).unwrap();
+        *def.fields
+            .iter()
+            .find(|field| field.name == name)
+            .unwrap_or_else(|| panic!("{event}: no `{name}`"))
+    }
+
+    #[test]
+    fn the_avatars_own_events_are_in_the_table() {
+        let listed = event_names();
+        for name in OWN_EVENTS {
+            assert!(listed.contains(&format!("`{name}`")), "{name}: {listed}");
+            assert_eq!(super::event(name).map(|event| event.ty), Some(Type::Event), "{name}");
+        }
+        assert_eq!(EVENTS.len(), 62);
+        // Scenarios "Not an event yet" and "State is not for the handler
+        // command".
+        for name in ["session:logout", "state", "session:", "sessions", "friend:request", "alerts"] {
+            assert!(super::event(name).is_none(), "{name}");
+            assert!(!listed.contains(&format!("`{name}`")), "{name}: {listed}");
+        }
+        // Every family stands for its events, and no other.
+        for name in OWN_EVENTS {
+            if let Some((family, _)) = name.split_once(':') {
+                assert!(covers(family, name), "{name}");
+                for other in ["session", "region", "sit", "attachment", "friend", "teleport", "alert"] {
+                    assert_eq!(covers(other, name), other == family, "{other} {name}");
+                }
+            }
+        }
+        assert!(covers("friend", "friend:online") && !covers("friend:online", "friend:offline"));
+        assert!(covers("alert", "alert") && !covers("alert", "attachment:attached"));
+        assert!(!covers("sit", "moved:sit") && !covers("request:friend", "friend:begun"));
+    }
+
+    #[test]
+    fn every_field_of_the_avatars_own_events_has_its_type() {
+        for name in OWN_EVENTS {
+            assert_eq!(ty(name, "type"), Ok(Type::String), "{name}");
+            assert_eq!(ty(name, "time"), Ok(Type::Time), "{name}");
+            assert_eq!(ty(name, ""), Ok(Type::Event), "{name}");
+        }
+        for (name, at, wanted) in [
+            ("session:login", "region", Type::String),
+            ("session:lost", "reason", Type::String),
+            ("session", "region", Type::String),
+            ("session", "reason", Type::String),
+            ("region:entered", "region", Type::String),
+            ("region", "region", Type::String),
+            ("teleport:failed", "reason", Type::String),
+            ("teleport", "reason", Type::String),
+            ("sit:seated", "object", Type::Uuid),
+            ("sit:seated", "requested", Type::Uuid),
+            ("sit:failed", "reason", Type::String),
+            ("sit", "object", Type::Uuid),
+            ("sit", "requested", Type::Uuid),
+            ("sit", "reason", Type::String),
+            ("attachment:attached", "item", Type::Uuid),
+            ("attachment:attached", "point", Type::Int),
+            ("attachment:detached", "item", Type::Uuid),
+            ("attachment:detached", "point", Type::Int),
+            ("attachment", "point", Type::Int),
+            ("friend:begun", "avatar", Type::Avatar),
+            ("friend:ended", "avatar.uuid", Type::Uuid),
+            ("friend:online", "avatar.name", Type::String),
+            ("friend:offline", "avatar.display_name", Type::String),
+            ("friend", "avatar", Type::Avatar),
+            ("alert", "text", Type::String),
+        ] {
+            assert_eq!(ty(name, at), Ok(wanted), "{name} {at}");
+        }
+        // What an event of the family does not carry it has no field for.
+        for (name, at) in [
+            ("session:login", "reason"),
+            ("session:lost", "region"),
+            ("region:left", "region"),
+            ("teleport:arrived", "reason"),
+            ("sit:stood", "object"),
+            ("sit:failed", "object"),
+            ("sit:seated", "reason"),
+            ("friend:online", "text"),
+            ("alert", "sender"),
+        ] {
+            let error = ty(name, at).unwrap_err();
+            assert!(error.contains(&format!("`{at}`")), "{name}: {error}");
+        }
+        // Optional: `reason` on the families `teleport` and `sit`,
+        // `requested` on `sit:seated`; what every event of a family has,
+        // the family has as a field that is always there.
+        for (name, at) in [
+            ("teleport", "reason"),
+            ("sit", "reason"),
+            ("sit", "object"),
+            ("sit", "requested"),
+            ("sit:seated", "requested"),
+            ("session", "region"),
+            ("session", "reason"),
+            ("region", "region"),
+        ] {
+            assert!(field(name, at).optional, "{name} {at}");
+        }
+        for (name, at) in [
+            ("teleport:failed", "reason"),
+            ("sit:failed", "reason"),
+            ("sit:seated", "object"),
+            ("session:login", "region"),
+            ("region:entered", "region"),
+            ("attachment", "item"),
+            ("attachment", "point"),
+            ("friend", "avatar"),
+            ("alert", "text"),
+        ] {
+            assert!(!field(name, at).optional, "{name} {at}");
+        }
+    }
+
+    #[test]
+    fn none_of_the_avatars_own_events_carries_by() {
+        // Scenario "No field for whose doing".
+        for name in OWN_EVENTS {
+            let error = ty(name, "by").unwrap_err();
+            assert!(error.contains("`by`") && error.contains(&format!("`{name}`")), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn the_avatars_own_events_are_named_and_read() {
+        let bench = Uuid::from_bytes([0xbe; 16]);
+        let root = Uuid::from_bytes([0x50; 16]);
+        let collar = Uuid::from_bytes([0xc0; 16]);
+        let events = [
+            login("Target"),
+            lost("kicked"),
+            entered("Home"),
+            left(),
+            teleport(None),
+            teleport(Some("no such region")),
+            sit(SitChangeKind::Seated {
+                object: bench,
+                requested: Some(root),
+            }),
+            sit(SitChangeKind::Stood),
+            sit(SitChangeKind::Failed {
+                reason: "no room".to_string(),
+            }),
+            attachment(AttachmentKind::Attached, collar, 39),
+            attachment(AttachmentKind::Detached, collar, 39),
+            friend_event(FriendKind::Begun, jane()),
+            friend_event(FriendKind::Ended, jane()),
+            friend_event(FriendKind::Online, jane()),
+            friend_event(FriendKind::Offline, jane()),
+            alert("Region restarting in 5 minutes"),
+        ];
+        let names: Vec<&str> = events.iter().map(Event::name).collect();
+        let wanted: Vec<&str> = OWN_EVENTS
+            .iter()
+            .copied()
+            .filter(|name| name.contains(':') || *name == "alert")
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        let mut wanted_sorted = wanted.clone();
+        wanted_sorted.sort();
+        assert_eq!(sorted, wanted_sorted);
+        for event in &events {
+            let name = event.name();
+            let record = event.record().unwrap_or_else(|| panic!("{name}: a record"));
+            assert_eq!(record.ty, Type::Event, "{name}");
+            assert_eq!(at(event, "type"), text(name));
+            assert_eq!(at(event, "time"), Value::Time(1_700_000_000), "{name}");
+            assert_eq!(event.time(), 1_700_000_000);
+            // Every field of the event's row that is not optional is
+            // there, and the family reads it too.
+            let def = super::event(name).unwrap();
+            for field in def.fields {
+                let value = at(event, field.name);
+                assert!(field.optional || !value.is_absent(), "{name}: {}", field.name);
+            }
+            assert_eq!(at(event, "by"), Value::Absent, "{name}");
+        }
+        let [login, lost, entered, left, arrived, failed, seated, stood, sit_failed, attached, detached, begun, ..] = &events;
+        assert_eq!(at(login, "region"), text("Target"));
+        assert_eq!(at(login, "reason"), Value::Absent);
+        assert_eq!(at(lost, "reason"), text("kicked"));
+        assert_eq!(at(entered, "region"), text("Home"));
+        assert_eq!(at(left, "region"), Value::Absent);
+        // Scenario "Teleports are for the handler command": the reason is
+        // absent on an arrival.
+        assert_eq!(at(arrived, "reason"), Value::Absent);
+        assert_eq!(at(failed, "reason"), text("no such region"));
+        assert_eq!(at(seated, "object"), Value::Uuid(bench));
+        assert_eq!(at(seated, "requested"), Value::Uuid(root));
+        let by_script = sit(SitChangeKind::Seated {
+            object: bench,
+            requested: None,
+        });
+        assert_eq!(at(&by_script, "requested"), Value::Absent);
+        assert_eq!(at(stood, "object"), Value::Absent);
+        assert_eq!(at(sit_failed, "reason"), text("no room"));
+        for event in [attached, detached] {
+            assert_eq!(at(event, "item"), Value::Uuid(collar));
+            assert_eq!(at(event, "point"), Value::Int(39));
+        }
+        assert_eq!(at(begun, "avatar.uuid"), Value::Uuid(jane()));
+        assert_eq!(at(begun, "avatar.kind"), Value::Enum(Type::EntityKind, "avatar"));
+        // The names are there only when the bot knows them.
+        assert_eq!(at(begun, "avatar.name"), Value::Absent);
+        let names = Names {
+            legacy: "Jane Doe".to_string(),
+            display: "JD".to_string(),
+        };
+        let known = Event::Friend(FriendChange {
+            time: 0,
+            kind: FriendKind::Online,
+            avatar: Avatar::new(jane(), "", Some(&names)),
+        });
+        assert_eq!(at(&known, "avatar.name"), text("Jane Doe"));
+        assert_eq!(at(&known, "avatar.display_name"), text("JD"));
+        assert_eq!(at(events.last().unwrap(), "text"), text("Region restarting in 5 minutes"));
     }
 }

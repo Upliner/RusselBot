@@ -19,6 +19,8 @@ mod comparisons;
 mod dialogs;
 mod group_chat;
 mod money;
+#[path = "bot_tests/session.rs"]
+mod own_events;
 mod pay;
 mod requests;
 
@@ -465,8 +467,8 @@ const REQUEST_EVENTS: [&str; 7] = [
 fn requests_are_not_for_the_handler_command() {
     let mut bot = rslbot(full());
     // Not an event yet.
-    let reason = refused(&mut bot, "handler\tx\tevent\tsession:login");
-    assert!(reason.starts_with("`session:login` is no event; the events are "), "{reason}");
+    let reason = refused(&mut bot, "handler\tx\tevent\tsession:logout");
+    assert!(reason.starts_with("`session:logout` is no event; the events are "), "{reason}");
     assert!(reason.contains("`im:avatar`") && reason.contains("`placed`"), "{reason}");
     // A name under `request` that is no event is refused, with a text
     // that lists the events, the seven `request` events among them.

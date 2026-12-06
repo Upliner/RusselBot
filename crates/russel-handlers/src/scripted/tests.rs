@@ -277,6 +277,7 @@ mod lists;
 mod money;
 mod pay;
 mod requests;
+mod session;
 
 const MINUTE: u64 = 60;
 const HOUR: u64 = 3600;
@@ -370,8 +371,8 @@ fn names_are_words_of_letters_digits_and_two_signs() {
 fn an_event_is_one_of_the_table() {
     let mut rig = Rig::new();
     // Scenario "Not an event yet" of "Event names".
-    let reason = rig.err("x event session:login");
-    assert!(reason.contains("`session:login`") && reason.contains("`im:avatar`"), "{reason}");
+    let reason = rig.err("x event session:logout");
+    assert!(reason.contains("`session:logout`") && reason.contains("`im:avatar`"), "{reason}");
     assert!(reason.contains("`sent:im`") && reason.contains("`chat:say`"), "{reason}");
     assert!(reason.contains("`group:chat`") && reason.contains("`sent:group`"), "{reason}");
     assert_eq!(rig.ok("list"), "there are no handlers");
@@ -386,13 +387,13 @@ fn placed_is_an_event_of_the_table_and_the_movements_are_not() {
     // Made for `placed`, as for any event of the table.
     rig.ok("back event placed");
     assert_eq!(rig.ok("list"), "back\tplaced\tdisabled");
-    // The movements, how a teleport ended and the placement are for
-    // handlers written in Rust: refused with the list of the events.
-    for name in ["moved:tp", "moved", "placement", "teleport:failed", "state"] {
+    // The movements and the placement are for handlers written in Rust:
+    // refused with the list of the events.
+    for name in ["moved:tp", "moved", "placement", "state"] {
         let reason = rig.err(&format!("x event {name}"));
         assert!(reason.contains(&format!("`{name}`")) && reason.contains("`placed`"), "{reason}");
         let listed = reason.split_once("the events are").map_or(reason.as_str(), |(_, listed)| listed);
-        for other in ["`moved", "`placement`", "`teleport", "`state`"] {
+        for other in ["`moved", "`placement`", "`state`"] {
             assert!(!listed.contains(other), "{reason}");
         }
     }

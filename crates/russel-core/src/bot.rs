@@ -26,6 +26,7 @@ use russel_protocol::net::{NetEvent, RealNet, Sink};
 use russel_protocol::session::{self, Seat, Session, SessionEvent, Touch};
 use russel_protocol::udp::messages::Vector3;
 use russel_protocol::{caps, escape, inventory, udp};
+use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -102,6 +103,16 @@ pub struct Bot {
     /// not reported the avatar since: it stands where it arrived, whatever
     /// its last report said of a seat.
     landed: bool,
+    /// The next arrival in a region is the first after a login: it fires
+    /// `session:login` before `region:entered`.
+    logging_in: bool,
+    /// The last `sit` event the bot fired was `sit:seated`: the avatar
+    /// counts as seated on an object, and `Standing` fires `sit:stood`.
+    seated: bool,
+    /// The items the bot fired `attachment:attached` for and no
+    /// `attachment:detached` since: what the avatar wears, from region to
+    /// region, for as long as the session lasts.
+    worn: BTreeSet<Uuid>,
     /// The avatar's state as the handlers are shown it while the bot
     /// calls them: as it is at that moment, and none while the avatar is
     /// on its way out of its region.
@@ -515,6 +526,9 @@ impl Bot {
             modules,
             state: None,
             landed: false,
+            logging_in: true,
+            seated: false,
+            worn: BTreeSet::new(),
             sight: None,
             balance_asked: false,
             me: None,
@@ -698,6 +712,7 @@ impl Bot {
                 let generation = self.next_generation;
                 let session = Session::new(net, &info, &name, cfg.scan_distance, cfg.fetch_offline_im, generation, now);
                 self.session = Some(session);
+                self.logging_in = true;
                 self.logged_in_as(info.agent_id);
                 self.balance_asked = false;
                 self.commands.groups_session_began();
@@ -741,6 +756,11 @@ impl Bot {
         self.inventory.urls = None;
         self.inventory.generation = None;
         self.commands.session_lost();
+        // What the bot knew of the avatar ends with the session, without
+        // an event: the next arrival is a login.
+        self.logging_in = true;
+        self.seated = false;
+        self.worn.clear();
         self.rlv.forget_waiting();
         // The objects of the next session are other objects.
         self.rlv.session_ended();
@@ -1971,6 +1991,14 @@ impl Bot {
                 self.commands.arrived(&name);
                 self.commands.entered_region(now);
                 self.ask_balance(now);
+                let time = wall_clock();
+                if std::mem::take(&mut self.logging_in) {
+                    let region = name.clone();
+                    let login = events::SessionKind::Login { region };
+                    self.fire(&events::Event::Session(events::SessionChange { time, kind: login }), now);
+                }
+                let entered = events::RegionKind::Entered { region: name };
+                self.fire_own(events::Event::Region(events::RegionChange { time, kind: entered }), now);
             }
             SessionEvent::Lost(reason) => {
                 let delay = self.reconciler.session_lost(now);
@@ -1980,11 +2008,29 @@ impl Bot {
                     return Flow::Exit(EXIT_OK);
                 }
                 info!("session lost: {reason}; next login in {}", seconds(delay));
+                let lost = events::SessionKind::Lost { reason };
+                let time = wall_clock();
+                self.fire_own(events::Event::Session(events::SessionChange { time, kind: lost }), now);
             }
             // What the seat is to the placement, and what follows from the
             // avatar standing, the handler that holds the placement says.
-            SessionEvent::Seated(sat) => self.commands.seated(sat.prim),
-            SessionEvent::Standing => {}
+            SessionEvent::Seated(sat) => {
+                self.commands.seated(sat.prim);
+                self.seated = true;
+                let seated = events::SitChangeKind::Seated {
+                    object: sat.prim,
+                    requested: sat.requested,
+                };
+                self.fire_sit(seated, now);
+            }
+            // The session says so after the avatar is first described in
+            // a simulator, seated before or not: it stood up only when it
+            // was seated.
+            SessionEvent::Standing => {
+                if std::mem::take(&mut self.seated) {
+                    self.fire_sit(events::SitChangeKind::Stood, now);
+                }
+            }
             SessionEvent::SitFailed(reason) => {
                 // A sit of the operator's is answered to the operator, and
                 // a handler's to the handler, which says what it makes of
@@ -1992,6 +2038,7 @@ impl Bot {
                 if !matches!(self.commands.sit_failed(&reason), Some(commands::Origin::Handler(_))) {
                     info!("sit failed: {reason}");
                 }
+                self.fire_sit(events::SitChangeKind::Failed { reason }, now);
             }
             SessionEvent::TeleportArrived => {
                 info!("teleport arrived");
@@ -2080,7 +2127,15 @@ impl Bot {
             SessionEvent::Touched(object) => self.commands.touched(object),
             // What an object held ends with the object, in every mode.
             SessionEvent::ObjectGone(object) => self.rlv.object_gone(object),
-            SessionEvent::RegionLeft { worn } => self.rlv.region_left(&worn),
+            SessionEvent::RegionLeft { worn } => {
+                self.rlv.region_left(&worn);
+                let time = wall_clock();
+                let left = events::RegionChange {
+                    time,
+                    kind: events::RegionKind::Left,
+                };
+                self.fire_own(events::Event::Region(left), now);
+            }
             SessionEvent::Described(object) => self.looked_for(object, true, now),
             SessionEvent::NotDescribed(object) => self.looked_for(object, false, now),
             SessionEvent::TouchFailed(object) => {
@@ -2091,8 +2146,13 @@ impl Bot {
                 self.commands.touch_failed(object, &reason);
             }
             SessionEvent::Alert(message) => {
-                info!("simulator alert: {message}");
+                operator_line(&format!("simulator alert: {message}"));
                 self.commands.alert(&message);
+                let alert = events::Alert {
+                    time: wall_clock(),
+                    text: message,
+                };
+                self.fire_own(events::Event::Alert(alert), now);
             }
             SessionEvent::InventoryUrls(urls) => {
                 if urls.descendents.is_none() || urls.items.is_none() {
@@ -2107,11 +2167,19 @@ impl Bot {
                 if !self.commands.attached(item, point, live.as_mut(), now) {
                     info!("attachment: item {item} is on {}", inventory::point_name(point));
                 }
+                // A new simulator shows again what the avatar wore in the
+                // old one: that is nothing new.
+                if self.worn.insert(item) {
+                    self.fire_attachment(events::AttachmentKind::Attached, item, point, now);
+                }
             }
             SessionEvent::Detached { item, point } => {
                 let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
                 if !self.commands.detached(item, live.as_mut(), now) {
                     info!("attachment: item {item} is gone from {}", inventory::point_name(point));
+                }
+                if self.worn.remove(&item) {
+                    self.fire_attachment(events::AttachmentKind::Detached, item, point, now);
                 }
             }
             SessionEvent::AttachFailed(item) => self.commands.attach_failed(item),
@@ -2161,14 +2229,59 @@ impl Bot {
                 }
                 self.lookups.experience_url = url;
             }
-            SessionEvent::FriendshipEnded(id) => info!("{id} ended the friendship with the avatar"),
-            SessionEvent::FriendshipBegun(id) => info!("{id} accepted the avatar's offer of friendship"),
+            SessionEvent::FriendshipEnded(id) => {
+                operator_line(&format!("{id} ended the friendship with the avatar"));
+                self.fire_friend(events::FriendKind::Ended, id, now);
+            }
+            SessionEvent::FriendshipBegun(id) => {
+                operator_line(&format!("{id} accepted the avatar's offer of friendship"));
+                self.fire_friend(events::FriendKind::Begun, id, now);
+            }
+            SessionEvent::FriendOnline(id) => self.fire_friend(events::FriendKind::Online, id, now),
+            SessionEvent::FriendOffline(id) => self.fire_friend(events::FriendKind::Offline, id, now),
             SessionEvent::LoggedOut => {
                 info!("logged out");
                 return Flow::Exit(EXIT_OK);
             }
         }
         Flow::Continue
+    }
+
+    /// Fires one of the events of what happened to the avatar itself,
+    /// and the handlers go on. They fire whatever caused it.
+    fn fire_own(&mut self, event: events::Event, now: Instant) {
+        self.fire(&event, now);
+        self.service_handlers(now);
+    }
+
+    /// A sit was confirmed or failed, or the avatar stood up.
+    fn fire_sit(&mut self, kind: events::SitChangeKind, now: Instant) {
+        let time = wall_clock();
+        self.fire_own(events::Event::Sit(events::SitChange { time, kind }), now);
+    }
+
+    /// An item came on the avatar or went from it.
+    fn fire_attachment(&mut self, kind: events::AttachmentKind, item: Uuid, point: u8, now: Instant) {
+        let change = events::AttachmentChange {
+            time: wall_clock(),
+            kind,
+            item,
+            point,
+        };
+        self.fire_own(events::Event::Attachment(change), now);
+    }
+
+    /// A friendship began or ended, or a friend came online or went
+    /// offline. The event does not wait for a name the grid has yet to
+    /// give.
+    fn fire_friend(&mut self, kind: events::FriendKind, id: Uuid, now: Instant) {
+        let known = self.recorder.known(id, now).or_else(|| self.commands.names_of(id));
+        let change = events::FriendChange {
+            time: wall_clock(),
+            kind,
+            avatar: events::Avatar::new(id, "", known.as_ref()),
+        };
+        self.fire_own(events::Event::Friend(change), now);
     }
 
     /// A teleport ended, whoever asked for it: inside the region when it
@@ -2795,6 +2908,14 @@ fn run_loop(bot: &mut Bot, incoming: &Receiver<Event>) -> i32 {
 /// What the tests of the bot, here and beside its modules, drive it
 /// with: a bot that has not logged in, the control answers it gives, and
 /// ways into what it otherwise keeps to itself.
+/// Writes a line of the bot's own doing to the operator log, where the
+/// tests can read it back (`commands::take_log`).
+fn operator_line(line: &str) {
+    info!("{line}");
+    #[cfg(any(test, feature = "testing"))]
+    commands::logged(line);
+}
+
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
     use super::*;
@@ -8141,6 +8262,564 @@ mod tests {
             bot.pass_changes();
             assert_eq!(told(&got), [] as [String; 0]);
             assert!(bot.commands.dialog_waits(6));
+        }
+    }
+
+    // ----------------------------------------- the avatar's own events
+
+    mod own_events {
+        use super::*;
+        use events::{Event as Fired, RegionKind, SessionKind, SitChangeKind};
+        use russel_protocol::session::Sat;
+
+        /// The full names of the events of `add-session-events`.
+        const OWN: [&str; 18] = [
+            "session:login",
+            "session:lost",
+            "region:entered",
+            "region:left",
+            "teleport:arrived",
+            "teleport:failed",
+            "sit:seated",
+            "sit:stood",
+            "sit:failed",
+            "attachment:attached",
+            "attachment:detached",
+            "friend:begun",
+            "friend:ended",
+            "friend:online",
+            "friend:offline",
+            "alert",
+            "request:friend",
+            "moved:sit",
+        ];
+
+        /// A bot on a simulator that takes everything, whose recording
+        /// handler wants the avatar's own events, a friendship offer and
+        /// a sit begun.
+        fn watching(config: Config) -> (Bot, Recording) {
+            recorded_by(config, &OWN)
+        }
+
+        /// What the handler was handed since the last look, each event
+        /// written with what it carries.
+        fn told(got: &Recording) -> Vec<String> {
+            let line = |event: &Fired| {
+                let name = event.name();
+                match event {
+                    Fired::Session(change) => match &change.kind {
+                        SessionKind::Login { region } => format!("{name} {region}"),
+                        SessionKind::Lost { reason } => format!("{name} {reason}"),
+                    },
+                    Fired::Region(change) => match &change.kind {
+                        RegionKind::Entered { region } => format!("{name} {region}"),
+                        RegionKind::Left => name.to_string(),
+                    },
+                    Fired::Sit(change) => match &change.kind {
+                        SitChangeKind::Seated { object, requested } => {
+                            let requested = requested.map_or("-".to_string(), |id| id.to_string());
+                            format!("{name} {object} {requested}")
+                        }
+                        SitChangeKind::Stood => name.to_string(),
+                        SitChangeKind::Failed { reason } => format!("{name} {reason}"),
+                    },
+                    Fired::Attachment(change) => format!("{name} {} {}", change.item, change.point),
+                    Fired::Friend(change) => {
+                        let names = change.avatar.name.as_deref().unwrap_or("-");
+                        format!("{name} {} {names}", change.avatar.uuid)
+                    }
+                    Fired::Alert(alert) => format!("{name} {}", alert.text),
+                    Fired::Teleport(ended) => match &ended.failed {
+                        Some(reason) => format!("{name} {reason}"),
+                        None => name.to_string(),
+                    },
+                    other => other.name().to_string(),
+                }
+            };
+            got.events().iter().map(line).collect()
+        }
+
+        fn arrives(bot: &mut Bot, region: &str) {
+            hear(bot, SessionEvent::RegionEntered(region.to_string()));
+        }
+
+        /// The avatar leaves its region for `region`, wearing these prims.
+        fn crosses(bot: &mut Bot, region: &str) {
+            hear(bot, SessionEvent::RegionLeft { worn: Vec::new() });
+            arrives(bot, region);
+        }
+
+        fn lost(bot: &mut Bot, reason: &str) {
+            hear(bot, SessionEvent::Lost(reason.to_string()));
+        }
+
+        fn id(byte: u8) -> Uuid {
+            Uuid::from_bytes([byte; 16])
+        }
+
+        fn bench() -> Uuid {
+            id(0xbe)
+        }
+
+        fn collar() -> Uuid {
+            id(0xc0)
+        }
+
+        fn hud() -> Uuid {
+            id(0xd0)
+        }
+
+        fn ann() -> Uuid {
+            id(0xa1)
+        }
+
+        fn seated(bot: &mut Bot, prim: Uuid, requested: Option<Uuid>) {
+            hear(bot, SessionEvent::Seated(Sat { prim, requested }));
+        }
+
+        fn line(text: &str) -> String {
+            text.to_string()
+        }
+
+        // ------------------------------------------------ session, region
+
+        #[test]
+        fn a_login_fires_the_login_and_then_the_arrival() {
+            // Scenarios "Login" of "Session events" and "After a login" of
+            // "Region events".
+            let (mut bot, got) = watching(full());
+            arrives(&mut bot, "Target");
+            assert_eq!(told(&got), ["session:login Target", "region:entered Target"]);
+        }
+
+        #[test]
+        fn a_lost_session_fires_lost_and_the_next_login_fires_login() {
+            // Scenarios "Kicked" of "Session events" and "Session lost" of
+            // "Region events".
+            let (mut bot, got) = watching(full());
+            arrives(&mut bot, "Target");
+            got.events();
+            lost(&mut bot, "You have been logged off the grid: bye");
+            assert_eq!(told(&got), ["session:lost You have been logged off the grid: bye"]);
+            arrives(&mut bot, "Target");
+            assert_eq!(told(&got), ["session:login Target", "region:entered Target"]);
+        }
+
+        #[test]
+        fn a_logout_fires_nothing() {
+            // Scenario "Stopped" of "Session events".
+            let (mut bot, got) = watching(full());
+            arrives(&mut bot, "Target");
+            got.events();
+            bot.stopping = true;
+            assert!(matches!(bot.apply(SessionEvent::LoggedOut, Instant::now()), Flow::Exit(EXIT_OK)));
+            assert_eq!(told(&got), [] as [String; 0]);
+            // Nor a session lost while the bot logs out.
+            let (mut bot, got) = watching(full());
+            arrives(&mut bot, "Target");
+            got.events();
+            bot.stopping = true;
+            let lost = SessionEvent::Lost("the simulator closed the connection".to_string());
+            assert!(matches!(bot.apply(lost, Instant::now()), Flow::Exit(EXIT_OK)));
+            assert_eq!(told(&got), [] as [String; 0]);
+        }
+
+        #[test]
+        fn another_region_fires_left_and_entered_and_no_login() {
+            // Scenarios "A teleport is no login" of "Session events" and
+            // "Another region" of "Region events".
+            let (mut bot, got) = watching(full());
+            arrives(&mut bot, "Target");
+            got.events();
+            crosses(&mut bot, "Home");
+            assert_eq!(told(&got), ["region:left", "region:entered Home"]);
+        }
+
+        #[test]
+        fn a_teleport_inside_the_region_fires_no_region_event() {
+            // Scenario "Inside the region" of "Region events".
+            let (mut bot, got) = watching(full());
+            arrives(&mut bot, "Target");
+            got.events();
+            let _answer = send(&mut bot, "tp\t10\t10\t25");
+            hear(&mut bot, SessionEvent::TeleportArrived);
+            assert_eq!(told(&got), ["teleport:arrived"]);
+        }
+
+        // ------------------------------------------------------------ sit
+
+        #[test]
+        fn a_sit_on_command_fires_seated_with_what_was_asked_for() {
+            // Scenarios "A sit on command" and "Another prim of the
+            // linkset" of "Sit events".
+            let (mut bot, got) = watching(full());
+            arrives(&mut bot, "Target");
+            got.events();
+            let _answer = send(&mut bot, &format!("sit\t{}", bench()));
+            seated(&mut bot, bench(), Some(bench()));
+            assert_eq!(told(&got), ["moved:sit".to_string(), format!("sit:seated {} {}", bench(), bench())]);
+            let (root, cushion) = (id(0x50), id(0x51));
+            seated(&mut bot, cushion, Some(root));
+            assert_eq!(told(&got), [format!("sit:seated {cushion} {root}")]);
+        }
+
+        #[test]
+        fn a_sit_of_a_script_has_no_request() {
+            // Scenario "Seated by a script" of "Sit events".
+            let (mut bot, got) = watching(full());
+            arrives(&mut bot, "Target");
+            got.events();
+            seated(&mut bot, bench(), None);
+            assert_eq!(told(&got), [format!("sit:seated {} -", bench())]);
+        }
+
+        #[test]
+        fn standing_up_fires_stood_once_and_only_after_a_sit() {
+            // Scenarios "Stood up" and "Never seated" of "Sit events".
+            let (mut bot, got) = watching(full());
+            arrives(&mut bot, "Target");
+            // The session says the avatar stands once it is described.
+            hear(&mut bot, SessionEvent::Standing);
+            crosses(&mut bot, "Home");
+            hear(&mut bot, SessionEvent::Standing);
+            assert_eq!(
+                told(&got),
+                [
+                    "session:login Target",
+                    "region:entered Target",
+                    "region:left",
+                    "region:entered Home"
+                ]
+            );
+            seated(&mut bot, bench(), Some(bench()));
+            got.events();
+            let _answer = send(&mut bot, "stand");
+            hear(&mut bot, SessionEvent::Standing);
+            assert_eq!(told(&got), ["sit:stood"]);
+            hear(&mut bot, SessionEvent::Standing);
+            assert_eq!(told(&got), [] as [String; 0]);
+        }
+
+        #[test]
+        fn a_sit_on_the_ground_fires_no_sit_event() {
+            // Scenario "On the ground" of "Sit events": the session raises
+            // nothing for it.
+            let (mut bot, got) = watching(full());
+            arrives(&mut bot, "Target");
+            got.events();
+            command(&mut bot, "sit\tground");
+            assert_eq!(told(&got), ["moved:sit"]);
+        }
+
+        #[test]
+        fn a_sit_that_fails_fires_failed() {
+            // Scenario "A sit that fails" of "Sit events".
+            let (mut bot, got) = watching(full());
+            arrives(&mut bot, "Target");
+            got.events();
+            let _answer = send(&mut bot, &format!("sit\t{}", bench()));
+            hear(
+                &mut bot,
+                SessionEvent::SitFailed("There is no suitable surface to sit on".to_string()),
+            );
+            assert_eq!(told(&got), ["moved:sit", "sit:failed There is no suitable surface to sit on"]);
+        }
+
+        #[test]
+        fn a_session_lost_while_seated_fires_no_stood() {
+            // Scenario "Session lost while seated" of "Sit events".
+            let (mut bot, got) = watching(full());
+            arrives(&mut bot, "Target");
+            seated(&mut bot, bench(), None);
+            got.events();
+            lost(&mut bot, "kicked");
+            arrives(&mut bot, "Target");
+            hear(&mut bot, SessionEvent::Standing);
+            assert_eq!(told(&got), ["session:lost kicked", "session:login Target", "region:entered Target"]);
+        }
+
+        #[test]
+        fn a_sit_of_the_bots_own_and_a_forced_one_fire_seated() {
+            // Scenarios "A step of the bot's" and "A forced command" of
+            // "The avatar's own events fire whatever caused them".
+            let (mut bot, got) = watching(rlv_on());
+            arrives(&mut bot, "Target");
+            got.events();
+            // The sit the bot asks for by itself, holding a seat.
+            seated(&mut bot, bench(), Some(bench()));
+            assert_eq!(told(&got), [format!("sit:seated {} {}", bench(), bench())]);
+            // A collar's forced sit, which the bot carries out.
+            says(&mut bot, &super::collar(), &format!("@sit:{}=force", id(0x5e)));
+            seated(&mut bot, id(0x5e), Some(id(0x5e)));
+            assert_eq!(
+                told(&got),
+                ["moved:sit".to_string(), format!("sit:seated {} {}", id(0x5e), id(0x5e))]
+            );
+        }
+
+        // ---------------------------------------------------- attachments
+
+        fn attached(bot: &mut Bot, item: Uuid, point: u8) {
+            hear(bot, SessionEvent::Attached { item, point });
+        }
+
+        fn detached(bot: &mut Bot, item: Uuid, point: u8) {
+            hear(bot, SessionEvent::Detached { item, point });
+        }
+
+        fn radio() -> inventory::Item {
+            inventory::Item {
+                id: id(0x7a),
+                parent: id(0x01),
+                name: "Radio".to_string(),
+                description: String::new(),
+                asset_type: inventory::ASSET_OBJECT,
+                inv_type: inventory::ASSET_OBJECT,
+                flags: 5,
+                asset_id: id(0x7b),
+                owner: id(0xa1),
+                group_mask: 0,
+                everyone_mask: 0x8000,
+                next_owner_mask: 0x0008_2000,
+            }
+        }
+
+        #[test]
+        fn what_is_worn_at_login_fires_attached_once_for_each() {
+            // Scenarios "Worn at login" and "Another region" of
+            // "Attachment events".
+            let (mut bot, got) = watching(full());
+            arrives(&mut bot, "Target");
+            got.events();
+            attached(&mut bot, collar(), 39);
+            attached(&mut bot, hud(), 35);
+            assert_eq!(
+                told(&got),
+                [
+                    format!("attachment:attached {} 39", collar()),
+                    format!("attachment:attached {} 35", hud())
+                ]
+            );
+            // The other region shows both again, and nothing went.
+            hear(&mut bot, SessionEvent::RegionLeft { worn: vec![id(0x11)] });
+            arrives(&mut bot, "Home");
+            attached(&mut bot, collar(), 39);
+            attached(&mut bot, hud(), 35);
+            assert_eq!(told(&got), ["region:left", "region:entered Home"]);
+        }
+
+        #[test]
+        fn what_goes_fires_detached_once() {
+            // Scenario "Detached" of "Attachment events", by its own
+            // script.
+            let (mut bot, got) = watching(full());
+            arrives(&mut bot, "Target");
+            attached(&mut bot, collar(), 39);
+            got.events();
+            detached(&mut bot, collar(), 39);
+            assert_eq!(told(&got), [format!("attachment:detached {} 39", collar())]);
+            // What the bot did not know to be worn.
+            detached(&mut bot, collar(), 39);
+            detached(&mut bot, hud(), 35);
+            assert_eq!(told(&got), [] as [String; 0]);
+        }
+
+        #[test]
+        fn a_new_login_forgets_what_was_worn_without_an_event() {
+            // Scenario "After a new login" of "Attachment events".
+            let (mut bot, got) = watching(full());
+            arrives(&mut bot, "Target");
+            attached(&mut bot, collar(), 39);
+            got.events();
+            lost(&mut bot, "kicked");
+            arrives(&mut bot, "Target");
+            attached(&mut bot, collar(), 39);
+            assert_eq!(
+                told(&got),
+                [
+                    "session:lost kicked".to_string(),
+                    "session:login Target".to_string(),
+                    "region:entered Target".to_string(),
+                    format!("attachment:attached {} 39", collar()),
+                ]
+            );
+        }
+
+        #[test]
+        fn the_attach_and_detach_commands_are_answered_as_before_and_fire() {
+            // Scenarios "Attached on command" and "Detached", by
+            // `detach`, of "Attachment events".
+            let (mut bot, got) = watching(full());
+            arrives(&mut bot, "Target");
+            got.events();
+            let answer = send(&mut bot, "attach\tObjects/Radio\tleft hand");
+            let (job, _, _) = bot.grid_mut().jobs.remove(0);
+            testing::inventory_answered(&mut bot, job, Ok(inventory::Outcome::Found(radio())));
+            assert_eq!(asked(&mut bot), [commands::testing::Call::Attach(radio(), 5)]);
+            attached(&mut bot, radio().id, 5);
+            let Ok(Response::Ok(Some(text))) = answer.try_recv() else {
+                panic!("the attach is answered")
+            };
+            assert!(text.contains("\"Radio\"") && text.ends_with("is attached to Left Hand"), "{text}");
+            assert_eq!(told(&got), [format!("attachment:attached {} 5", radio().id)]);
+            bot.grid_mut().attached = vec![(radio().id, 5)];
+            let answer = send(&mut bot, "detach\tObjects/Radio");
+            let (job, _, _) = bot.grid_mut().jobs.remove(0);
+            testing::inventory_answered(&mut bot, job, Ok(inventory::Outcome::Found(radio())));
+            assert_eq!(asked(&mut bot), [commands::testing::Call::Detach(radio().id)]);
+            detached(&mut bot, radio().id, 5);
+            let Ok(Response::Ok(Some(text))) = answer.try_recv() else {
+                panic!("the detach is answered")
+            };
+            assert!(text.starts_with("detached \"Radio\""), "{text}");
+            assert_eq!(told(&got), [format!("attachment:detached {} 5", radio().id)]);
+        }
+
+        // -------------------------------------------------------- friends
+
+        /// A bot whose friends are Jane and John, who show when they are
+        /// online, and Hugo, who does not.
+        fn befriended() -> (Bot, Recording) {
+            let (mut bot, got) = watching(full());
+            bot.grid_mut().friends = friends::Friends::new(&[(jane_id(), friends::SEE_ONLINE), (john(), friends::SEE_ONLINE), (hugo(), 0)]);
+            arrives(&mut bot, "Target");
+            got.events();
+            (bot, got)
+        }
+
+        fn john() -> Uuid {
+            id(0x2b)
+        }
+
+        fn hugo() -> Uuid {
+            id(0x3c)
+        }
+
+        /// The simulator's notice that these came online.
+        fn online(bot: &mut Bot, ids: &[Uuid]) {
+            for event in bot.grid_mut().notice_online(ids) {
+                hear(bot, event);
+            }
+        }
+
+        fn offline(bot: &mut Bot, ids: &[Uuid]) {
+            for event in bot.grid_mut().notice_offline(ids) {
+                hear(bot, event);
+            }
+        }
+
+        #[test]
+        fn friendships_that_begin_or_end_fire_and_are_logged_as_before() {
+            // Scenarios "An offer of the avatar's is accepted" and "Ended by
+            // the friend" of "Friendship events".
+            let (mut bot, got) = befriended();
+            commands::take_log();
+            hear(&mut bot, SessionEvent::FriendshipBegun(ann()));
+            hear(&mut bot, SessionEvent::FriendshipEnded(jane_id()));
+            assert_eq!(
+                told(&got),
+                [format!("friend:begun {} -", ann()), format!("friend:ended {} -", jane_id())]
+            );
+            assert_eq!(
+                commands::take_log(),
+                [
+                    format!("{} accepted the avatar's offer of friendship", ann()),
+                    format!("{} ended the friendship with the avatar", jane_id()),
+                ]
+            );
+        }
+
+        #[test]
+        fn a_friend_carries_the_names_the_bot_knows() {
+            let (mut bot, got) = befriended();
+            let names = names::Names {
+                legacy: "Jane Doe".to_string(),
+                display: "JD".to_string(),
+            };
+            bot.names_resolved(vec![(jane_id(), names)], Vec::new(), Instant::now());
+            online(&mut bot, &[jane_id()]);
+            assert_eq!(told(&got), [format!("friend:online {} Jane Doe", jane_id())]);
+        }
+
+        #[test]
+        fn an_offer_the_bot_accepts_fires_no_begun() {
+            // Scenario "An offer the bot accepts" of "Friendship events".
+            let (mut bot, got) = befriended();
+            let offer = SessionEvent::FriendshipOffered {
+                from: ann(),
+                name: "Ann Poe".to_string(),
+                transaction: id(0x08),
+                text: "Will you be my friend?".to_string(),
+            };
+            hear(&mut bot, offer);
+            let _answer = send(&mut bot, "accept\tfriend");
+            // The calling cards folder is found, and the offer accepted.
+            let (job, _, _) = bot.grid_mut().jobs.remove(0);
+            testing::inventory_answered(&mut bot, job, Ok(inventory::Outcome::Folder(id(0xcc))));
+            let accepted = commands::testing::Call::AnswerFriendship(ann(), id(0x08), id(0xcc), true);
+            assert!(asked(&mut bot).contains(&accepted), "the offer is accepted");
+            assert_eq!(told(&got), ["request:friend"]);
+        }
+
+        #[test]
+        fn notices_fire_online_and_offline_for_a_change_only() {
+            // Scenarios "A friend comes online", "A friend goes offline",
+            // "A notice that changes nothing", "A stranger" and "A friend
+            // that hides its status" of "Friend status events".
+            let (mut bot, got) = befriended();
+            online(&mut bot, &[jane_id()]);
+            assert_eq!(told(&got), [format!("friend:online {} -", jane_id())]);
+            online(&mut bot, &[jane_id()]);
+            online(&mut bot, &[ann(), hugo()]);
+            assert_eq!(told(&got), [] as [String; 0]);
+            offline(&mut bot, &[jane_id(), hugo(), ann()]);
+            assert_eq!(told(&got), [format!("friend:offline {} -", jane_id())]);
+        }
+
+        #[test]
+        fn the_notice_after_a_login_fires_for_each_friend_online() {
+            // Scenarios "Online at login" and "Session lost" of "Friend
+            // status events".
+            let (mut bot, got) = befriended();
+            online(&mut bot, &[jane_id(), john()]);
+            assert_eq!(
+                told(&got),
+                [format!("friend:online {} -", jane_id()), format!("friend:online {} -", john())]
+            );
+            lost(&mut bot, "kicked");
+            assert_eq!(told(&got), ["session:lost kicked"]);
+            // A new login has its own list, in which nobody is online yet.
+            bot.grid_mut().friends = friends::Friends::new(&[(jane_id(), friends::SEE_ONLINE)]);
+            arrives(&mut bot, "Target");
+            online(&mut bot, &[jane_id()]);
+            assert_eq!(
+                told(&got),
+                [
+                    "session:login Target".to_string(),
+                    "region:entered Target".to_string(),
+                    format!("friend:online {} -", jane_id()),
+                ]
+            );
+            // A friendship that ends fires no `friend:offline`.
+            hear(&mut bot, SessionEvent::FriendshipEnded(jane_id()));
+            assert_eq!(told(&got), [format!("friend:ended {} -", jane_id())]);
+        }
+
+        // ---------------------------------------------------------- alert
+
+        #[test]
+        fn every_alert_fires_and_is_logged_as_before() {
+            // Scenario "Any alert" of "Alert events".
+            let (mut bot, got) = watching(full());
+            arrives(&mut bot, "Target");
+            got.events();
+            commands::take_log();
+            hear(&mut bot, SessionEvent::Alert("There is no suitable surface to sit on".to_string()));
+            assert_eq!(told(&got), ["alert There is no suitable surface to sit on"]);
+            assert_eq!(
+                commands::take_log(),
+                [line("simulator alert: There is no suitable surface to sit on")]
+            );
         }
     }
 }

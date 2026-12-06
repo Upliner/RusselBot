@@ -2690,3 +2690,77 @@ and an answer that `redirchat` holds back. All of these are unit-tested,
 through a bot on a stand-in for the simulator where the bot takes part.
 The run rezzed nothing; the `Relay` is still worn and holds nothing.
 Nothing of this has been tried on Second Life.
+
+## Handlers for the avatar's own events
+
+Run on 2026-12-06 after the avatar's own events became events for every
+handler (`add-session-events`). An operator is to notice that a login
+fires `session:login` before `region:entered`, and a teleport next door
+`region:left` and `region:entered` but no login; that a sit, a stand and
+an attachment each fire once, and the other region, which shows the
+attachments again, nothing; that friends coming online and going offline
+fire, at a login too; that a lost session fires `session:lost`, whose
+handler can send nothing; and that a quit fires nothing. The debug
+build, a fresh simulator started on a pipe, the avatar standing at 128,
+128 in `Target` and wearing the `Relay` of earlier runs on its chest
+(item `88f8dfc8-...`); `ctl` is `rslbot ctl` on the run's own socket.
+`Rig Owner` was no friend of the bot at the start. The config is
+`login_url`, `user`, `password`, `region = "Target"`, `position =
+[128.0, 128.0, 25.0]`, `socket = true` and this startup script:
+
+```toml
+startup = '''
+handler login event session:login
+handler login action say login $ev.region
+handler login enable
+handler lost event session:lost
+handler lost action im "Rig Owner" lost: $ev.reason
+handler lost enable
+handler entered event region:entered
+handler entered action say entered $ev.region
+handler entered enable
+handler left event region:left
+handler left action say $ev.type
+handler left enable
+handler tp event teleport
+handler tp action say $ev.type
+handler tp enable
+handler sit event sit
+handler sit action say $ev.type
+handler sit enable
+handler worn event attachment
+handler worn action say $ev.type
+handler worn enable
+handler friend event friend
+handler friend action say $ev.type
+handler friend enable
+handler alert event alert
+handler alert action im "Rig Owner" alert: $ev.text
+handler alert enable
+'''
+```
+
+| # | Inject | Expected | Result (2026-12-06, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 665 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-session-events --strict` | All pass, and the default build runs the tests of before and the new ones | Pass: 2359 tests pass in the default build and 1 is ignored (2316 before the change, and 43 new: 4 of the events and their table in `russel-core`, 1 of `Friends` and 1 of the session's notices in `russel-protocol`, 22 through a bot in `russel-core`; 8 of the scripted handlers and 7 through a bot, three of them the README's handlers, in `russel-handlers`; seven old tests that named `session:login` or `teleport` as no event, and one of the session that now sees `FriendOnline`, changed); 108, 117 and 119 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy` |
+| 666 | The start of the bot | `session:login` and then `region:entered`, each with `Target`; the worn `Relay` fires `attachment:attached`; the standing avatar fires no `sit:stood` | Pass: `handler login: acting on session:login`, `handler: said on channel 0: login Target`, then `handler entered: ...` and `entered Target`; `not seated on an object` and no `sit` line; `attachment: item 88f8dfc8-... is on Chest` and `handler worn: acting on attachment:attached` |
+| 667 | `kick user Sit Bot bye` on the console | `session:lost` with its `im` refused in the log; after the next login both again, and the `Relay` once more | Pass: `session lost: kicked: bye ; next login in 10 s`, `handler lost: acting on session:lost`, `handler lost: im Rig Owner lost: kicked: bye refused: the avatar is not connected to a region`; 10 s later the lines of item 666 again |
+| 668 | `ctl tp 128 128 25 Home`; then `ctl tp 100 100 25` | `region:left` and `region:entered` with `Home`, no `session:login`, no `attachment` event; inside the region `teleport:arrived` only | Pass: `handler left: acting on region:left`, then `handler entered: ...` and `entered Home`; the simulator showed the `Relay` again (`attachment: item ... is on Chest`) and no handler acted on it; then `teleport arrived`, `handler tp: acting on teleport:arrived` and nothing else. `left`'s `say region:left` was refused: `the avatar is not connected to a region`, as the avatar is between the two regions when the event fires; the README and `docs/events.md` say so now |
+| 669 | In `Target`: `ctl sit` on the `Garden Seat`, `ctl stand`, `ctl sit ground`, `ctl stand` | `sit:seated`, `sit:stood`, then nothing | Pass: `handler sit: acting on sit:seated` with the sit, `handler sit: acting on sit:stood` with the stand; no `sit` line for the sit on the ground nor for standing up from it |
+| 670 | `ctl detach 88f8dfc8-...`; `ctl attach 88f8dfc8-... chest`; `ctl tp 128 128 25 Home` and back to `Target` | One event each, the commands answered as before; none for what stays on | Pass: `detached "Relay" <...>` and `handler worn: acting on attachment:detached`; `"Relay" <...> is attached to Chest` and `handler worn: acting on attachment:attached`; across both teleports `region:left` and `region:entered` and no `attachment` line of a handler |
+| 671 | `test-rig/friend.py await` and `ctl addfriend "Rig Owner"`; then `friend.py end` | `friend:begun` on the acceptance; `friend:ended` when it ends, and no `friend:offline` | Pass: `... accepted the avatar's offer of friendship` as before, then `handler friend: acting on friend:begun`; when `end` logged `Rig Owner` in as a friend, `friend:online`; then `... ended the friendship with the avatar` as before and `handler friend: acting on friend:ended`, and no `friend:offline` |
+| 672 | `friend.py make` while the bot runs | Nothing of `friend`, as the offer goes | Pass: the helper's login as `Sit Bot` ended the bot's session (`session lost: kicked: New login detected`, `session:lost` with its `im` refused) and was itself refused as already logged in; no friendship came of it and no `friend` event fired; the bot logged in again 20 s later with `session:login` and `region:entered` |
+| 673 | `friend.py await` and `ctl addfriend "Rig Owner"` again; `listen.py 15` | `friend:online` when `Rig Owner` logs in, `friend:offline` when it logs out | Pass: `handler friend: acting on friend:online` and, 16 s later, `... friend:offline`; `ctl friends` then lists `Rig Owner` as `offline` |
+| 674 | `listen.py 60` running; `ctl quit`; the bot started again | No event on the way out; `friend:online` after the new login | Pass: `stop requested; logging out`, `logged out` and no `handler` line; after the start `the grid lists 1 friend of the avatar`, `session:login`, `region:entered`, `handler friend: acting on friend:online` and the `Relay`'s `attachment:attached` |
+| 675 | `listen.py 25` running; `alert hello` on the console | `alert`, and `Rig Owner` gets its text | Pass: `simulator alert: hello` as before, `handler alert: acting on alert`, `im [im_auto] Rig Owner (Rig Owner): alert: hello`; `listen.py` printed `autoresponse Sit Bot ...: alert: hello`. When `listen.py` logged out, `friend:offline` |
+| 676 | `friend.py end`; `ctl friends`; `ctl quit` | The rig as it was found: no friendship | Pass: `ctl friends` empty; the bot and the simulator stopped |
+
+Not covered on this rig: a sit a script forces, which no object of the
+rig does, and `sit:failed`, which no sit of this run met; a
+`teleport:failed`; an attachment lost between two simulators, which
+OpenSim's two regions on one process never lost; a friend that hides
+its status; more than 50 friends or attachments at a login, against the
+rate limit; and a session lost while the avatar is seated. All of these
+are unit-tested, through a bot on a stand-in for the simulator where the
+bot takes part. The run rezzed nothing; the `Relay` is still worn.
+Nothing of this has been tried on Second Life.

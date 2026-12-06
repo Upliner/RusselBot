@@ -25,7 +25,9 @@ of its `party`. The change `add-scripted-pay` has built `by` of a
 as values `pay` in an action takes. The change `add-scripted-dialogs` has
 built `Dialog`, as `$ev` in a handler for a `dialog` event and as
 `dialog` of a `dialog_closed` event, the enum `DialogKind`, and
-`list<string>`, which a filter reads with `contains`.
+`list<string>`, which a filter reads with `contains`. The change
+`add-session-events` has built no type: the events of the avatar and its
+session carry a `string`, a `uuid`, an `int` or an `Avatar`.
 Everything else here is design, for later changes.
 
 Built:

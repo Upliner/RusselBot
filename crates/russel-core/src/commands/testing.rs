@@ -180,6 +180,25 @@ impl FakeGrid {
             Ok(())
         }
     }
+
+    /// The simulator's notice that these avatars came online, as a
+    /// session takes it: what a session raises for it.
+    pub fn notice_online(&mut self, ids: &[Uuid]) -> Vec<russel_protocol::session::SessionEvent> {
+        self.friends
+            .online(ids)
+            .into_iter()
+            .map(russel_protocol::session::SessionEvent::FriendOnline)
+            .collect()
+    }
+
+    /// The notice that these avatars went offline, likewise.
+    pub fn notice_offline(&mut self, ids: &[Uuid]) -> Vec<russel_protocol::session::SessionEvent> {
+        self.friends
+            .offline(ids)
+            .into_iter()
+            .map(russel_protocol::session::SessionEvent::FriendOffline)
+            .collect()
+    }
 }
 
 impl Grid for FakeGrid {
