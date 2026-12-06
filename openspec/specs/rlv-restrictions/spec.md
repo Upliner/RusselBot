@@ -508,7 +508,7 @@ While a holder holds `accepttp` without an option, the bot SHALL accept every te
 
 While a holder holds `accepttprequest` without an option, the bot SHALL answer every request of an avatar to be teleported to the bot's avatar by sending that avatar a teleport offer, as `sendtp` does and without a message, and while a holder holds `accepttprequest:<uuid>`, every request of that avatar. `tprequest` comes first. The placement mode SHALL NOT change.
 
-While `acceptpermission` is in force, the bot SHALL accept by itself every script permission request that asks for nothing but `attach` and `controls`, whatever their rules and exceptions are. A request that asks for another permission too SHALL be left to the handlers of the rules (see `permission-requests`, "Script requests for several permissions"), which read every permission it asks for, `attach` and `controls` among them. While `denypermission` is in force, a script permission request that has the kind `attach` or `controls` SHALL NOT be accepted, by itself or with `accept`, and SHALL NOT be kept; `denypermission` comes before `acceptpermission`.
+While `acceptpermission` is in force, the kinds `attach` and `controls` SHALL count as auto-accepted for every script permission request, whatever their rules and exceptions are: the bot SHALL accept by itself a request that asks for nothing but those two, and for a request that asks for another permission too the handler of the rules SHALL read them as granted (see `permission-requests`, "Script requests for several permissions"). While `denypermission` is in force, a script permission request that has the kind `attach` or `controls` SHALL NOT be accepted, by itself or with `accept`, and SHALL NOT be kept; `denypermission` comes before `acceptpermission`.
 
 #### Scenario: Teleport offers accepted
 - **WHEN** a collar holds `accepttp:<jane>`, the config has no `perms` table, and Jane Doe offers the bot a teleport
@@ -540,7 +540,7 @@ While `acceptpermission` is in force, the bot SHALL accept by itself every scrip
 
 #### Scenario: Other kinds from everyone
 - **WHEN** a collar holds `acceptpermission`, the rule for `anim` is `all`, the rules for `attach` and `controls` are empty lists, and a script asks for permission to take controls and to trigger animations
-- **THEN** the request waits for the operator, and it is accepted once the rule for `controls` is `all` too
+- **THEN** the request is accepted, and with the rule for `anim` as an empty list it waits for the operator
 
 ### Requirement: Force commands under restrictions
 An RLV force command (see `rlv-commands`, "Force commands"), from an object or from `rlv cmd`, SHALL be refused while one of these restrictions is in force, and the operator log SHALL name the restriction and a holder of it:
