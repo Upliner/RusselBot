@@ -42,7 +42,8 @@ pub enum Kind {
 }
 
 impl Kind {
-    const ALL: [Kind; 5] = [Kind::Paid, Kind::Unconfirmed, Kind::Failed, Kind::Received, Kind::Spent];
+    /// Every kind, in the order of `transaction-log`.
+    pub const ALL: [Kind; 5] = [Kind::Paid, Kind::Unconfirmed, Kind::Failed, Kind::Received, Kind::Spent];
 
     pub fn name(self) -> &'static str {
         match self {

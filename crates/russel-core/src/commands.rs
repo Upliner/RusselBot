@@ -33,7 +33,7 @@ mod pay;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
-pub use pay::descriptions_blocked;
+pub use pay::{descriptions_blocked, TRANSACTION_GROUP_JOIN};
 
 /// How long the grid has to answer a name lookup.
 pub const LOOKUP_LIMIT: Duration = Duration::from_secs(10);

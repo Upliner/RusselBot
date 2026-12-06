@@ -232,6 +232,7 @@ mod chat;
 mod comparisons;
 mod group_chat;
 mod lists;
+mod money;
 mod requests;
 
 const MINUTE: u64 = 60;
@@ -326,8 +327,8 @@ fn names_are_words_of_letters_digits_and_two_signs() {
 fn an_event_is_one_of_the_table() {
     let mut rig = Rig::new();
     // Scenario "Not an event yet" of "Event names".
-    let reason = rig.err("x event money:received");
-    assert!(reason.contains("`money:received`") && reason.contains("`im:avatar`"), "{reason}");
+    let reason = rig.err("x event session:login");
+    assert!(reason.contains("`session:login`") && reason.contains("`im:avatar`"), "{reason}");
     assert!(reason.contains("`sent:im`") && reason.contains("`chat:say`"), "{reason}");
     assert!(reason.contains("`group:chat`") && reason.contains("`sent:group`"), "{reason}");
     assert_eq!(rig.ok("list"), "there are no handlers");

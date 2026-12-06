@@ -40,8 +40,8 @@ fn group_messages_are_for_the_handler_command() {
     rig.fire(&said_in_builders("hi", Origin::Operator));
     assert_eq!(rig.sent(), []);
     // Scenario "Not an event yet".
-    let reason = rig.err("m event money:received");
-    assert!(reason.starts_with("`money:received` is no event; the events are "), "{reason}");
+    let reason = rig.err("m event session:login");
+    assert!(reason.starts_with("`session:login` is no event; the events are "), "{reason}");
     for name in ["`group`", "`group:chat`", "`group:notice`", "`sent:group`"] {
         assert!(reason.contains(name), "{name}: {reason}");
     }

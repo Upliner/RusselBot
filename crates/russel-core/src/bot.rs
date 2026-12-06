@@ -1703,16 +1703,37 @@ impl Bot {
         }
     }
 
-    /// Queues the transactions the payment commands recorded, and the
-    /// group messages; those of them that are events fire, and the
-    /// handlers go on.
+    /// Queues the transactions the payment commands recorded, each
+    /// followed by its `money` event, and then the group messages; those
+    /// of them that are events fire, and the handlers go on.
     fn take_transactions(&mut self, now: Instant) {
+        let transactions = self.commands.take_transactions();
+        let mut fired = !transactions.is_empty();
+        if fired {
+            let groups = self.commands.group_names();
+            for transaction in transactions {
+                // The event does not wait for a name the grid has yet to give.
+                let known = |id| self.recorder.known(id, now).or_else(|| self.commands.names_of(id));
+                let event = events::money(&transaction, &known, &groups);
+                self.recorder.push_transaction(transaction, now);
+                self.fire(&event, now);
+            }
+        }
+        fired |= self.take_group_messages(now);
+        if fired {
+            self.service_handlers(now);
+        }
+    }
+
+    /// Queues what the commands recorded and the bot has not taken yet,
+    /// on the way out: no event fires, since nothing would carry out
+    /// what a handler does about it.
+    fn record_left(&mut self, now: Instant) {
         for transaction in self.commands.take_transactions() {
             self.recorder.push_transaction(transaction, now);
         }
-        if self.take_group_messages(now) {
-            self.service_handlers(now);
-        }
+        self.queue_group_records(now);
+        self.commands.take_group_firing();
     }
 
     /// Queues the group messages the commands recorded for the message
@@ -1721,13 +1742,7 @@ impl Bot {
     /// `group chat` command said. Returns whether any fired: whoever
     /// calls this lets the handlers go on afterwards.
     fn take_group_messages(&mut self, now: Instant) -> bool {
-        for mut message in self.commands.take_group_records() {
-            // A line the bot said carries the avatar's own name.
-            if message.kind == grouplog::Kind::ChatOut && message.avatar_name.is_empty() {
-                message.avatar_name = format!("{} {}", self.config.first_name, self.config.last_name);
-            }
-            self.recorder.push_group(message, now);
-        }
+        self.queue_group_records(now);
         let mut fired = false;
         for firing in self.commands.take_group_firing() {
             // The event does not wait for a name the grid has yet to give.
@@ -1742,6 +1757,17 @@ impl Bot {
             }
         }
         fired
+    }
+
+    /// Queues the group messages the commands recorded for the message log.
+    fn queue_group_records(&mut self, now: Instant) {
+        for mut message in self.commands.take_group_records() {
+            // A line the bot said carries the avatar's own name.
+            if message.kind == grouplog::Kind::ChatOut && message.avatar_name.is_empty() {
+                message.avatar_name = format!("{} {}", self.config.first_name, self.config.last_name);
+            }
+            self.recorder.push_group(message, now);
+        }
     }
 
     /// The grid named these avatars and does not know those: the message
@@ -1778,7 +1804,7 @@ impl Bot {
         let now = Instant::now();
         // A payment that waits for the grid is recorded as unconfirmed.
         self.commands.money_stop();
-        self.take_transactions(now);
+        self.record_left(now);
         let recorded = self.recorder.flush_all(now);
         self.write_recorded(recorded, now);
     }
@@ -7247,6 +7273,402 @@ mod tests {
             let rows = txlog::read(&path).unwrap().rows;
             assert_eq!((rows.len(), rows[0].kind, rows[0].counted), (1, txlog::Kind::Unconfirmed, 10));
             std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        // ---------------------------------------------------- money events
+
+        use crate::handler::testing::{recording, Recording};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        const MONEY: [&str; 5] = ["money:received", "money:spent", "money:paid", "money:failed", "money:unconfirmed"];
+
+        type Kept = Rc<RefCell<Vec<txlog::Transaction>>>;
+
+        /// A module that keeps the transactions it is handed.
+        struct Keeper(Kept);
+
+        impl Module for Keeper {
+            fn interface(&self) -> Interface {
+                Interface::Web
+            }
+
+            fn transaction(&mut self, transaction: &txlog::Transaction) {
+                self.0.borrow_mut().push(transaction.clone());
+            }
+
+            fn event(&mut self, _event: Box<dyn std::any::Any + Send>, _view: &dyn crate::module::View) -> Option<crate::module::Asked> {
+                None
+            }
+
+            fn as_any(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+        }
+
+        /// A bot on a simulator that takes everything, with a transactions
+        /// file in a directory of the test's own that holds `rows` at the
+        /// start, a module that keeps what it is handed, and a recording
+        /// handler for the five `money` events.
+        struct Watched {
+            bot: Bot,
+            got: Recording,
+            kept: Kept,
+            path: std::path::PathBuf,
+            dir: std::path::PathBuf,
+        }
+
+        impl Watched {
+            fn new(name: &str, payments: Option<crate::payments::PaymentsConfig>, rows: &[txlog::Transaction]) -> Watched {
+                let dir = temp_dir(&format!("money-{name}"));
+                let path = dir.join("tx.tsv");
+                let config = Config {
+                    logs: transactions_at(path.clone()),
+                    payments,
+                    ..full()
+                };
+                if !rows.is_empty() {
+                    let text: String = std::iter::once(txlog::header()).chain(rows.iter().map(|r| r.row())).collect();
+                    std::fs::write(&path, text).unwrap();
+                }
+                let (logs, back) = open_logs(&config).unwrap();
+                let (handler, got) = recording("recorder", &MONEY);
+                let kept = Kept::default();
+                let (events, _incoming) = mpsc::channel();
+                let modules: Vec<Box<dyn Module>> = vec![Box::new(Keeper(kept.clone()))];
+                let mut bot = Bot::new(config, logs, events, modules, vec![handler]);
+                bot.start_payments(&back, wall_clock());
+                bot.grid = Some(FakeGrid::default());
+                // As after a login: a report names the avatar by its UUID.
+                bot.inventory.agent = Uuid::from_bytes([0xA1; 16]);
+                Watched { bot, got, kept, path, dir }
+            }
+
+            fn paying(name: &str) -> Watched {
+                Watched::new(name, Some(unlimited(&[Interface::Ctl])), &[])
+            }
+
+            /// The `money` events the handler was handed since the last
+            /// look.
+            fn fired(&self) -> Vec<events::Money> {
+                let money = |event| match event {
+                    events::Event::Money(money) => money,
+                    other => panic!("{other:?}"),
+                };
+                self.got.events().into_iter().map(money).collect()
+            }
+
+            fn names(&self) -> Vec<&'static str> {
+                self.fired().into_iter().map(|money| events::Event::Money(money).name()).collect()
+            }
+
+            /// The bot's own avatar.
+            fn own(&self) -> Uuid {
+                self.bot.inventory.agent
+            }
+
+            /// The grid reports a transaction under this id.
+            fn reported(&mut self, id: Uuid, balance: i32, success: bool, info: TransactionInfo) {
+                let report = SessionEvent::Money {
+                    transaction: id,
+                    balance,
+                    success,
+                    description: if success { String::new() } else { "Insufficient funds".to_string() },
+                    info: Some(info),
+                };
+                hear(&mut self.bot, report);
+            }
+
+            /// Jane pays the avatar `amount`.
+            fn paid_by_jane(&mut self, amount: i32) {
+                let info = TransactionInfo {
+                    source: JANE,
+                    dest: self.own(),
+                    ..gift(amount)
+                };
+                self.reported(Uuid::nil(), 1000 + amount, true, info);
+            }
+
+            /// The grid reports the avatar's payment of `amount` to Jane.
+            fn paid_to_jane(&mut self, amount: i32, success: bool) {
+                let info = TransactionInfo {
+                    source: self.own(),
+                    ..gift(amount)
+                };
+                self.reported(Uuid::nil(), 990, success, info);
+            }
+
+            /// What is left is written, on the way out, and the rows the
+            /// file has then.
+            fn rows(&mut self) -> Vec<txlog::Transaction> {
+                self.bot.flush_messages();
+                txlog::read(&self.path).unwrap().rows
+            }
+        }
+
+        impl Drop for Watched {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        #[test]
+        fn a_payment_received_fires_before_its_names_are_looked_up() {
+            // Scenario "Payment received" of "Money events", and "Name not
+            // known yet" of "Names of the other party".
+            let mut watched = Watched::paying("received");
+            watched.paid_by_jane(50);
+            let fired = watched.fired();
+            assert_eq!(fired.len(), 1, "{fired:?}");
+            let money = &fired[0];
+            assert_eq!(events::Event::Money(money.clone()).name(), "money:received");
+            assert_eq!((money.amount, money.balance), (50, Some(1050)));
+            let Some(events::Owner::Avatar(jane)) = &money.party else {
+                panic!("{money:?}")
+            };
+            assert_eq!((jane.uuid, &jane.name, &jane.display_name), (JANE, &None, &None));
+            // The record waits for the names; the modules have nothing yet.
+            assert!(watched.kept.borrow().is_empty());
+            assert_eq!(watched.bot.recorder.take_lookups(), [JANE]);
+            let (id, names) = janes_names();
+            watched.bot.names_resolved(vec![(id, names)], Vec::new(), Instant::now());
+            watched.bot.service_messages();
+            let kept = watched.kept.borrow().clone();
+            assert_eq!(kept.len(), 1);
+            assert_eq!((kept[0].avatar_name.as_str(), kept[0].display_name.as_str()), ("Jane Doe", "JD"));
+            assert_eq!(watched.fired(), []);
+            assert_eq!(watched.rows(), kept);
+        }
+
+        #[test]
+        fn the_bots_payment_is_one_money_paid_after_its_answer() {
+            // Scenario "The bot's payment" of "Money events" and of "Names
+            // of the other party".
+            let mut watched = Watched::paying("paid");
+            let answer = pay_jane(&mut watched.bot, Interface::Ctl);
+            assert!(paid(&mut watched.bot));
+            assert_eq!(watched.fired(), []);
+            watched.paid_to_jane(10, true);
+            assert!(matches!(answer.try_recv(), Ok(Response::Ok(_))));
+            let fired = watched.fired();
+            assert_eq!(fired.len(), 1, "{fired:?}");
+            assert_eq!(fired[0].kind, txlog::Kind::Paid);
+            let Some(events::Owner::Avatar(jane)) = &fired[0].party else {
+                panic!("{fired:?}")
+            };
+            assert_eq!((jane.uuid, jane.name.as_deref()), (JANE, Some("Jane Doe")));
+            assert_eq!(fired[0].object, None);
+        }
+
+        #[test]
+        fn a_payment_the_grid_refuses_is_money_failed() {
+            // Scenario "Refused by the grid".
+            let mut watched = Watched::paying("failed");
+            let answer = pay_jane(&mut watched.bot, Interface::Ctl);
+            watched.paid_to_jane(10, false);
+            assert!(error(&answer).contains("Insufficient funds"));
+            assert_eq!(watched.names(), ["money:failed"]);
+        }
+
+        #[test]
+        fn a_payment_confirmed_late_is_unconfirmed_and_then_spent() {
+            // Scenario "Not confirmed, then confirmed late".
+            let mut watched = Watched::paying("late");
+            pay_jane(&mut watched.bot, Interface::Ctl);
+            let later = Instant::now() + Duration::from_secs(16);
+            watched.bot.pay_due(later);
+            watched.bot.take_transactions(later);
+            let fired = watched.fired();
+            assert_eq!(fired.len(), 1, "{fired:?}");
+            assert_eq!((fired[0].kind, fired[0].balance), (txlog::Kind::Unconfirmed, None));
+            watched.paid_to_jane(10, true);
+            assert_eq!(watched.names(), ["money:spent"]);
+            let rows = watched.rows();
+            let kinds: Vec<txlog::Kind> = rows.iter().map(|row| row.kind).collect();
+            assert_eq!(kinds, [txlog::Kind::Unconfirmed, txlog::Kind::Spent]);
+        }
+
+        #[test]
+        fn what_a_viewer_spends_is_money_spent() {
+            // Scenario "Spent from a viewer".
+            let mut watched = Watched::paying("viewer");
+            let upload = TransactionInfo {
+                kind: 1101,
+                source: watched.own(),
+                dest: Uuid::nil(),
+                ..gift(10)
+            };
+            watched.reported(Uuid::nil(), 990, true, upload);
+            let fired = watched.fired();
+            assert_eq!(fired.len(), 1, "{fired:?}");
+            assert_eq!((fired[0].kind, fired[0].amount, fired[0].code), (txlog::Kind::Spent, 10, 1101));
+            assert_eq!(fired[0].party, None);
+        }
+
+        #[test]
+        fn a_payment_is_an_event_without_the_payments_table() {
+            // Scenario "Payments switched off".
+            let mut watched = Watched::new("off", None, &[]);
+            watched.paid_by_jane(50);
+            assert_eq!(watched.names(), ["money:received"]);
+            assert_eq!(watched.rows().len(), 1);
+        }
+
+        #[test]
+        fn a_groups_fee_is_one_money_paid() {
+            // Scenario "A group's fee" of "Money events", and "A group" of
+            // "The other party of a transaction".
+            let mut watched = Watched::paying("fee");
+            in_builders(&mut watched.bot);
+            let fishers = Uuid::from_bytes([0xF1; 16]);
+            let answer = send(&mut watched.bot, &format!("group\tjoin\t{fishers}\t--pay\t250"));
+            hear(
+                &mut watched.bot,
+                SessionEvent::GroupProfile(crate::groups::testing::profile(fishers, "Fishers", 250, true)),
+            );
+            let fee = TransactionInfo {
+                kind: commands::TRANSACTION_GROUP_JOIN,
+                source: watched.own(),
+                dest: fishers,
+                dest_group: true,
+                ..gift(250)
+            };
+            watched.reported(Uuid::nil(), 750, true, fee);
+            hear(
+                &mut watched.bot,
+                SessionEvent::Joined {
+                    group: fishers,
+                    success: true,
+                },
+            );
+            let fired = watched.fired();
+            assert_eq!(fired.len(), 1, "{fired:?}");
+            assert_eq!((fired[0].kind, fired[0].code), (txlog::Kind::Paid, 1004));
+            let Some(events::Owner::Group(group)) = &fired[0].party else {
+                panic!("{fired:?}")
+            };
+            assert_eq!(group.uuid, fishers);
+            let rows = watched.rows();
+            assert_eq!((rows.len(), rows[0].kind, rows[0].party), (1, txlog::Kind::Paid, Some(fishers)));
+            drop(answer);
+        }
+
+        #[test]
+        fn a_balance_alone_fires_nothing() {
+            // Scenario "Balance only" of "Transactions that fire no event".
+            let mut watched = Watched::paying("balance");
+            report(&mut watched.bot, 1200, None);
+            assert_eq!(watched.fired(), []);
+            assert_eq!(watched.rows(), []);
+        }
+
+        #[test]
+        fn a_report_sent_twice_fires_once() {
+            // Scenario "Reported twice".
+            let mut watched = Watched::paying("twice");
+            let id = Uuid::from_bytes([0x7A; 16]);
+            let info = TransactionInfo {
+                source: JANE,
+                dest: watched.own(),
+                ..gift(50)
+            };
+            watched.reported(id, 1050, true, info.clone());
+            watched.reported(id, 1050, true, info);
+            assert_eq!(watched.names(), ["money:received"]);
+            assert_eq!(watched.rows().len(), 1);
+        }
+
+        #[test]
+        fn a_payment_refused_before_it_is_sent_fires_nothing() {
+            // Scenario "Refused before it was sent".
+            let limited = crate::payments::PaymentsConfig {
+                limit: Some(5),
+                ..unlimited(&[Interface::Ctl])
+            };
+            let mut watched = Watched::new("refused", Some(limited), &[]);
+            let reason = error(&pay_jane(&mut watched.bot, Interface::Ctl));
+            assert!(reason.contains("L$5"), "{reason}");
+            assert!(!paid(&mut watched.bot));
+            assert_eq!(watched.fired(), []);
+            assert_eq!(watched.rows(), []);
+        }
+
+        #[test]
+        fn the_rows_of_the_file_fire_nothing() {
+            // Scenario "Rows of the file".
+            let hour_ago = row(wall_clock() - 3600, txlog::Kind::Received, 50, 0);
+            let mut watched = Watched::new("rows", Some(unlimited(&[Interface::Ctl])), std::slice::from_ref(&hour_ago));
+            pass(&mut watched.bot, Instant::now());
+            watched.bot.service_messages();
+            assert_eq!(watched.fired(), []);
+            assert!(watched.kept.borrow().is_empty());
+            assert_eq!(watched.rows(), [hour_ago]);
+        }
+
+        #[test]
+        fn a_payment_recorded_on_the_way_out_fires_nothing() {
+            // Scenario "Stopped while a payment waits".
+            let mut watched = Watched::paying("stop");
+            pay_jane(&mut watched.bot, Interface::Ctl);
+            assert!(paid(&mut watched.bot));
+            let rows = watched.rows();
+            assert_eq!((rows.len(), rows[0].kind), (1, txlog::Kind::Unconfirmed));
+            assert_eq!(watched.fired(), []);
+            // The module has it as it had it before.
+            assert_eq!(*watched.kept.borrow(), rows);
+        }
+
+        #[test]
+        fn a_line_of_group_chat_on_the_way_out_fires_nothing_either() {
+            let mut watched = Watched::paying("group-out");
+            let builders = in_builders(&mut watched.bot);
+            watched.got.want(&["group:chat"]);
+            // A line the commands took and the bot has not.
+            let grid = watched.bot.grid.as_mut();
+            watched.bot.commands.group_line(builders, JANE, "Jane Doe", "bye", grid);
+            watched.bot.flush_messages();
+            assert_eq!(watched.got.events(), []);
+            let records = watched.bot.recorder.flush_all(Instant::now());
+            assert!(records.is_empty(), "written on the way out: {records:?}");
+        }
+
+        #[test]
+        fn the_money_event_comes_before_the_group_messages_of_its_turn() {
+            let mut watched = Watched::paying("order");
+            let builders = in_builders(&mut watched.bot);
+            let mut wanted = MONEY.to_vec();
+            wanted.push("group:chat");
+            watched.got.want(&wanted);
+            // The line is taken with the payment that follows it.
+            let grid = watched.bot.grid.as_mut();
+            watched.bot.commands.group_line(builders, JANE, "Jane Doe", "hi", grid);
+            watched.paid_by_jane(5);
+            let names: Vec<&str> = watched.got.events().iter().map(events::Event::name).collect();
+            assert_eq!(names, ["money:received", "group:chat"]);
+        }
+
+        #[test]
+        fn the_file_and_the_modules_have_what_the_events_had() {
+            // The transactions file and what a module is handed are as they
+            // were before the events: one row for each event, in order,
+            // with the names the lookup found.
+            let mut watched = Watched::paying("same");
+            watched.paid_by_jane(50);
+            pay_jane(&mut watched.bot, Interface::Ctl);
+            watched.paid_to_jane(10, true);
+            let names = watched.names();
+            assert_eq!(names, ["money:received", "money:paid"]);
+            let rows = watched.rows();
+            assert_eq!(*watched.kept.borrow(), rows);
+            let kinds: Vec<&str> = rows.iter().map(|row| row.kind.name()).collect();
+            assert_eq!(kinds, ["received", "paid"]);
+            for row in &rows {
+                assert_eq!(
+                    (row.party, row.avatar_name.as_str(), row.display_name.as_str()),
+                    (Some(JANE), "Jane Doe", "JD")
+                );
+            }
+            assert_eq!((rows[0].counted, rows[1].counted), (0, 10));
         }
     }
 }

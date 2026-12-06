@@ -2783,6 +2783,7 @@ rslbot ctl handler greet show
 | `sent:group` | A line a `group chat` command said in a group's chat, whoever gave it |
 | `placed` | The bot, [holding a place](#holding-a-place), found the avatar there: in the held region, and seated as it is to be |
 | `request:tp`, `request:tprequest`, `request:friend`, `request:inventory`, `request:group`, `request:script`, `request:experience` | A [request](#permission-requests) began to wait: a teleport offer, an avatar's request to be teleported to the bot, a friendship offer, an inventory offer, an invitation into a group, a script's request for permissions, its request to take part in an experience. See [Requests](#requests) |
+| `money:received`, `money:spent`, `money:paid`, `money:failed`, `money:unconfirmed` | A [transaction](#payments) the bot recorded, by its kind: the avatar was paid, it paid and not by `pay`, the bot's payment was confirmed, a transaction failed, the bot's payment was neither confirmed nor refused in time. See [Money](#money) |
 
 `placed` fires once for each time the avatar comes to be in its place:
 after a login, after a `persist` or `home` that changed what is held, and
@@ -2802,8 +2803,8 @@ handler back enable
 
 `im` stands for the three events that start with it, `chat` for the
 seven, `group` for `group:chat` and `group:notice`, `sent` for `sent:im`,
-`sent:chat` and `sent:group`, and `request` for the seven
-that start with it. An `im` event fires for every message the bot records as `im`
+`sent:chat` and `sent:group`, `request` for the seven
+that start with it, and `money` for the five. An `im` event fires for every message the bot records as `im`
 or `object` in the [IM log](#chat-and-im-logs), at once, without waiting
 for a name. It does not fire for a message RLV `recvim` hides, nor for
 what is not recorded there: group chat, which has events of its own,
@@ -2827,6 +2828,7 @@ to a hidden message fires no `sent:im`.
 | `channel` | `channel` | `sent:chat` | The channel the line was said on |
 | `auto` | `bool` | `sent` | `true` for an automatic response; always `false` on `sent:chat` and `sent:group` |
 | `by` | `SentBy` | `sent` | `operator` for a command of yours, `handler` for one of a handler's action |
+| `kind`, `amount`, `balance`, `party`, `object`, `text`, `code` | | `money` | See [Money](#money) |
 
 A handler for the family `sent` can read both `to` and `channel`: each is
 absent on the event that does not carry it. Its `to` is an `Avatar` or a
@@ -2835,7 +2837,8 @@ absent on the event that does not carry it. Its `to` is an `Avatar` or a
 sender, each absent when `to` is the other. By itself it fits no place
 that asks for an `Avatar` or for a `Group`, and no test compares it:
 `enable` refuses `handler greet pause start $ev.to` in a handler for
-`sent`, and takes it in one for `sent:im`, or as `$ev.to.Avatar`. A
+`sent`, and takes it in one for `sent:im`, or as `$ev.to.Avatar`. `party` of a `money` event is the same union on every
+one of the five. A
 handler for the family `group` reads what only a notice has, `subject`,
 `attachment`, `offline` and `sent_at`, as fields that are absent on a
 line of chat.
@@ -3169,6 +3172,7 @@ bot's.
 | `Object`, `Group`, `Experience` | A UUID |
 | `RequestKind` | `tp`, `tprequest`, `friend`, `inventory`, `group`, `anim`, `attach`, `controls`, `camera`, `experience` or `multiple` |
 | `ItemType` | `notecard`, `object`, `folder`, `landmark`, ... as [`inventory`](#inventory) prints the type |
+| `TransactionKind` | `paid`, `unconfirmed`, `failed`, `received`, `spent` |
 | `EntityKind`, `SentBy` | `avatar`, `object`, `group`, `system`; `operator`, `handler`, `rlv`, `bot` |
 | `string`, `int`, `bool`, `uuid`, `duration`, `amount` | As on the right of `==`; an `amount` is a sum of L$ in digits |
 | `any` | Any word, kept as text. A new list has this type until `type` sets one, and no test takes such a list |
@@ -3289,6 +3293,11 @@ Every other command is refused when the action is set. A handler for a
 `sent` event may use none of `im`, `say`, `shout`, `whisper` and
 `group chat`: what it sent would fire it, or another handler for a `sent`
 event, again.
+
+**An action pays nothing.** `pay`, `prices` and `payees` are none of its
+commands, whatever event the handler is for, and are refused when the
+action is set. `accept $ev` of an invitation into a group that costs L$
+to join leaves it waiting, see [Requests](#requests).
 
 A command of an action is the handler's, not yours. [RLV
 restrictions](#restrictions) apply to it as to what the bot does by
@@ -3595,6 +3604,92 @@ handler, 50 lines later. A test on `$ev.group.name` does not hold for a
 notice of a group the bot does not list, whose name it does not know;
 `$ev.group in $groups` and a test by the UUID need no name.
 
+#### Money
+
+A `money` event fires for every transaction the bot records in the
+[transactions file](#payments), with or without a `[payments]` table:
+`money:received` when the avatar was paid, `money:spent` when it paid
+otherwise than by `pay` (from a viewer on the same account, say),
+`money:paid` for the bot's payment or a group's fee that the grid
+confirmed, `money:failed` for a transaction the grid reports as failed,
+and `money:unconfirmed` for the bot's payment that the grid neither
+confirmed nor refused within 15 seconds. It fires when the bot learns the
+outcome, after the answer of `pay`, and does not wait for a name.
+
+| Field | Type | Holds |
+|---|---|---|
+| `kind` | `TransactionKind` | `paid`, `unconfirmed`, `failed`, `received` or `spent`: the last word of the event's name |
+| `amount` | `amount` | The sum |
+| `balance` | `int` | The balance the grid reported with it; absent on `money:unconfirmed` |
+| `party` | `Avatar` or `Group` | Who paid the avatar or was paid by it: for a payment to an object, its owner. Absent when the transaction names nobody, as a fee for an upload does |
+| `object` | `Object` | The object the bot paid, on `money:paid`, `money:failed` and `money:unconfirmed` of a payment to an object only; its `owner` is the `party` |
+| `text` | `string` | The line of the transactions file: the grid's, such as `Jane Doe paid you L$5: for the hat`, with the payer's description |
+| `code` | `int` | The grid's number for the kind of transaction: `5001` a gift, `5008` a payment to an object, `1004` a group's fee |
+
+`party` is an `Avatar` or a `Group`, as `to` of a `sent` event is:
+`$ev.party.kind` is `avatar` or `group`, `$ev.party.Avatar` and
+`$ev.party.Group` narrow it, and `$ev.party in $friends` takes it as it
+is. An avatar's `name` is there only when the bot knows it already: from
+a `pay` that found it, or from a message or a lookup before; a group's
+when it is one of the avatar's groups. The row the file gets a few
+seconds later has the names the lookup found.
+
+This handler thanks an avatar that tips the bot L$10 or more, once an
+hour for each avatar:
+
+```toml
+startup = '''
+handler tips event money:received
+handler tips filter add $ev.amount >= 10
+handler tips filter add $ev.party.kind == avatar
+handler tips pause period 1h
+handler tips pause key $ev.party.Avatar
+handler tips action im $ev.party.Avatar "Thank you for the tip!"
+handler tips enable
+'''
+```
+
+And this one tells Jane Doe of every transaction, with the line the
+transactions file gets:
+
+```toml
+startup = '''
+handler ledger event money
+handler ledger action im "Jane Doe" $ev.text
+handler ledger enable
+'''
+```
+
+When John Roe pays the avatar L$5 with the description `for the hat`,
+Jane Doe gets `John Roe paid you L$5: for the hat`.
+
+No `money` event fires for the answer to a request for the balance, for
+a report the grid sends twice, for a `pay` that is refused before
+anything is sent, for the rows of the transactions file read back at
+startup, nor for a payment recorded as `unconfirmed` because the bot
+stops.
+
+**Anyone can fire a handler for `money:received` by paying the avatar
+L$1**, and one that answers answers every payment. Test `$ev.amount`,
+give it a pause keyed by `$ev.party.Avatar`, as `tips` has, and keep the
+[rate limit](#rate-limit), which disables it at 50 firings in a minute.
+Further cautions:
+
+* **The payer's name is often absent.** `$ev.party.name` is there only
+  for an avatar the bot has met; an action that reads it gives the
+  firing up. `$ev.text` names the payer on Second Life.
+* **A group can pay the avatar.** `im $ev.party.Avatar ...` then gives
+  the firing up, with a line in the log; the test `$ev.party.kind ==
+  avatar` keeps the handler quiet instead. `im $ev.party ...` is refused
+  by `enable`.
+* **One payment can be two events.** A payment that is not confirmed in
+  time is `money:unconfirmed`, and `money:spent` when the grid confirms
+  it late, as the file has two rows for it. A handler that adds sums up
+  should not add both.
+* **A handler for `money` sees the bot's own payments too**, and fees
+  for uploads and groups: `money:received` is the only one that is
+  money coming in.
+
 #### Handlers in the log
 
 ```
@@ -3612,6 +3707,8 @@ handler help: acting on group:chat
 handler help: group chat Builders <...> hello refused: nothing said in "Builders" <...>: sendim, held by Collar <...>
 handler tell: group chat Builders hello refused: the avatar is in no group named "Builders"
 handler notices: gave up on group:notice: `$ev.subject` is absent
+handler tips: acting on money:received
+handler tips: gave up on money:received: `$ev.party.Avatar` is absent
 ```
 
 The log has a line for every action a handler starts, for every request

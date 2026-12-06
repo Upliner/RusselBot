@@ -110,8 +110,8 @@ fn group_messages_are_for_the_handler_command() {
     hear(&mut bot, group_line(builders, "anyone around?"));
     assert_eq!(acted(&mut bot), ["y on group:chat"]);
     // Scenario "Not an event yet".
-    let reason = refused(&mut bot, "handler\tm\tevent\tmoney:received");
-    assert!(reason.starts_with("`money:received` is no event; the events are "), "{reason}");
+    let reason = refused(&mut bot, "handler\tm\tevent\tsession:login");
+    assert!(reason.starts_with("`session:login` is no event; the events are "), "{reason}");
     for name in ["`group`", "`group:chat`", "`group:notice`", "`sent:group`"] {
         assert!(reason.contains(name), "{name}: {reason}");
     }

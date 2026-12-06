@@ -23,8 +23,10 @@ text, and `$me`. The change `add-scripted-chat` has built the `chat`
 events and `sent:chat`, the type `channel`, and `say`, `shout` and
 `whisper` in an action. The change `add-scripted-group-chat` has built
 the `group` events and `sent:group`, `to` of the family `sent` as an
-`Avatar` or a `Group`, and `group chat` in an action. Everything else
-here is design, for later changes.
+`Avatar` or a `Group`, and `group chat` in an action. The change
+`add-scripted-money` has built the `money` events, with the enum
+`TransactionKind` and `party` as an `Avatar` or a `Group`. Everything
+else here is design, for later changes.
 
 Built:
 
@@ -53,6 +55,14 @@ Built:
   line a `group chat` command hands to the simulator. The family `sent`
   stands for it too, and `to` of that family is an `Avatar` or a
   `Group`, narrowed by the subtype.
+- The five `money` events, `money:received`, `money:spent`,
+  `money:paid`, `money:failed` and `money:unconfirmed`, and the family
+  `money` that stands for them, with `kind`, `amount`, `balance`,
+  `party`, `object`, `text` and `code`: one for every transaction the bot
+  records while it runs, when it learns the outcome, and none for what
+  the transactions file does not get, for a row read back from it, nor
+  on the way out (see "`money`: a transaction of the avatar"). `party` is
+  an `Avatar` or a `Group` on all five.
 - The `state` event, for handlers written in Rust only: the `handler`
   command does not accept its name, and no filter can read what it
   carries (see "The avatar and its session").
@@ -121,6 +131,8 @@ Built:
   start` and `handler NAME pause reset` (5), answering a request (6), and
   actions of several commands with `try` (7). `group chat` in an action
   takes a `Group` and `string` values the same way.
+- That an action pays nothing: `pay`, `prices` and `payees` are no
+  commands of an action, and `accept $ev` pays no fee.
 
 Not built: every other event of this document, a line of a conference
 as a `group:chat` event among them; `state` for the `handler` command;
@@ -128,7 +140,8 @@ the type `float`, which no built event carries, and so its comparisons;
 the volume of a `sent:chat`; a notice's attachment as an `Item`;
 `$me.state` and `$me.online`; any command but `im`, `say`, `shout`,
 `whisper`, `group chat`, `accept`, `decline` and the two `handler` forms
-in an action; an interface of its own for a handler's payments; and what
+in an action, `pay` among them, with an interface of its own for a
+handler's payments; and what
 "The changes" lists as waiting.
 
 One thing the built part settles that this document leaves open: an
@@ -479,20 +492,61 @@ closes without an event, as it does for the modules today.
 
 | Type | Fires for | Status |
 |---|---|---|
-| `money:received` | The avatar was paid | raised |
-| `money:spent` | The avatar paid, and not by the bot's `pay` | raised |
-| `money:paid` | The bot's payment, confirmed | raised |
-| `money:failed` | A transaction the grid reports as failed | raised |
-| `money:unconfirmed` | The bot's payment, neither confirmed nor refused in time | raised |
+| `money:received` | The avatar was paid | built, for every handler |
+| `money:spent` | The avatar paid, and not by the bot's `pay` | built, for every handler |
+| `money:paid` | The bot's payment, confirmed; a group's fee the grid reports as paid | built, for every handler |
+| `money:failed` | A transaction the grid reports as failed | built, for every handler |
+| `money:unconfirmed` | The bot's payment, neither confirmed nor refused in time | built, for every handler |
 
-The event is a `Transaction`. In the code: `SessionEvent::Money`,
-`txlog::Transaction`, `Module::transaction`.
+| Field | Type | Notes |
+|---|---|---|
+| `kind` | `TransactionKind` | The record's kind, which is the last word of the event's name. A handler for the family tests it more readily than `type`, a `string` |
+| `amount` | `amount` | The sum. The grid sends 32 bits with a sign, of which the bot takes the absolute value: the one value above `payments::MAX_AMOUNT` reads as that maximum |
+| `balance` | `int?` | The balance the grid reported with it; absent on `money:unconfirmed`, which no report answered |
+| `party` | `Avatar \| Group ?` | Who paid or was paid: for a payment to an object, its owner. Absent where the record names nobody, such as a fee for an upload. `party.kind` says which of the two it is, and `party.Avatar` and `party.Group` narrow it, as with `to` of the family `sent` |
+| `object` | `Object?` | On `money:paid`, `money:failed` and `money:unconfirmed` of a payment of the bot to an object only: its `uuid` and `name` as the record has them, and the `party` as its `owner`. Absent on every other `money` event, a payout from an object among them |
+| `text` | `string` | The record's text: the grid's line, with the payer's description after a `:` (`Jane Doe paid you L$5: for the hat`) |
+| `code` | `int` | The grid's number for the kind of transaction, the record's `type`: 5001 for a gift, 5008 for a payment to an object, 1004 for a group's fee |
 
-Decided: a `money` event fires at once, as rule 3 of "What a handler
-sees" has it. `party.name` is null unless the bot knows the name already,
-as `display_name` is, and a later change is to make it a `lazy<string>`
-too (see `docs/objects.md`, "Avatar"). This is unlike the modules, which a
-transaction reaches only when its names are settled.
+Every one of the five events has these fields and `type` and `time`, and
+so does the family `money`. `time` is the record's: when the bot learned
+the outcome.
+
+Names: the `name` of an avatar in `party` is there when the bot knows it
+as the event fires: the login name a payment of the bot found for whom
+it pays, or a name the bot has looked up before. Its `display_name` is
+there only when the bot has looked it up before. The `name` of a group
+is there only when the group is one of the avatar's groups. The record
+that is written to the transactions file up to five seconds later has
+the names the lookup found.
+
+In the code: `SessionEvent::Money`, `txlog::Transaction`, `txlog::Kind`,
+`events::Money`, `events::money`, `Bot::take_transactions`,
+`Module::transaction`.
+
+Decided, and built: one `money` event fires for every transaction the bot
+records (see `openspec/specs/transaction-log`), with or without a
+`[payments]` table. It fires at once, as rule 3 of "What a handler sees"
+has it, when `Bot::take_transactions` hands the record to the recorder,
+and before the group messages of the same turn. This is unlike the
+modules, which a transaction reaches only when its names are settled. A
+payment that is not confirmed in time and confirmed late is two events,
+`money:unconfirmed` and then `money:spent`, as it is two rows of the
+file.
+
+Decided, and built: no `money` event fires for
+
+- **a report that carries a balance and no transaction**, such as the
+  answer to the bot's request for the balance;
+- **a report the grid sends a second time** with the same transaction
+  id, which is recorded once;
+- **a `pay` command that is refused before anything is sent**: for the
+  limit, for the lists of `[payments]`, or without a `[payments]` table;
+- **a row read back from the transactions file** at startup;
+- **a payment recorded as `unconfirmed` because the bot stops.** Nothing
+  is left on the way out to carry out what a handler does, so
+  `Bot::flush_messages` records what is left and fires no event of any
+  kind.
 
 ## The avatar and its session
 
@@ -738,10 +792,11 @@ The first change needs `==` alone, for `$ev.offline == false`.
 
 All of the table is built. Of the numbers, `int`, `amount`, `channel`,
 `duration` and `time` are: `float` comes with the first event that
-carries one (`state`). `$ev.fee` of `request:group` is the one
-number of a built event that a comparison has a use for, and since
-`accept $ev` never pays, that use is `decline $ev` and telling someone;
-the comparisons are there for `money`, `state` and `distance`.
+carries one (`state`). `$ev.fee` of `request:group`, whose use is
+`decline $ev` and telling someone since `accept $ev` never pays, and
+`$ev.amount` and `$ev.balance` of a `money` event are the numbers of
+built events that a comparison has a use for; the rest of the
+comparisons are there for `state` and `distance`.
 
 `==` and `!=` take a union on the left when the right side is a `$`
 value of one of its members: `$ev.sender != $me`, and
@@ -1127,13 +1182,23 @@ without conferences; the `sent:group` event, and `to` of the family
 its group written out or handed over as a `Group`. With it "Messages" is
 built, but for conferences.
 
+After that, `add-scripted-money`, which is built: the `money` events for
+every handler, fired when the bot learns the outcome of a transaction
+and not when its names are settled, with the enum `TransactionKind` and
+`party` as an `Avatar` or a `Group`; none on the way out and none for
+the rows of the transactions file. An action still pays nothing.
+
 Decided to wait for later changes:
 
 - the replacement of the `perms autoaccept` command by scripted handlers
   (question 8);
 - further events for the `handler` command: `state`, with a rate limit
-  of its own (see "The avatar and its session"); `money` and the
-  session's events; and with them `float`;
+  of its own (see "The avatar and its session"), and the session's
+  events; and with them `float`;
+- `pay` in an action, with an interface of its own in `payments.perms`
+  (question 3), and with it whether a handler's own payment fires
+  `money:paid` (rule 5 of "What a handler sees"); and how much of a
+  payment counts against the limit, as a field of a `money` event;
 - conferences: the bot drops their lines, so neither the message log nor
   a `group:chat` event has them;
 - a notice's attachment as an `Item`, and taking it; sending a notice;

@@ -2469,3 +2469,74 @@ the simulator. After the run nothing was held (`restrictions: none`),
 the run rezzed nothing, the `Relay` is still worn, and `Sit Bot` is no
 longer in `Builders`, which is gone with the simulator. Nothing of this
 has been tried on Second Life.
+
+## Handlers for money
+
+Run on 2026-12-06 after the avatar's transactions became events
+(`add-scripted-money`). An operator is to notice that a handler acts on
+a payment before the transaction's line, which waits for the names, is
+written; that the operator's `pay` is answered before a handler acts on
+it; that a payment the grid never confirms fires `money:unconfirmed`
+when the wait ends; and that `status`, the balance asked for at the
+login and the rows of the transactions file read back at a restart fire
+nothing. The debug build, the avatar standing at 128, 128 in `Target`;
+`ctl` is `rslbot ctl` on the run's own socket. The `OpenSim.ini` of the
+rig had lost `economymodule = RigMoneyModule` under `[Economy]` and got
+it back by hand, as [Payments](#payments) says; the start log then had
+`[RIG MONEY]: enabled; every avatar starts with L$1000`. `payee.py`
+rezzed the `Payee box` of `Rig Owner` for the run, and it was deleted on
+the console after it.
+
+The config is `login_url`, `user`, `password`, `region = "Target"`,
+`position = [128.0, 128.0, 25.0]`, `socket = true`, the transactions,
+chat and IM logs, a fresh transactions file, `[payments]` with
+`perms = ["ctl"]` and `limit = 1000`, and this startup script:
+
+```toml
+startup = '''
+handler thanks event money:received
+handler thanks filter add $ev.amount >= 10
+handler thanks pause period 1h
+handler thanks pause key $ev.party.Avatar
+handler thanks action im $ev.party.Avatar "Thank you for the tip!"
+handler thanks enable
+handler paid event money:paid
+handler paid action say paid: $ev.text
+handler paid enable
+handler box event money:paid
+handler box filter add $ev.object.name starts Payee
+handler box action say the box $ev.object.name was paid
+handler box enable
+handler late event money:unconfirmed
+handler late action say not confirmed: $ev.text
+handler late enable
+handler all event money
+handler all action handler all pause reset
+handler all enable
+'''
+```
+
+| # | Inject | Expected | Result (2026-12-06, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 637 | The start of the bot, the login and `ctl status` | The five handlers made and enabled before the login; the balance asked for and shown; no handler acts | Pass: `enabled` for each of the five before `logging in as Sit Bot`; `balance: L$1000`, `limit: L$1000`; no `acting on` line |
+| 638 | `test-rig/pay.py 100`: `Rig Owner` pays the bot L$100 | `thanks` and `all` act on `money:received`; `Rig Owner` gets `Thank you for the tip!` as an automatic response | Pass: `handler thanks: acting on money:received` and `handler all: ...` before `transaction [received] L$100 from Rig Owner (Rig Owner) <...>, balance L$1100: Rig Owner paid you L$100.`; then `im [im_auto] Rig Owner (Rig Owner): Thank you for the tip!` |
+| 639 | `pay.py 5`; `pay.py 50` within the hour | `thanks` quiet for L$5, by its test, and for L$50, by its pause; `all` acts on each | Pass: only `handler all: acting on money:received` before each `transaction [received]` line, L$5 and L$50, and no `im_auto` |
+| 640 | `ctl pay 5 avatar "Rig Owner"` | The answer first; then `paid` says a line in local chat, and `box` does not act | Pass: `paid L$5 to Rig Owner <...>; the balance is L$1150`; `ctl: pay ...: made, balance L$1150`, then `handler paid: acting on money:paid` and `handler: said on channel 0: paid: You paid Rig Owner L$5.`; no line of `box` |
+| 641 | `payee.py`; `ctl pay 7 object <Payee box>` | `paid` and `box` act; `box` names the object | Pass: `handler box: acting on money:paid` and `handler: said on channel 0: the box Payee box was paid`; the box said `paid L$7 by Sit Bot (...)` |
+| 642 | `rigmoney silent on`; `ctl pay 3 avatar "Rig Owner"`; `rigmoney silent off` | After 15 s the command's error; then `late` acts on `money:unconfirmed` | Pass: exit 1 after 15.0 s; `ctl: pay ...: not confirmed: the grid has not confirmed it within 15 s`, then `handler late: acting on money:unconfirmed` and `handler: said on channel 0: not confirmed:`. The record of a payment to an avatar without a description has an empty text, so the line ends there |
+| 643 | `ctl status`; the transactions file; `ctl quit` | No handler acts for `status`; one row for every `money` event, in their order | Pass: no line in the log for `status`; 6 lines `handler all: acting on`, and 6 rows: `received` 100, 5 and 50, `paid` 5 and 7 (the second with code 5008 and the box), `unconfirmed` 3 |
+| 644 | The bot started again on the same file | The limit restored from the rows; no handler acts on them | Pass: `payments: \`ctl\` may pay, with a limit of L$1000, L$985 left`; no `acting on` line after the login |
+| 645 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-scripted-money --strict` | All pass, and the default build runs the tests of before and the new ones | Pass: 2195 tests in the default build, 1 of them ignored (2142 before the change, and 53 new: 14 of the event in `russel-core`, 15 of the bot there, 17 of the scripted handlers and 7 through a bot in `russel-handlers`); 107, 116 and 118 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy` |
+
+Not covered on this rig: a `money:failed` the bot does not refuse
+first, as the module refuses nothing the bot sends while it knows the
+balance; a payment by a group, which the module cannot make; a report
+the grid sends twice, which Second Life does for a group's fee and the
+module never does; `money:spent` from a viewer on the same account; a
+fee to join a group, which this run did not pay; a payment confirmed
+late, after `money:unconfirmed`; the name of a payer the bot had not
+met, as `Rig Owner` was looked up by the first payment's record before
+the later ones; and a handler that reaches its rate limit on L$1
+payments. All of these are unit-tested, through a bot on a stand-in for
+the simulator where the bot takes part. Nothing of this has been tried
+on Second Life.

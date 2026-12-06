@@ -102,8 +102,8 @@ fn chat_is_for_the_handler_command() {
         "handler z: made, disabled, for sent:chat"
     );
     // Scenario "Not an event yet".
-    let reason = refused(&mut bot, "handler\tx\tevent\tmoney:received");
-    assert!(reason.starts_with("`money:received` is no event; the events are "), "{reason}");
+    let reason = refused(&mut bot, "handler\tx\tevent\tsession:login");
+    assert!(reason.starts_with("`session:login` is no event; the events are "), "{reason}");
     for name in ["`chat`", "`chat:say`", "`chat:direct`", "`sent:chat`", "`sent:im`"] {
         assert!(reason.contains(name), "{name}: {reason}");
     }

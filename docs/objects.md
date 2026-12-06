@@ -17,7 +17,10 @@ change `add-filter-comparisons` has built "Order and text" and `$me`. The
 change `add-scripted-chat` has built the scalar `channel`. The change
 `add-scripted-group-chat` has built the union of an `Avatar` and a
 `Group` as the type of a field of an event, `to` of the family `sent`,
-and a `Group` as a value a command of an action takes.
+and a `Group` as a value a command of an action takes. The change
+`add-scripted-money` has built `Transaction`, as the fields of a `money`
+event, with the enum `TransactionKind`, and `Avatar | Group` as the type
+of its `party`.
 Everything else here is design, for later changes.
 
 Built:
@@ -31,18 +34,19 @@ Built:
 - The type `amount` of a handler parameter, beside `string`, `int`,
   `bool`, `duration`, `uuid` and `any`: what stands on the right of
   `$ev.fee <= $params.limit`.
-- The enums `EntityKind`, `SentBy`, `RequestKind` and `ItemType`. The
-  names of the last two are read off `perms::Kind` and
-  `inventory::type_name`.
+- The enums `EntityKind`, `SentBy`, `RequestKind`, `ItemType` and
+  `TransactionKind`. The names of the last three are read off
+  `perms::Kind`, `inventory::type_name` and `txlog::Kind`.
 - `list<T>` as the type of a field: `kinds`, `permissions` and `granted`
   of a `request` event are lists of `RequestKind`. A filter reads one on
   the left of `in` and `not in` only.
 - "Optional fields", "Unions and subtypes" and "Equality" as they stand,
   for the types below. `==` and `!=` take a union on their left when the
   right side is a `$` value of one of its members.
-- `Avatar | Group` as the type of two fields: `owner` of an `Object`, and
+- `Avatar | Group` as the type of three fields: `owner` of an `Object`;
   `to` of the family `sent`, which is an `Avatar` on `sent:im` and a
-  `Group` on `sent:group` (see "Unions and subtypes").
+  `Group` on `sent:group`; and `party` of a `money` event, which no
+  subtype narrows (see "Unions and subtypes").
 - "Order and text" as it stands, for the types that are built: the order
   of `int`, `amount`, `channel`, `duration` and `time`, and the three
   tests on a `string` with their `not` forms.
@@ -74,6 +78,10 @@ Built:
   value `accept` and `decline` of an action take; no test and no pause
   key takes one as a whole. An `Item` is not compared as a whole either:
   its fields are. An `Experience` is written and compared by its UUID.
+- `Transaction` with every field of its table, as the fields of a
+  `money` event: as typed values for a handler written in Rust
+  (`events::Money`), and as fields a filter reads. It is no value of its
+  own: `$ev` is an `event` in a handler for `money`.
 - "Lists" and "Lists the bot keeps" as they stand.
 
 Not built: `float`, and so its order; `channel` as the type of a
@@ -83,7 +91,7 @@ handler parameter or as an argument of a command; the other enums; casts;
 `Avatar`; `AvatarState`,
 `Vector` and `Sitting` as types a filter knows; `placement` and
 `distance` of an `Object`; `Location`, the held placement and
-`PlacementMode` as types a filter knows; `Dialog` and `Transaction`.
+`PlacementMode` as types a filter knows; `Dialog`.
 
 The types follow what the bot already keeps, not the handler examples of
 the sketch. Where the bot's own types disagree with each other (three
@@ -124,7 +132,7 @@ type, and in a filter when the handler is checked.
 | `ItemType` | `notecard`, `object`, `folder`, ... | `Item.type` | `inventory::type_name` |
 | `RequestKind` | `tp`, `tprequest`, `friend`, `inventory`, `group`, `anim`, `attach`, `controls`, `camera`, `experience`, `multiple` | `Request.kind`, and the elements of `kinds` and `permissions` | `perms::Kind`, which has no `multiple` |
 | `DialogKind` | `buttons`, `text` | `Dialog.kind` | `dialogs::Kind` |
-| `TransactionKind` | `paid`, `unconfirmed`, `failed`, `received`, `spent` | `Transaction.kind` | `txlog::Kind` |
+| `TransactionKind` | `paid`, `unconfirmed`, `failed`, `received`, `spent` | `Transaction.kind`, the `kind` of a `money` event | `txlog::Kind`, whose names it reads, in its order |
 | `SentBy` | `operator`, `handler`, `rlv`, `bot` | `by` of the `sent` and the `moved` events. A `sent:im` gives `operator` or `handler`; a `moved` gives any of the four | `events::SentBy`, from `commands::Origin::sent_by` |
 | `Sitting` | `object`, `ground`, `none` | `AvatarState.sitting` | `events::SitKind`; the name `Sitting` is taken in the code by what the session tells (`surroundings::Sitting`) |
 | `PlacementMode` | `holding`, `manual` | `mode` of the `placement` event | `events::PlacementMode` |
@@ -185,6 +193,16 @@ only an avatar has, is null on a group. The union itself goes nowhere an
 of a pause key: `handler greet pause start $ev.to` is accepted in a
 handler for `sent:im` and refused at `enable` in one for `sent`, which
 writes `$ev.to.Avatar`.
+
+`party` of a `money` event is the same union on every one of the five
+events: an `Avatar` or a `Group`, or null where the record names nobody.
+No subtype narrows it, since a group can pay the avatar as an avatar
+can. `$ev.party.kind` says which, `$ev.party.Avatar` and
+`$ev.party.Group` narrow it, and `in $friends` and `in $groups` take it
+as it is. `im $ev.party "Thank you!"` is refused at `enable`, which
+writes `$ev.party.Avatar`; a firing for a group's payment gives that up
+with a line in the operator log, and a test `$ev.party.kind == avatar`
+keeps the handler quiet for it.
 
 ### Equality
 
@@ -697,16 +715,21 @@ In the code: `dialogs::Dialog`, `dialogs::Kind`, `surroundings::Received`.
 
 | Field | Type | Notes |
 |---|---|---|
-| `kind` | `TransactionKind` | `paid`, `unconfirmed`, `failed`, `received`, `spent` |
-| `amount` | `amount` | |
-| `balance` | `int?` | The balance the grid reported with it |
-| `party` | `Avatar \| Group ?` | Who paid or was paid: for a payment to an object, its owner. Its `name` is null unless the bot knows it already (see "Avatar") |
-| `object` | `Object?` | For a payment of the bot to an object |
-| `text` | `string` | The description the grid gave |
-| `code` | `int` | The grid's number for the kind of transaction |
+| `kind` | `TransactionKind` | `paid`, `unconfirmed`, `failed`, `received`, `spent`: the last word of the event's name |
+| `amount` | `amount` | Up to `payments::MAX_AMOUNT`; the one larger sum the grid can report reads as that maximum |
+| `balance` | `int?` | The balance the grid reported with it; null on `unconfirmed` |
+| `party` | `Avatar \| Group ?` | Who paid or was paid: for a payment to an object, its owner. Null where the record names nobody. An avatar's `name` is null unless the bot knows it already (see "Avatar"); a group's unless it is one of the avatar's groups |
+| `object` | `Object?` | For a payment of the bot to an object only: `paid`, `failed` or `unconfirmed`. Its `owner` is the `party`, and its `claimed_owner` is null |
+| `text` | `string` | The record's text: the grid's line, with the payer's description |
+| `code` | `int` | The grid's number for the kind of transaction, the record's `type` |
 | `time` | `time` | When the bot learned the outcome |
 
-In the code: `txlog::Transaction`, `txlog::Kind`,
+A `Transaction` is what a `money` event carries (see `docs/events.md`,
+"`money`: a transaction of the avatar"), as fields of the event: `$ev`
+is an `event`, not a value of its own type, and no test, pause key or
+command of an action takes it as a whole.
+
+In the code: `txlog::Transaction`, `txlog::Kind`, `events::Money`,
 `messages::TransactionInfo`.
 
 ## Types the bot has and no event carries yet
