@@ -51,6 +51,8 @@ pub enum Type {
     Event,
     /// A sum of L$, from 0 to `payments::MAX_AMOUNT`.
     Amount,
+    /// A chat channel: a whole number of 32 bits with a sign.
+    Channel,
     /// A kind of request as `perms` names it, or `multiple`.
     RequestKind,
     /// The type of an item or a folder, as `inventory` names it.
@@ -181,6 +183,7 @@ impl Type {
             Type::Owner => "Avatar | Group",
             Type::Event => "event",
             Type::Amount => "amount",
+            Type::Channel => "channel",
             Type::RequestKind => "RequestKind",
             Type::ItemType => "ItemType",
             Type::Item => "Item",
@@ -275,9 +278,9 @@ impl Type {
     }
 
     /// Whether the values of this type have an order, which `<`, `<=`,
-    /// `>` and `>=` compare by: numbers, sums, spans and moments.
+    /// `>` and `>=` compare by: numbers, sums, channels, spans and moments.
     pub fn ordered(self) -> bool {
-        matches!(self, Type::Int | Type::Amount | Type::Duration | Type::Time)
+        matches!(self, Type::Int | Type::Amount | Type::Channel | Type::Duration | Type::Time)
     }
 
     /// The type of the values of a list.
@@ -337,11 +340,38 @@ const IM: [Field; 6] = im_fields(has("sender", Type::Sender));
 const IM_AVATAR: [Field; 6] = im_fields(narrowed("sender", Type::Avatar, Type::Sender));
 const IM_OBJECT: [Field; 6] = im_fields(narrowed("sender", Type::Object, Type::Sender));
 const IM_SYSTEM: [Field; 6] = im_fields(narrowed("sender", Type::System, Type::Sender));
+/// Every `chat` event has the same fields: the kind is the simulator's
+/// word, so `sender` is narrowed on none of them.
+const CHAT: [Field; 4] = [
+    has("type", Type::String),
+    has("time", Type::Time),
+    has("sender", Type::Sender),
+    has("text", Type::String),
+];
 const SENT_IM: [Field; 6] = [
     has("type", Type::String),
     has("time", Type::Time),
     has("to", Type::Avatar),
     has("text", Type::String),
+    has("auto", Type::Bool),
+    has("by", Type::SentBy),
+];
+const SENT_CHAT: [Field; 6] = [
+    has("type", Type::String),
+    has("time", Type::Time),
+    has("text", Type::String),
+    has("channel", Type::Channel),
+    has("auto", Type::Bool),
+    has("by", Type::SentBy),
+];
+/// The family: what both have, and what one of them has as a field that
+/// only some of them carry.
+const SENT: [Field; 7] = [
+    has("type", Type::String),
+    has("time", Type::Time),
+    may("to", Type::Avatar),
+    has("text", Type::String),
+    may("channel", Type::Channel),
     has("auto", Type::Bool),
     has("by", Type::SentBy),
 ];
@@ -408,13 +438,22 @@ const REQUEST: [Field; 14] = request_fields(
 /// events, and the families that stand for the events below them. The
 /// `state`, `moved`, `teleport` and `placement` events are not among
 /// them: they are for handlers written in Rust.
-static EVENTS: [EventDef; 15] = [
+static EVENTS: [EventDef; 24] = [
     plain("im", &IM),
     plain("im:avatar", &IM_AVATAR),
     plain("im:object", &IM_OBJECT),
     plain("im:system", &IM_SYSTEM),
-    plain("sent", &SENT_IM),
+    plain("chat", &CHAT),
+    plain("chat:whisper", &CHAT),
+    plain("chat:say", &CHAT),
+    plain("chat:shout", &CHAT),
+    plain("chat:debug", &CHAT),
+    plain("chat:region", &CHAT),
+    plain("chat:owner", &CHAT),
+    plain("chat:direct", &CHAT),
+    plain("sent", &SENT),
     plain("sent:im", &SENT_IM),
+    plain("sent:chat", &SENT_CHAT),
     plain("placed", &PLACED),
     asking("request", &REQUEST),
     asking("request:tp", &REQUEST_AVATAR),
@@ -568,6 +607,8 @@ pub enum Value {
     Time(u64),
     /// A sum of L$.
     Amount(u32),
+    /// A chat channel.
+    Channel(i32),
     /// A name of an enum, with the enum.
     Enum(Type, &'static str),
     Record(Record),
@@ -671,6 +712,7 @@ impl Value {
             Value::Duration(duration) => format_duration(*duration),
             Value::Time(seconds) => seconds.to_string(),
             Value::Amount(sum) => sum.to_string(),
+            Value::Channel(channel) => channel.to_string(),
             Value::Enum(_, name) => name.to_string(),
             Value::Name(name) => name.clone(),
             Value::Absent => "(absent)".to_string(),
@@ -714,14 +756,15 @@ pub fn equal(left: &Value, right: &Value) -> Option<bool> {
     Some(same)
 }
 
-/// Which of two values is the smaller: of two numbers and two sums the
-/// lesser, of two spans the shorter, of two moments the earlier. `None`
+/// Which of two values is the smaller: of two numbers, two sums and two
+/// channels the lesser, of two spans the shorter, of two moments the earlier. `None`
 /// when one of them is absent, when the two are of different types, and
 /// for a type that has no order: no comparison holds then.
 pub fn order(left: &Value, right: &Value) -> Option<Ordering> {
     match (left, right) {
         (Value::Int(left), Value::Int(right)) => Some(left.cmp(right)),
         (Value::Amount(left), Value::Amount(right)) => Some(left.cmp(right)),
+        (Value::Channel(left), Value::Channel(right)) => Some(left.cmp(right)),
         (Value::Duration(left), Value::Duration(right)) => Some(left.cmp(right)),
         (Value::Time(left), Value::Time(right)) => Some(left.cmp(right)),
         _ => None,
@@ -762,6 +805,7 @@ pub enum Key {
     Duration(Duration),
     Time(u64),
     Amount(u32),
+    Channel(i32),
     Enum(&'static str),
 }
 
@@ -775,6 +819,7 @@ impl Key {
             Key::Duration(duration) => format_duration(*duration),
             Key::Time(seconds) => seconds.to_string(),
             Key::Amount(sum) => sum.to_string(),
+            Key::Channel(channel) => channel.to_string(),
             Key::Enum(name) => name.to_string(),
         }
     }
@@ -791,6 +836,7 @@ pub fn key(value: &Value) -> Option<Key> {
         Value::Duration(duration) => Key::Duration(*duration),
         Value::Time(seconds) => Key::Time(*seconds),
         Value::Amount(sum) => Key::Amount(*sum),
+        Value::Channel(channel) => Key::Channel(*channel),
         Value::Enum(_, name) => Key::Enum(name),
         Value::Record(record) => match record.field("uuid") {
             Value::Uuid(uuid) => Key::Uuid(*uuid),
@@ -820,6 +866,15 @@ pub fn read(ty: Type, word: &str) -> Result<Value, String> {
             let sum = word.parse::<u32>().ok().filter(|sum| digits && *sum <= MAX_AMOUNT);
             sum.map(Value::Amount)
                 .ok_or_else(|| not(&format!("a sum of L$ in digits, from 0 to {MAX_AMOUNT}")))
+        }
+        Type::Channel => {
+            // Digits, with `-` in front of a negative one: no `+`.
+            let digits = word.strip_prefix('-').unwrap_or(word);
+            let written = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+            let channel = word.parse::<i32>().ok().filter(|_| written);
+            channel
+                .map(Value::Channel)
+                .ok_or_else(|| not(&format!("a channel in digits, from {} to {}", i32::MIN, i32::MAX)))
         }
         Type::EntityKind | Type::SentBy | Type::RequestKind | Type::ItemType => {
             let names = ty.names().unwrap_or_default();
@@ -989,12 +1044,22 @@ pub struct System {
     pub name: String,
 }
 
-/// Who or what sent an instant message.
+/// Who or what sent an instant message or said a line of chat.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Sender {
     Avatar(Avatar),
     Object(Object),
     System(System),
+}
+
+impl Sender {
+    fn value(&self) -> Value {
+        match self {
+            Sender::Avatar(avatar) => avatar.value(),
+            Sender::Object(object) => object.value(),
+            Sender::System(system) => Value::system(&system.name),
+        }
+    }
 }
 
 /// An instant message the avatar received: `im:avatar`, `im:object` or
@@ -1019,6 +1084,77 @@ pub struct SentIm {
     pub text: String,
     /// It went out as an automatic response.
     pub auto: bool,
+    pub by: SentBy,
+}
+
+/// The kind a line of local chat is recorded under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatKind {
+    Whisper,
+    Say,
+    Shout,
+    /// A script's error, as the simulator tells it.
+    Debug,
+    /// What a script says to the whole region.
+    Region,
+    /// What a script says to its owner alone.
+    Owner,
+    /// What a script says to the avatar alone.
+    Direct,
+}
+
+impl ChatKind {
+    pub const ALL: [ChatKind; 7] = [
+        ChatKind::Whisper,
+        ChatKind::Say,
+        ChatKind::Shout,
+        ChatKind::Debug,
+        ChatKind::Region,
+        ChatKind::Owner,
+        ChatKind::Direct,
+    ];
+
+    /// The kind as the message log names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            ChatKind::Whisper => "whisper",
+            ChatKind::Say => "say",
+            ChatKind::Shout => "shout",
+            ChatKind::Debug => "debug",
+            ChatKind::Region => "region",
+            ChatKind::Owner => "owner",
+            ChatKind::Direct => "direct",
+        }
+    }
+
+    /// The kind of this name; none for a chat type the bot does not know.
+    pub fn parse(name: &str) -> Option<ChatKind> {
+        ChatKind::ALL.into_iter().find(|kind| kind.name() == name)
+    }
+}
+
+/// A line of local chat the avatar heard: `chat:whisper`, `chat:say`,
+/// `chat:shout`, `chat:debug`, `chat:region`, `chat:owner` or
+/// `chat:direct`, by its kind. Never a line the avatar said itself.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chat {
+    /// When the bot learned of the line, in seconds since 1970.
+    pub time: u64,
+    pub kind: ChatKind,
+    pub sender: Sender,
+    /// The line as it was said.
+    pub text: String,
+}
+
+/// A line of chat a `say`, `shout` or `whisper` command handed to the
+/// simulator connection: `sent:chat`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SentChat {
+    pub time: u64,
+    /// The channel it was said on.
+    pub channel: i32,
+    /// The line as it went out.
+    pub text: String,
     pub by: SentBy,
 }
 
@@ -1314,12 +1450,7 @@ impl Request {
 
     /// What a filter reads of the request beside its type and time.
     fn fields(&self) -> Vec<(&'static str, Value)> {
-        let sender = match &self.sender {
-            Some(Sender::Avatar(avatar)) => avatar.value(),
-            Some(Sender::Object(object)) => object.value(),
-            Some(Sender::System(system)) => Value::system(&system.name),
-            None => Value::Absent,
-        };
+        let sender = self.sender.as_ref().map_or(Value::Absent, Sender::value);
         let number = i64::try_from(self.number).unwrap_or(i64::MAX);
         let mut fields = vec![
             ("number", Value::Int(number)),
@@ -1419,7 +1550,9 @@ impl Request {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Im(Im),
+    Chat(Chat),
     SentIm(SentIm),
+    SentChat(SentChat),
     State(StateChange),
     Moved(Moved),
     Teleport(TeleportEnded),
@@ -1441,7 +1574,17 @@ impl Event {
                 Sender::Object(_) => "im:object",
                 Sender::System(_) => "im:system",
             },
+            Event::Chat(chat) => match chat.kind {
+                ChatKind::Whisper => "chat:whisper",
+                ChatKind::Say => "chat:say",
+                ChatKind::Shout => "chat:shout",
+                ChatKind::Debug => "chat:debug",
+                ChatKind::Region => "chat:region",
+                ChatKind::Owner => "chat:owner",
+                ChatKind::Direct => "chat:direct",
+            },
             Event::SentIm(_) => "sent:im",
+            Event::SentChat(_) => "sent:chat",
             Event::State(_) => "state",
             Event::Moved(moved) => match moved.kind {
                 MoveKind::Tp => "moved:tp",
@@ -1470,7 +1613,9 @@ impl Event {
     pub fn time(&self) -> u64 {
         match self {
             Event::Im(im) => im.time,
+            Event::Chat(chat) => chat.time,
             Event::SentIm(sent) => sent.time,
+            Event::SentChat(sent) => sent.time,
             Event::State(change) => change.time,
             Event::Moved(moved) => moved.time,
             Event::Teleport(ended) => ended.time,
@@ -1484,23 +1629,24 @@ impl Event {
     /// command does not accept.
     pub fn record(&self) -> Option<Record> {
         let fields = match self {
-            Event::Im(im) => {
-                let sender = match &im.sender {
-                    Sender::Avatar(avatar) => avatar.value(),
-                    Sender::Object(object) => object.value(),
-                    Sender::System(system) => Value::system(&system.name),
-                };
-                vec![
-                    ("sender", sender),
-                    ("text", Value::Text(im.text.clone())),
-                    ("offline", Value::Bool(im.offline)),
-                    ("sent_at", im.sent_at.map_or(Value::Absent, Value::Time)),
-                ]
-            }
+            Event::Im(im) => vec![
+                ("sender", im.sender.value()),
+                ("text", Value::Text(im.text.clone())),
+                ("offline", Value::Bool(im.offline)),
+                ("sent_at", im.sent_at.map_or(Value::Absent, Value::Time)),
+            ],
+            Event::Chat(chat) => vec![("sender", chat.sender.value()), ("text", Value::Text(chat.text.clone()))],
             Event::SentIm(sent) => vec![
                 ("to", sent.to.value()),
                 ("text", Value::Text(sent.text.clone())),
                 ("auto", Value::Bool(sent.auto)),
+                ("by", Value::Enum(Type::SentBy, sent.by.name())),
+            ],
+            // What a command says is never an automatic response.
+            Event::SentChat(sent) => vec![
+                ("text", Value::Text(sent.text.clone())),
+                ("channel", Value::Channel(sent.channel)),
+                ("auto", Value::Bool(false)),
                 ("by", Value::Enum(Type::SentBy, sent.by.name())),
             ],
             Event::Placed { .. } => Vec::new(),
@@ -1522,7 +1668,20 @@ impl Event {
 /// gives the names of an avatar the bot has looked up before; `time` is
 /// when the bot learned of the message, in seconds since 1970.
 pub fn im(message: &Message, known: &dyn Fn(Uuid) -> Option<Names>, time: u64) -> Event {
-    let sender = match &message.source {
+    Event::Im(Im {
+        time,
+        sender: sender(&message.source, known),
+        text: message.text.clone(),
+        offline: message.sent_at.is_some(),
+        sent_at: message.sent_at.map(u64::from),
+    })
+}
+
+/// Who or what a message of the session is from. The owner of an object
+/// is an avatar unless the simulator said that a group owns it, which
+/// chat never says: a group's UUID is read as an avatar's there.
+fn sender(source: &Source, known: &dyn Fn(Uuid) -> Option<Names>) -> Sender {
+    match source {
         Source::Avatar { id, name } => Sender::Avatar(Avatar::new(*id, name, known(*id).as_ref())),
         Source::Object {
             id,
@@ -1543,14 +1702,21 @@ pub fn im(message: &Message, known: &dyn Fn(Uuid) -> Option<Names>, time: u64) -
             })
         }
         Source::System { name } => Sender::System(System { name: name.clone() }),
-    };
-    Event::Im(Im {
+    }
+}
+
+/// The `chat` event of a line of local chat the session delivered, by
+/// the kind it is recorded under; none for a kind that is none of the
+/// seven. `known` and `time` are as for `im`. Whether the line fires an
+/// event at all is the bot's to say.
+pub fn chat(message: &Message, known: &dyn Fn(Uuid) -> Option<Names>, time: u64) -> Option<Event> {
+    let kind = ChatKind::parse(&message.kind)?;
+    Some(Event::Chat(Chat {
         time,
-        sender,
+        kind,
+        sender: sender(&message.source, known),
         text: message.text.clone(),
-        offline: message.sent_at.is_some(),
-        sent_at: message.sent_at.map(u64::from),
-    })
+    }))
 }
 
 /// The `sent:im` event of an instant message an `im` command sent.
@@ -1561,6 +1727,16 @@ pub fn sent_im(sent: &commands::SentIm, known: &dyn Fn(Uuid) -> Option<Names>, t
         text: sent.text.clone(),
         auto: sent.auto,
         by: sent.by,
+    })
+}
+
+/// The `sent:chat` event of a line of chat a command said.
+pub fn sent_chat(said: &commands::Said, time: u64) -> Event {
+    Event::SentChat(SentChat {
+        time,
+        channel: said.channel,
+        text: said.text.clone(),
+        by: said.origin.sent_by(),
     })
 }
 
@@ -1710,6 +1886,36 @@ pub mod testing {
         sent_im(&sent, &nobody, 1_700_000_000)
     }
 
+    /// The `chat` event of a line of this kind, if the kind has one.
+    pub fn chat_of(kind: &str, source: Source, text: &str) -> Option<Event> {
+        let message = Message {
+            kind: kind.to_string(),
+            source,
+            sent_at: None,
+            text: text.to_string(),
+        };
+        chat(&message, &nobody, 1_700_000_000)
+    }
+
+    /// The `chat:say` event of a line Jane said.
+    pub fn jane_says(text: &str) -> Event {
+        let source = Source::Avatar {
+            id: jane(),
+            name: "Jane Doe".to_string(),
+        };
+        chat_of("say", source, text).expect("a kind with an event")
+    }
+
+    /// The `sent:chat` event of a line a command of `origin` said.
+    pub fn said_on(channel: i32, text: &str, origin: commands::Origin) -> Event {
+        let said = commands::Said {
+            channel,
+            text: text.to_string(),
+            origin,
+        };
+        sent_chat(&said, 1_700_000_000)
+    }
+
     pub fn path(text: &str) -> Vec<String> {
         text.split('.').filter(|step| !step.is_empty()).map(str::to_string).collect()
     }
@@ -1752,10 +1958,20 @@ mod tests {
 
     #[test]
     fn only_the_names_of_the_table_are_events() {
-        for name in ["im", "im:avatar", "im:object", "im:system", "sent", "sent:im"] {
+        for name in ["im", "im:avatar", "im:object", "im:system", "sent", "sent:im", "sent:chat", "chat"] {
             assert!(event(name).is_some(), "{name}");
         }
-        for name in ["request:money", "request:", "requests", "sent:chat", "chat", "im:", "", "IM"] {
+        for name in [
+            "request:money",
+            "request:",
+            "requests",
+            "sent:group",
+            "group:chat",
+            "chat:own",
+            "im:",
+            "",
+            "IM",
+        ] {
             assert!(event(name).is_none(), "{name}");
         }
         let listed = event_names();
@@ -3192,8 +3408,8 @@ mod tests {
     // ------------------------------------------------- order and text
 
     #[test]
-    fn four_types_have_an_order() {
-        for ty in [Type::Int, Type::Amount, Type::Duration, Type::Time] {
+    fn five_types_have_an_order() {
+        for ty in [Type::Int, Type::Amount, Type::Channel, Type::Duration, Type::Time] {
             assert!(ty.ordered(), "{ty}");
         }
         // Scenario "A type without an order" of "Order of values", on
@@ -3250,6 +3466,7 @@ mod tests {
         let numbers = [
             Value::Int(1),
             Value::Amount(1),
+            Value::Channel(1),
             Value::Duration(Duration::from_secs(1)),
             Value::Time(1),
         ];
@@ -3373,5 +3590,246 @@ mod tests {
             ..me
         };
         assert_eq!(shown.value().at(&path("display_name")), text("Russ"));
+    }
+
+    // ------------------------------------------------------------ channels
+
+    #[test]
+    fn a_channel_is_written_in_digits_with_a_sign() {
+        // Scenario "A channel" of "Scalar types", on the word alone.
+        assert_eq!(read(Type::Channel, "-5"), Ok(Value::Channel(-5)));
+        assert_eq!(read(Type::Channel, "0"), Ok(Value::Channel(0)));
+        assert_eq!(read(Type::Channel, "2147483647"), Ok(Value::Channel(i32::MAX)));
+        assert_eq!(read(Type::Channel, "-2147483648"), Ok(Value::Channel(i32::MIN)));
+        let error = read(Type::Channel, "public").unwrap_err();
+        assert!(error.contains("`public`") && error.contains("`channel`"), "{error}");
+        for word in ["2147483648", "-2147483649", "+5", "", "-", "5.0", " 5", "0x10", "--5"] {
+            assert!(read(Type::Channel, word).is_err(), "{word}");
+        }
+        assert_eq!(
+            (Value::Channel(-5).show(), Key::Channel(-5).show()),
+            ("-5".to_string(), "-5".to_string())
+        );
+        assert_eq!(key(&Value::Channel(7)), Some(Key::Channel(7)));
+        assert_eq!(read_key(Type::Channel, "7"), Ok(Key::Channel(7)));
+        assert_eq!(Type::Channel.to_string(), "channel");
+        assert_eq!(article(Type::Channel), "a");
+        // It is compared and has an order, and is no type of a parameter.
+        assert!(Type::Channel.comparable() && Type::Channel.ordered());
+        assert_eq!(Type::parameter("channel"), None);
+        assert!(!Type::PARAMETERS.contains(&Type::Channel));
+    }
+
+    #[test]
+    fn two_channels_are_compared_as_numbers_and_a_channel_with_nothing_else() {
+        use Ordering::{Equal, Greater, Less};
+        // Scenario "Channels" of "Order of values", on the values alone.
+        assert_eq!(order(&Value::Channel(5), &Value::Channel(0)), Some(Greater));
+        assert_eq!(order(&Value::Channel(0), &Value::Channel(0)), Some(Equal));
+        assert_eq!(order(&Value::Channel(-5), &Value::Channel(0)), Some(Less));
+        assert_eq!(equal(&Value::Channel(5), &Value::Channel(5)), Some(true));
+        assert_eq!(equal(&Value::Channel(5), &Value::Channel(-5)), Some(false));
+        // No number is cast to another: a channel is no `int`.
+        assert_eq!(order(&Value::Channel(5), &Value::Int(0)), None);
+        assert_eq!(order(&Value::Int(0), &Value::Channel(5)), None);
+        assert_eq!(equal(&Value::Channel(5), &Value::Int(5)), Some(false));
+        assert!(!Type::Channel.fits(Type::Int) && !Type::Int.fits(Type::Channel));
+        assert_eq!(order(&Value::Channel(5), &Value::Absent), None);
+        assert_eq!(equal(&Value::Channel(5), &Value::Absent), None);
+    }
+
+    // ---------------------------------------------------------- local chat
+
+    fn avatar(id: Uuid, name: &str) -> Source {
+        Source::Avatar {
+            id,
+            name: name.to_string(),
+        }
+    }
+
+    fn box_of(owner: Uuid) -> Source {
+        Source::Object {
+            id: Some(object_id()),
+            name: "Ticker".to_string(),
+            owner,
+            // Chat never says that a group owns an object.
+            group_owned: false,
+        }
+    }
+
+    #[test]
+    fn a_line_of_every_kind_has_its_event() {
+        for kind in ChatKind::ALL {
+            let event = chat_of(kind.name(), avatar(jane(), "Jane Doe"), "hello").expect("an event");
+            let name = format!("chat:{}", kind.name());
+            assert_eq!(event.name(), name);
+            assert_eq!(event.time(), 1_700_000_000);
+            assert_eq!(at(&event, "type"), text(&name));
+            assert_eq!(at(&event, "time"), Value::Time(1_700_000_000));
+            assert_eq!(at(&event, "text"), text("hello"));
+            assert!(matches!(&event, Event::Chat(chat) if chat.kind == kind && chat.text == "hello"));
+            // Each is in the table with the two fields, the sender not
+            // narrowed, and under the family.
+            assert!(super::event(&name).is_some(), "{name}");
+            assert!(covers("chat", &name), "{name}");
+            assert_eq!(ty(&name, "sender"), Ok(Type::Sender), "{name}");
+            assert_eq!(ty(&name, "text"), Ok(Type::String), "{name}");
+            assert_eq!(ty(&name, ""), Ok(Type::Event), "{name}");
+            assert!(ty(&name, "own").unwrap_err().contains("`own`"), "{name}");
+            assert!(ty(&name, "channel").is_err() && ty(&name, "offline").is_err(), "{name}");
+        }
+        assert_eq!(
+            ChatKind::ALL.map(ChatKind::name),
+            ["whisper", "say", "shout", "debug", "region", "owner", "direct"]
+        );
+        assert_eq!(ty("chat", "sender.person.uuid"), Ok(Type::Uuid));
+        assert_eq!(ty("chat", "text"), Ok(Type::String));
+        assert!(covers("chat", "chat:say") && covers("chat:say", "chat:say"));
+        assert!(!covers("chat:say", "chat:shout") && !covers("chat", "sent:chat") && !covers("chat", "chatter:x"));
+        let listed = event_names();
+        assert!(listed.contains("`chat`") && listed.contains("`chat:direct`"), "{listed}");
+    }
+
+    #[test]
+    fn a_line_of_a_kind_the_bot_does_not_know_has_no_event() {
+        // Scenario "A chat type the bot does not know" of "Chat that
+        // fires no event", as far as the event goes.
+        for kind in ["type-42", "type-3", "im", "object", "im_out", "Say", ""] {
+            assert_eq!(chat_of(kind, avatar(jane(), "Jane Doe"), "hello"), None, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_line_of_chat_says_who_said_it() {
+        // An avatar, with the name the line gives.
+        let event = jane_says("hello");
+        assert_eq!(event.name(), "chat:say");
+        assert_eq!(at(&event, "sender.kind"), Value::Enum(Type::EntityKind, "avatar"));
+        assert_eq!(at(&event, "sender.name"), text("Jane Doe"));
+        assert_eq!(at(&event, "sender.uuid"), Value::Uuid(jane()));
+        assert_eq!(at(&event, "sender.person.uuid"), Value::Uuid(jane()));
+        // Scenario "Display name not known yet" of "Who said a line of
+        // chat": the event does not wait for it.
+        assert_eq!(at(&event, "sender.display_name"), Value::Absent);
+        let known = |id: Uuid| {
+            (id == jane()).then(|| Names {
+                legacy: "Jane Doe".to_string(),
+                display: "Janey".to_string(),
+            })
+        };
+        let message = message(avatar(jane(), "Jane Doe"), "hello");
+        let message = Message {
+            kind: "say".to_string(),
+            ..message
+        };
+        let event = chat(&message, &known, 0).unwrap();
+        assert_eq!(at(&event, "sender.display_name"), text("Janey"));
+        // Scenario "An object of an avatar": the object's name, and the
+        // avatar that owns it as its person.
+        let event = chat_of("say", box_of(jane()), "tick").unwrap();
+        assert_eq!(at(&event, "sender.kind"), Value::Enum(Type::EntityKind, "object"));
+        assert_eq!(at(&event, "sender.name"), text("Ticker"));
+        assert_eq!(at(&event, "sender.uuid"), Value::Uuid(object_id()));
+        assert_eq!(at(&event, "sender.person.uuid"), Value::Uuid(jane()));
+        assert_eq!(at(&event, "sender.owner.kind"), Value::Enum(Type::EntityKind, "avatar"));
+        // No owner is said.
+        let event = chat_of("say", box_of(Uuid::nil()), "tick").unwrap();
+        assert_eq!(at(&event, "sender.owner"), Value::Absent);
+        assert_eq!(at(&event, "sender.person"), Value::Absent);
+        // Anything else is the grid's.
+        let system = Source::System {
+            name: "Second Life".to_string(),
+        };
+        let event = chat_of("say", system, "notice").unwrap();
+        assert_eq!(at(&event, "sender.kind"), Value::Enum(Type::EntityKind, "system"));
+        assert_eq!(at(&event, "sender.name"), text("Second Life"));
+        assert_eq!(at(&event, "sender.person"), Value::Absent);
+    }
+
+    #[test]
+    fn a_groups_object_is_read_as_an_avatars_in_chat() {
+        // Scenario "An object of a group" of "Who said a line of chat":
+        // the group's UUID stands where an avatar's would, and is none.
+        let builders = Uuid::from_bytes([0xB1; 16]);
+        let event = chat_of("say", box_of(builders), "tick").unwrap();
+        assert_eq!(at(&event, "sender.owner.uuid"), Value::Uuid(builders));
+        assert_eq!(at(&event, "sender.owner.kind"), Value::Enum(Type::EntityKind, "avatar"));
+        let person = at(&event, "sender.person");
+        assert_eq!(equal(&person, &Value::avatar(jane(), "Jane Doe", None)), Some(false));
+        assert_eq!(equal(&person, &Value::group(builders, "Builders")), Some(false));
+        // An instant message of the same object says that a group owns it.
+        let event = objects(Some(object_id()), builders, true);
+        assert_eq!(at(&event, "sender.owner.kind"), Value::Enum(Type::EntityKind, "group"));
+    }
+
+    #[test]
+    fn a_script_that_speaks_to_its_owner_is_an_object() {
+        // Scenario "A script speaks to its owner" of "Chat events", as
+        // far as the event goes. The kind is the simulator's word: the
+        // sender is not narrowed to an object.
+        let event = chat_of("owner", box_of(jane()), "ready").unwrap();
+        assert_eq!(event.name(), "chat:owner");
+        assert_eq!(at(&event, "sender.kind"), Value::Enum(Type::EntityKind, "object"));
+        assert_eq!(ty("chat:owner", "sender"), Ok(Type::Sender));
+        let event = chat_of("owner", avatar(jane(), "Jane Doe"), "ready").unwrap();
+        assert_eq!(at(&event, "sender.kind"), Value::Enum(Type::EntityKind, "avatar"));
+    }
+
+    // ----------------------------------------------------------- sent chat
+
+    #[test]
+    fn a_sent_line_says_where_it_went_and_by_whom() {
+        let event = said_on(0, "hello there", commands::Origin::Operator);
+        assert_eq!(event.name(), "sent:chat");
+        assert_eq!(event.time(), 1_700_000_000);
+        assert_eq!(at(&event, "type"), text("sent:chat"));
+        assert_eq!(at(&event, "text"), text("hello there"));
+        assert_eq!(at(&event, "channel"), Value::Channel(0));
+        assert_eq!(at(&event, "auto"), Value::Bool(false));
+        assert_eq!(at(&event, "by"), Value::Enum(Type::SentBy, "operator"));
+        let event = said_on(5, "open", commands::Origin::Handler(crate::handler::Standing::Held));
+        assert_eq!(at(&event, "channel"), Value::Channel(5));
+        assert_eq!(at(&event, "by"), Value::Enum(Type::SentBy, "handler"));
+        // The page's and the exempt command are the operator's.
+        for origin in [commands::Origin::Page, commands::Origin::Exempt] {
+            assert_eq!(at(&said_on(0, "x", origin), "by"), Value::Enum(Type::SentBy, "operator"));
+        }
+        // The row of the table.
+        assert_eq!(ty("sent:chat", "text"), Ok(Type::String));
+        assert_eq!(ty("sent:chat", "channel"), Ok(Type::Channel));
+        assert_eq!(ty("sent:chat", "auto"), Ok(Type::Bool));
+        assert_eq!(ty("sent:chat", "by"), Ok(Type::SentBy));
+        assert_eq!(ty("sent:chat", "type"), Ok(Type::String));
+        assert_eq!(ty("sent:chat", "time"), Ok(Type::Time));
+        // It carries no `to`, and no volume.
+        assert!(ty("sent:chat", "to").unwrap_err().contains("`to`"));
+        assert!(ty("sent:chat", "volume").is_err());
+        assert!(covers("sent", "sent:chat") && !covers("sent:im", "sent:chat"));
+    }
+
+    #[test]
+    fn the_family_sent_has_the_fields_of_both_and_each_event_its_own() {
+        // Scenario "A field of the other sent event" of "Sent chat
+        // events", on the records: what one of the two carries is absent
+        // on the other.
+        let said = said_on(0, "hello", commands::Origin::Operator);
+        assert_eq!(at(&said, "to"), Value::Absent);
+        assert_eq!(at(&said, "to.uuid"), Value::Absent);
+        assert_eq!(at(&said, "channel"), Value::Channel(0));
+        let sent = sent_to_jane("hello", false, SentBy::Operator);
+        assert_eq!(at(&sent, "to.uuid"), Value::Uuid(jane()));
+        assert_eq!(at(&sent, "to.name"), text("Jane Doe"));
+        assert_eq!(at(&sent, "channel"), Value::Absent);
+        // A handler for the family reads both, by their types.
+        assert_eq!(ty("sent", "to"), Ok(Type::Avatar));
+        assert_eq!(ty("sent", "to.uuid"), Ok(Type::Uuid));
+        assert_eq!(ty("sent", "channel"), Ok(Type::Channel));
+        for field in ["type", "time", "text", "auto", "by"] {
+            assert_eq!(ty("sent", field), ty("sent:im", field), "{field}");
+            assert_eq!(ty("sent", field), ty("sent:chat", field), "{field}");
+        }
+        // One for `sent:im` reads `$ev.to` as it did, and no channel.
+        assert_eq!(ty("sent:im", "to"), Ok(Type::Avatar));
+        assert!(ty("sent:im", "channel").unwrap_err().contains("`channel`"));
     }
 }

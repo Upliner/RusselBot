@@ -2309,3 +2309,77 @@ boxes of `Sit Bot` were deleted on the console after the run (`delete
 object name "Bot box"`, and `"Bot box 2"`), since they would make every
 request of [Permission requests](#permission-requests) twice. Nothing of
 this has been tried on Second Life.
+
+## Handlers for local chat
+
+Run on 2026-12-06 after local chat became an event and an action learnt
+to speak (`add-scripted-chat`). An operator is to notice the line of a
+handler's chat, which starts with `handler` where their own starts with
+`control`, that a handler is quiet for a line RLV hides while the chat
+file still has it, and that the avatar's own line comes back and fires
+nothing. The debug build, the avatar standing at 128, 128 in `Target`
+with no seat configured; `ctl` is `rslbot ctl` on the run's own socket.
+Left there by earlier runs and used here: the `Asker box` of `Rig Owner`
+(channel 78), the `Relay box` of `Sit Bot`, and the `Relay` of `RLV
+gear`, which the avatar wore on its chest when it logged in. `say /77 X`
+makes both relays say `X` to the bot, so each becomes a holder of what
+is said.
+
+One helper was extended for it. `listen.py` takes `say=T,...`, which
+says `hello <T>`, or the text of `text=`, in local chat on channel 0,
+`T` seconds after it starts to listen; with `as=alt` it is `Rig Alt`
+(`7e570000-0000-4000-8000-0000000000a1`) who speaks. The text goes out
+as it is, so `/78 ask 1` is a line on channel 0, where a viewer's chat
+bar would say `ask 1` on channel 78. The config is `login_url`, `user`,
+`password`, `region = "Target"`, `position = [128.0, 128.0, 25.0]`,
+`socket = true`, the chat and the IM log, and this startup script:
+
+```toml
+startup = '''
+rlv mode on
+handler ping event chat:say
+handler ping filter add $ev.text contains "!ping"
+handler ping action say you said !ping
+handler ping enable
+handler box event chat:say
+handler box filter add $ev.text == "!box"
+handler box action say /78 im pong $ev.sender.name
+handler box enable
+handler count event sent:chat
+handler count filter add $ev.by == operator
+handler count action handler count pause reset
+handler count enable
+handler parrot event chat:say
+handler parrot filter add $ev.text starts "/78"
+handler parrot action say $ev.text
+handler parrot enable
+'''
+```
+
+| # | Inject | Expected | Result (2026-12-06, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 609 | The start of the bot | The four handlers are made and enabled before the login, the three that speak among them | Pass: `control: handler ping: action: say you said !ping`, `control: handler box: action: say /78 im pong $ev.sender.name`, `control: handler parrot: action: say $ev.text` and `enabled` for each of the four, all before `logging in as Sit Bot` |
+| 610 | A line of another avatar, with a test on its text: `listen.py 12 as=alt say=3 'text=!ping'` | `ping` answers in chat, and the line of its chat is the handler's | Pass: `handler ping: acting on chat:say` and `handler: said on channel 0: you said !ping`; the helper prints `chat 1 Sit Bot: you said !ping`; `chat.tsv` has a `say` row of `Rig Alt` with `!ping` and one of `Sit Bot` with the answer |
+| 611 | The answer of item 610, which contains `!ping` too, comes back from the simulator | The bot records it and `ping` does not act a second time | Pass: `chat [say] Sit Bot (Sit Bot): you said !ping` after the two lines of item 610, and no `handler` line after it |
+| 612 | An answer on a channel a script listens to: `listen.py 10 as=alt say=3 'text=!box'` | `box` says `im pong Rig Alt` on channel 78, and the `Asker box` does what it is told | Pass: `handler box: acting on chat:say` and `handler: said on channel 78: im pong Rig Alt`; a second later `im [object] Asker box <uuid>: pong Rig Alt`, with its `object` row in `im.tsv`; the helper hears nothing of it, and `chat.tsv` has only the `!box` of `Rig Alt` |
+| 613 | The operator's chat as an event: `ctl say hello there`; `ctl say /5 open`; `ctl shout over here` | `count` acts on each, and it did not act on the lines of items 610 and 612, which a handler said | Pass: `handler count: acting on sent:chat` after each of `control: said on channel 0: hello there`, `control: said on channel 5: open` and `control: shouted on channel 0: over here`, and none before; both relays say `heard on 5: open` |
+| 614 | Chat hidden by a worn object: `ctl say /77 @recvchat=n`; `ctl rlv status`; `listen.py 10 as=alt say=3 'text=!ping'` | The worn `Relay` and the `Relay box` each hold `recvchat`, listed as a restriction with an effect; `ping` is quiet; the chat file has the line | Pass: `rlv: Relay <uuid>: recvchat=n: set` and the same for `Relay box`; `restrictions: 2` with `Relay <uuid>: recvchat` and `Relay box <uuid>: recvchat`, neither marked `(no effect)`; `chat [say] Rig Alt (Rig Alt): !ping` and its row in `chat.tsv`, no `handler` line, and the helper hears no answer. The two `@recvchat=n` lines are in `chat.tsv` as kind `owner` |
+| 615 | An exception: `ctl say "/77 @recvchat:<alt>=add"`; `listen.py 10 as=alt say=3 'text=!ping'`; then `Rig Owner`, who is not excepted: `listen.py 10 say=3 'text=!ping'` | `ping` answers `Rig Alt` again and not `Rig Owner`; both lines are recorded | Pass: `recvchat:7e57...a1=add: set` for both relays; `handler ping: acting on chat:say`, `handler: said on channel 0: you said !ping` and `chat 1 Sit Bot: you said !ping` for `Rig Alt`; for `Rig Owner` only `chat [say] Rig Owner: !ping` and its row |
+| 616 | An emote under `recvchat`: `listen.py 10 say=3 'text=/me asks for a !ping'` | `recvchat` does not hide an emote: `ping` answers `Rig Owner` | Pass: `handler ping: acting on chat:say`, `handler: said on channel 0: you said !ping`, and the helper prints `chat 1 Sit Bot: you said !ping` |
+| 617 | A value that looks like a channel: `ctl perms waiting`; `listen.py 10 as=alt say=3 'text=/78 ask 1'`; `ctl perms waiting`; then, for the difference, `ctl say /78 ask 16` | `parrot` says `/78 ask 1` on channel 0 and no box asks for anything; its own line, which starts with `/78` too, fires it no second time; the operator's `say /78 ask 16` does make the box ask | Pass: `handler parrot: acting on chat:say`, `handler: said on channel 0: /78 ask 1`, `chat 1 Sit Bot: /78 ask 1` at the helper, and `chat [say] Sit Bot (Sit Bot): /78 ask 1` with no `handler` line after it; `perms waiting` prints nothing before and after. Then `control: said on channel 78: ask 16` and `permission request (anim) from Asker box <uuid> of Rig Owner <uuid>: waits; ...` |
+| 618 | An action held back by RLV: `ctl say /77 @sendchat=n`; `listen.py 10 as=alt say=3 'text=!ping'` | `ping` acts, its line is refused with the restriction and its holder, and nothing is said | Pass: `handler ping: acting on chat:say` and `handler ping: say you said !ping refused: sendchat, held by Relay <uuid>`; the helper hears no answer, and `chat.tsv` has only the `!ping` |
+| 619 | What is refused: `ctl handler door event chat:say`; `ctl handler door action say //again`; `action say /5`; `action say`; `ctl handler echo event sent:chat`, `action say again`, `enable`; `ctl handler echo event group:chat`; then `ctl handler door action say /5 open '$ev.sender.name'` and `show` | Each refused with status 1 and its reason; `show` gives the action as it was written | Pass: `\`//\` stands for the channel the operator's \`say\` used last, which an action neither uses nor changes: write the channel out, as in \`say /5 ...\``; `there is no text to say after \`/5\`: \`say /5 WORD...\``; `\`say\` takes a message: \`say WORD...\``; `the action of \`echo\`: \`say again\`: a handler for \`sent\` says nothing: what it said would fire it, or another handler for \`sent\`, again`; `\`group:chat\` is no event; the events are ...` with `chat`, its seven and `sent:chat` among them; `show` ends in `action:` and `say /5 open $ev.sender.name` |
+| 620 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-scripted-chat --strict` | All pass, and the default build runs the tests of before and the new ones | Pass: 2088 tests in the default build, 1 of them ignored (2033 before the change), 919 in `russel-core`, 447 in `russel-handlers`, 125 in `russel-bot`, 90 in `russel-web` and 124 in `russel-xmpp`; 107, 116 and 118 in `russel-bot` without the modules, with the web interface only and with the gateway only, and 125 with either feature beside the defaults; no warning of `clippy` |
+
+Not covered on this rig: a handler for a whisper, a shout, `chat:region`,
+`chat:direct` and `chat:debug`, and one for `chat:owner`, though the
+relays' `@` lines were recorded under that kind; an object's chat hidden
+by `recvchat`; `recvchatfrom`, `recvemote`, `recvemotefrom` and the
+`_sec` forms; a line RLV redirects, as the `sent:chat` events of its
+channels; a line too long; a handler for the family `sent` that reads
+`$ev.to`; an object deeded to a group as the speaker; a display name in
+a line; and two speakers that answer each other until the rate limit
+ends it. All of these are unit-tested. After the run `ctl say /77
+@clear` lifted what the relays held (`restrictions: none`) and `ctl
+decline anim` the request of item 617; the run rezzed nothing, and the
+`Relay` is still worn. Nothing of this has been tried on Second Life.

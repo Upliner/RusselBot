@@ -804,9 +804,9 @@ fn accept_and_decline_take_the_request_and_nothing_else() {
     assert_eq!(rig.ok("tp action accept $ev"), "handler tp: action: accept $ev");
     assert_eq!(rig.ok("tp action try decline $ev"), "handler tp: action: try decline $ev");
     // Any other command is still none for an action.
-    let reason = rig.err("tp action say hello");
+    let reason = rig.err("tp action stand");
     assert!(
-        reason.contains("`say`") && reason.contains("`accept $ev` and `decline $ev`"),
+        reason.contains("`stand`") && reason.contains("`accept $ev` and `decline $ev`"),
         "{reason}"
     );
 }

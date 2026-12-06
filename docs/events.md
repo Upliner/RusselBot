@@ -19,7 +19,10 @@ handler can be made for, and has built the lists, `in` and `not in`, and
 `accept $ev` and `decline $ev`; `openspec/specs/value-lists` specifies
 the lists. The change `add-filter-comparisons` has built the rest of the
 operators of "Filters", the comparisons of numbers and the tests on
-text, and `$me`. Everything else here is design, for later changes.
+text, and `$me`. The change `add-scripted-chat` has built the `chat`
+events and `sent:chat`, the type `channel`, and `say`, `shout` and
+`whisper` in an action. Everything else here is design, for later
+changes.
 
 Built:
 
@@ -27,6 +30,17 @@ Built:
   fields their tables give, the families `im` and `sent` that stand for
   them, and `type` and `time` on each. `by` of `sent:im` is `operator` or
   `handler`.
+- The seven `chat` events, with `sender` and `text`, and the family
+  `chat` that stands for them. None fires for a line the avatar itself
+  said, so the field `own` is not built, nor for a line RLV keeps from
+  the avatar with `recvchat`, `recvemote` and their variants, nor for a
+  chat type the bot does not know (see "`chat`: local chat the avatar
+  heard").
+- The `sent:chat` event, with `text`, `channel`, `auto` and `by`, for
+  every line a `say`, `shout` or `whisper` command hands to the
+  simulator. The family `sent` stands for it and for `sent:im`, and a
+  handler made for it reads `to` and `channel` as fields that only one
+  of the two carries.
 - The `state` event, for handlers written in Rust only: the `handler`
   command does not accept its name, and no filter can read what it
   carries (see "The avatar and its session").
@@ -58,7 +72,8 @@ Built:
   or a list of values on the left and, on the right, a list the operator
   made or one the bot keeps, `$friends` and `$groups`; `<`, `<=`, `>` and
   `>=` for the types that have an order and that an event or a parameter
-  carries, `int`, `amount`, `duration` and `time`; `contains`, `starts`
+  carries, `int`, `amount`, `channel`, `duration` and `time`; `contains`,
+  `starts`
   and `ends`, each alone or after `not`, with an empty text on the right
   refused when it is written and holding under no operator when a `$`
   value gives it; `filter add`,
@@ -75,22 +90,27 @@ Built:
   `accept` and `decline` commands, which never pay; a firing dropped when
   its request no longer waits; the rules of `perms autoaccept` asked
   before the scripted handlers.
+- `say`, `shout` and `whisper` in an action: their words, written out or
+  `string` values, joined into one line. The first written word of `say`
+  is read as the chat bar reads it, for a channel or a volume, and `//`
+  is refused; no `$` value is read that way. A handler for a `sent` event
+  uses none of them, nor `im`.
 - "Dependent handlers" and "Rate limit" as they stand.
 - "The `autoreply` short form" as it stands, the `[autoreply]` table of
   the config with it.
 - Of "The questions, as settled": pauses (2), an origin of its own for a
   handler's commands (3), the rate limit (4), typed arguments for `im`,
-  `accept`, `decline`, `handler NAME pause start` and `handler NAME pause
-  reset` (5), answering a request (6), and actions of several commands
-  with `try` (7).
+  `say`, `shout`, `whisper`, `accept`, `decline`, `handler NAME pause
+  start` and `handler NAME pause reset` (5), answering a request (6), and
+  actions of several commands with `try` (7).
 
-Not built: every other event of this document, `sent:chat` and
-`sent:group` among them; `state` for the `handler` command; the types
-`float` and `channel`, which no built event carries, and so the
-comparisons of them; `$me.state` and `$me.online`; any command but `im`,
-`accept`, `decline` and the two `handler` forms in an action; an
-interface of its own for a handler's payments; and what "The changes"
-lists as waiting.
+Not built: every other event of this document, the `group` events and
+`sent:group` among them; `state` for the `handler` command; the type
+`float`, which no built event carries, and so its comparisons; the
+volume of a `sent:chat`; `$me.state` and `$me.online`; any command but
+`im`, `say`, `shout`, `whisper`, `accept`, `decline` and the two
+`handler` forms in an action; an interface of its own for a handler's
+payments; and what "The changes" lists as waiting.
 
 One thing the built part settles that this document leaves open: an
 avatar written by name is compared with the name the event carries, and
@@ -209,26 +229,44 @@ from answering each other forever.
 
 | Type | Fires for | Viewer | Status |
 |---|---|---|---|
-| `chat:whisper` | | `CHAT_TYPE_WHISPER` (0) | raised |
-| `chat:say` | | `CHAT_TYPE_NORMAL` (1) | raised |
-| `chat:shout` | | `CHAT_TYPE_SHOUT` (2) | raised |
-| `chat:debug` | A script's error or debug line | `CHAT_TYPE_DEBUG_MSG` (6) | raised |
-| `chat:region` | Region-wide chat of a script | `CHAT_TYPE_REGION` (7) | raised |
-| `chat:owner` | `llOwnerSay` of an object the avatar owns | `CHAT_TYPE_OWNER` (8) | raised |
-| `chat:direct` | `llRegionSayTo` the avatar | `CHAT_TYPE_DIRECT` (9) | raised |
+| `chat:whisper` | | `CHAT_TYPE_WHISPER` (0) | built, for every handler |
+| `chat:say` | | `CHAT_TYPE_NORMAL` (1) | built, likewise |
+| `chat:shout` | | `CHAT_TYPE_SHOUT` (2) | built, likewise |
+| `chat:debug` | A script's error or debug line | `CHAT_TYPE_DEBUG_MSG` (6) | built, likewise |
+| `chat:region` | Region-wide chat of a script | `CHAT_TYPE_REGION` (7) | built, likewise |
+| `chat:owner` | `llOwnerSay` of an object the avatar owns | `CHAT_TYPE_OWNER` (8) | built, likewise |
+| `chat:direct` | `llRegionSayTo` the avatar | `CHAT_TYPE_DIRECT` (9) | built, likewise |
 
 | Field | Type | Notes |
 |---|---|---|
-| `sender` | `Sender` | `CHAT_SOURCE_AGENT`, `CHAT_SOURCE_OBJECT` or anything else as `System`. An object's `owner` is the one the simulator gives |
-| `text` | `string` | |
-| `own` | `bool` | The avatar itself said it; the session does not filter those out today |
+| `sender` | `Sender` | `CHAT_SOURCE_AGENT`, `CHAT_SOURCE_OBJECT` or anything else as `System`. An object's `owner` is the one the simulator gives, read as an `Avatar`: chat does not say whether a group owns the object. The sender is narrowed on none of the seven: the kind is the simulator's word |
+| `text` | `string` | The line as it was said |
 
-In the code: `SessionEvent::Chat`, `session::chat_kind`. Typing notices and
-chat marked not audible are dropped in the session and fire nothing.
+In the code: `SessionEvent::Chat`, `session::chat_kind`, `events::chat`,
+`Bot::chat_heard`. Typing notices and chat marked not audible are dropped
+in the session and fire nothing.
+
+Decided, and built: no `chat` event fires for
+
+- **what the avatar itself said.** The simulator sends the avatar's own
+  chat back to it, and the message log records it. That line is no
+  event: `sent:chat` stands for it. A field `own`, which this document
+  gave the event once, would have a handler for `chat` with the action
+  `say hi` answer itself until its rate limit disabled it, and telling a
+  handler's echo from the operator's would mean matching what comes back
+  against what was said, by text and time. Dropping every line of the
+  bot's own avatar needs no matching and loses nothing;
+- **a line RLV keeps from the avatar** (rule 1): `recvchat` and
+  `recvchatfrom` hide what is no emote, `recvemote` and `recvemotefrom`
+  an emote, by the speaker's UUID and, for the `from` forms, by the
+  owner of an object that speaks (`rlv::Limits::hears`). `chat:owner`
+  and `chat:direct` are never hidden. The message log records a hidden
+  line as it was said;
+- **a line of a chat type the bot does not know**, recorded as `type-N`.
 
 `chat:owner` is also where RLV commands arrive. The bot hands a line that
 starts with `@` to RLV as well as recording it (`Bot::rlv_heard`), and a
-handler would see it as chat like any other.
+handler sees it as chat like any other, after RLV has had it.
 
 ### `group`: group chat and notices
 
@@ -253,16 +291,21 @@ In the code: `SessionEvent::GroupChat`, `SessionEvent::GroupNotice`,
 
 | Type | Fires for | Status |
 |---|---|---|
-| `sent:im` | An instant message the bot sent an avatar | raised (`commands::SentIm`, the `im_out` and `im_auto` records) |
-| `sent:chat` | Local chat the bot said | inside |
+| `sent:im` | An instant message the bot sent an avatar | built (`commands::SentIm`, the `im_out` and `im_auto` records) |
+| `sent:chat` | A line of local chat a `say`, `shout` or `whisper` command handed to the simulator | built (`commands::Said`, noted by `Commands::speak`) |
 | `sent:group` | A line the bot said in a group's chat | raised (`grouplog::Kind::ChatOut`) |
 
 | Field | Type | Notes |
 |---|---|---|
 | `to` | `Avatar \| Group ?` | Narrowed by the subtype: an `Avatar` on `sent:im`, a `Group` on `sent:group`, absent on `sent:chat` |
-| `text` | `string` | |
-| `auto` | `bool` | Sent as an automatic response (IM dialog 20) |
-| `by` | `SentBy` | `operator`, `handler`, `rlv`, `bot` |
+| `text` | `string` | On `sent:chat`, the line as it went out: after RLV has shortened it |
+| `channel` | `channel?` | On `sent:chat`: the channel the line was said on. A line RLV redirects to two channels is two events |
+| `auto` | `bool` | Sent as an automatic response (IM dialog 20); always `false` on `sent:chat` |
+| `by` | `SentBy` | `operator`, `handler`, `rlv`, `bot`. On `sent:chat`, `operator` or `handler` |
+
+Built: `sent:im` and `sent:chat`. A refused line fires no `sent:chat`,
+and neither does chat that no command said: the bot's replies to RLV
+queries and its answers to dialogs. The volume is no field yet.
 
 `sent:im` is what lets a handler keep today's rule that the operator's own
 `im` to an avatar starts that avatar's autoreply pause again (see "Dependent
@@ -641,9 +684,9 @@ left side's type, so `$ev.amount >= 100` reads an `amount` and
 
 The first change needs `==` alone, for `$ev.offline == false`.
 
-All of the table is built. Of the numbers, `int`, `amount`, `duration`
-and `time` are: `float` and `channel` come with the first event that
-carries one (`state`, `dialog`). `$ev.fee` of `request:group` is the one
+All of the table is built. Of the numbers, `int`, `amount`, `channel`,
+`duration` and `time` are: `float` comes with the first event that
+carries one (`state`). `$ev.fee` of `request:group` is the one
 number of a built event that a comparison has a use for, and since
 `accept $ev` never pays, that use is `decline $ev` and telling someone;
 the comparisons are there for `money`, `state` and `distance`.
@@ -1019,13 +1062,26 @@ union on the left of `==` and `!=` against a `$` value of one of its
 members; and `amount` as a type of a parameter. It finishes the filter
 language as "Filters" has it, but for `float` and `channel`.
 
+After that, `add-scripted-chat`, which is built: the `chat` events for
+every handler, without the field `own` and without what RLV hides; the
+`sent:chat` event, and the family `sent` with the fields of both its
+events; the type `channel`; and `say`, `shout` and `whisper` in an
+action, with a channel only where the action writes one out.
+
 Decided to wait for later changes:
 
 - the replacement of the `perms autoaccept` command by scripted handlers
   (question 8);
-- further events for the `handler` command: `state`, with a rate limit of
-  its own (see "The avatar and its session"), `chat`, `money` and the
-  session's events; and with them `float` and `channel`;
+- further events for the `handler` command: the `group` events with
+  `sent:group`; `state`, with a rate limit of its own (see "The avatar
+  and its session"); `money` and the session's events; and with them
+  `float`;
+- the volume of a `sent:chat`, as an enum of its own;
+- whether a line of chat that RLV hides from the handlers is to be
+  hidden in the message log too, as a blocked instant message is. It is
+  recorded as it was said today, and the XMPP owners read it;
+- the name of a speaker that `shownames` hides, which a `chat` event
+  carries as an `im` event does;
 - further commands for an action;
 - `$me.state` and `$me.online`, and `$nearby` (`docs/objects.md`);
 - `handler NAME filter expression ...`;

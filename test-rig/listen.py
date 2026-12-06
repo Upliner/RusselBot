@@ -11,7 +11,7 @@ what is attached to it, which animations it plays and which sounds it
 triggers. Stands in for watching with a viewer. Start it while the bot is
 seated in Target, then use `rslbot ctl`.
 
-Usage: listen.py [SECONDS] [prim] [wear] [bare] [offer=N] [im=T1,T2,...] [text=TEXT] [as=owner|alt] [at=X,Y,Z]   (default: 30 seconds)
+Usage: listen.py [SECONDS] [prim] [wear] [bare] [offer=N] [im=T1,T2,...] [say=T1,T2,...] [text=TEXT] [as=owner|alt] [at=X,Y,Z]   (default: 30 seconds)
 
   prim      rez a box near the bot with the library script DefaultWithTouch,
             which says "Touched." when clicked, and print its UUID; the box
@@ -27,13 +27,19 @@ Usage: listen.py [SECONDS] [prim] [wear] [bare] [offer=N] [im=T1,T2,...] [text=T
   at=X,Y,Z  log in at that place in Target instead of 124, 128, 25
   im=T,...  T seconds after listening starts, send the bot the instant
             message "hello <T>", for each T given
-  text=TEXT send TEXT as each of those instant messages instead
+  say=T,... T seconds after listening starts, say "hello <T>" in local
+            chat, at normal volume on channel 0, for each T given. The text
+            goes out as it is: `/78 ask 1` is a line on channel 0 that
+            starts with a slash, where a viewer's chat bar would say
+            `ask 1` on channel 78
+  text=TEXT send, or say, TEXT as each of those instead
   as=alt    log in as `Rig Alt`, the rig's third account, instead of as
             `Rig Owner`
 
 Output lines:
   chat <type> <name>: <text>          im <name> <id>: <text>
   autoresponse <name> <id>: <text>    (dialog 20)      sent im: <text>
+  said: <text>                        (a line of `say=`)
   bot at <x> <y> <z> parent <local id>   (parent 0: not sitting on an object)
   teleport request from <name>: <text>   teleport offer from <name>: <text>
   touch prim <uuid>
@@ -59,6 +65,7 @@ BARE = "bare" in ARGS
 OFFER_AFTER = next((float(a[6:]) for a in ARGS if a.startswith("offer=")), None)
 AT = next((a[3:].split(",") for a in ARGS if a.startswith("at=")), ["124", "128", "25"])
 IM_AT = sorted(float(t) for a in ARGS if a.startswith("im=") for t in a[3:].split(",") if t)
+SAY_AT = sorted(float(t) for a in ARGS if a.startswith("say=") for t in a[4:].split(",") if t)
 BOT = uuid.UUID("7e570000-0000-4000-8000-0000000000b0")
 # SIT_GROUND and SIT_GROUND_CONSTRAINED, from OpenSim's avataranimations.xml.
 GROUND_SITS = {uuid.UUID("1c7600d6-661f-b87b-efe2-d7421eb93c86").bytes,
@@ -331,6 +338,13 @@ while time.time() < deadline:
         text = "hello %g" % after if IM_TEXT is None else IM_TEXT
         reply(BOT.bytes, text)
         print("sent im:", text, flush=True)
+    while SAY_AT and time.time() >= started + SAY_AT[0]:
+        after = SAY_AT.pop(0)
+        text = "hello %g" % after if IM_TEXT is None else IM_TEXT
+        # ChatFromViewer, without the wait of `say`, which would drop the
+        # chat that comes in meanwhile.
+        send(low(80), agent + session + text2(text) + bytes([1]) + struct.pack("<i", 0))
+        print("said:", text, flush=True)
     mid, payload = backlog.pop(0) if backlog else receive()
     if mid == ("H", 1):
         send(b"\x02", payload[:1], reliable=False)

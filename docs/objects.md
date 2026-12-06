@@ -13,14 +13,18 @@ for handlers written in Rust (`openspec/specs/bot-handlers`), and the
 change `add-placement-handler` what the `moved` and `placement` events
 carry, for the same handlers. The change `add-scripted-requests` has made the
 types of a request types a filter knows, and has built the lists. The
-change `add-filter-comparisons` has built "Order and text" and `$me`.
+change `add-filter-comparisons` has built "Order and text" and `$me`. The
+change `add-scripted-chat` has built the scalar `channel`.
 Everything else here is design, for later changes.
 
 Built:
 
 - The scalars `string`, `int`, `bool`, `uuid`, `duration`, `time`,
-  `amount` and `any`, with their written forms. An `amount` is compared
-  with an `amount` only, never with an `int`.
+  `amount`, `channel` and `any`, with their written forms. An `amount` is
+  compared with an `amount` only, never with an `int`, and so is a
+  `channel`, which `sent:chat` carries. A `channel` is no type of a
+  handler parameter: no command of an action takes one as a value, and a
+  test writes the number out.
 - The type `amount` of a handler parameter, beside `string`, `int`,
   `bool`, `duration`, `uuid` and `any`: what stands on the right of
   `$ev.fee <= $params.limit`.
@@ -34,11 +38,12 @@ Built:
   for the types below. `==` and `!=` take a union on their left when the
   right side is a `$` value of one of its members.
 - "Order and text" as it stands, for the types that are built: the order
-  of `int`, `amount`, `duration` and `time`, and the three tests on a
-  `string` with their `not` forms.
+  of `int`, `amount`, `channel`, `duration` and `time`, and the three
+  tests on a `string` with their `not` forms.
 - Of "Literals and `$` values": `$ev` and `$params`, a value put in as
   one argument that is never read again as text, and its type checked
-  against the argument's.
+  against the argument's. `say` in an action reads its first written
+  word for a channel and no `$` value, as that section asks.
 - `$me`, the bot's own avatar, of the type `Avatar`, with `uuid`, `name`
   and `display_name` (see "`$me`").
 - `Avatar`; `Object` with `uuid`, `name`, `owner` and `claimed_owner`;
@@ -63,7 +68,8 @@ Built:
   its fields are. An `Experience` is written and compared by its UUID.
 - "Lists" and "Lists the bot keeps" as they stand.
 
-Not built: `float` and `channel`, and so their order; a `list<T>` as a
+Not built: `float`, and so its order; `channel` as the type of a
+parameter; a `list<T>` as a
 handler parameter or as an argument of a command; the other enums; casts;
 `$me.state` and `$me.online`; `$nearby`; `state` and `online` of an
 `Avatar`; `AvatarState`,
@@ -90,7 +96,7 @@ shape and says which code it stands for.
 | `duration` | A span of time of at most 365 days | `90s`, `1h30m`, `0` | `autoreply::parse_duration` |
 | `time` | A moment, in seconds since 1970 | not written | `u64` in `Record`, `Transaction` |
 | `amount` | A sum of L$, 0 to 2147483647 | `250` | `payments::MAX_AMOUNT` |
-| `channel` | A chat channel, 32 bits with a sign | `0`, `-5` | `i32` in `Dialog` |
+| `channel` | A chat channel, 32 bits with a sign | `0`, `-5` | `i32` in `events::SentChat`, in `Dialog` |
 | an enum | One of a closed set of names; each set is a type with a name of its own (see "Enums") | `say` | the `name()` of a `Kind` enum |
 | `list<T>` | Values of one type, in order | not written; a list with a name is made with `list` (see "Lists") | `Vec<T>` |
 | `any` | A value of any type; the default of a handler parameter | | |
@@ -215,8 +221,8 @@ holds only on a yes or a no that its operator asks for. Not decided is an
 absent side, two values of different types, and for text an empty text on
 the right, which a `$` value can still give when an event arrives: so
 `not contains` on an absent text and on an empty parameter does not hold
-either. `float` and `channel` join the types with an order when an event
-carries one.
+either. `channel` has its order since `sent:chat` carries one; `float`
+joins the types with an order when an event carries one.
 
 ### Literals and `$` values
 
@@ -234,6 +240,10 @@ way a viewer's chat bar does, so `/1 hello` goes to channel 1. If
 `say $ev.text` read its argument that way, whoever sends the bot `/1 ...`
 could make it speak on a channel that scripts listen to. A `string` value is
 said as it is.
+
+Built so: in an action, the first word of `say` is read as the chat bar
+reads it only when it is written out, `//` is refused there, and no word
+of `shout` and `whisper` is read at all.
 
 Decided: explicit casts (`avatar($x)`, `$x as Avatar`) wait for a later
 change. Until then a handler passes on only what an event already has in
@@ -474,7 +484,7 @@ A scripted object: a prim or linkset in the region, or an attachment.
 |---|---|---|
 | `uuid` | `uuid?` | Absent where the grid does not say which object it was: an object's inventory offer, some instant messages of objects |
 | `name` | `string` | |
-| `owner` | `Avatar \| Group ?` | Present only when the simulator has said who owns the object |
+| `owner` | `Avatar \| Group ?` | Present only when the simulator has said who owns the object. Local chat does not say whether a group owns it: on a `chat` event the owner is an `Avatar` of the UUID the simulator gives, a group's among them |
 | `claimed_owner` | `string?` | The owner's name as the request itself gives it, when the simulator has not confirmed it. For the log; it matches nothing |
 | `placement` | `Placement?` | `hud`, `worn`, `worn_by`, `in_world`; absent when the simulator has not described the object |
 | `distance` | `float?` | Metres from the avatar, when the simulator has described the object |

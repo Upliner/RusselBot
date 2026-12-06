@@ -13,7 +13,7 @@ mod lists;
 
 use lists::Lists;
 use russel_core::autoreply::{self, format_duration, parse_duration};
-use russel_core::commands::Origin;
+use russel_core::commands::{self, Origin, Prefix};
 use russel_core::config::Config;
 use russel_core::control::{AutoreplyRequest, FilterOp, HandlerForm, HandlerRequest, ImType, ListRequest, OpKind, Request, Response};
 use russel_core::events::{self, Event, EventDef, Key, Place, Record, Type, Value};
@@ -36,8 +36,8 @@ const AUTOREPLY: &str = "autoreply";
 const MAX_NAME: usize = 32;
 
 /// The commands an action may use, as an error lists them.
-const ACTION_COMMANDS: &str = "an action may use `im`, `accept $ev` and `decline $ev` in a handler for a request, \
-     and `handler NAME pause start` and `handler NAME pause reset` on its own family";
+const ACTION_COMMANDS: &str = "an action may use `im`, `say`, `shout` and `whisper`, `accept $ev` and `decline $ev` in a \
+     handler for a request, and `handler NAME pause start` and `handler NAME pause reset` on its own family";
 
 /// What stands on the right of `in` and `not in`, as an error says it.
 const LIST_SIDE: &str = "the right of `in` and `not in` is a list's name, `$friends` or `$groups`";
@@ -262,6 +262,19 @@ struct Check {
 enum Command {
     /// `im [--type TYPE] AVATAR MESSAGE...`
     Im { kind: ImType, to: Word, text: Vec<Word> },
+    /// `say [/CHANNEL] WORD...`, `shout WORD...` or `whisper WORD...`:
+    /// one line of local chat.
+    Say {
+        /// The command as it was written: `say`, `shout` or `whisper`.
+        name: &'static str,
+        /// What the first word of `say` named, as it was written: `/5`,
+        /// `/shout`. None where it named nothing.
+        prefix: Option<String>,
+        channel: i32,
+        /// 0 whisper, 1 say, 2 shout.
+        volume: u8,
+        text: Vec<Word>,
+    },
     /// `handler NAME pause start KEY...`
     PauseStart { handler: String, keys: Vec<Word> },
     /// `handler NAME pause reset`
@@ -293,6 +306,13 @@ impl fmt::Display for Step {
                     write!(f, "--type {} ", kind.name())?;
                 }
                 write!(f, "{to} {}", words(text))
+            }
+            Command::Say { name, prefix, text, .. } => {
+                f.write_str(name)?;
+                if let Some(prefix) = prefix {
+                    write!(f, " {prefix}")?;
+                }
+                write!(f, " {}", words(text))
             }
             Command::PauseStart { handler, keys } if keys.is_empty() => write!(f, "handler {handler} pause start"),
             Command::PauseStart { handler, keys } => write!(f, "handler {handler} pause start {}", words(keys)),
@@ -712,6 +732,7 @@ impl Handlers {
                     text: values(text)?,
                 }
             }
+            [said @ ("say" | "shout" | "whisper"), ref rest @ ..] => Handlers::read_say(said, values(rest)?)?,
             ["handler", target, ref form @ ..] => {
                 if base(target) != base(name) {
                     return Err(format!(
@@ -754,6 +775,65 @@ impl Handlers {
             [other, ..] => return Err(format!("`{other}` is no command for an action; {ACTION_COMMANDS}")),
         };
         Ok(Step { attempt, command })
+    }
+
+    /// Reads `say`, `shout` or `whisper` of an action with these words.
+    /// The first word of `say`, when it is written out, is read as the
+    /// chat bar reads the start of a message: for a channel, `/shout` or
+    /// `/whisper`. Nothing else is read that way: no value, and no word
+    /// of `shout` or `whisper`.
+    fn read_say(said: &str, mut text: Vec<Word>) -> Result<Command, String> {
+        let (name, mut volume) = match said {
+            "shout" => ("shout", commands::SHOUT),
+            "whisper" => ("whisper", commands::WHISPER),
+            _ => ("say", commands::SAY),
+        };
+        let (mut channel, mut prefix) = (0, None);
+        let first = match text.first() {
+            Some(Word::Literal(first)) if name == "say" => Some(first.clone()),
+            _ => None,
+        };
+        if let Some(first) = first {
+            match commands::chat_prefix(&first)? {
+                Prefix::Last(_) => {
+                    return Err(
+                        "`//` stands for the channel the operator's `say` used last, which an action neither uses nor \
+                         changes: write the channel out, as in `say /5 ...`"
+                            .to_string(),
+                    )
+                }
+                // The word named a channel or a volume: what is left of
+                // it, if anything, stays the first word of the text.
+                Prefix::On {
+                    channel: named,
+                    volume: loud,
+                    rest,
+                } if rest.len() < first.len() => {
+                    prefix = Some(first[..first.len() - rest.len()].trim_end().to_string());
+                    (channel, volume) = (named, loud);
+                    match rest.is_empty() {
+                        true => {
+                            text.remove(0);
+                        }
+                        false => text[0] = Word::Literal(rest.to_string()),
+                    }
+                }
+                Prefix::On { .. } => {}
+            }
+        }
+        if text.is_empty() {
+            return Err(match prefix {
+                Some(prefix) => format!("there is no text to say after `{prefix}`: `say {prefix} WORD...`"),
+                None => format!("`{name}` takes a message: `{name} WORD...`"),
+            });
+        }
+        Ok(Command::Say {
+            name,
+            prefix,
+            channel,
+            volume,
+            text,
+        })
     }
 
     fn im_form() -> String {
@@ -1045,11 +1125,25 @@ impl Handlers {
                 Command::Im { to, text, .. } => {
                     if events::covers("sent", handler.event.name) {
                         return Err(fail(
-                            "a handler for `sent` sends no instant message: each one it sent would fire it again".to_string(),
+                            "a handler for `sent` sends no instant message: what it sent would fire it, or another \
+                             handler for `sent`, again"
+                                .to_string(),
                         ));
                     }
                     if !matches!(to, Word::Literal(_)) {
                         Handlers::fits(to, ty(to).map_err(fail)?, Type::Avatar).map_err(fail)?;
+                    }
+                    for word in text.iter().filter(|word| !matches!(word, Word::Literal(_))) {
+                        Handlers::fits(word, ty(word).map_err(fail)?, Type::String).map_err(fail)?;
+                    }
+                }
+                Command::Say { text, .. } => {
+                    if events::covers("sent", handler.event.name) {
+                        return Err(fail(
+                            "a handler for `sent` says nothing: what it said would fire it, or another handler for \
+                             `sent`, again"
+                                .to_string(),
+                        ));
                     }
                     for word in text.iter().filter(|word| !matches!(word, Word::Literal(_))) {
                         Handlers::fits(word, ty(word).map_err(fail)?, Type::String).map_err(fail)?;
@@ -1612,6 +1706,46 @@ impl Handlers {
                 Some(Job {
                     handler: handler.name.clone(),
                     request: Request::Im { to, text, kind: *kind },
+                    reply,
+                    standing: Standing::Held,
+                })
+            }
+            Command::Say {
+                name,
+                prefix,
+                channel,
+                volume,
+                text,
+            } => {
+                // The words joined into one line. A value is said as it
+                // is: nothing of it is read for a channel.
+                let mut parts = Vec::new();
+                for word in text {
+                    match word.get(&event, &me, &handler.params) {
+                        Value::Text(part) => parts.push(part),
+                        _ => return self.give_up(index, &absent(word)),
+                    }
+                }
+                let text = parts.join(" ");
+                let written = match prefix {
+                    Some(prefix) => format!("{name} {prefix}"),
+                    None => name.to_string(),
+                };
+                let (reply, answer) = mpsc::channel();
+                let running = handler.running.as_mut()?;
+                running.flight = Some(Flight {
+                    answer,
+                    described: format!("{written} {text}"),
+                    attempt: step.attempt,
+                    answered: None,
+                });
+                Some(Job {
+                    handler: handler.name.clone(),
+                    request: Request::Chat {
+                        channel: *channel,
+                        volume: *volume,
+                        text,
+                    },
                     reply,
                     standing: Standing::Held,
                 })

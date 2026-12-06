@@ -44,9 +44,10 @@ const JOB_GRACE: Duration = Duration::from_secs(3);
 /// A teleport offer's message travels in a one-byte-length field.
 const MAX_OFFER_TEXT: usize = 254;
 
-const WHISPER: u8 = 0;
-const SAY: u8 = 1;
-const SHOUT: u8 = 2;
+/// The volumes of local chat, as the simulator numbers them.
+pub const WHISPER: u8 = 0;
+pub const SAY: u8 = 1;
+pub const SHOUT: u8 = 2;
 
 /// A `say` message after chat-bar parsing.
 #[derive(Debug, PartialEq)]
@@ -67,6 +68,45 @@ fn check_text(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What the start of a `say` message names, read off one word.
+#[derive(Debug, PartialEq)]
+pub enum Prefix<'w> {
+    /// `//`: the channel used last, with what follows the two slashes.
+    Last(&'w str),
+    /// A channel and a volume, with what is left of the word: all of it
+    /// for a word that names neither, `/me` among them.
+    On { channel: i32, volume: u8, rest: &'w str },
+}
+
+/// Reads the prefix off `word` the way a viewer's chat bar reads the
+/// start of a message: `/N` names a channel, with what follows the
+/// number left over; `//` the channel used last; `/shout` and `/whisper`,
+/// alone or with a space after them, the volume.
+pub fn chat_prefix(word: &str) -> Result<Prefix<'_>, String> {
+    let on = |channel, volume, rest| Ok(Prefix::On { channel, volume, rest });
+    // The volume word by itself, or with a space and more after it.
+    let loud = |name: &str| match word.strip_prefix(name)? {
+        "" => Some(""),
+        rest => rest.strip_prefix(' '),
+    };
+    let digits = word
+        .strip_prefix('/')
+        .map_or(0, |rest| rest.bytes().take_while(u8::is_ascii_digit).count());
+    if let Some(rest) = word.strip_prefix("//") {
+        Ok(Prefix::Last(rest))
+    } else if digits > 0 {
+        let (number, rest) = word[1..].split_at(digits);
+        let channel = number.parse().map_err(|_| format!("channel {number} is out of range"))?;
+        on(channel, SAY, rest.trim_start())
+    } else if let Some(rest) = loud("/shout") {
+        on(0, SHOUT, rest)
+    } else if let Some(rest) = loud("/whisper") {
+        on(0, WHISPER, rest)
+    } else {
+        on(0, SAY, word)
+    }
+}
+
 /// Reads the start of `message` the way a viewer's chat bar does: `/N` names
 /// a channel, `//` the channel used last, `/shout ` and `/whisper ` the
 /// volume. Everything else, `/me` included, is the text itself.
@@ -76,21 +116,12 @@ pub fn parse_chat(message: &str, last_channel: i32) -> Result<Chat, String> {
         chat_type,
         text: text.to_string(),
     };
-    let digits = message
-        .strip_prefix('/')
-        .map_or(0, |rest| rest.bytes().take_while(u8::is_ascii_digit).count());
-    let parsed = if let Some(rest) = message.strip_prefix("//") {
-        chat(last_channel, SAY, rest)
-    } else if digits > 0 {
-        let (number, rest) = message[1..].split_at(digits);
-        let channel = number.parse().map_err(|_| format!("channel {number} is out of range"))?;
-        chat(channel, SAY, rest.trim_start())
-    } else if let Some(rest) = message.strip_prefix("/shout ") {
-        chat(0, SHOUT, rest)
-    } else if let Some(rest) = message.strip_prefix("/whisper ") {
-        chat(0, WHISPER, rest)
-    } else {
-        chat(0, SAY, message)
+    let parsed = match chat_prefix(message)? {
+        // A message that is a volume word and nothing else is the text
+        // itself: the chat bar reads the word only with a space after it.
+        Prefix::On { volume, .. } if volume != SAY && !message.contains(' ') => chat(0, SAY, message),
+        Prefix::Last(rest) => chat(last_channel, SAY, rest),
+        Prefix::On { channel, volume, rest } => chat(channel, volume, rest),
     };
     check_text(&parsed.text)?;
     Ok(parsed)
@@ -221,6 +252,16 @@ pub struct Move {
     pub to: Option<Location>,
     /// What a `sit` command names; none for the ground.
     pub object: Option<Uuid>,
+}
+
+/// A line of chat that a `say`, `shout` or `whisper` command handed to
+/// the simulator connection, as it went out.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Said {
+    pub channel: i32,
+    pub text: String,
+    /// Whose command it was.
+    pub origin: Origin,
 }
 
 /// A request that began to wait: the bot hands its event to the
@@ -841,6 +882,9 @@ pub struct Commands {
     /// The movements the commands began since `take_moves` was last
     /// asked, in their order.
     moves: Vec<Move>,
+    /// The lines of chat `say`, `shout` and `whisper` commands handed to
+    /// the simulator since `take_said` was last asked, in their order.
+    said: Vec<Said>,
     /// Inventory jobs under way, by their id.
     jobs: HashMap<u64, Pending>,
     job_ids: u64,
@@ -974,6 +1018,7 @@ impl Commands {
             owner_lookups: HashSet::new(),
             origin: Origin::Operator,
             moves: Vec::new(),
+            said: Vec::new(),
             jobs: HashMap::new(),
             job_ids: 0,
             notes: HashMap::new(),
@@ -1080,8 +1125,11 @@ impl Commands {
         let command = request.name();
         let done = match request {
             Request::Say(message) => self.say(&message, grid, now),
-            Request::Shout(message) => self.say_plainly(SHOUT, &message, grid, now),
-            Request::Whisper(message) => self.say_plainly(WHISPER, &message, grid, now),
+            Request::Shout(message) => self.say_plainly(0, SHOUT, &message, grid, now),
+            Request::Whisper(message) => self.say_plainly(0, WHISPER, &message, grid, now),
+            // An action's chat: it neither uses nor changes the channel
+            // that `//` stands for.
+            Request::Chat { channel, volume, text } => self.say_plainly(channel, volume, &text, grid, now),
             Request::Im { to, text, kind } => {
                 // What `default` stands for is the origin's to say.
                 let auto = match kind {
@@ -1175,6 +1223,12 @@ impl Commands {
         !self.take_moves().is_empty()
     }
 
+    /// The lines of chat the commands handed to the simulator since this
+    /// was last asked: each is a `sent:chat` event for the handlers.
+    pub fn take_said(&mut self) -> Vec<Said> {
+        std::mem::take(&mut self.said)
+    }
+
     /// The command that is being carried out began a movement.
     fn moved(&mut self, kind: MoveKind, to: Option<Location>, object: Option<Uuid>) {
         let origin = self.origin;
@@ -1195,12 +1249,18 @@ impl Commands {
         let spoken = spoken.map_err(|refusal| self.refused(refusal))?;
         for said in &spoken.utterances {
             grid.say(said.channel, said.volume, &said.text, now)?;
+            // What went out is noted for the bot, which fires its event.
+            self.said.push(Said {
+                channel: said.channel,
+                text: said.text.clone(),
+                origin: self.origin,
+            });
             let how = match said.volume {
                 WHISPER => "whispered",
                 SHOUT => "shouted",
                 _ => "said",
             };
-            crate::info!("control: {how} on channel {}: {}", said.channel, said.text);
+            self.tell(format!("{}: {how} on channel {}: {}", self.origin.tag(), said.channel, said.text));
         }
         for change in &spoken.changes {
             crate::info!("rlv: say: {change}");
@@ -1208,11 +1268,19 @@ impl Commands {
         Ok(Done::Answer((!spoken.changes.is_empty()).then(|| spoken.changes.join("; "))))
     }
 
-    /// `shout` and `whisper`: the message as it is, on channel 0.
-    fn say_plainly<G: Grid>(&mut self, chat_type: u8, message: &str, grid: Option<&mut G>, now: Instant) -> Result<Done, String> {
+    /// `shout` and `whisper`, and the chat of an action: the message as
+    /// it is, on this channel and at this volume.
+    fn say_plainly<G: Grid>(
+        &mut self,
+        channel: i32,
+        chat_type: u8,
+        message: &str,
+        grid: Option<&mut G>,
+        now: Instant,
+    ) -> Result<Done, String> {
         check_text(message)?;
         let chat = Chat {
-            channel: 0,
+            channel,
             chat_type,
             text: message.to_string(),
         };
@@ -3938,6 +4006,251 @@ mod tests {
         rig.grid.offline = false;
         rig.say("//after");
         assert_eq!(rig.calls(), [Call::Say(0, SAY, "after".into())]);
+    }
+
+    #[test]
+    fn the_prefix_of_a_word_is_read_as_the_chat_bar_reads_it() {
+        let on = |channel, volume, rest| Ok(Prefix::On { channel, volume, rest });
+        // A channel, with what follows the number left over.
+        assert_eq!(chat_prefix("/5"), on(5, SAY, ""));
+        assert_eq!(chat_prefix("/5open"), on(5, SAY, "open"));
+        assert_eq!(chat_prefix("/5 open the door"), on(5, SAY, "open the door"));
+        assert_eq!(chat_prefix("/0"), on(0, SAY, ""));
+        assert_eq!(chat_prefix("/2147483647"), on(i32::MAX, SAY, ""));
+        // The volume, by the word alone or with a space after it.
+        assert_eq!(chat_prefix("/shout"), on(0, SHOUT, ""));
+        assert_eq!(chat_prefix("/whisper"), on(0, WHISPER, ""));
+        assert_eq!(chat_prefix("/shout over here"), on(0, SHOUT, "over here"));
+        assert_eq!(chat_prefix("/whisper psst"), on(0, WHISPER, "psst"));
+        // The channel used last is a case of its own.
+        assert_eq!(chat_prefix("//x"), Ok(Prefix::Last("x")));
+        assert_eq!(chat_prefix("//"), Ok(Prefix::Last("")));
+        assert_eq!(chat_prefix("//5"), Ok(Prefix::Last("5")));
+        // Everything else is the word itself, an emote too.
+        for word in ["/me", "/me waves", "hello", "/shouting", "/whispers", "/-5", "/", "", "5", "/dance"] {
+            assert_eq!(chat_prefix(word), on(0, SAY, word), "{word:?}");
+        }
+        // A channel out of range is an error.
+        assert!(chat_prefix("/2147483648").unwrap_err().contains("2147483648"));
+        assert!(chat_prefix("/99999999999999999999x").unwrap_err().contains("out of range"));
+    }
+
+    // ------------------------------------------------- the chat of an action
+
+    const HELD: Origin = Origin::Handler(Standing::Held);
+
+    impl Rig {
+        /// A line an action says, as a command of a handler.
+        fn act(&mut self, channel: i32, volume: u8, text: &str) -> Receiver<Response> {
+            let (reply, answer) = mpsc::channel();
+            let request = Request::Chat {
+                channel,
+                volume,
+                text: text.to_string(),
+            };
+            self.commands.handle_from(HELD, request, reply, Some(&mut self.grid), self.now);
+            answer
+        }
+
+        /// The collar holds this restriction on the stand-in.
+        fn collar_holds(&mut self, text: &str) {
+            let (behaviour, option) = match text.split_once(':') {
+                Some((behaviour, option)) => (behaviour, Some(option)),
+                None => (text, None),
+            };
+            let collar = Who::Object(Uuid::from_bytes([0xC0; 16]));
+            self.grid.kept.set(collar, "Collar", behaviour, option);
+        }
+
+        /// The lines of chat noted since the last look: channel and text.
+        fn noted(&mut self) -> Vec<(i32, String, Origin)> {
+            let said = self.commands.take_said();
+            said.into_iter().map(|said| (said.channel, said.text, said.origin)).collect()
+        }
+    }
+
+    #[test]
+    fn an_actions_chat_leaves_the_operators_channel_alone() {
+        // Scenario "The operator's channel is left alone" of "The channel
+        // of an action's chat".
+        let mut rig = Rig::new();
+        assert_eq!(rig.say("/7 first").try_recv(), Ok(Response::Ok(None)));
+        assert_eq!(rig.act(5, SAY, "open").try_recv(), Ok(Response::Ok(None)));
+        assert_eq!(rig.say("//second").try_recv(), Ok(Response::Ok(None)));
+        assert_eq!(
+            rig.calls(),
+            [
+                Call::Say(7, SAY, "first".into()),
+                Call::Say(5, SAY, "open".into()),
+                Call::Say(7, SAY, "second".into()),
+            ]
+        );
+        // And it does not use it: the text is said as it is, a `//` and a
+        // channel in it too.
+        rig.act(0, SAY, "//x");
+        rig.act(0, SHOUT, "/3 loud");
+        rig.act(0, WHISPER, "/shout psst");
+        assert_eq!(
+            rig.calls(),
+            [
+                Call::Say(0, SAY, "//x".into()),
+                Call::Say(0, SHOUT, "/3 loud".into()),
+                Call::Say(0, WHISPER, "/shout psst".into()),
+            ]
+        );
+        rig.say("//third");
+        assert_eq!(rig.calls(), [Call::Say(7, SAY, "third".into())]);
+    }
+
+    #[test]
+    fn an_actions_chat_is_checked_as_say_checks_its_text() {
+        let mut rig = Rig::new();
+        let long = "x".repeat(1024);
+        // The texts `say` gives.
+        let (too_long, empty) = (error(&rig.say(&long)), error(&rig.say("/5")));
+        assert_eq!(too_long, "the text is 1024 bytes long; the limit is 1023");
+        assert_eq!(empty, "there is no text to send");
+        assert_eq!(error(&rig.act(0, SAY, &long)), too_long);
+        assert_eq!(error(&rig.act(5, SAY, "")), empty);
+        assert_eq!(error(&rig.act(0, SHOUT, "   ")), empty);
+        assert_eq!(rig.act(0, SAY, &"x".repeat(1023)).try_recv(), Ok(Response::Ok(None)));
+        assert_eq!((rig.calls().len(), rig.noted().len()), (1, 1));
+        // Refused while it cannot be sent, as `say` is.
+        rig.grid.offline = true;
+        assert_eq!(error(&rig.act(0, SAY, "hello")), NOT_CONNECTED);
+        let (reply, answer) = mpsc::channel();
+        let request = Request::Chat {
+            channel: 0,
+            volume: SAY,
+            text: "hello".into(),
+        };
+        rig.commands.handle_from(HELD, request, reply, None::<&mut FakeGrid>, rig.now);
+        assert_eq!(error(&answer), NOT_CONNECTED);
+        assert_eq!((rig.calls(), rig.noted()), (vec![], vec![]));
+        // It is named as the command that says the same.
+        let named = |volume| {
+            let text = String::new();
+            Request::Chat { channel: 0, volume, text }.name()
+        };
+        assert_eq!([named(WHISPER), named(SAY), named(SHOUT)], ["whisper", "say", "shout"]);
+    }
+
+    #[test]
+    fn every_line_handed_to_the_grid_is_noted_with_its_channel_and_whose_it_was() {
+        let mut rig = Rig::new();
+        rig.say("hello there");
+        rig.say("/5 open");
+        rig.run(Request::Shout("over here".into()));
+        rig.run(Request::Whisper("psst".into()));
+        rig.act(0, SAY, "hi");
+        assert_eq!(
+            rig.noted(),
+            [
+                (0, "hello there".to_string(), Origin::Operator),
+                (5, "open".to_string(), Origin::Operator),
+                (0, "over here".to_string(), Origin::Operator),
+                (0, "psst".to_string(), Origin::Operator),
+                (0, "hi".to_string(), HELD),
+            ]
+        );
+        // They are taken once.
+        assert_eq!(rig.noted(), []);
+        // A refused line leaves none: no text, no simulator, and RLV.
+        rig.say("/5");
+        rig.grid.offline = true;
+        rig.say("hello");
+        rig.grid.offline = false;
+        rig.collar_holds("sendchat");
+        assert!(error(&rig.say("hello")).contains("sendchat"));
+        assert!(error(&rig.act(0, SAY, "hello")).contains("sendchat"));
+        assert_eq!(rig.noted(), []);
+        rig.calls();
+        // A line RLV redirects to two channels is two, as it went out,
+        // and none on channel 0.
+        let mut rig = Rig::new();
+        rig.collar_holds("redirchat:8");
+        rig.collar_holds("redirchat:9");
+        rig.say("hello");
+        assert_eq!(rig.calls(), [Call::Say(8, SAY, "hello".into()), Call::Say(9, SAY, "hello".into())]);
+        assert_eq!(
+            rig.noted(),
+            [
+                (8, "hello".to_string(), Origin::Operator),
+                (9, "hello".to_string(), Origin::Operator)
+            ]
+        );
+        // What RLV shortens is noted as it went out.
+        let mut rig = Rig::new();
+        rig.collar_holds("sendchat");
+        rig.say("/me walks all the way across the room and sits down");
+        assert_eq!(rig.noted(), [(0, "/me walks all the way across t".to_string(), Origin::Operator)]);
+    }
+
+    #[test]
+    fn what_the_bot_says_without_a_command_is_not_noted() {
+        // An answer to an RLV query goes out on its channel...
+        let mut rig = Rig::new();
+        let issuer = crate::rlv::Issuer {
+            id: Uuid::from_bytes([7; 16]),
+            name: "Collar".to_string(),
+            operator: false,
+        };
+        let [Ok(query)] = &crate::rlv::parse("@versionnum=2222")[..] else {
+            panic!("one command");
+        };
+        let step = crate::rlv::deal(query, &issuer, &mut rig.commands, Some(&mut rig.grid), rig.now);
+        assert!(matches!(step, crate::rlv::Step::Said(_)), "{step:?}");
+        assert!(matches!(&rig.calls()[..], [Call::Say(2222, SAY, _)]));
+        assert_eq!(rig.noted(), []);
+        // ...and so does the answer to a dialog, on channel 0 too.
+        rig.commands.dialog_received(crate::dialogs::testing::menu(0, &["Red", "Green"]));
+        let answer = Request::Dialog(crate::control::DialogRequest::Answer {
+            which: "1".into(),
+            label: "Green".into(),
+            index: None,
+        });
+        let (answer, _) = rig.run(answer);
+        assert!(matches!(answer.try_recv(), Ok(Response::Ok(Some(_)))));
+        assert!(matches!(&rig.calls()[..], [Call::AnswerDialog(_, 0, 1, label)] if label == "Green"));
+        assert_eq!(rig.noted(), []);
+    }
+
+    #[test]
+    fn a_line_of_chat_is_logged_with_the_tag_of_whose_command_it_was() {
+        let mut rig = Rig::new();
+        rig.commands.take_told();
+        // The operator's lines are what they always were.
+        rig.say("hello there");
+        rig.say("/5 open");
+        rig.run(Request::Shout("over here".into()));
+        rig.run(Request::Whisper("psst".into()));
+        assert_eq!(
+            rig.commands.take_told(),
+            [
+                "control: said on channel 0: hello there",
+                "control: said on channel 5: open",
+                "control: shouted on channel 0: over here",
+                "control: whispered on channel 0: psst",
+            ]
+        );
+        // The exempt command and the page's are the operator's too.
+        for origin in [Origin::Exempt, Origin::Page] {
+            let (reply, _answer) = mpsc::channel();
+            rig.commands
+                .handle_from(origin, Request::Say("hi".into()), reply, Some(&mut rig.grid), rig.now);
+            assert_eq!(rig.commands.take_told(), ["control: said on channel 0: hi"]);
+        }
+        // Scenario "A handler's line" of "An action's chat in the
+        // operator log": `handler` in place of `control`.
+        rig.act(0, SAY, "hello");
+        rig.act(5, SHOUT, "open");
+        assert_eq!(
+            rig.commands.take_told(),
+            ["handler: said on channel 0: hello", "handler: shouted on channel 5: open"]
+        );
+        // A refused line is no line of this kind.
+        rig.act(0, SAY, "");
+        assert_eq!(rig.commands.take_told(), [] as [&str; 0]);
     }
 
     #[test]

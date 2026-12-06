@@ -226,6 +226,12 @@ const ENFORCED: &[&str] = &[
     "recvim",
     "recvim_sec",
     "recvimfrom",
+    "recvchat",
+    "recvchat_sec",
+    "recvchatfrom",
+    "recvemote",
+    "recvemote_sec",
+    "recvemotefrom",
     "setgroup",
     "unsit",
     "sit",
@@ -290,12 +296,6 @@ const KEPT: &[&str] = &[
     "camavdist",
     "camtextures",
     "setcam_textures",
-    "recvchat",
-    "recvchat_sec",
-    "recvchatfrom",
-    "recvemote",
-    "recvemote_sec",
-    "recvemotefrom",
     "sendgesture",
     "standtp",
     "viewnote",
@@ -331,6 +331,11 @@ const KEPT: &[&str] = &[
     "setenv",
     "allowidle",
 ];
+
+/// Whether a line of chat is an emote: it starts with `/me ` or `/me'`.
+pub fn is_emote(text: &str) -> bool {
+    text.starts_with("/me ") || text.starts_with("/me'")
+}
 
 /// What a restriction the bot keeps does to it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1018,6 +1023,28 @@ impl<'a> Limits<'a> {
         Limits::ok(self.names("recvimfrom", from))
     }
 
+    /// A line of local chat that `speaker` said, an avatar or an object,
+    /// whose owner as the simulator gives it is `owner` for an object
+    /// that has one: whether the avatar hears it. An emote is judged by
+    /// `recvemote` and `recvemotefrom` only, any other line by `recvchat`
+    /// and `recvchatfrom` only. `recvchat` and `recvemote` are in force
+    /// against the speaker, an object by its own UUID; `recvchatfrom` and
+    /// `recvemotefrom` hide a speaker they name and an object whose
+    /// owner they name. What a script says to its owner or to the avatar
+    /// alone is not asked about here: nothing hides it.
+    pub fn hears(&self, speaker: Uuid, owner: Option<Uuid>, emote: bool) -> Result<(), Refusal> {
+        let (all, from) = match emote {
+            true => ("recvemote", "recvemotefrom"),
+            false => ("recvchat", "recvchatfrom"),
+        };
+        Limits::ok(self.against(all, Target::Id(speaker)))?;
+        Limits::ok(self.names(from, Target::Id(speaker)))?;
+        match owner {
+            Some(owner) => Limits::ok(self.names(from, Target::Id(owner))),
+            None => Ok(()),
+        }
+    }
+
     /// A line said in the chat of `group`: refused by `sendim`, unless an
     /// exception names the group or all groups, and by `sendimto` naming
     /// it. `startim` and `startimto` are about avatars only.
@@ -1303,7 +1330,7 @@ impl<'a> Limits<'a> {
             turn(&mut volume, WHISPER, self.in_force("chatnormal"));
         }
         // Redirection, which takes the text off channel 0.
-        let emote = text.starts_with("/me ") || text.starts_with("/me'");
+        let emote = is_emote(text);
         let redirected = self.redirections(if emote { "rediremote" } else { "redirchat" });
         if !redirected.is_empty() {
             let mut closed = None;
@@ -2504,7 +2531,7 @@ mod tests {
         all.sort_unstable();
         all.dedup();
         assert_eq!(all.len(), count, "a behaviour is listed twice");
-        assert_eq!((ENFORCED.len(), KEPT.len()), (58, 59));
+        assert_eq!((ENFORCED.len(), KEPT.len()), (64, 53));
         for behaviour in [
             "sendchat",
             "unsit",
@@ -2514,12 +2541,19 @@ mod tests {
             "touchfar",
             "recvim",
             "recvimfrom",
+            // What a handler hears of local chat.
+            "recvchat",
+            "recvchat_sec",
+            "recvchatfrom",
+            "recvemote",
+            "recvemote_sec",
+            "recvemotefrom",
         ] {
             assert_eq!(effect(behaviour), Some(Effect::Enforced), "{behaviour}");
         }
         // `tplm` holds the `tplm` command.
         assert_eq!(effect("tplm"), Some(Effect::Enforced));
-        for behaviour in ["showloc", "recvchat", "standtp", "fly", "allowidle"] {
+        for behaviour in ["showloc", "sendgesture", "standtp", "fly", "allowidle"] {
             assert_eq!(effect(behaviour), Some(Effect::Kept), "{behaviour}");
         }
         for behaviour in ["notify", "frobnicate", "clear", "getstatus", "Detach", ""] {
@@ -2825,6 +2859,99 @@ mod tests {
         assert!(limits(&store).recvim(john).is_ok());
         // Nothing while no store is in force.
         assert!(Limits::none().recvim(jane).is_ok());
+    }
+
+    #[test]
+    fn chat_from_some_speakers_is_not_heard() {
+        let (jane, john, ticker) = (id(1), id(2), id(3));
+        let excepted = format!("recvchat:{jane}");
+        // Nothing is hidden while nothing is held, or no store is in force.
+        assert!(limits(&collared(&[])).hears(jane, None, false).is_ok());
+        assert!(Limits::none().hears(jane, None, false).is_ok());
+        // Scenario "Chat hidden" of "Chat the avatar hears".
+        let store = collared(&["recvchat"]);
+        assert_eq!(limits(&store).hears(jane, None, false).unwrap_err().rule, "recvchat");
+        // Scenario "An object": it is hidden like an avatar, whoever
+        // owns it.
+        assert_eq!(limits(&store).hears(ticker, Some(jane), false).unwrap_err().rule, "recvchat");
+        assert!(limits(&store).hears(ticker, None, false).is_err());
+        // Scenario "Exception": from anyone against the plain restriction.
+        let store = holding(&[(holder(COLLAR), "recvchat"), (holder(CUFF), &excepted)]);
+        assert!(limits(&store).hears(jane, None, false).is_ok());
+        assert!(limits(&store).hears(john, None, false).is_err());
+        // The exception is for the speaker: not for what Jane owns...
+        assert!(limits(&store).hears(ticker, Some(jane), false).is_err());
+        // ...while one that names an object is for that object.
+        let store = collared(&["recvchat", &format!("recvchat:{ticker}")]);
+        assert!(limits(&store).hears(ticker, Some(jane), false).is_ok());
+        assert!(limits(&store).hears(jane, None, false).is_err());
+        // Scenario "Secure exception": only the holder's own counts.
+        let mut store = holding(&[(holder(COLLAR), "recvchat_sec"), (holder(CUFF), &excepted)]);
+        assert_eq!(limits(&store).hears(jane, None, false).unwrap_err().rule, "recvchat_sec");
+        hold(&mut store, holder(COLLAR), &excepted);
+        assert!(limits(&store).hears(jane, None, false).is_ok());
+        assert!(limits(&store).hears(john, None, false).is_err());
+        // Scenario "One speaker hidden": Jane, and what she owns.
+        let from = format!("recvchatfrom:{jane}");
+        let store = collared(&[&from]);
+        assert_eq!(limits(&store).hears(jane, None, false).unwrap_err().rule, from);
+        assert_eq!(limits(&store).hears(ticker, Some(jane), false).unwrap_err().rule, from);
+        assert!(limits(&store).hears(john, None, false).is_ok());
+        assert!(limits(&store).hears(ticker, Some(john), false).is_ok());
+        assert!(limits(&store).hears(ticker, None, false).is_ok());
+        // An object named itself is hidden too.
+        let store = collared(&[&format!("recvchatfrom:{ticker}")]);
+        assert!(limits(&store).hears(ticker, Some(jane), false).is_err());
+        assert!(limits(&store).hears(jane, None, false).is_ok());
+        // The holder's own restriction does not count for its own force
+        // command, as with any other.
+        let store = collared(&["recvchat"]);
+        assert!(Limits::new(Some(&store), Some(holder(COLLAR))).hears(jane, None, false).is_ok());
+    }
+
+    #[test]
+    fn emotes_are_heard_or_hidden_by_restrictions_of_their_own() {
+        let (jane, john, ticker) = (id(1), id(2), id(3));
+        for (text, emote) in [
+            ("/me waves", true),
+            ("/me's hat falls", true),
+            ("/me", false),
+            ("/mean", false),
+            ("hello /me ", false),
+            (" /me waves", false),
+            ("/ME waves", false),
+        ] {
+            assert_eq!(is_emote(text), emote, "{text:?}");
+        }
+        // Scenario "An emote under recvchat" of "Emotes the avatar
+        // hears": neither `recvchat` nor `recvchatfrom` hides it.
+        let from = format!("recvchatfrom:{jane}");
+        let store = collared(&["recvchat", "recvchat_sec", &from]);
+        assert!(limits(&store).hears(jane, None, true).is_ok());
+        assert!(limits(&store).hears(ticker, Some(jane), true).is_ok());
+        // Scenario "Emote hidden": and no line that is not an emote.
+        let store = collared(&["recvemote"]);
+        assert_eq!(limits(&store).hears(jane, None, true).unwrap_err().rule, "recvemote");
+        assert!(limits(&store).hears(ticker, Some(jane), true).is_err());
+        assert!(limits(&store).hears(jane, None, false).is_ok());
+        // Its exceptions, and the secure form.
+        let excepted = format!("recvemote:{jane}");
+        let store = holding(&[(holder(COLLAR), "recvemote"), (holder(CUFF), &excepted)]);
+        assert!(limits(&store).hears(jane, None, true).is_ok());
+        assert!(limits(&store).hears(john, None, true).is_err());
+        let store = holding(&[(holder(COLLAR), "recvemote_sec"), (holder(CUFF), &excepted)]);
+        assert_eq!(limits(&store).hears(jane, None, true).unwrap_err().rule, "recvemote_sec");
+        // Scenario "One avatar's emotes".
+        let from = format!("recvemotefrom:{jane}");
+        let store = collared(&[&from]);
+        assert_eq!(limits(&store).hears(jane, None, true).unwrap_err().rule, from);
+        assert_eq!(limits(&store).hears(ticker, Some(jane), true).unwrap_err().rule, from);
+        assert!(limits(&store).hears(john, None, true).is_ok());
+        assert!(limits(&store).hears(jane, None, false).is_ok());
+        // An exception of one of the two is none of the other.
+        let store = collared(&["recvchat", "recvemote", &format!("recvemote:{jane}")]);
+        assert!(limits(&store).hears(jane, None, true).is_ok());
+        assert!(limits(&store).hears(jane, None, false).is_err());
     }
 
     #[test]

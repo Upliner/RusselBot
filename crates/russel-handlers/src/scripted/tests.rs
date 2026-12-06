@@ -13,7 +13,11 @@ struct Rig {
     /// The instant messages carried out: the handler, the recipient,
     /// the text and the type.
     done: Vec<(String, String, String, ImType)>,
-    /// The texts of the instant messages the stand-in refuses.
+    /// The lines of local chat carried out: the handler, the channel,
+    /// the volume and the text.
+    said: Vec<(String, i32, u8, String)>,
+    /// The texts of the instant messages and of the lines of chat the
+    /// stand-in refuses.
     refused: Vec<&'static str>,
     /// What the handlers are told when they ask the bot.
     sight: Sight,
@@ -34,6 +38,7 @@ impl Rig {
             handlers: Handlers::default(),
             now: Instant::now(),
             done: Vec::new(),
+            said: Vec::new(),
             refused: Vec::new(),
             sight: Sight::default(),
             answers: Vec::new(),
@@ -116,6 +121,16 @@ impl Rig {
                     self.answer(job.handler, "decline", &kind, who, &job.reply);
                     continue;
                 }
+                // A line of local chat, as the action names it.
+                Request::Chat { channel, volume, text } => {
+                    let answer = match self.refused.contains(&text.as_str()) {
+                        true => Response::Error("the stand-in refuses it".to_string()),
+                        false => Response::Ok(None),
+                    };
+                    self.said.push((job.handler, channel, volume, text));
+                    let _ = job.reply.send(answer);
+                    continue;
+                }
                 other => panic!("an action asked for {other:?}"),
             };
             let answer = match self.refused.contains(&text.as_str()) {
@@ -162,6 +177,12 @@ impl Rig {
             .collect()
     }
 
+    /// The lines of local chat said since the last look: the handler,
+    /// the channel, the volume and the text.
+    fn spoken(&mut self) -> Vec<(String, i32, u8, String)> {
+        std::mem::take(&mut self.said)
+    }
+
     /// How many instant messages were sent since the last look.
     fn count(&mut self) -> usize {
         self.sent().len()
@@ -186,6 +207,7 @@ impl Rig {
     }
 }
 
+mod chat;
 mod comparisons;
 mod lists;
 mod requests;
@@ -281,12 +303,13 @@ fn names_are_words_of_letters_digits_and_two_signs() {
 #[test]
 fn an_event_is_one_of_the_table() {
     let mut rig = Rig::new();
-    let reason = rig.err("x event chat:say");
-    assert!(reason.contains("`chat:say`") && reason.contains("`im:avatar`"), "{reason}");
-    assert!(reason.contains("`sent:im`"), "{reason}");
+    // Scenario "Not an event yet" of "Event names".
+    let reason = rig.err("x event group:chat");
+    assert!(reason.contains("`group:chat`") && reason.contains("`im:avatar`"), "{reason}");
+    assert!(reason.contains("`sent:im`") && reason.contains("`chat:say`"), "{reason}");
     assert_eq!(rig.ok("list"), "there are no handlers");
     rig.ok("x event sent:im");
-    assert!(rig.err("x event sent:chat").contains("`sent:chat`"));
+    assert!(rig.err("x event sent:group").contains("`sent:group`"));
     assert_eq!(rig.ok("list"), "x\tsent:im\tdisabled");
 }
 
@@ -1093,8 +1116,10 @@ fn an_action_is_one_command_or_one_on_each_line() {
 fn an_action_uses_im_and_two_forms_of_handler() {
     let mut rig = Rig::new();
     rig.set(&["greet event im:avatar", "greet:seen event sent:im", "other event im"]);
-    let reason = rig.err("greet action say hello");
-    assert!(reason.contains("`say`") && reason.contains("`im`"), "{reason}");
+    // Scenario "Not for an action" of "Commands an action may use".
+    let reason = rig.err("greet action tp 128 128 25");
+    assert!(reason.contains("`tp`") && reason.contains("`im`"), "{reason}");
+    assert!(reason.contains("`say`, `shout` and `whisper`"), "{reason}");
     assert!(reason.contains("pause start") && reason.contains("pause reset"), "{reason}");
     for command in ["quit", "rlv cmd @clear", "autoreply off", "dance"] {
         assert!(rig.err(&format!("greet action {command}")).contains("is no command for an action"));

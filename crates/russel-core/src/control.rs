@@ -287,17 +287,26 @@ it at every start. `autoreply` is a short form: it makes the handler
 something happens. `handler NAME event EVENT` makes the handler NAME,
 disabled, for an event: `im:avatar`, `im:object` or `im:system` (an instant
 message of an avatar, of a script, of the grid; `im` for all three),
-`sent:im` (an instant message the bot sent), `placed` (the avatar is in
+`chat:whisper`, `chat:say`, `chat:shout`, `chat:region`, `chat:owner`,
+`chat:direct` or `chat:debug` (a line of local chat the avatar heard, by
+its kind; `chat` for all seven; never a line the avatar said itself, nor
+one RLV hides from it), `sent:im` (an instant message the bot sent) or
+`sent:chat` (a line of chat it said on command; `sent` for both),
+`placed` (the avatar is in
 the place the bot holds), or a request that begins to wait: `request:tp`,
 `request:tprequest`, `request:friend`, `request:inventory`,
 `request:group`, `request:script` or `request:experience` (`request` for
 all seven). `action` sets what it does:
 one command, or several as the lines of one quoted argument, of which a
 line that starts with `try` may be refused without ending the action. An
-action may use `im`, `accept $ev` and `decline $ev` in a handler for a
-request, which answer that request and never pay a fee, and `handler NAME
+action may use `im`; `say`, `shout` and `whisper`, where only the first
+word of `say`, when it is written out, is read for a channel or a volume,
+as in `say /5 open`, and `//` is refused; `accept $ev` and `decline $ev`
+in a handler for a
+request, which answer that request and never pay a fee; and `handler NAME
 pause start` and `pause reset` on its own handler and those that depend
-on it. In an action, a test and a
+on it. A handler for a `sent` event neither sends nor says anything. In
+an action, a test and a
 pause key, `$ev.FIELD` stands for a value of the event, such as
 `$ev.sender` and `$ev.text`, `$me` for the bot's own avatar, with
 `$me.uuid`, `$me.name` and `$me.display_name`, which it knows from its
@@ -311,8 +320,9 @@ takes. `filter add` adds a test every event has to pass, such as
 when the value is in a list, and `LEFT not in LIST` when it is not: LIST
 is a list made with `list`, `$friends` (the avatar's friends) or `$groups`
 (the groups it is in). `<`, `<=`, `>` and `>=` compare two values of one
-type that has an order, an `int`, an `amount`, a `duration` or a `time`,
-as in `$ev.fee > 100`. `contains`, `starts` and `ends`, each alone or
+type that has an order, an `int`, an `amount`, a `channel`, a `duration`
+or a `time`, as in `$ev.fee > 100` and `$ev.channel > 0`. `contains`,
+`starts` and `ends`, each alone or
 after `not`, test a text letter for letter, as in
 `$ev.text starts \"!help\"`; anyone can send such a text, so a test on the
 sender belongs beside it. A test on a value that is absent does not hold.
@@ -370,6 +380,14 @@ pub enum Request {
     Shout(String),
     /// Local chat, whispered as it is.
     Whisper(String),
+    /// Local chat an action of a handler says: on this channel, at this
+    /// volume (0 whisper, 1 say, 2 shout), the text as it is. No
+    /// interface sends it: `decode` reads no line as this.
+    Chat {
+        channel: i32,
+        volume: u8,
+        text: String,
+    },
     Im {
         to: String,
         text: String,
@@ -476,6 +494,10 @@ impl Request {
             Request::Say(_) => "say",
             Request::Shout(_) => "shout",
             Request::Whisper(_) => "whisper",
+            // Named as the command that says the same.
+            Request::Chat { volume: 0, .. } => "whisper",
+            Request::Chat { volume: 2, .. } => "shout",
+            Request::Chat { .. } => "say",
             Request::Im { .. } => "im",
             Request::Stand => "stand",
             Request::Sit(_) => "sit",
@@ -2119,6 +2141,26 @@ mod tests {
         );
         // Escapes carry what a line cannot.
         assert_eq!(Request::decode(b"say\ta\\tb\\nc\\\\d"), Ok(Request::Say("a\tb\nc\\d".into())));
+    }
+
+    #[test]
+    fn no_line_decodes_to_the_chat_of_an_action() {
+        // `Request::Chat` is what an action of a handler says: no
+        // interface can send it.
+        for line in [
+            "chat\t5\t1\thello",
+            "chat\thello",
+            "say\t/5 open",
+            "say\t//again",
+            "say\t/shout loud",
+            "shout\thello",
+            "whisper\thello",
+        ] {
+            let decoded = Request::decode(line.as_bytes());
+            assert!(!matches!(decoded, Ok(Request::Chat { .. })), "{line}: {decoded:?}");
+        }
+        assert!(Request::decode(b"chat\t5\t1\thello").is_err());
+        assert_eq!(Request::decode(b"say\t/5 open"), Ok(Request::Say("/5 open".into())));
     }
 
     #[test]

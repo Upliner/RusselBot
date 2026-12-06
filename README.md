@@ -87,6 +87,15 @@ to 608): `!help` answered for one avatar and not for another, a script in
 the bot's own object granted while another's waited, the bot's name sent
 in an answer, and `$me` kept through a lost session. A fee above a limit
 and a comparison of two moments are unit-tested only.
+Handlers for [local chat](#local-chat) were run there on 2026-12-06 as
+well (items 609 to 620): a line said nearby answered in chat and on a
+channel a script listens to, the bot's own answer coming back without
+firing anything, the operator's `say` counted through `sent:chat`, a
+handler quiet under `@recvchat=n` from a worn object and answering again
+for an avatar the restriction excepts, with every line in the chat file,
+and `say $ev.text` repeating `/78 ask 1` on channel 0 where no script
+heard it. The other kinds of chat, `recvemote` and a redirected line are
+unit-tested only.
 
 [RLV](#rlv) is verified by unit tests and on the local OpenSim
 (`docs/test-rig.md`, items 108 to 124, 2026-11-19), with a script of the
@@ -622,6 +631,17 @@ Configs written for earlier versions still load, but these things changed:
   bot used to keep without an effect, now hide the instant messages they
   name and answer their senders, as an RLV viewer does. A restriction an
   object holds takes effect as soon as the new version runs.
+* With `rlv = true`, `recvchat`, `recvemote` and their variants, which the
+  bot used to keep without an effect, now decide what an [event
+  handler](#local-chat) hears: a line of local chat they hide from the
+  avatar fires no `chat` event. The chat log, the XMPP gateway and the web
+  page show every line as before.
+* A handler made for the family `sent` is handed the lines of chat the bot
+  says on command too, as `sent:chat` events, which carry no `to`. One
+  that reads `$ev.to` in its pause key or its action gives such a firing
+  up, with a line in the log, for every line the bot says. Make it for
+  `sent:im` to keep it to instant messages, as `autoreply` and
+  `handler NAME pause on sent:im` do.
 * Inventory offers and scripts' requests for permissions, which the bot
   used to drop unread, are written to the log and wait for
   `rslbot ctl accept`. Nothing is accepted by itself without `perms
@@ -727,7 +747,9 @@ Put the printed value in `password_hash` and leave `password` out.
 The bot reads local chat the avatar hears and instant messages sent to it,
 from avatars and from objects, and writes each one to standard error. It
 talks only when told to through the [control socket](#control-socket) or
-the [XMPP gateway](#xmpp-gateway), and answers instant messages by itself
+the [XMPP gateway](#xmpp-gateway), or by an [event
+handler](#event-handlers) you gave an action that speaks, and answers
+instant messages by itself
 only with an [autoreply](#autoreplies) or another
 [event handler](#event-handlers), and when RLV `recvim` hides them
 (see [Restrictions](#restrictions)). The instant messages it sends as
@@ -1994,6 +2016,8 @@ These restrictions have an effect:
 | `sendim`, `sendim_sec`, `sendimto:UUID` | `im` is refused, for everyone but those `sendim:UUID` names, or for the one avatar. [`group chat`](#groups) is refused too, unless an exception names the group (`sendim:GROUP`, by its UUID or its name without `,` and `;`) or is `sendim:allgroups`; `sendimto:GROUP` and `sendimto:allgroups` refuse it for that group or all |
 | `startim`, `startimto:UUID` | `im` is refused to an avatar the bot has not exchanged an instant message with since the login |
 | `recvim`, `recvim_sec`, `recvimfrom:UUID` | An instant message from an avatar, from everyone but those `recvim:UUID` names or from the one avatar, is hidden: it is recorded, and passed to the XMPP owners, as `(blocked by RLV: recvim)`, and the sender gets the answer RLV viewers send, "The Resident you messaged is currently prevented from reading your instant messages at the moment, please try again later.", in place of any [autoreply](#autoreplies). A message stored while the avatar was offline is hidden too, but not answered. Messages from objects are not hidden. A line of group chat is hidden the same way, without an answer, unless an exception names the group or is `recvim:allgroups`, or names the speaker (and no `recvimfrom:UUID` does); `recvimfrom:GROUP` and `recvimfrom:allgroups` hide a group's lines. Group notices are never hidden |
+| `recvchat`, `recvchat_sec`, `recvchatfrom:UUID` | A line of local chat that another avatar or an object says, by everyone but those `recvchat:UUID` names or by the one speaker, is kept from the [event handlers](#event-handlers): it fires no `chat` event. `recvchatfrom:UUID` hides what an object of that avatar says too. The message log, the XMPP gateway and the web page show the line as it was said. An emote (`/me ...`) is not hidden, and neither is what a script says to its owner (`llOwnerSay`) or to the avatar alone (`llRegionSayTo`). Where a viewer still shows what the avatar's own attachments say in chat, the bot hides it like any object's |
+| `recvemote`, `recvemote_sec`, `recvemotefrom:UUID` | The same for emotes, lines that start with `/me ` or `/me'`, and for nothing else: `recvemote:UUID` names the exceptions. A hidden emote is hidden whole, where a viewer shows its start |
 | `setgroup` | [`group activate`](#groups) is refused. The avatar's groups are still read, invitations accepted, joins made and groups left |
 | `unsit` | While the avatar sits: `stand`, `sit` (which leaves the seat), `tp`, `tplm` and `accept tp` are refused |
 | `sit` | `sit UUID` and `sit ground` are refused |
@@ -2048,13 +2072,14 @@ where a viewer would tell them.
 
 All other restrictions of the API are kept and reported, and have no
 effect: `rlv status` marks them `(no effect)`. They are about what a viewer
-shows its user, or about things the bot does not do: `recvchat`,
-`recvemote` and their variants, `showloc`, the world map, hovertext
+shows its user, or about things the bot does not do: `showloc`, the
+world map, hovertext
 and the other camera restrictions, `fly`, `edit`, `rez`, `share`, `sendgesture`,
 `standtp`, `defaultwear`, `setdebug`, `setenv`, and
 everything about the shared `#RLV` folder. Apart from what `recvim` hides,
 the message log, `status`, `friends` and `profile` are yours and are never
-censored; the name restrictions hide names from the two scans only. A restriction the API does not have,
+censored: `recvchat` and `recvemote` decide what a handler hears and leave
+the message log alone. The name restrictions hide names from the two scans only. A restriction the API does not have,
 and `@notify`, are not kept and are noted in the log as not supported.
 
 Two things a viewer does for restrictions the bot does not: it does not
@@ -2731,7 +2756,10 @@ rslbot ctl handler greet show
 | `im:avatar` | An instant message an avatar sent the bot |
 | `im:object` | An instant message a script sent it (`llInstantMessage`) |
 | `im:system` | An instant message with neither an avatar nor an object behind it |
+| `chat:whisper`, `chat:say`, `chat:shout` | A line of local chat the avatar heard, by its volume: an avatar's, or a script's (`llWhisper`, `llSay`, `llShout`) |
+| `chat:region`, `chat:owner`, `chat:direct`, `chat:debug` | A line a script said to the whole region (`llRegionSay`), to its owner (`llOwnerSay`), to the avatar alone (`llRegionSayTo`), or on the debug channel. See [Local chat](#local-chat) |
 | `sent:im` | An instant message an `im` command sent, whoever gave it: you, an XMPP owner, or a handler |
+| `sent:chat` | A line of local chat a `say`, `shout` or `whisper` command said, whoever gave it |
 | `placed` | The bot, [holding a place](#holding-a-place), found the avatar there: in the held region, and seated as it is to be |
 | `request:tp`, `request:tprequest`, `request:friend`, `request:inventory`, `request:group`, `request:script`, `request:experience` | A [request](#permission-requests) began to wait: a teleport offer, an avatar's request to be teleported to the bot, a friendship offer, an inventory offer, an invitation into a group, a script's request for permissions, its request to take part in an experience. See [Requests](#requests) |
 
@@ -2751,8 +2779,9 @@ handler back enable
 '''
 ```
 
-`im` stands for the three events that start with it, `sent` for
-`sent:im`, and `request` for the seven that start with it. An `im` event fires for every message the bot records as `im`
+`im` stands for the three events that start with it, `chat` for the
+seven, `sent` for `sent:im` and `sent:chat`, and `request` for the seven
+that start with it. An `im` event fires for every message the bot records as `im`
 or `object` in the [IM log](#chat-and-im-logs), at once, without waiting
 for a name. It does not fire for a message RLV `recvim` hides, nor for
 what is not recorded: group chat, typing notices, offers, and the
@@ -2763,18 +2792,22 @@ to a hidden message fires no `sent:im`.
 |---|---|---|---|
 | `type` | `string` | every event | The event's full name, such as `im:avatar` |
 | `time` | `time` | every event | When the bot learned of it |
-| `sender` | `Sender` | `im` | Who sent the message: an `Avatar` on `im:avatar`, an `Object` on `im:object`, a `System` on `im:system` |
-| `text` | `string` | `im`, `sent:im` | The message |
+| `sender` | `Sender` | `im`, `chat` | Who sent the message: an `Avatar` on `im:avatar`, an `Object` on `im:object`, a `System` on `im:system`. On a `chat` event, whoever said the line: any of the three, whatever its kind |
+| `text` | `string` | `im`, `chat`, `sent` | The message, or the line as it was said. On `sent:chat`, the line as it went out |
 | `offline` | `bool` | `im` | `true` for a message stored while the avatar was offline (`fetch_offline_im`) |
 | `sent_at` | `time` | `im` | When such a message was sent; absent otherwise |
 | `to` | `Avatar` | `sent:im` | The recipient |
-| `auto` | `bool` | `sent:im` | `true` for an automatic response |
-| `by` | `SentBy` | `sent:im` | `operator` for a command of yours, `handler` for one of a handler's action |
+| `channel` | `channel` | `sent:chat` | The channel the line was said on |
+| `auto` | `bool` | `sent` | `true` for an automatic response; always `false` on `sent:chat` |
+| `by` | `SentBy` | `sent` | `operator` for a command of yours, `handler` for one of a handler's action |
+
+A handler for the family `sent` can read both `to` and `channel`: each is
+absent on the event that does not carry it.
 
 | Type | Fields |
 |---|---|
 | `Avatar` | `uuid`; `name`, the name as `First Last`; `display_name`, present only when the bot has looked the avatar up before |
-| `Object` | `uuid`, absent when the message does not say which object it was; `name`; `owner`, an `Avatar` or a `Group`, present when the message names an owner |
+| `Object` | `uuid`, absent when the message does not say which object it was; `name`; `owner`, an `Avatar` or a `Group`, present when the message names an owner. Local chat does not say whether a group owns an object, so on a `chat` event the owner is always an `Avatar`: for a group's object, one with the group's UUID, which equals no avatar |
 | `Group` | `uuid`; `name`, when the bot knows it |
 | `System` | `name` |
 | `Sender` | One of `Avatar`, `Object` and `System`: `kind` (`avatar`, `object` or `system`), `name`, `uuid`, and `person`, an `Avatar`: the sender itself, or the avatar that owns the object. A group's object and the grid have no `person` |
@@ -2833,7 +2866,7 @@ left, an operator, and a value or a word on its right:
 |---|---|---|---|
 | `==`, `!=` | A value that can be compared, see below | A value of the same type, or a word, read as that type | The two are equal; with `!=`, when they are not |
 | `in`, `not in` | A value, or a list of values | A list | The value is in the list, or is not; see [Membership tests](#membership-tests) |
-| `<`, `<=`, `>`, `>=` | An `int`, an `amount`, a `duration` or a `time` | A value of the same type, or a word, read as that type | The left side is smaller, not greater, greater, or not smaller; see [Comparisons](#comparisons) |
+| `<`, `<=`, `>`, `>=` | An `int`, an `amount`, a `channel`, a `duration` or a `time` | A value of the same type, or a word, read as that type | The left side is smaller, not greater, greater, or not smaller; see [Comparisons](#comparisons) |
 | `contains`, `starts`, `ends` | A `string` | A `string`, or a word, taken as it is | The text on the right is in the one on the left, at its start, or at its end; see [Tests on text](#tests-on-text) |
 | `not contains`, `not starts`, `not ends` | A `string` | The same | It is not |
 
@@ -2848,8 +2881,8 @@ handler greet:pause filter add $ev.by == operator
 ```
 
 * The left side is a value: a `string`, an `int`, a `bool`, a `uuid`, a
-  `duration`, a `time`, one of the kinds (`$ev.sender.kind`, `$ev.by`), an
-  `Avatar`, an `Object` or a `Group`.
+  `duration`, a `time`, a `channel`, one of the kinds (`$ev.sender.kind`,
+  `$ev.by`), an `Avatar`, an `Object` or a `Group`.
 * The right side is a value of the same type, or a word, which is read as
   the left side's type: `false` as a `bool`, `operator` as a `SentBy`. An
   avatar is written as a UUID or a name (`"Jane Doe"`, `jane.doe`, one
@@ -2879,7 +2912,8 @@ handler greet:pause filter add $ev.by == operator
 #### Comparisons
 
 `<`, `<=`, `>` and `>=` compare two values of one type that has an order:
-an `int`, an `amount`, a `duration` or a `time`. Of two numbers the lesser
+an `int`, an `amount`, a `channel`, a `duration` or a `time`. Of two
+numbers the lesser
 is the smaller, of two spans the shorter, of two moments the earlier.
 
 ```
@@ -2895,7 +2929,10 @@ handler late filter add $params.wait >= 2m
   `time` only: `$ev.sent_at < $ev.time` holds for a message that was
   stored before the bot was handed it.
 * The two sides have one type. An `int` is not compared with an `amount`:
-  a parameter that is to stand beside `$ev.fee` has the type `amount`.
+  a parameter that is to stand beside `$ev.fee` has the type `amount`. A
+  `channel` is written in digits, with `-` in front of a negative one, and
+  is no type of a parameter: a test writes the number out, as in
+  `$ev.channel > 0`.
 * Nothing else has an order: `$ev.text < b` is refused by `enable`, and so
   is a comparison of a `bool`, a `uuid`, a kind or an avatar.
 * A comparison with an absent value does not hold: `$ev.fee >= 0` in a
@@ -3207,11 +3244,13 @@ An action may use:
 | Command | In an action |
 |---|---|
 | `im [--type TYPE] AVATAR MESSAGE...` | The avatar is a value of the type `Avatar`, or written out as for `rslbot ctl im`. The message is words and `string` values, joined with single spaces. Without `--type` the message is an automatic response, see [Talking](#talking) |
+| `say WORD...`, `shout WORD...`, `whisper WORD...` | One line of local chat: words and `string` values, joined with single spaces, said as the command of that name says it. The first word of `say`, when it is written out, is read as [the chat bar reads it](#talking): `say /5 open` speaks on channel 5. See [Local chat](#local-chat) |
 | `handler NAME pause start KEY...`, `handler NAME pause reset` | On the handler itself, the one it depends on, and those that depend on that one |
 | `accept $ev`, `decline $ev` | In a handler for a `request` event: accepts or declines the request the event tells of. See [Requests](#requests) |
 
 Every other command is refused when the action is set. A handler for a
-`sent` event may not use `im`: each message it sent would fire it again.
+`sent` event may use none of `im`, `say`, `shout` and `whisper`: what it
+sent would fire it, or another handler for a `sent` event, again.
 
 A command of an action is the handler's, not yours. [RLV
 restrictions](#restrictions) apply to it as to what the bot does by
@@ -3331,6 +3370,87 @@ What to keep in mind:
   Doe"` trusts whoever the grid names so, as a rule of `perms autoaccept`
   does. Use UUIDs where that matters.
 
+#### Local chat
+
+A `chat` event fires for every line of local chat the bot records in the
+[chat log](#chat-and-im-logs) under one of its seven kinds, when the line
+arrives, and carries who said it as `sender` and the line as `text`. An
+action can answer in chat:
+
+```toml
+startup = '''
+handler help event chat:say
+handler help filter add $ev.text == "!help"
+handler help pause period 1m
+handler help pause key $ev.sender.person
+handler help rate limit 10
+handler help action say I answer !help and !time
+handler help enable
+'''
+```
+
+When somebody nearby says `!help`, the avatar says `I answer !help and
+!time` on channel 0, and no more than once a minute for the same person:
+the avatar that spoke, or the one whose object did.
+
+No `chat` event fires for:
+
+* **What the avatar itself said.** The simulator sends the avatar's own
+  chat back to it, and the chat log has the line; a handler is not handed
+  it. `sent:chat` stands for it, so a handler for `chat` never hears what
+  its own action, another handler or you said.
+* **Chat RLV keeps from the avatar.** `recvchat`, `recvemote` and their
+  variants hide a line from the handlers as they would from a viewer's
+  user; the chat log still has it. See [Restrictions](#restrictions).
+* A line of a chat type the bot does not know, which the log records as
+  `type-N`, and what the log does not record at all: typing notices and
+  lines the simulator marks as not audible.
+
+What a script says to its owner fires `chat:owner` also when RLV reads it
+as commands: a handler sees `@sendim=n` as the text it is, after RLV has
+dealt with it.
+
+`sent:chat` fires for every line a `say`, `shout` or `whisper` command
+hands to the simulator, with the `channel` it went out on: a line RLV
+redirects to two channels fires two, and a refused one none. What the bot
+says without such a command fires none: its replies to RLV queries and
+its answers to dialogs.
+
+```
+handler count filter add $ev.channel > 0
+handler count filter add $ev.by == operator
+```
+
+**The first word of `say` chooses the channel, and nothing an event
+carries can.** In an action, the first word of `say` is read as the chat
+bar reads the start of a message when it is written out: `/5` and `/5open`
+for a channel, `/shout` and `/whisper` for the volume. `//` is refused,
+since the channel your own `say` used last is yours: an action neither
+uses nor changes it. A `$` value is said as it is, and so is every word
+of `shout` and `whisper`:
+
+```
+handler door action say /5 open $ev.sender.name
+handler parrot action say $ev.text
+```
+
+The first says `open Jane Doe` on channel 5. The second says `/1 unlock`
+on channel 0 when somebody says `/1 unlock`, and nothing on channel 1.
+The line is checked as `say` checks it, so one that comes out empty or
+longer than 1023 bytes is refused and the action has failed, and it is
+held to RLV as an `im` of an action is: under `sendchat` nothing is said
+on channel 0.
+
+**Anyone within chat range can fire a handler for `chat`**, a script as
+well as an avatar, and with an action such as `say $ev.text` make the
+avatar repeat words on channel 0, where scripts listen too. Test who
+speaks, `$ev.sender` or `$ev.sender.person`, beside what is said. Chat has
+no mark of an automatic response, which is what ends a loop between two
+instant messages: two bots, or the bot and a script, that answer each
+other in chat go on until the [rate limit](#rate-limit) disables the
+handler, 50 lines later. Give a handler that speaks in public a pause
+keyed on the speaker and a lower rate limit, as the one above has.
+
 #### Handlers in the log
 
 ```
@@ -3341,6 +3461,9 @@ handler greet: disabled by its rate limit of 50 in 1m; `handler greet enable` sw
 handler tp: teleport offer from Jane Doe <11111111-...>: accepted
 handler nofriends: friendship offer from John Roe <22222222-...>: declined
 handler tp: accept tp #7 refused: unsit, held by Collar <...>
+handler help: acting on chat:say
+handler: said on channel 0: I answer !help and !time
+handler help: say hello refused: sendchat, held by Collar <...>
 ```
 
 The log has a line for every action a handler starts, for every request
@@ -3351,7 +3474,8 @@ firing given up, and for a handler its rate limit disabled. It has none
 for an event that a filter or a pause turned away, nor for a request that
 no longer waited when the handler's turn came. A request a handler
 answered has no line of the bot's own: neither that it waits nor
-`control: accept` or `control: decline`.
+`control: accept` or `control: decline`. A line of chat an action says
+has the line your own `say` gets, with `handler` in place of `control`.
 
 ### Autoreplies
 

@@ -830,7 +830,8 @@ impl Bot {
     }
 
     /// Fires a `moved` event for every movement the commands have begun
-    /// since this was last asked. Whoever calls this lets the handlers go
+    /// since this was last asked, and a `sent:chat` event for every line
+    /// of chat they have said. Whoever calls this lets the handlers go
     /// on afterwards.
     fn take_moves(&mut self, now: Instant) {
         self.fire_moves(None, now);
@@ -853,6 +854,12 @@ impl Bot {
                 to: began.to,
                 object: began.object,
             });
+            self.fire(&event, now);
+        }
+        // What a `say`, `shout` or `whisper` command handed to the
+        // simulator is an event as well, whoever gave the command.
+        for said in self.commands.take_said() {
+            let event = events::sent_chat(&said, wall_clock());
             self.fire(&event, now);
         }
     }
@@ -1340,6 +1347,68 @@ impl Bot {
                 request.name()
             ))
         })
+    }
+
+    /// A line of local chat arrived. It is recorded as it was said; what
+    /// an object says to its owner may be RLV commands, which RLV has
+    /// first; and then it is an event for the handlers, unless the avatar
+    /// said it itself or RLV keeps it from the avatar.
+    fn chat_heard(&mut self, message: session::Message, now: Instant) {
+        let rlv = rlv::sender(&message).filter(|_| self.rlv.is_on());
+        let text = message.text.clone();
+        // The event does not wait for a name the grid has yet to give.
+        let known = |id| self.recorder.known(id, now).or_else(|| self.commands.names_of(id));
+        let event = events::chat(&message, &known, wall_clock());
+        self.record(Channel::Chat, message, now);
+        if let Some(issuer) = rlv {
+            self.rlv_heard(issuer, text, now);
+        }
+        let heard = match &event {
+            Some(events::Event::Chat(chat)) => self.hears(chat),
+            _ => false,
+        };
+        if let Some(event) = event.filter(|_| heard) {
+            self.fire(&event, now);
+            self.service_handlers(now);
+        }
+    }
+
+    /// Whether a line of local chat is one the handlers hear. Not one
+    /// the bot's own avatar said, which the simulator sends back:
+    /// `sent:chat` has fired for it. And not one RLV hides from the
+    /// avatar, which is asked for every kind but what a script says to
+    /// its owner and to the avatar alone.
+    fn hears(&self, chat: &events::Chat) -> bool {
+        let (speaker, owner) = match &chat.sender {
+            events::Sender::Avatar(avatar) if Some(avatar.uuid) == self.own_id() => return false,
+            events::Sender::Avatar(avatar) => (avatar.uuid, None),
+            events::Sender::Object(object) => {
+                let owner = object.owner.as_ref().map(|owner| match owner {
+                    events::Owner::Avatar(avatar) => avatar.uuid,
+                    events::Owner::Group(group) => group.uuid,
+                });
+                // An object the simulator did not name is no exception
+                // of any restriction.
+                (object.uuid.unwrap_or_default(), owner)
+            }
+            events::Sender::System(_) => return true,
+        };
+        if matches!(chat.kind, events::ChatKind::Owner | events::ChatKind::Direct) {
+            return true;
+        }
+        let limits = Limits::new(self.rlv.in_force(), None);
+        limits.hears(speaker, owner, rlv::is_emote(&chat.text)).is_ok()
+    }
+
+    /// The bot's own avatar: the one the last successful login was for.
+    fn own_id(&self) -> Option<Uuid> {
+        // The stand-in is a simulator the bot has logged in to, as its
+        // own agent.
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(grid) = self.grid.as_ref() {
+            return Some(grid.own);
+        }
+        self.me
     }
 
     /// An instant message arrived: RLV may hide it, and otherwise it is
@@ -1940,16 +2009,7 @@ impl Bot {
             }
             SessionEvent::AttachFailed(item) => self.commands.attach_failed(item),
             SessionEvent::DetachFailed(item) => self.commands.detach_failed(item),
-            SessionEvent::Chat(message) => {
-                // What an object says to its owner may be RLV commands; it
-                // is recorded like any other chat all the same.
-                let rlv = rlv::sender(&message).filter(|_| self.rlv.is_on());
-                let text = message.text.clone();
-                self.record(Channel::Chat, message, now);
-                if let Some(issuer) = rlv {
-                    self.rlv_heard(issuer, text, now);
-                }
-            }
+            SessionEvent::Chat(message) => self.chat_heard(message, now),
             SessionEvent::InstantMessage(message) => self.im_received(message, now),
             SessionEvent::DisplayNamesUrl(url) => {
                 if url.is_none() {
@@ -2385,12 +2445,7 @@ impl handler::View for Bot {
     }
 
     fn me(&self) -> Option<events::Avatar> {
-        // The stand-in is a simulator the bot has logged in to, as its
-        // own agent.
-        #[cfg(any(test, feature = "testing"))]
-        let uuid = self.grid.as_ref().map(|grid| grid.own).or(self.me)?;
-        #[cfg(not(any(test, feature = "testing")))]
-        let uuid = self.me?;
+        let uuid = self.own_id()?;
         // The name the bot logs in with; the display name where the bot
         // has looked its own avatar up.
         let name = format!("{} {}", self.config.first_name, self.config.last_name);
@@ -5711,6 +5766,384 @@ mod tests {
     }
 
     // ---------------------------------------------------------- modules
+
+    // ----------------------------------------------------------- local chat
+
+    /// Every `chat` event, and what the bot says on command.
+    const CHAT: [&str; 8] = [
+        "chat:whisper",
+        "chat:say",
+        "chat:shout",
+        "chat:debug",
+        "chat:region",
+        "chat:owner",
+        "chat:direct",
+        "sent:chat",
+    ];
+
+    fn john_id() -> Uuid {
+        Uuid::from_bytes([0x2b; 16])
+    }
+
+    fn avatar(id: Uuid, name: &str) -> session::Source {
+        session::Source::Avatar {
+            id,
+            name: name.to_string(),
+        }
+    }
+
+    fn jane() -> session::Source {
+        avatar(jane_id(), "Jane Doe")
+    }
+
+    fn john() -> session::Source {
+        avatar(john_id(), "John Roe")
+    }
+
+    /// An object named `Ticker` that this avatar owns.
+    fn ticker(owner: Uuid) -> session::Source {
+        session::Source::Object {
+            id: Some(Uuid::from_bytes([0x71; 16])),
+            name: "Ticker".to_string(),
+            owner,
+            group_owned: false,
+        }
+    }
+
+    /// A line of local chat of this kind.
+    fn line(kind: &str, source: session::Source, text: &str) -> SessionEvent {
+        SessionEvent::Chat(session::Message {
+            kind: kind.to_string(),
+            source,
+            sent_at: None,
+            text: text.to_string(),
+        })
+    }
+
+    /// The `chat` events the handler was handed since the last look: the
+    /// name, who said the line and the text.
+    fn heard(got: &Recording) -> Vec<(&'static str, String, String)> {
+        let handed = got.events();
+        let chat = |event: &events::Event| match event {
+            events::Event::Chat(chat) => {
+                let sender = match &chat.sender {
+                    events::Sender::Avatar(avatar) => avatar.name.clone().unwrap_or_default(),
+                    events::Sender::Object(object) => object.name.clone(),
+                    events::Sender::System(system) => system.name.clone(),
+                };
+                Some((event.name(), sender, chat.text.clone()))
+            }
+            _ => None,
+        };
+        handed.iter().filter_map(chat).collect()
+    }
+
+    fn heard_as(name: &'static str, sender: &str, text: &str) -> (&'static str, String, String) {
+        (name, sender.to_string(), text.to_string())
+    }
+
+    /// The `sent:chat` events the handler was handed since the last look.
+    fn spoken(got: &Recording) -> Vec<events::SentChat> {
+        let sent = |event| match event {
+            events::Event::SentChat(sent) => Some(sent),
+            _ => None,
+        };
+        got.events().into_iter().filter_map(sent).collect()
+    }
+
+    /// A second object of the avatar's that sends RLV commands.
+    fn relay() -> Issuer {
+        Issuer {
+            id: Uuid::from_bytes([8; 16]),
+            name: "Relay".to_string(),
+            operator: false,
+        }
+    }
+
+    #[test]
+    fn a_line_of_local_chat_fires_one_event_of_its_kind() {
+        let (mut bot, got) = recorded_by(full(), &CHAT);
+        // Scenario "An avatar speaks" of "Chat events".
+        hear(&mut bot, line("say", jane(), "hello"));
+        let handed = got.events();
+        let [events::Event::Chat(chat)] = &handed[..] else {
+            panic!("{handed:?}")
+        };
+        assert_eq!(
+            (handed[0].name(), chat.kind, chat.text.as_str()),
+            ("chat:say", events::ChatKind::Say, "hello")
+        );
+        let events::Sender::Avatar(sender) = &chat.sender else {
+            panic!("{chat:?}")
+        };
+        assert_eq!((sender.uuid, sender.name.as_deref()), (jane_id(), Some("Jane Doe")));
+        // It does not wait for a name: the display name is not known yet.
+        assert_eq!(sender.display_name, None);
+        // Scenario "Volume".
+        hear(&mut bot, line("shout", jane(), "over here"));
+        hear(&mut bot, line("whisper", jane(), "psst"));
+        assert_eq!(
+            heard(&got),
+            [
+                heard_as("chat:shout", "Jane Doe", "over here"),
+                heard_as("chat:whisper", "Jane Doe", "psst")
+            ]
+        );
+        // Scenario "A script speaks to its owner".
+        let own = bot.grid_mut().own;
+        hear(&mut bot, line("owner", ticker(own), "ready"));
+        let handed = got.events();
+        let [events::Event::Chat(chat)] = &handed[..] else {
+            panic!("{handed:?}")
+        };
+        assert_eq!(handed[0].name(), "chat:owner");
+        assert!(matches!(&chat.sender, events::Sender::Object(object) if object.name == "Ticker"));
+        // Scenario "The family": every kind is a `chat` event.
+        hear(&mut bot, line("say", jane(), "hello"));
+        hear(&mut bot, line("direct", ticker(jane_id()), "tick"));
+        hear(&mut bot, line("region", ticker(jane_id()), "tock"));
+        hear(&mut bot, line("debug", ticker(jane_id()), "Script error"));
+        let names: Vec<&str> = heard(&got).into_iter().map(|(name, _, _)| name).collect();
+        assert_eq!(names, ["chat:say", "chat:direct", "chat:region", "chat:debug"]);
+        // Every line is in the message log, as before.
+        assert_eq!(recorded(&mut bot).len(), 8);
+        // Nothing was asked of the simulator, and a handler that does
+        // not want chat is handed none.
+        assert_eq!(asked(&mut bot), []);
+        got.want(&["im:avatar"]);
+        hear(&mut bot, line("say", jane(), "hello"));
+        assert_eq!(got.events(), []);
+    }
+
+    #[test]
+    fn an_rlv_command_is_chat_too() {
+        // Scenario "An RLV command is chat too" of "Chat events": RLV
+        // has the line as it has it without a handler, and the line is
+        // an event with the text as it was said.
+        let (mut bot, got) = recorded_by(rlv_on(), &CHAT);
+        let mut plain = on_grid(rlv_on());
+        for bot in [&mut bot, &mut plain] {
+            hear(bot, owner_say("@sendim=n"));
+            assert!(bot.rlv.has_waiting());
+            assert_eq!(recorded(bot), [pair("owner", "@sendim=n")]);
+        }
+        assert_eq!(heard(&got), [heard_as("chat:owner", "Collar", "@sendim=n")]);
+        // With RLV off it is chat and nothing else.
+        let (mut off, got) = recorded_by(full(), &CHAT);
+        hear(&mut off, owner_say("@sendim=n"));
+        assert!(!off.rlv.has_waiting());
+        assert_eq!(heard(&got), [heard_as("chat:owner", "Collar", "@sendim=n")]);
+    }
+
+    #[test]
+    fn the_avatars_own_line_fires_no_chat_event() {
+        // Scenario "The avatar's own line" of "Chat that fires no event".
+        let (mut bot, got) = recorded_by(full(), &CHAT);
+        let own = bot.grid_mut().own;
+        assert_eq!(command(&mut bot, "say\thello"), Response::Ok(None));
+        // The simulator sends the line back.
+        hear(&mut bot, line("say", avatar(own, "sit bot"), "hello"));
+        let handed = got.events();
+        let names: Vec<&str> = handed.iter().map(events::Event::name).collect();
+        assert_eq!(names, ["sent:chat"]);
+        assert_eq!(recorded(&mut bot), [pair("say", "hello")]);
+        // At any volume, and whatever the line says.
+        for kind in ["whisper", "shout", "say"] {
+            hear(&mut bot, line(kind, avatar(own, "sit bot"), "/me waves"));
+        }
+        assert_eq!(got.events(), []);
+        // What an object of the avatar's own says is not the avatar's.
+        hear(&mut bot, line("say", ticker(own), "tick"));
+        assert_eq!(heard(&got), [heard_as("chat:say", "Ticker", "tick")]);
+    }
+
+    #[test]
+    fn a_chat_type_the_bot_does_not_know_fires_no_event() {
+        // Scenario "A chat type the bot does not know".
+        let (mut bot, got) = recorded_by(full(), &CHAT);
+        hear(&mut bot, line("type-42", jane(), "hello"));
+        assert_eq!(got.events(), []);
+        assert_eq!(recorded(&mut bot), [pair("type-42", "hello")]);
+    }
+
+    #[test]
+    fn recvchat_keeps_chat_from_the_handlers_and_not_from_the_log() {
+        let jane_too = format!("@recvchat:{}=add", jane_id());
+        // Scenario "Chat hidden" of "Chat the avatar hears", and "Hidden
+        // by RLV" of "Chat that fires no event".
+        let (mut bot, got) = recorded_by(rlv_on(), &CHAT);
+        says(&mut bot, &collar(), "@recvchat=n");
+        hear(&mut bot, line("say", jane(), "hello"));
+        assert_eq!(got.events(), []);
+        assert_eq!(recorded(&mut bot), [pair("say", "hello")]);
+        // Scenario "An object", whoever owns it, and at any volume.
+        let own = bot.grid_mut().own;
+        hear(&mut bot, line("say", ticker(jane_id()), "tick"));
+        hear(&mut bot, line("say", ticker(own), "tick"));
+        hear(&mut bot, line("shout", jane(), "HELLO"));
+        hear(&mut bot, line("whisper", jane(), "psst"));
+        hear(&mut bot, line("region", ticker(jane_id()), "tock"));
+        hear(&mut bot, line("debug", ticker(jane_id()), "Script error"));
+        assert_eq!(got.events(), []);
+        assert_eq!(recorded(&mut bot).len(), 6);
+        // Scenario "To the owner and to the avatar alone".
+        hear(&mut bot, line("owner", ticker(own), "locked"));
+        hear(&mut bot, line("direct", ticker(jane_id()), "psst"));
+        assert_eq!(
+            heard(&got),
+            [
+                heard_as("chat:owner", "Ticker", "locked"),
+                heard_as("chat:direct", "Ticker", "psst")
+            ]
+        );
+        // Scenario "Exception".
+        says(&mut bot, &collar(), &jane_too);
+        hear(&mut bot, line("say", jane(), "hi"));
+        hear(&mut bot, line("say", john(), "hi"));
+        assert_eq!(heard(&got), [heard_as("chat:say", "Jane Doe", "hi")]);
+        // Lifted, everything is heard again.
+        says(&mut bot, &collar(), "@recvchat=y");
+        hear(&mut bot, line("say", john(), "hi"));
+        assert_eq!(heard(&got), [heard_as("chat:say", "John Roe", "hi")]);
+        // Scenario "Secure exception": the relay's does not count.
+        let (mut bot, got) = recorded_by(rlv_on(), &CHAT);
+        says(&mut bot, &collar(), "@recvchat_sec=n");
+        says(&mut bot, &relay(), &jane_too);
+        hear(&mut bot, line("say", jane(), "hi"));
+        assert_eq!(got.events(), []);
+        says(&mut bot, &collar(), &jane_too);
+        hear(&mut bot, line("say", jane(), "hi again"));
+        assert_eq!(heard(&got), [heard_as("chat:say", "Jane Doe", "hi again")]);
+        // Scenario "One speaker hidden": Jane and what she owns.
+        let (mut bot, got) = recorded_by(rlv_on(), &CHAT);
+        says(&mut bot, &collar(), &format!("@recvchatfrom:{}=add", jane_id()));
+        hear(&mut bot, line("say", jane(), "hi"));
+        hear(&mut bot, line("say", ticker(jane_id()), "hi"));
+        hear(&mut bot, line("say", john(), "hi"));
+        assert_eq!(heard(&got), [heard_as("chat:say", "John Roe", "hi")]);
+        assert_eq!(recorded(&mut bot), [pair("say", "hi"), pair("say", "hi"), pair("say", "hi")]);
+        // With RLV off a restriction that is kept hides nothing.
+        ok(&mut bot, "rlv\tmode\toff");
+        hear(&mut bot, line("say", jane(), "hi"));
+        assert_eq!(heard(&got), [heard_as("chat:say", "Jane Doe", "hi")]);
+    }
+
+    #[test]
+    fn recvemote_keeps_emotes_from_the_handlers_and_recvchat_does_not() {
+        // Scenario "An emote under recvchat" of "Emotes the avatar hears".
+        let (mut bot, got) = recorded_by(rlv_on(), &CHAT);
+        says(&mut bot, &collar(), "@recvchat=n");
+        hear(&mut bot, line("say", jane(), "/me waves at everyone"));
+        assert_eq!(heard(&got), [heard_as("chat:say", "Jane Doe", "/me waves at everyone")]);
+        // Scenario "Emote hidden".
+        let (mut bot, got) = recorded_by(rlv_on(), &CHAT);
+        says(&mut bot, &collar(), "@recvemote=n");
+        hear(&mut bot, line("say", jane(), "/me waves"));
+        hear(&mut bot, line("say", jane(), "hello"));
+        assert_eq!(heard(&got), [heard_as("chat:say", "Jane Doe", "hello")]);
+        assert_eq!(recorded(&mut bot), [pair("say", "/me waves"), pair("say", "hello")]);
+        // Scenario "One avatar's emotes".
+        let (mut bot, got) = recorded_by(rlv_on(), &CHAT);
+        says(&mut bot, &collar(), &format!("@recvemotefrom:{}=add", jane_id()));
+        hear(&mut bot, line("say", jane(), "/me nods"));
+        hear(&mut bot, line("say", john(), "/me nods"));
+        assert_eq!(heard(&got), [heard_as("chat:say", "John Roe", "/me nods")]);
+        assert_eq!(recorded(&mut bot).len(), 2);
+    }
+
+    #[test]
+    fn a_line_said_on_command_fires_one_sent_event() {
+        use events::SentBy;
+        let (mut bot, got) = recorded_by(rlv_on(), &CHAT);
+        // Scenario "Operator's line" of "Sent chat events".
+        assert_eq!(command(&mut bot, "say\thello there"), Response::Ok(None));
+        let fired = spoken(&got);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!(
+            (fired[0].text.as_str(), fired[0].channel, fired[0].by),
+            ("hello there", 0, SentBy::Operator)
+        );
+        let event = events::Event::SentChat(fired[0].clone());
+        let record = event.record().expect("an event of the table");
+        assert_eq!(record.at(&["auto".to_string()]), events::Value::Bool(false));
+        assert_eq!(record.at(&["to".to_string()]), events::Value::Absent);
+        // Scenario "On a channel".
+        command(&mut bot, "say\t/5 open");
+        let fired = spoken(&got);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!((fired[0].text.as_str(), fired[0].channel), ("open", 5));
+        // `shout` and `whisper` say a line as well.
+        command(&mut bot, "shout\tover here");
+        command(&mut bot, "whisper\tpsst");
+        let fired = spoken(&got);
+        let texts: Vec<(&str, i32)> = fired.iter().map(|sent| (sent.text.as_str(), sent.channel)).collect();
+        assert_eq!(texts, [("over here", 0), ("psst", 0)]);
+        // Scenario "Line of a handler".
+        got.give("say\thello");
+        assert!(bot.service_handlers(Instant::now()));
+        let fired = spoken(&got);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!((fired[0].text.as_str(), fired[0].by), ("hello", SentBy::Handler));
+        assert_eq!(got.answers(), [Response::Ok(None)]);
+        asked(&mut bot);
+        // Scenario "Redirected by RLV": where it went, and not channel 0.
+        says(&mut bot, &collar(), "@redirchat:8=add");
+        assert!(matches!(command(&mut bot, "say\thello"), Response::Ok(Some(_))));
+        let fired = spoken(&got);
+        let channels: Vec<i32> = fired.iter().map(|sent| sent.channel).collect();
+        assert_eq!(channels, [8]);
+        assert_eq!(asked(&mut bot), [commands::testing::Call::Say(8, 1, "hello".to_string())]);
+        // Two channels are two events.
+        says(&mut bot, &relay(), "@redirchat:9=add");
+        command(&mut bot, "say\thello");
+        let channels: Vec<i32> = spoken(&got).iter().map(|sent| sent.channel).collect();
+        assert_eq!(channels, [8, 9]);
+    }
+
+    #[test]
+    fn a_refused_line_fires_no_sent_event() {
+        // Scenario "Refused line" of "Sent chat events": between logins.
+        let (handler, got) = recording("recorder", &CHAT);
+        let mut bot = bot_with(rlv_on(), vec![handler]);
+        assert_eq!(refused(&mut bot, "say\thello"), session::NOT_CONNECTED);
+        assert_eq!(got.events(), []);
+        // A simulator that takes nothing, a text that is none, and RLV.
+        let (mut bot, got) = recorded_by(rlv_on(), &CHAT);
+        bot.grid_mut().offline = true;
+        refused(&mut bot, "say\thello");
+        bot.grid_mut().offline = false;
+        assert!(refused(&mut bot, "say\t/5").contains("no text"));
+        says(&mut bot, &collar(), "@sendchat=n");
+        assert!(refused(&mut bot, "say\thello").contains("sendchat"));
+        assert_eq!(got.events(), []);
+        assert_eq!(asked(&mut bot), []);
+    }
+
+    #[test]
+    fn what_the_bot_says_without_a_command_fires_no_sent_event() {
+        use commands::testing::Call;
+        let (mut bot, got) = recorded_by(rlv_on(), &CHAT);
+        // Scenario "Answer to a query" of "Chat the bot says without a
+        // command".
+        says(&mut bot, &collar(), "@versionnew=2222");
+        assert!(matches!(&asked(&mut bot)[..], [Call::Say(2222, 1, _)]));
+        assert_eq!(got.events(), []);
+        // Scenario "Answer to a dialog".
+        for _ in 0..5 {
+            hear(&mut bot, yes_or_no(1));
+        }
+        hear(
+            &mut bot,
+            SessionEvent::Dialog(crate::dialogs::testing::menu(-7700, &["Red", "Green"])),
+        );
+        assert!(ok(&mut bot, "dialog\tanswer\t6\tGreen").contains("answered dialog 6"));
+        assert!(matches!(&asked(&mut bot)[..], [Call::AnswerDialog(_, -7700, 1, label)] if label == "Green"));
+        // And one on channel 0, where the avatar says the label.
+        hear(&mut bot, yes_or_no(0));
+        assert!(ok(&mut bot, "dialog\tanswer\t7\tYes").contains("answered dialog 7"));
+        assert!(matches!(&asked(&mut bot)[..], [Call::AnswerDialog(_, 0, 0, label)] if label == "Yes"));
+        assert_eq!(got.events(), []);
+    }
 
     mod modules {
         use super::*;
