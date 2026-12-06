@@ -330,13 +330,13 @@ While the setting is `follow`, the result of a forced movement SHALL become the 
 
 | Forced movement | Persist | When |
 |---|---|---|
-| `@sit:<uuid>=force` | `persist cur <uuid>` | at once, in place of the `sit <uuid>` |
+| `@sit:<uuid>=force` | `persist cur <uuid>` | when the sit has been handed to the simulator connection |
 | | `persist cur cur` | when the simulator has confirmed the avatar seated on the held object and its seated position is known |
 | `@sitground=force` | `persist cur ground` | when the ground sit has been handed to the simulator connection |
 | `@unsit=force` | `persist cur stand` | when the stand has been handed to the simulator connection |
 | `@tpto:...=force` | `persist cur stand` | when the avatar has arrived |
 
-A followed `@sit` SHALL NOT be carried out as a `sit` command and SHALL NOT put the bot in manual mode. Its first persist makes the place the avatar is at and the named object the held placement and puts the bot in holding mode, and the bot then seats the avatar as it does on any held seat (see `presence-reconciler`): when a sit fails it tries again with growing delays, and nothing of the earlier held placement is kept. Besides an option that is not a UUID, a followed `@sit` SHALL be refused when that first persist is refused, with its reason: the avatar is not in a region, or the object is known to be in another region. Its second persist replaces the location with where the avatar sits and the sit state with the prim the simulator named. The bot SHALL wait for the seated position for at most 10 seconds after the sit was confirmed and then carry the second persist out with the position it has, saying so in the log, as it does for the config's setting. A session loss before the avatar is seated SHALL NOT cancel the second persist.
+A followed `@sit` SHALL be carried out as the `sit` command it is and SHALL NOT put the bot in manual mode. Its first persist makes the place the avatar is at and the named object the held placement and puts the bot in holding mode, and from then on the bot seats the avatar as it does on any held seat (see `presence-reconciler`): when the forced sit fails it tries again with growing delays, and nothing of the earlier held placement is kept. A followed `@sit` that is refused, as the `sit` command would be or for an option that is not a UUID, SHALL persist nothing. When its first persist is refused, because the object is known to be in another region, the bot SHALL keep the placement mode and the held placement it had and note the reason in the operator log. Its second persist replaces the location with where the avatar sits and the sit state with the prim the simulator named. The bot SHALL wait for the seated position for at most 10 seconds after the sit was confirmed and then carry the second persist out with the position it has, saying so in the log, as it does for the config's setting. A session loss before the avatar is seated SHALL NOT cancel the second persist.
 
 A followed `@sitground`, `@unsit` or `@tpto` SHALL put the bot in manual mode before it acts, so that the bot does not work against it, and its persist puts the bot in holding mode again. When that persist cannot be carried out, the bot SHALL stay in manual mode and note the reason in the operator log. When a followed `@tpto` does not end well, because the teleport fails or the session is lost before the avatar has arrived, the bot SHALL NOT persist anything and SHALL return to the placement mode it was in before the forced movement, with the held placement unchanged.
 
@@ -352,7 +352,7 @@ The other force commands (`@detach`, `@remattach`, `@remoutfit`, `@detachme`) an
 
 #### Scenario: Following a forced sit
 - **WHEN** the bot holds a chair and sits on it, the setting is `follow`, and an object the avatar owns says `@sit:<bench>=force` to its owner
-- **THEN** at once `status` shows `mode: holding` with the place the avatar is at and the bench's UUID on its `persist` line, and the bot seats the avatar on the bench; once the seated position is known the `persist` line shows that position and the prim the simulator named; and the bot sits on the bench again when the avatar is unseated
+- **THEN** the forced sit is handed to the simulator, `status` then shows `mode: holding` with the place the avatar is at and the bench's UUID on its `persist` line, and the avatar is seated on the bench; once the seated position is known the `persist` line shows that position and the prim the simulator named; and the bot sits on the bench again when the avatar is unseated
 
 #### Scenario: Seated position not known in time
 - **WHEN** a followed `@sit` has seated the avatar and the simulator does not describe the seat within 10 seconds
@@ -380,7 +380,7 @@ The other force commands (`@detach`, `@remattach`, `@remoutfit`, `@detachme`) an
 
 #### Scenario: Forced sit on an object elsewhere
 - **WHEN** the avatar sat on a bench in `Target` earlier in this run and is now in `Home`, the setting is `follow`, and an object the avatar owns says `@sit:<bench>=force` to its owner
-- **THEN** the command is refused with a reason naming `Home` and `Target`, and the placement mode and the held placement are what they were
+- **THEN** the forced sit is handed to the simulator and fails there, the operator log names `Home` and `Target` as the reason nothing is held, and the placement mode and the held placement are what they were
 
 #### Scenario: Operator steps in before the avatar is seated
 - **WHEN** the setting is `follow`, an object the avatar owns says `@sit:<bench>=force` to its owner, and `rslbot ctl stand` is carried out before the avatar is seated
@@ -405,6 +405,10 @@ The other force commands (`@detach`, `@remattach`, `@remoutfit`, `@detachme`) an
 #### Scenario: Detaching changes nothing
 - **WHEN** the bot holds a place, the setting is `follow`, and an object the avatar owns says `@detach:left hand=force` to its owner
 - **THEN** the placement mode and the held placement are what they were
+
+#### Scenario: Forced sit that is refused while following
+- **WHEN** the setting is `follow`, a collar holds `sit`, and another object the avatar owns says `@sit:<bench>=force` to its owner
+- **THEN** the sit is refused naming `sit` and the collar, and the placement mode and the held placement are what they were
 
 ### Requirement: Commands that are not supported
 Every well-formed RLV command that "Version queries", "Force commands" and `rlv-restrictions` do not name is not supported. `rlv-restrictions` names the restrictions the bot keeps (the params `n`, `add`, `y` and `rem` with one of the behaviours it lists), `@clear`, and the queries `@getstatus` and `@getstatusall`. Not supported are, among others: a restriction with any other behaviour, `@notify` among them; every other query (among them `@getsitid`, `@getoutfit`, `@getattach`, `@getinv`, `@versionnumbl` and `@getblacklist`); every other force command (among them `@attach` and the other commands that name inventory folders, and `@setrot`); and these forms of the commands above: `@detach`, `@remattach` and `@remoutfit` with the param `force` and without an option, and `@detach` or `@remattach` with the param `force` and an option that is neither the name of an attachment point nor a UUID. For a command that is not supported the bot SHALL send the simulator nothing, say nothing in chat, and change nothing about itself, and it SHALL note the command in the operator log. A restriction the bot keeps without an effect (see `rlv-restrictions`, "Restrictions and their holders") is supported: it SHALL NOT be noted as not supported.
