@@ -206,6 +206,25 @@ fn an_event_is_one_of_the_table() {
 }
 
 #[test]
+fn placed_is_an_event_of_the_table_and_the_movements_are_not() {
+    let mut rig = Rig::new();
+    // Made for `placed`, as for any event of the table.
+    rig.ok("back event placed");
+    assert_eq!(rig.ok("list"), "back\tplaced\tdisabled");
+    // The movements, how a teleport ended and the placement are for
+    // handlers written in Rust: refused with the list of the events.
+    for name in ["moved:tp", "moved", "placement", "teleport:failed", "state"] {
+        let reason = rig.err(&format!("x event {name}"));
+        assert!(reason.contains(&format!("`{name}`")) && reason.contains("`placed`"), "{reason}");
+        let listed = reason.split_once("the events are").map_or(reason.as_str(), |(_, listed)| listed);
+        for other in ["`moved", "`placement`", "`teleport", "`state`"] {
+            assert!(!listed.contains(other), "{reason}");
+        }
+    }
+    assert_eq!(rig.ok("list"), "back\tplaced\tdisabled");
+}
+
+#[test]
 fn a_handler_is_handed_the_events_its_name_stands_for() {
     let mut rig = Rig::new();
     rig.set(&[
@@ -1475,7 +1494,8 @@ fn the_handlers_answer_the_handler_and_autoreply_commands_and_no_other() {
     // The command as the bot offers it, not the `handler` command alone.
     let mut asked = |line: &str| {
         let request = Request::decode(line.as_bytes()).unwrap();
-        Handler::command(&mut handlers, &request, Origin::Operator, now)
+        let view = russel_core::handler::testing::Sight::default();
+        Handler::command(&mut handlers, &request, Origin::Operator, &view, now)
     };
     assert_eq!(asked("handler\tlist"), Some(Ok("there are no handlers".to_string())));
     assert_eq!(

@@ -1,19 +1,23 @@
-//! The bot: what it holds of its avatar's session and placement, the
-//! commands it carries out, and the main loop that keeps the avatar
-//! where the operator wants it.
+//! The bot: what it holds of its avatar's session, the commands it
+//! carries out, the handlers it hands its events to and asks what to do
+//! next, and the main loop that keeps the avatar logged in. Where the
+//! avatar is held once it is logged in is a handler's business; the bot
+//! is told what is held by the `placement` events that handler raises.
 
 use crate::autoreply;
 use crate::commands::{self, Commands, Grid, SentIm};
-use crate::config::{Config, Persist, PersistOverride, Place, RlvPersist, Sit, Source};
+use crate::config::{Config, PersistOverride, Place, RlvPersist};
 use crate::control::{AutoreplyRequest, DialogRequest, GroupRequest, PayTo, Request, Response, RlvRequest, XmppRequest};
 use crate::event::Event;
-use crate::handler::{Handler, Job, Set};
+use crate::handler::{self, Act, Handler, Job, Set, Standing};
 use crate::module::{Asked, Change, Module, View};
 use crate::msglog::{Channel, Logs, Recorded, Recorder};
 use crate::payments::{self, Interface, Ledger};
-use crate::persist::{self, Book, Location, LocationArg, Placement, SitArg, SitState, World};
-use crate::reconciler::{self, Action, Decision, Goal, Reconciler, SeatGoal};
-use crate::rlv::{self, After, Check, Command, Follow, Issuer, Limits, OwnStep, Restrictions, Rlv, Sitting, Step, Verdict, Who};
+#[cfg(any(test, feature = "testing"))]
+use crate::persist::World;
+use crate::persist::{self, Location, Placement, SitState};
+use crate::reconciler::{self, Decision, Reconciler};
+use crate::rlv::{self, Check, Command, Issuer, Limits, OwnStep, Restrictions, Rlv, Sitting, Step, Verdict};
 use crate::{avatars, dialogs, events, friends, grouplog, profile, scan, startup, txlog};
 use crate::{debug, info};
 use russel_protocol::login::{self, Outcome};
@@ -37,9 +41,6 @@ pub const EXIT_FATAL: i32 = 1;
 const LOGIN_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Upper bound on one wait in the main loop when nothing is scheduled.
 const IDLE_WAIT: Duration = Duration::from_secs(60);
-/// How long the config's `persist` waits for the simulator to say where
-/// the seat is, so that the position it takes is the seated one.
-const SEAT_POSITION_WAIT: Duration = Duration::from_secs(10);
 
 fn seconds(delay: Duration) -> String {
     format!("{} s", delay.as_secs())
@@ -66,44 +67,21 @@ pub struct Bot {
     commands: Commands,
     /// The avatar search and profile services.
     lookups: Lookups,
-    /// The placement the bot holds, and what `persist` remembers.
-    book: Book,
-    /// The config's `persist`, until it has been applied or the operator
-    /// has taken over.
-    startup: Option<Persist>,
-    /// Since when the config placement has been reached but for the
-    /// position of the seat.
-    startup_wait: Option<Instant>,
+    /// The placement that is held, as far as the bot has been told: what
+    /// the config describes, until the handler that holds the placement
+    /// raises a `placement` event. A login asks for its location, and
+    /// `status` shows it.
+    placement: Placement,
+    /// The placement mode likewise: the avatar stays where commands put
+    /// it.
+    manual: bool,
     /// The startup script, and how far it has got.
     script: startup::Script,
     /// What inventory commands need of the grid.
     inventory: Inventory,
-    /// RLV: whether it is on, and what a forced movement does to `book`.
+    /// RLV: whether it is on, whether a forced movement is followed, and
+    /// the restrictions that are kept.
     rlv: Rlv,
-    /// A followed forced teleport that has not ended.
-    follow: Follow,
-    /// `startup` is armed for a followed forced sit, not by the config:
-    /// the seat is held already, and its position is persisted once the
-    /// avatar sits there.
-    follow_seat: bool,
-    /// Who sent the followed forced sit that made the held seat what it
-    /// is: its own restrictions do not hold the bot's steps towards it.
-    seat_sender: Option<Who>,
-    /// Followed forced sits on objects the simulator has not described,
-    /// waiting for them to be looked for: the sender, the command and the
-    /// object.
-    seats_sought: Vec<(Issuer, Command, Uuid)>,
-    /// The held placement was set by a `persist` or `home` that override
-    /// exempted and has not been reached yet: no restriction holds the
-    /// bot's steps towards it.
-    exempt_placement: bool,
-    /// The held sit state asks for the avatar to be off its seat, and it
-    /// has not been told to stand yet.
-    stand_owed: bool,
-    /// The step of the bot's own that a restriction holds back, and the
-    /// stand likewise: what it is and why, as the log has it.
-    held_step: Option<(String, String)>,
-    held_stand: Option<String>,
     /// The modules the bot was started with, such as the XMPP gateway
     /// and the web interface, in the order they are told things.
     modules: Vec<Box<dyn Module>>,
@@ -117,6 +95,14 @@ pub struct Bot {
     /// The avatar's state as it was when the bot last looked: what the
     /// `state` event carries as `old` the next time it fires.
     state: Option<events::AvatarState>,
+    /// A teleport inside the region has arrived, and the simulator has
+    /// not reported the avatar since: it stands where it arrived, whatever
+    /// its last report said of a seat.
+    landed: bool,
+    /// The avatar's state as the handlers are shown it while the bot
+    /// calls them: as it is at that moment, and none while the avatar is
+    /// on its way out of its region.
+    sight: Option<events::AvatarState>,
     /// The balance has been asked for since the last login.
     balance_asked: bool,
     /// Stands in for a session's view of the world, which tests have none of.
@@ -474,12 +460,10 @@ pub enum Flow {
 }
 
 impl Bot {
-    /// A bot that holds the config placement and has not logged in yet.
     /// The bot as it starts, with the modules and the handlers it is to
     /// have, each in the order given: nothing has touched the network
     /// yet.
     pub fn new(config: Config, logs: Logs, events: Sender<Event>, modules: Vec<Box<dyn Module>>, handlers: Vec<Box<dyn Handler>>) -> Bot {
-        let book = Book::new(config_placement(&config));
         let mut commands = Commands::new(config.requesttp_timeout);
         commands.set_restore(config.restore_attachments);
         commands.set_rules(config.perms.clone());
@@ -489,28 +473,21 @@ impl Bot {
         commands.set_payments(config.payments.clone(), ledger);
         Bot {
             rlv: Rlv::new(config.rlv, config.rlv_persist, config.persist_override),
-            follow: Follow::default(),
-            follow_seat: false,
-            seat_sender: None,
-            seats_sought: Vec::new(),
-            exempt_placement: false,
-            stand_owed: false,
-            held_step: None,
-            held_stand: None,
             #[cfg(any(test, feature = "testing"))]
             world: None,
             #[cfg(any(test, feature = "testing"))]
             grid: None,
             modules,
             state: None,
+            landed: false,
+            sight: None,
             balance_asked: false,
             handlers: Set::new(handlers),
             #[cfg(any(test, feature = "testing"))]
             handler_lines: Vec::new(),
-            reconciler: Reconciler::new(goal(book.held(), config_start(&config))),
-            book,
-            startup: Some(config.persist),
-            startup_wait: None,
+            reconciler: Reconciler::new(),
+            placement: Placement::of_config(&config),
+            manual: false,
             script: startup::Script::new(config.startup.clone()),
             recorder: Recorder::default(),
             logs,
@@ -595,8 +572,8 @@ impl Bot {
         }
     }
 
-    /// Goes on with the rest of the startup script once the config
-    /// placement has been reached: takes the answer of the command in
+    /// Goes on with the rest of the startup script once the avatar has
+    /// been found in place: takes the answer of the command in
     /// flight, and hands over the next one when there is none. A command
     /// that is refused ends the script. Returns whether anything happened.
     fn startup_rest(&mut self) -> Result<bool, i32> {
@@ -645,8 +622,8 @@ impl Bot {
     }
 
     /// Gives up the rest of the startup script when it still waits for
-    /// the config placement: the operator, or what moved the avatar, has
-    /// taken over, as with the config's `persist`.
+    /// the avatar to be in place: the operator, or what moved the avatar,
+    /// has taken over, as with the config's `persist`.
     fn give_up_script(&mut self, why: &str) {
         if let Some((first, left)) = self.script.give_up() {
             info!(
@@ -658,7 +635,7 @@ impl Bot {
 
     fn login(&mut self, start: login::Start) {
         let cfg = &self.config;
-        let held = self.book.held().location.as_ref();
+        let held = self.placement.location.as_ref();
         info!(
             "logging in as {} {} at {} (start: {})",
             cfg.first_name,
@@ -721,14 +698,8 @@ impl Bot {
         self.inventory.generation = None;
         self.commands.session_lost();
         self.rlv.forget_waiting();
-        // What they waited to see described was in this session.
-        self.seats_sought.clear();
         // The objects of the next session are other objects.
         self.rlv.session_ended();
-        // And the avatar of the next one sits on nothing.
-        self.stand_owed = false;
-        self.held_stand = None;
-        self.held_step = None;
     }
 
     /// Reads the Current Outfit folder when it is time to compare it with
@@ -743,7 +714,7 @@ impl Bot {
     fn decide_requests(&mut self, now: Instant) {
         let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
         self.commands.requests_due(live.as_mut(), now);
-        self.follow_commands();
+        self.take_moves(now);
     }
 
     /// Looks at the `scan` commands that wait for the simulator (see
@@ -778,7 +749,7 @@ impl Bot {
             for sent in self.commands.avatars_found(query, avatars, Some(grid), now) {
                 self.record_sent(sent, now);
             }
-            self.follow_commands();
+            self.take_moves(now);
             self.service_handlers(now);
             return;
         }
@@ -786,244 +757,36 @@ impl Bot {
         for sent in self.commands.avatars_found(query, avatars, live.as_mut(), now) {
             self.record_sent(sent, now);
         }
-        self.follow_commands();
+        self.take_moves(now);
         self.service_handlers(now);
     }
 
-    /// Stops putting the avatar back once a command has moved it. The
-    /// operator has taken over: the config's `persist` no longer applies.
-    fn follow_commands(&mut self) {
-        if self.go_manual() {
-            // And a forced movement that was to be followed is not.
-            self.follow.give_up();
-        }
+    /// Fires a `moved` event for every movement the commands have begun
+    /// since this was last asked. Whoever calls this lets the handlers go
+    /// on afterwards.
+    fn take_moves(&mut self, now: Instant) {
+        self.fire_moves(None, now);
     }
 
-    /// Goes to manual mode if a command has moved the avatar. Returns
-    /// whether one has.
-    fn go_manual(&mut self) -> bool {
-        let moved = self.commands.take_manual();
-        if moved {
-            self.startup = None;
-            self.give_up_script("the avatar was moved before it was in place");
-            self.follow_seat = false;
-            self.seat_sender = None;
-            self.set_manual(true);
-        }
-        moved
-    }
-
-    /// Switches between holding the placement and leaving the avatar where
-    /// the operator put it. Switching to holding always lets the bot act
-    /// at once, also when it was holding already.
-    fn set_manual(&mut self, manual: bool) {
-        let was_manual = self.reconciler.is_manual();
-        self.reconciler.set_manual(manual);
-        if manual {
-            // Nothing is the bot's to do any more, held back or exempt.
-            self.exempt_placement = false;
-            self.stand_owed = false;
-        }
-        if !manual {
-            info!("placement: holding {}", self.book.held());
-        } else if !was_manual {
-            info!("placement: manual; the avatar stays where commands put it until `persist` or `home`");
-        }
-    }
-
-    /// Hands the held placement to the reconciler as its goal.
-    fn sync_goal(&mut self, now: Instant) {
-        let held = self.book.held();
-        let seated = self.session.as_ref().is_some_and(|session| on_target(held.sit, session.seat()));
-        self.reconciler.set_goal(goal(held, config_start(&self.config)), seated, now);
-    }
-
-    /// Carries out a persist: makes what the two arguments stand for the
-    /// held placement and holds it. Returns the placement as text, or why
-    /// nothing was changed.
-    fn persist(&mut self, location: &LocationArg, sit: SitArg, exempt: bool, now: Instant) -> Result<String, String> {
-        // `cur` needs the avatar in a region and not on its way out of it.
-        let world = self.session.as_ref().filter(|session| session.present().is_ok());
-        let world = world.map(|session| session as &dyn World);
-        #[cfg(any(test, feature = "testing"))]
-        let world = world.or(self.world.as_deref());
-        let placement = self
-            .book
-            .resolve(location, sit, world, self.commands.last_tp(), self.commands.last_sit())?;
-        self.book.commit(placement.clone());
-        self.startup = None;
-        self.startup_wait = None;
-        self.give_up_script("a placement was persisted before the avatar was in place");
-        // What was to follow a forced movement is overtaken by this.
-        self.follow_seat = false;
-        self.seat_sender = None;
-        self.follow.give_up();
-        // An answer to an earlier `requesttp` must not take the avatar away.
-        self.commands.forget_requests();
-        self.sync_goal(now);
-        self.set_manual(false);
-        // The steps towards it are held to the RLV restrictions, unless
-        // the command that asked for it was exempt.
-        self.exempt_placement = exempt;
-        // Owed only for a seat the avatar is on now: the bot does not keep
-        // an avatar standing that sits down later.
-        self.stand_owed = self
-            .session
-            .as_ref()
-            .filter(|session| session.present().is_ok())
-            .is_some_and(|session| needs_stand(placement.sit, session.seat(), session.on_ground()));
-        self.owed_stand(now);
-        Ok(placement.to_string())
-    }
-
-    /// The restrictions the bot's own steps towards the held placement
-    /// are held to: none for a placement an exempt command set, and not
-    /// those of the sender of a followed forced sit.
-    fn own_limits<'a>(rlv: &'a Rlv, exempt: bool, seat_sender: Option<Who>) -> Limits<'a> {
-        match exempt {
-            true => Limits::none(),
-            false => Limits::new(rlv.in_force(), seat_sender),
-        }
-    }
-
-    /// Stands the avatar up when the held sit state calls for it and no
-    /// restriction holds the stand back. One that is held back stays
-    /// owed, and is looked at again with every pass of the main loop.
-    fn owed_stand(&mut self, now: Instant) {
-        if !self.stand_owed {
-            return;
-        }
-        let held = self.book.held().sit;
-        let Some(session) = self.session.as_mut().filter(|session| session.present().is_ok()) else {
-            return;
-        };
-        if !needs_stand(held, session.seat(), session.on_ground()) {
-            self.stand_owed = false;
-            if self.held_stand.take().is_some() {
-                info!("rlv: no longer holding back the stand");
-            }
-            return;
-        }
-        let limits = Bot::own_limits(&self.rlv, self.exempt_placement, self.seat_sender);
-        match rlv::own_step(limits, sitting(session), OwnStep::Stand, self.rlv.overridden()) {
-            Verdict::HeldBack(refusal) => {
-                let why = refusal.short();
-                if self.held_stand.as_ref() != Some(&why) {
-                    info!("rlv: holding back the stand: {why}");
-                    self.held_stand = Some(why);
-                }
-                return;
-            }
-            Verdict::LetThrough(refusal) => {
-                info!("rlv: standing up although {}: persist override sit", refusal.short());
-            }
-            Verdict::Go => {}
-        }
-        if self.held_stand.take().is_some() {
-            info!("rlv: no longer holding back the stand");
-        }
-        self.stand_owed = false;
-        match session.stand(now) {
-            Ok(()) => {
-                info!("standing up");
-                self.commands.stood_up();
-            }
-            Err(reason) => info!("cannot stand up: {reason}"),
-        }
-    }
-
-    /// A `persist` or `home` command: reads its arguments, carries it out
-    /// and answers.
-    fn persist_command(&mut self, what: &str, location: &str, sit: &str, exempt: bool, reply: &Sender<Response>, now: Instant) {
-        let outcome = persist::parse_location(location)
-            .and_then(|location| Ok((location, persist::parse_sit_state(sit)?)))
-            .and_then(|(location, sit)| {
-                info!("control: {what}");
-                self.persist(&location, sit, exempt, now)
+    /// The same, naming `handler` for those of a handler's command.
+    fn fire_moves(&mut self, handler: Option<&str>, now: Instant) {
+        for began in self.commands.take_moves() {
+            let by = began.origin.sent_by();
+            let sender = match began.origin {
+                commands::Origin::Rlv(who) => Some(who),
+                _ => None,
+            };
+            let event = events::Event::Moved(events::Moved {
+                time: wall_clock(),
+                kind: began.kind,
+                by,
+                handler: handler.filter(|_| by == events::SentBy::Handler).map(str::to_string),
+                sender,
+                to: began.to,
+                object: began.object,
             });
-        // The client may have gone away; nothing depends on it.
-        let _ = reply.send(match outcome {
-            Ok(placement) => Response::Ok(Some(placement)),
-            Err(reason) => {
-                info!("control: {what} refused: {reason}");
-                Response::Error(reason)
-            }
-        });
-    }
-
-    /// Carries out the config's `persist` once the avatar is where the
-    /// config puts it. Returns when to look again while it waits for the
-    /// seat's position.
-    fn apply_startup(&mut self, now: Instant) -> Option<Instant> {
-        let setting = self.startup?;
-        let session = self.session.as_ref()?;
-        let arrival = Arrival {
-            present: session.present().is_ok(),
-            in_target_region: self.reconciler.in_target_region(),
-            seated_on_target: self.reconciler.seated_on_target(),
-            ground_sat: self.reconciler.ground_sat(),
-            seat_frame_known: session.seat_frame_known(),
-        };
-        // Until it has been applied, the config's sit state is the held
-        // one; for a followed forced sit the held one is what counts.
-        // The rest of the startup script may ask where the avatar sits.
-        let rest = self.script.waiting();
-        let settled = match startup_due(self.book.held().sit, setting, rest, arrival, self.startup_wait, now) {
-            Startup::NotYet => {
-                self.startup_wait = None;
-                return None;
-            }
-            Startup::Wait(until) => {
-                self.startup_wait.get_or_insert(now);
-                return Some(until);
-            }
-            Startup::Now { settled } => settled,
-        };
-        self.startup_reached(setting, settled, now);
-        None
-    }
-
-    /// The avatar is where the config, or a followed forced sit, puts it:
-    /// applies `setting`, and lets the rest of the startup script run when
-    /// it waited for this. `settled` is false when the seat's position was
-    /// waited for in vain.
-    fn startup_reached(&mut self, setting: Persist, settled: bool, now: Instant) {
-        self.startup = None;
-        self.startup_wait = None;
-        let for_rlv = std::mem::take(&mut self.follow_seat);
-        // Before anything is persisted: a persist gives up a script that
-        // still waits.
-        if self.script.release() {
-            info!("startup: the avatar is in place; carrying out the rest of the startup script");
+            self.fire(&event, now);
         }
-        let Persist::On { position, sit } = setting else {
-            info!("the avatar is in place and `persist` is off");
-            self.set_manual(true);
-            return;
-        };
-        if !settled {
-            info!(
-                "the simulator has not said where the seat is within {} s; \
-                 persisting the position from before the sit",
-                SEAT_POSITION_WAIT.as_secs()
-            );
-        }
-        let word = |source| if source == Source::Cur { "cur" } else { "cfg" };
-        let whose = if for_rlv { "rlv: following" } else { "config" };
-        let what = format!("{whose}: persist {} {}", word(position), word(sit));
-        info!("{what}");
-        let location = if position == Source::Cur {
-            LocationArg::Cur
-        } else {
-            LocationArg::Cfg
-        };
-        let sit = if sit == Source::Cur { SitArg::Cur } else { SitArg::Cfg };
-        // The seat is still the one the forced sit made the held one.
-        let seat_sender = self.seat_sender.filter(|_| for_rlv);
-        if let Err(reason) = self.persist(&location, sit, false, now) {
-            info!("{what} refused: {reason}");
-        }
-        self.seat_sender = seat_sender;
     }
 
     /// The answer to the `status` command as `via` gets it: with the
@@ -1048,7 +811,7 @@ impl Bot {
                 seat_name: session.seat_name(),
             })
         });
-        status_text(here, self.book.held(), self.reconciler.is_manual())
+        status_text(here, &self.placement, self.manual)
     }
 
     /// Carries out a command from the control socket or the startup
@@ -1100,11 +863,7 @@ impl Bot {
             request @ (Request::Pay { .. } | Request::Prices(_) | Request::Payees) => {
                 self.money_command(request, reply, own, via, now);
             }
-            Request::Persist { location, sit } => {
-                let (location, sit) = (location.as_deref().unwrap_or("cur"), sit.as_deref().unwrap_or("cur"));
-                self.persist_command(&format!("persist {location} {sit}"), location, sit, exempt, &reply, now);
-            }
-            Request::Home => self.persist_command("home", "last", "last", exempt, &reply, now),
+            request @ (Request::Persist { .. } | Request::Home) => self.placement_command(&request, own, exempt, &reply, now),
             Request::Rlv(RlvRequest::Mode(mode)) => {
                 let _ = reply.send(match self.rlv.set_mode(mode) {
                     Ok(line) => Response::Ok(Some(line)),
@@ -1133,7 +892,7 @@ impl Bot {
             Request::Rlv(RlvRequest::Cmd(text)) => self.rlv_command(&text, &reply, now),
             request @ Request::Autoreply(_) => {
                 let changes = !matches!(request, Request::Autoreply(AutoreplyRequest::Status));
-                let _ = reply.send(match self.handler_command(&request, own, now) {
+                let _ = reply.send(match self.handler_command(&request, own, false, now) {
                     Ok(answer) => {
                         if changes {
                             info!("control: {answer}");
@@ -1148,7 +907,7 @@ impl Bot {
             }
             request @ Request::Handler(_) => {
                 let changes = matches!(&request, Request::Handler(request) if request.changes());
-                let _ = reply.send(match self.handler_command(&request, own, now) {
+                let _ = reply.send(match self.handler_command(&request, own, false, now) {
                     Ok(answer) => {
                         if changes && !own {
                             info!("control: {}", answer.replace('\n', "; "));
@@ -1193,11 +952,12 @@ impl Bot {
                     self.commands.set_unwritten(unwritten);
                 }
                 #[cfg(any(test, feature = "testing"))]
-                if let Some(grid) = self.grid.as_mut() {
-                    if let Some(sent) = self.commands.handle_through(origin, via, request, reply, Some(grid), now) {
+                if self.grid.is_some() {
+                    let sent = self.with_grid(|commands, grid| commands.handle_through(origin, via, request, reply, Some(grid), now));
+                    if let Some(sent) = sent.flatten() {
                         self.record_sent(sent, now);
                     }
-                    self.follow_commands();
+                    self.take_moves(now);
                     self.take_transactions(now);
                     return Flow::Continue;
                 }
@@ -1205,7 +965,7 @@ impl Bot {
                 if let Some(sent) = self.commands.handle_through(origin, via, request, reply, live.as_mut(), now) {
                     self.record_sent(sent, now);
                 }
-                self.follow_commands();
+                self.take_moves(now);
                 self.take_transactions(now);
             }
         }
@@ -1364,29 +1124,22 @@ impl Bot {
     }
 
     /// Deals with one RLV command that is neither a restriction nor a
-    /// clear, and with what becomes of it.
+    /// clear, and with what becomes of it. A forced movement that was
+    /// begun is an event for the handlers, as any command's is.
     fn rlv_force(&mut self, issuer: &Issuer, command: &Command, now: Instant) -> Result<Option<String>, String> {
-        let follows = self.rlv.follows();
-        let was_manual = self.reconciler.is_manual();
-        let step = {
+        #[cfg(any(test, feature = "testing"))]
+        let on_stand_in = self.with_grid(|commands, grid| rlv::deal(command, issuer, commands, Some(grid), now));
+        #[cfg(not(any(test, feature = "testing")))]
+        let on_stand_in = None;
+        let step = on_stand_in.unwrap_or_else(|| {
             let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
-            rlv::deal(command, issuer, follows, &mut self.commands, live.as_mut(), now)
-        };
+            rlv::deal(command, issuer, &mut self.commands, live.as_mut(), now)
+        });
+        self.take_moves(now);
+        self.service_handlers(now);
         match step {
             Step::Said(said) => Ok(Some(said)),
-            Step::Done => Ok(None),
-            Step::Moved(movement) => {
-                let after = self.follow.moved(movement, follows, was_manual);
-                self.go_manual();
-                self.after_forced(after, "", now);
-                Ok(None)
-            }
-            Step::HoldSeat(object) => self.hold_seat(issuer, &command.text, object, now).map(|()| None),
-            // Begun: nothing is persisted until the seat has been looked for.
-            Step::Sought(object) => {
-                self.seats_sought.push((issuer.clone(), command.clone(), object));
-                Ok(None)
-            }
+            Step::Done | Step::Moved(_) => Ok(None),
             Step::Failed(reason) => Err(reason),
         }
     }
@@ -1395,74 +1148,68 @@ impl Bot {
     /// the commands that waited for it are dealt with again, by the
     /// restrictions in force now.
     fn looked_for(&mut self, object: Uuid, described: bool, now: Instant) {
-        {
+        #[cfg(any(test, feature = "testing"))]
+        let on_stand_in = self.with_grid(|commands, grid| match described {
+            true => commands.described(object, Some(grid), now),
+            false => commands.not_described(object, Some(grid), now),
+        });
+        #[cfg(not(any(test, feature = "testing")))]
+        let on_stand_in: Option<()> = None;
+        if on_stand_in.is_none() {
             let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
             match described {
                 true => self.commands.described(object, live.as_mut(), now),
                 false => self.commands.not_described(object, live.as_mut(), now),
             }
         }
-        // A forced sit carried out now moves the avatar as a command does.
-        self.follow_commands();
-        let (found, sought) = std::mem::take(&mut self.seats_sought)
-            .into_iter()
-            .partition(|(_, _, sought)| *sought == object);
-        self.seats_sought = sought;
-        for (issuer, command, _) in found {
-            // The outcome is in the log; nobody waits for it.
-            let _ = self.rlv_force(&issuer, &command, now);
-        }
+        // A sit carried out now moves the avatar as a command does.
+        self.take_moves(now);
+        self.service_handlers(now);
     }
 
-    /// A forced sit that is followed: the object becomes the held seat at
-    /// once, with the place the avatar is at, and the bot seats the avatar
-    /// as on any held seat. When it sits there, its seated position is
-    /// persisted the way the config's setting is applied.
-    fn hold_seat(&mut self, issuer: &Issuer, command: &str, object: Uuid, now: Instant) -> Result<(), String> {
-        info!("rlv: {issuer}: {command}: persist cur {object}");
-        match self.persist(&LocationArg::Cur, SitArg::Is(SitState::Object(object)), false, now) {
-            Ok(_) => {
-                self.startup = Some(Persist::On {
-                    position: Source::Cur,
-                    sit: Source::Cur,
-                });
-                self.follow_seat = true;
-                self.seat_sender = Some(issuer.who());
-                Ok(())
+    /// A `persist` or `home` command, which the handler that holds the
+    /// placement answers. One of the operator's that was carried out
+    /// gives up a startup script that still waits, and ends the wait of
+    /// earlier `requesttp` commands.
+    fn placement_command(&mut self, request: &Request, own: bool, exempt: bool, reply: &Sender<Response>, now: Instant) {
+        let what = match request {
+            Request::Persist { location, sit } => {
+                let (location, sit) = (location.as_deref().unwrap_or("cur"), sit.as_deref().unwrap_or("cur"));
+                format!("persist {location} {sit}")
+            }
+            _ => "home".to_string(),
+        };
+        let outcome = self.handler_command(request, own, exempt, now);
+        // The client may have gone away; nothing depends on it.
+        let _ = reply.send(match outcome {
+            Ok(placement) => {
+                info!("control: {what}");
+                self.give_up_script("a placement was persisted before the avatar was in place");
+                // An answer to an earlier `requesttp` must not take the
+                // avatar away.
+                self.commands.forget_requests();
+                Response::Ok(Some(placement))
             }
             Err(reason) => {
-                info!("rlv: {issuer}: {command}: refused: {reason}");
-                Err(reason)
+                info!("control: {what} refused: {reason}");
+                Response::Error(reason)
             }
-        }
-    }
-
-    /// What follows a step of a forced movement: a persist of its result,
-    /// or the placement mode from before it. `why` says what went wrong.
-    fn after_forced(&mut self, after: After, why: &str, now: Instant) {
-        match after {
-            After::Nothing => {}
-            After::Persist(sit) => {
-                let what = format!("rlv: following: persist cur {sit}");
-                info!("{what}");
-                if let Err(reason) = self.persist(&LocationArg::Cur, SitArg::Is(sit), false, now) {
-                    info!("{what} refused: {reason}");
-                }
-            }
-            After::Restore { manual } => {
-                let mode = if manual { "manual mode" } else { "holding" };
-                info!("rlv: not following: {why}; back to {mode} as before");
-                self.set_manual(manual);
-            }
-        }
+        });
     }
 
     /// A control command that is a handler's to answer: the handlers
     /// are offered it in their order, and told whether the operator gave
-    /// it or a module by itself. One that none of them takes is refused.
-    fn handler_command(&mut self, request: &Request, own: bool, now: Instant) -> Result<String, String> {
-        let origin = if own { commands::Origin::Page } else { commands::Origin::Operator };
-        let answer = self.handlers.command(request, origin, now);
+    /// it, as the one command an override exempts or not, or a module by
+    /// itself. One that none of them takes is refused.
+    fn handler_command(&mut self, request: &Request, own: bool, exempt: bool, now: Instant) -> Result<String, String> {
+        let origin = match (own, exempt) {
+            (true, _) => commands::Origin::Page,
+            (false, true) => commands::Origin::Exempt,
+            (false, false) => commands::Origin::Operator,
+        };
+        // What the handler reads of the avatar is what it was last told.
+        self.look_at_state(now);
+        let answer = self.with_handlers(|handlers, bot| handlers.command(request, origin, bot, now));
         answer.unwrap_or_else(|| {
             Err(format!(
                 "`{}` is a command of a handler, and this bot has no handler that answers it",
@@ -1477,7 +1224,7 @@ impl Bot {
         if let session::Source::Avatar { id: from, name } = &message.source {
             let (from, name) = (*from, name.clone());
             self.commands.im_received(from);
-            let limits = Bot::own_limits(&self.rlv, false, None);
+            let limits = Limits::new(self.rlv.in_force(), None);
             if let Err(refusal) = limits.recvim(from) {
                 // A message stored while the avatar was offline gets no
                 // answer.
@@ -1494,7 +1241,7 @@ impl Bot {
         let known = |id| self.recorder.known(id, now).or_else(|| self.commands.names_of(id));
         let event = events::im(&message, &known, wall_clock());
         self.record(Channel::Im, message, now);
-        self.handlers.fire(&event, now);
+        self.fire(&event, now);
         self.service_handlers(now);
     }
 
@@ -1548,54 +1295,131 @@ impl Bot {
             text: sent.text,
         };
         self.record(Channel::Im, message, now);
-        self.handlers.fire(&event, now);
+        self.fire(&event, now);
+    }
+
+    /// Calls `call` with the handlers and the bot as a handler sees it.
+    /// The handlers are out of the bot meanwhile, and what they are
+    /// shown of the avatar is as it is now.
+    fn with_handlers<T>(&mut self, call: impl FnOnce(&mut Set, &Bot) -> T) -> T {
+        self.sight = self.present_state();
+        let mut handlers = std::mem::take(&mut self.handlers);
+        let result = call(&mut handlers, self);
+        self.handlers = handlers;
+        result
+    }
+
+    /// Hands an event to every handler that wants it, in their order,
+    /// after the bot has looked at it itself. Whoever calls this lets the
+    /// handlers go on afterwards.
+    fn fire(&mut self, event: &events::Event, now: Instant) {
+        self.take_note(event);
+        self.with_handlers(|handlers, bot| handlers.fire(event, bot, now));
+    }
+
+    /// What the bot itself does about an event: it keeps what a
+    /// `placement` event says is held, lets the rest of the startup
+    /// script run on the first `placed`, and gives that script up when a
+    /// command that is not a handler's moves the avatar first.
+    fn take_note(&mut self, event: &events::Event) {
+        match event {
+            events::Event::Placement(change) => {
+                let was_manual = self.manual;
+                self.manual = change.mode == events::PlacementMode::Manual;
+                self.placement = Placement {
+                    location: change.location.clone(),
+                    sit: change.sit,
+                };
+                if !self.manual {
+                    info!("placement: holding {}", self.placement);
+                    // An answer to an earlier `requesttp` must not take
+                    // the avatar away from what is held.
+                    self.commands.forget_requests();
+                } else if !was_manual {
+                    info!("placement: manual; the avatar stays where commands put it until `persist` or `home`");
+                }
+            }
+            events::Event::Placed { .. } => {
+                if self.script.release() {
+                    info!("startup: the avatar is in place; carrying out the rest of the startup script");
+                }
+            }
+            events::Event::Moved(moved) if moved.by != events::SentBy::Handler => {
+                self.give_up_script("the avatar was moved before it was in place");
+            }
+            _ => {}
+        }
     }
 
     /// Goes on with the handlers: lets them take the answers their
-    /// commands got, and carries out the next command of every one that
-    /// can go on, until nothing more can start. Returns whether a command
-    /// was carried out.
+    /// commands got, and does what every one that can go on asks for
+    /// next, a command, an event or a look for an object, until none has
+    /// more to ask for. Returns whether anything was done.
     fn service_handlers(&mut self, now: Instant) -> bool {
         let mut acted = false;
-        // A command is out of the handlers while it is carried out: what
-        // it sends is an event for them again.
-        while let Some(job) = self.handlers.next(now) {
+        loop {
+            // A command is out of the handlers while it is carried out:
+            // what it sends is an event for them again.
+            let act = self.with_handlers(|handlers, bot| handlers.next(bot, now));
+            // What the handlers wrote while they made up their minds
+            // comes before what the bot does about it.
+            self.write_handler_lines();
+            let Some(act) = act else {
+                return acted;
+            };
             acted = true;
-            self.handler_job(job, now);
+            match act {
+                Act::Command(job) => self.handler_job(job, now),
+                Act::Raise(event) => self.fire(&event, now),
+                Act::Look(object) => self.look_for(object, now),
+            }
         }
+    }
+
+    /// Writes the lines the handlers have for the operator log.
+    fn write_handler_lines(&mut self) {
         for line in self.handlers.take_log() {
             info!("{line}");
             #[cfg(any(test, feature = "testing"))]
             self.handler_lines.push(line);
         }
-        acted
     }
 
     /// Carries out a command a handler gave as the handler's: held to
-    /// the restrictions as what the bot does by itself, never the exempt
-    /// command of an override, which stays in place, and without a
-    /// change of the placement mode.
+    /// the restrictions as its standing says, and never the exempt
+    /// command of an override, which stays in place.
     fn handler_job(&mut self, job: Job, now: Instant) {
+        let handler = job.handler.clone();
         self.carry_out_job(job, now);
-        // A command that moves the avatar says so whoever gave it; only
-        // the operator's puts the bot into manual mode.
-        let _ = self.commands.take_manual();
+        // A command that moves the avatar says so whoever gave it.
+        self.fire_moves(Some(&handler), now);
+    }
+
+    /// Looks for an object the simulator has not described, for a
+    /// handler: starts the object scan in this region if it has not
+    /// started.
+    fn look_for(&mut self, object: Uuid, now: Instant) {
+        // Whether it is known by now, the handler learns when it asks
+        // about its step again.
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(grid) = self.grid.as_mut() {
+            let _ = grid.look_for(object, now);
+            return;
+        }
+        if let Some(session) = self.session.as_mut() {
+            let _ = session.look_for(object, now);
+        }
     }
 
     fn carry_out_job(&mut self, job: Job, now: Instant) {
-        let Job { request, reply, .. } = job;
-        let (origin, via) = (commands::Origin::Handler, Interface::Ctl);
+        let Job {
+            request, reply, standing, ..
+        } = job;
+        let (origin, via) = (commands::Origin::Handler(standing), Interface::Ctl);
         #[cfg(any(test, feature = "testing"))]
-        if let Some(grid) = self.grid.as_mut() {
-            // The stand-in keeps restrictions of its own. Where the bot
-            // keeps some, they are the ones in force, as on a session.
-            let kept = self.rlv.in_force().filter(|kept| kept.count() > 0).cloned();
-            let own = kept.map(|kept| std::mem::replace(&mut grid.kept, kept));
-            let sent = self.commands.handle_through(origin, via, request, reply, Some(grid), now);
-            if let Some(own) = own {
-                grid.kept = own;
-            }
-            if let Some(sent) = sent {
+        if self.grid.is_some() {
+            let sent = self.with_grid(|commands, grid| commands.handle_through(origin, via, request, reply, Some(grid), now));
+            if let Some(sent) = sent.flatten() {
                 self.record_sent(sent, now);
             }
             return;
@@ -1604,6 +1428,22 @@ impl Bot {
         if let Some(sent) = self.commands.handle_through(origin, via, request, reply, live.as_mut(), now) {
             self.record_sent(sent, now);
         }
+    }
+
+    /// Calls `call` with the commands and the stand-in for the
+    /// simulator, if the bot is on one. The stand-in keeps restrictions
+    /// of its own; where the bot keeps some, they are the ones in force
+    /// meanwhile, as on a session.
+    #[cfg(any(test, feature = "testing"))]
+    fn with_grid<T>(&mut self, call: impl FnOnce(&mut Commands, &mut commands::testing::FakeGrid) -> T) -> Option<T> {
+        let grid = self.grid.as_mut()?;
+        let kept = self.rlv.in_force().filter(|kept| kept.count() > 0).cloned();
+        let own = kept.map(|kept| std::mem::replace(&mut grid.kept, kept));
+        let result = call(&mut self.commands, grid);
+        if let Some(own) = own {
+            grid.kept = own;
+        }
+        Some(result)
     }
 
     pub fn record(&mut self, channel: Channel, message: session::Message, now: Instant) {
@@ -1816,34 +1656,21 @@ impl Bot {
     }
 
     pub fn apply(&mut self, event: SessionEvent, now: Instant) -> Flow {
-        let manual = self.reconciler.is_manual();
         match event {
             SessionEvent::RegionEntered(name) => {
-                self.reconciler.region_entered(&name, now);
-                // Without a position in the config, where the first login
-                // put the avatar is the location to hold.
-                let position = self.session.as_ref().and_then(Session::position).unwrap_or_default();
-                if self.book.first_location(Location {
-                    region: name.clone(),
-                    position,
-                }) {
-                    self.sync_goal(now);
-                    info!("placement: holding {}", self.book.held());
-                }
-                match (&self.reconciler.goal().region, self.reconciler.in_target_region()) {
-                    (None, _) => info!("connected, in region \"{name}\""),
-                    (Some(_), true) => info!("connected, in region \"{name}\" (the target region)"),
-                    (Some(_), false) => info!("connected, in region \"{name}\" (not the target region)"),
+                self.landed = false;
+                self.reconciler.region_entered(now);
+                let held = self.placement.location.as_ref();
+                match held.map(|held| reconciler::same_region(&held.region, &name)) {
+                    None => info!("connected, in region \"{name}\""),
+                    Some(true) => info!("connected, in region \"{name}\" (the target region)"),
+                    Some(false) => info!("connected, in region \"{name}\" (not the target region)"),
                 }
                 self.commands.arrived(&name);
                 self.commands.entered_region(now);
                 self.ask_balance(now);
-                let after = self.follow.arrived();
-                self.after_forced(after, "", now);
             }
             SessionEvent::Lost(reason) => {
-                let after = self.follow.failed();
-                self.after_forced(after, "the session was lost", now);
                 let delay = self.reconciler.session_lost(now);
                 self.drop_session();
                 if self.stopping {
@@ -1852,69 +1679,37 @@ impl Bot {
                 }
                 info!("session lost: {reason}; next login in {}", seconds(delay));
             }
-            SessionEvent::Seated(sat) => {
-                // The prim the simulator named is the seat from here on.
-                let object = sat.prim;
-                if let Some(region) = self.session.as_ref().and_then(Session::region) {
-                    // For `persist`: this object is in this region.
-                    self.book.seated(object, region);
-                    if let Some(requested) = sat.requested {
-                        self.book.seated(requested, region);
-                    }
-                }
-                let held = self.book.held().sit;
-                if on_target(held, Seat::Object(sat)) {
-                    self.reconciler.seated(now);
-                    info!("seated on {object}");
-                } else {
-                    // Not the seat the bot holds: as good as standing to it.
-                    self.reconciler.seated_elsewhere(now);
-                    match held {
-                        SitState::Object(_) => info!("seated on {object}, which is not the target"),
-                        _ => info!("seated on {object}"),
-                    }
-                }
-                self.commands.seated(object);
-            }
-            SessionEvent::Standing => match self.reconciler.standing(now) {
-                Some(_) if manual => info!("unseated"),
-                Some(delay) => info!("unseated; sitting again in {}", seconds(delay)),
-                None if matches!(self.book.held().sit, SitState::Object(_)) => info!("not seated on the target"),
-                None => info!("not seated on an object"),
-            },
+            // What the seat is to the placement, and what follows from the
+            // avatar standing, the handler that holds the placement says.
+            SessionEvent::Seated(sat) => self.commands.seated(sat.prim),
+            SessionEvent::Standing => {}
             SessionEvent::SitFailed(reason) => {
-                // A sit of the operator's is answered to the operator; only
-                // the bot's own count towards its backoff.
-                if self.commands.sit_failed(&reason) || manual {
+                // A sit of the operator's is answered to the operator, and
+                // a handler's to the handler, which says what it makes of
+                // it.
+                if !matches!(self.commands.sit_failed(&reason), Some(commands::Origin::Handler(_))) {
                     info!("sit failed: {reason}");
-                } else {
-                    let delay = self.reconciler.sit_failed(now);
-                    info!("sit failed: {reason}; next attempt in {}", seconds(delay));
                 }
             }
             SessionEvent::TeleportArrived => {
-                self.reconciler.teleport_arrived();
                 info!("teleport arrived");
+                self.landed = true;
                 let region = self.session.as_ref().and_then(Session::region).unwrap_or_default().to_string();
                 self.commands.arrived(&region);
-                let after = self.follow.arrived();
-                self.after_forced(after, "", now);
+                self.teleport_ended(None, now);
             }
             SessionEvent::TeleportFailed(reason) => {
-                if self.commands.teleport_failed(&reason) || manual {
+                if !matches!(self.commands.teleport_failed(&reason), Some(commands::Origin::Handler(_))) {
                     info!("teleport failed: {reason}");
-                } else {
-                    let delay = self.reconciler.teleport_failed(now);
-                    info!("teleport failed: {reason}; next attempt in {}", seconds(delay));
                 }
-                let after = self.follow.failed();
-                self.after_forced(after, "the teleport failed", now);
+                self.teleport_ended(Some(reason), now);
             }
             SessionEvent::TeleportOffer { from, name, lure, text } => {
                 let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
                 self.commands.teleport_offer(from, &name, lure, &text, live.as_mut(), now);
                 // One accepted by rule moves the avatar as a command does.
-                self.follow_commands();
+                self.take_moves(now);
+                self.service_handlers(now);
             }
             SessionEvent::InventoryOffer(offer) => {
                 let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
@@ -2076,6 +1871,15 @@ impl Bot {
         Flow::Continue
     }
 
+    /// A teleport ended, whoever asked for it: inside the region when it
+    /// did not fail. An arrival in another region shows in the avatar's
+    /// state.
+    fn teleport_ended(&mut self, failed: Option<String>, now: Instant) {
+        let time = wall_clock();
+        self.fire(&events::Event::Teleport(events::TeleportEnded { time, failed }), now);
+        self.service_handlers(now);
+    }
+
     /// What the grid says about the avatar's groups, group chat, notices
     /// and invitations. Group messages are recorded; none is answered.
     fn group_event(&mut self, event: SessionEvent, now: Instant) {
@@ -2160,12 +1964,14 @@ impl Bot {
         }
         let session = self.session.as_ref()?;
         let region = session.region()?;
+        let raw = session.raw_position();
+        let (sitting, placed) = after_landing(self.landed, raw, session.sitting(), session.seat_frame_known());
         Some(events::avatar_state(
             region,
             session.position(),
-            session.raw_position(),
-            session.seat_frame_known(),
-            session.sitting(),
+            raw,
+            placed,
+            sitting,
             session.seat_name().unwrap_or_default(),
         ))
     }
@@ -2174,153 +1980,72 @@ impl Bot {
     /// last look, whatever changed it. However many updates the simulator
     /// sent in between, that is one event.
     fn look_at_state(&mut self, now: Instant) {
+        // The simulator has reported the avatar again: its seat, or none,
+        // is what that report says.
+        if self.session.as_ref().is_none_or(|session| session.raw_position().is_some()) {
+            self.landed = false;
+        }
         let state = self.avatar_state();
-        if state == self.state {
+        if state == self.state || between_simulators(&state, &self.state, self.session.is_some()) {
             return;
         }
         let old = std::mem::replace(&mut self.state, state.clone());
         let time = wall_clock();
         let event = events::Event::State(events::StateChange { time, state, old });
-        self.handlers.fire(&event, now);
+        self.fire(&event, now);
         self.service_handlers(now);
     }
 
-    /// Starts the next action, if any. Returns when to look again.
+    /// The avatar's state as a handler is shown it: none while the
+    /// avatar is in the middle of a teleport or a logout.
+    fn present_state(&self) -> Option<events::AvatarState> {
+        #[cfg(any(test, feature = "testing"))]
+        if self.world.is_some() {
+            return self.avatar_state();
+        }
+        self.session.as_ref().filter(|session| session.present().is_ok())?;
+        self.avatar_state()
+    }
+
+    /// The earliest moment something the bot keeps wants looking at:
+    /// the session, the message log, a command that waits, or a handler
+    /// that asked to be asked again.
+    fn next_deadline(&self) -> Option<Instant> {
+        let session = self.session.as_ref().map(Session::next_deadline);
+        let deadlines = [
+            session,
+            self.recorder.next_deadline(),
+            self.commands.next_deadline(),
+            self.handlers.deadline(),
+        ];
+        deadlines.into_iter().flatten().min()
+    }
+
+    /// Whether to log in now, after the handlers have had their say:
+    /// what a handler has to tell at the start, the placement that is
+    /// held among it, is known before the first login.
+    fn decide(&mut self, now: Instant) -> Decision {
+        self.service_handlers(now);
+        let start = match self.placement.location {
+            Some(_) => login::Start::Target,
+            None => config_start(&self.config),
+        };
+        self.reconciler.decide(start, self.manual, now)
+    }
+
+    /// Logs in when it is time to. Returns when to look again.
     fn reconcile(&mut self) -> Result<Option<Instant>, i32> {
         loop {
-            let now = Instant::now();
-            self.owed_stand(now);
-            let action = match self.reconciler.decide(now) {
-                Decision::Wait(until) => {
-                    self.not_held_back();
-                    if self.exempt_placement && !self.stand_owed && self.in_place() {
-                        // Reached: from here on the restrictions hold again.
-                        self.exempt_placement = false;
-                    }
-                    return Ok(until);
-                }
+            match self.decide(Instant::now()) {
+                Decision::Wait(until) => return Ok(until),
                 Decision::Exit { code, message } => {
                     info!("giving up: {message}");
                     return Err(code);
                 }
-                Decision::Start(action) => action,
-            };
-            if self.held_back(action) {
-                // Not started, so not a failed attempt: the next pass of
-                // the main loop looks again.
-                return Ok(None);
-            }
-            self.reconciler.started(action);
-            match (action, &mut self.session) {
-                (Action::Login(start), _) => self.login(start),
-                (Action::Teleport, Some(session)) => {
-                    // The reconciler asks for this only while a location is held.
-                    let Some(Location { region, position }) = &self.book.held().location else {
-                        return Ok(None);
-                    };
-                    let [x, y, z] = position.map(persist::coordinate);
-                    info!("teleporting to \"{region}\" at {x}, {y}, {z}");
-                    session.start_teleport(region, *position, now);
+                Decision::Login(start) => {
+                    self.reconciler.started(start);
+                    self.login(start);
                 }
-                (Action::Sit, Some(session)) => {
-                    // Likewise only while an object is held as the seat.
-                    let SitState::Object(object) = self.book.held().sit else {
-                        return Ok(None);
-                    };
-                    info!("sitting on {object}");
-                    session.start_sit(object, now);
-                }
-                (Action::SitGround, Some(session)) => {
-                    // The simulator does not answer this one; sent is done.
-                    match session.sit_ground(now) {
-                        Ok(()) => info!("sitting on the ground"),
-                        Err(reason) => info!("cannot sit on the ground: {reason}"),
-                    }
-                }
-                // The reconciler only asks for these while connected.
-                (Action::Teleport | Action::Sit | Action::SitGround, None) => return Ok(None),
-            }
-        }
-    }
-
-    /// Whether the avatar is where the bot holds it, as far as the bot's
-    /// own steps go.
-    fn in_place(&self) -> bool {
-        let seated = match self.reconciler.goal().seat {
-            Some(reconciler::SeatGoal::Object) => self.reconciler.seated_on_target(),
-            Some(reconciler::SeatGoal::Ground) => self.reconciler.ground_sat(),
-            None => true,
-        };
-        self.reconciler.in_target_region() && seated
-    }
-
-    /// No step of the bot's own is held back any more.
-    fn not_held_back(&mut self) {
-        if let Some((what, _)) = self.held_step.take() {
-            info!("rlv: no longer holding back {what}");
-        }
-    }
-
-    /// Whether an RLV restriction holds back the step the bot is about to
-    /// start. A login never is. The log says so once, and names the
-    /// restriction that the persist override setting lets a step past.
-    fn held_back(&mut self, action: Action) -> bool {
-        let Some(session) = &self.session else {
-            return false;
-        };
-        let held = self.book.held();
-        let (what, step) = match (action, &held.location, held.sit) {
-            (Action::Teleport, Some(Location { region, position }), _) => {
-                let here = session.region().is_some_and(|here| reconciler::same_region(here, region));
-                let apart = |from: Vector3| [0, 1, 2].map(|i| (position[i] - from[i]).powi(2)).iter().sum::<f32>().sqrt();
-                let local = here.then(|| session.position().map_or(f32::INFINITY, apart));
-                (format!("the teleport to \"{region}\""), OwnStep::Teleport { local })
-            }
-            (Action::Sit, _, SitState::Object(object)) => {
-                let distance = session.thing(object).distance;
-                (format!("the sit on {object}"), OwnStep::Sit { distance })
-            }
-            (Action::SitGround, _, _) => ("the sit on the ground".to_string(), OwnStep::SitGround),
-            _ => return false,
-        };
-        let limits = Bot::own_limits(&self.rlv, self.exempt_placement, self.seat_sender);
-        // A seat the simulator has not described may be near enough once
-        // it is: the scan is to find it. The step waits as long as it takes.
-        let look = match held.sit {
-            SitState::Object(object) if matches!(action, Action::Sit) => {
-                let thing = session.thing(object);
-                matches!(limits.sit_on(sitting(session), &thing), Check::LookFirst(_))
-            }
-            _ => false,
-        };
-        let verdict = rlv::own_step(limits, sitting(session), step, self.rlv.overridden());
-        if look && matches!(verdict, Verdict::HeldBack(_)) {
-            if let Some(session) = self.session.as_mut() {
-                session.scan(Instant::now());
-            }
-        }
-        match verdict {
-            Verdict::Go => {
-                self.not_held_back();
-                false
-            }
-            Verdict::LetThrough(refusal) => {
-                self.not_held_back();
-                info!(
-                    "rlv: {what} goes ahead although {}: persist override {}",
-                    refusal.short(),
-                    step.sort()
-                );
-                false
-            }
-            Verdict::HeldBack(refusal) => {
-                let why = refusal.short();
-                if self.held_step.as_ref() != Some(&(what.clone(), why.clone())) {
-                    self.not_held_back();
-                    info!("rlv: holding back {what}: {why}");
-                    self.held_step = Some((what, why));
-                }
-                true
             }
         }
     }
@@ -2381,6 +2106,128 @@ impl Bot {
     }
 }
 
+/// Whether the avatar is on its way from one simulator to the next: the
+/// session has no region to name, though it had one and has not ended.
+/// The avatar's state is then the one it had until it has entered the
+/// next region: it has none only without a session, and from a login
+/// until it has entered a region.
+fn between_simulators(state: &Option<events::AvatarState>, last: &Option<events::AvatarState>, in_session: bool) -> bool {
+    in_session && state.is_none() && last.is_some()
+}
+
+/// How the avatar sits and whether its position is the place it is at,
+/// as a session tells both, corrected for a teleport inside the region
+/// that has just arrived: a teleport takes the avatar off its seat, and
+/// until the simulator reports the avatar again (`raw` is its last
+/// report) the session still has it on the seat it left.
+fn after_landing(landed: bool, raw: Option<Vector3>, sitting: persist::Sitting, seat_placed: bool) -> (persist::Sitting, bool) {
+    match landed && raw.is_none() {
+        true => (persist::Sitting::Standing, true),
+        false => (sitting, seat_placed),
+    }
+}
+
+/// Where the avatar is and how it sits, as far as a step's verdict needs
+/// it.
+struct Surroundings {
+    region: Option<String>,
+    position: Option<Vector3>,
+    sitting: Sitting,
+}
+
+/// What RLV says of a step a handler means to give as a command with
+/// `standing`, by the restrictions `kept`. `thing` tells what the
+/// simulator has said of an object.
+fn own_verdict(
+    kept: Option<&Restrictions>,
+    around: &Surroundings,
+    thing: &dyn Fn(Uuid) -> session::Thing,
+    step: &handler::Step,
+    standing: Standing,
+    overridden: PersistOverride,
+) -> handler::Verdict {
+    let limits = || commands::Origin::Handler(standing).limits(kept);
+    let (own, look) = match step {
+        handler::Step::Teleport(Location { region, position }) => {
+            let here = around.region.as_deref().is_some_and(|here| reconciler::same_region(here, region));
+            let apart = |from: Vector3| [0, 1, 2].map(|i| (position[i] - from[i]).powi(2)).iter().sum::<f32>().sqrt();
+            // From a place that is not known, any place is far.
+            let local = here.then(|| around.position.map_or(f32::INFINITY, apart));
+            (OwnStep::Teleport { local }, false)
+        }
+        handler::Step::Sit(object) => {
+            let thing = thing(*object);
+            // A seat the simulator has not described may be near enough
+            // once it is.
+            let look = matches!(limits().sit_on(around.sitting, &thing), Check::LookFirst(_));
+            (OwnStep::Sit { distance: thing.distance }, look)
+        }
+        handler::Step::SitGround => (OwnStep::SitGround, false),
+        handler::Step::Stand => (OwnStep::Stand, false),
+    };
+    match rlv::own_step(limits(), around.sitting, own, overridden) {
+        Verdict::Go => handler::Verdict::Go,
+        Verdict::LetThrough(refusal) => handler::Verdict::LetThrough(refusal.short()),
+        Verdict::HeldBack(refusal) => handler::Verdict::HeldBack {
+            why: refusal.short(),
+            look,
+        },
+    }
+}
+
+/// The bot as a handler sees it.
+impl handler::View for Bot {
+    fn state(&self) -> Option<&events::AvatarState> {
+        self.sight.as_ref()
+    }
+
+    fn step(&self, step: &handler::Step, standing: Standing) -> handler::Verdict {
+        let overridden = self.rlv.overridden();
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(grid) = &self.grid {
+            // The stand-in keeps restrictions of its own. Where the bot
+            // keeps some, they are the ones in force, as on a session.
+            let kept = self.rlv.in_force().filter(|kept| kept.count() > 0).or(grid.restrictions());
+            let around = Surroundings {
+                region: grid.region(),
+                position: grid.position(),
+                sitting: grid.sitting(),
+            };
+            return own_verdict(kept, &around, &|object| grid.thing(object), step, standing, overridden);
+        }
+        // Without a session there is nothing a restriction could hold.
+        let Some(session) = &self.session else {
+            return handler::Verdict::Go;
+        };
+        let around = Surroundings {
+            region: session.region().map(str::to_string),
+            position: session.position(),
+            sitting: sitting(session),
+        };
+        own_verdict(
+            self.rlv.in_force(),
+            &around,
+            &|object| session.thing(object),
+            step,
+            standing,
+            overridden,
+        )
+    }
+
+    fn region_of(&self, object: Uuid) -> Option<String> {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(world) = &self.world {
+            return world.region_of(object);
+        }
+        let session = self.session.as_ref().filter(|session| session.present().is_ok())?;
+        session.region_of(object)
+    }
+
+    fn follows(&self) -> bool {
+        self.rlv.follows()
+    }
+}
+
 /// The bot as a module sees it.
 impl View for Bot {
     fn region(&self) -> Option<&str> {
@@ -2400,23 +2247,6 @@ impl View for Bot {
     }
 }
 
-/// The placement the config describes: what the bot holds when it starts.
-fn config_placement(config: &Config) -> Placement {
-    let location = match &config.place {
-        Place::Region { name, position } => Some(Location {
-            region: name.clone(),
-            position: *position,
-        }),
-        Place::Home | Place::Latest => None,
-    };
-    let sit = match config.sit {
-        Some(Sit::Object(object)) => SitState::Object(object),
-        Some(Sit::Ground) => SitState::Ground,
-        None => SitState::Stand,
-    };
-    Placement { location, sit }
-}
-
 /// Where a login asks to be placed while no location is held.
 fn config_start(config: &Config) -> login::Start {
     match config.place {
@@ -2425,40 +2255,10 @@ fn config_start(config: &Config) -> login::Start {
     }
 }
 
-/// What the reconciler needs to know of the held placement. `start` is
-/// where a login goes while no location is held.
-fn goal(held: &Placement, start: login::Start) -> Goal {
-    let seat = match held.sit {
-        SitState::Object(_) => Some(SeatGoal::Object),
-        SitState::Ground => Some(SeatGoal::Ground),
-        SitState::Stand | SitState::Unchanged => None,
-    };
-    match &held.location {
-        Some(location) => Goal {
-            region: Some(location.region.clone()),
-            start: login::Start::Target,
-            seat,
-        },
-        None => Goal { region: None, start, seat },
-    }
-}
-
 /// Whether the avatar is seated on the object `sit` names: the simulator
 /// named that object, or answered the bot's request for it.
 fn on_target(sit: SitState, seat: Seat) -> bool {
     matches!((sit, seat), (SitState::Object(target), Seat::Object(sat)) if sat.is_on(target))
-}
-
-/// Whether a persist with this sit state has to stand the avatar up:
-/// `stand` when it sits, on an object or on the ground by the bot's doing,
-/// and `ground` when it is on an object, so that the ground sit can follow.
-fn needs_stand(sit: SitState, seat: Seat, on_ground: bool) -> bool {
-    let on_object = matches!(seat, Seat::Object(_) | Seat::Other);
-    match sit {
-        SitState::Stand => on_object || on_ground,
-        SitState::Ground => on_object,
-        SitState::Object(_) | SitState::Unchanged => false,
-    }
 }
 
 /// Where the avatar is, for `status`.
@@ -2531,59 +2331,6 @@ fn payee_words(payee: &PayTo) -> String {
         PayTo::Avatar(given) => format!("\"{given}\""),
         PayTo::Object(object) => format!("the object {object}"),
     }
-}
-
-/// What the bot sees of the avatar when it asks whether the config
-/// placement is reached.
-#[derive(Debug, Clone, Copy)]
-struct Arrival {
-    /// In a region and not on the way out of it.
-    present: bool,
-    in_target_region: bool,
-    seated_on_target: bool,
-    /// The ground sit has been handed to the simulator.
-    ground_sat: bool,
-    /// The seated avatar's position has been worked out from its seat.
-    seat_frame_known: bool,
-}
-
-#[derive(Debug, PartialEq)]
-enum Startup {
-    /// The config placement is not reached.
-    NotYet,
-    /// It is, but for the seat's position; look again then.
-    Wait(Instant),
-    /// Apply the setting now. `settled` is false when the seat's position
-    /// was waited for in vain.
-    Now { settled: bool },
-}
-
-/// Whether the config's `persist` is due. `sit` is the config's sit state;
-/// `rest` says that the rest of the startup script waits for this too;
-/// `since` is when the wait for the seat's position began, if it has.
-fn startup_due(sit: SitState, setting: Persist, rest: bool, arrival: Arrival, since: Option<Instant>, now: Instant) -> Startup {
-    if !arrival.present || !arrival.in_target_region {
-        return Startup::NotYet;
-    }
-    let reached = match sit {
-        SitState::Object(_) => arrival.seated_on_target,
-        SitState::Ground => arrival.ground_sat,
-        SitState::Stand | SitState::Unchanged => true,
-    };
-    if !reached {
-        return Startup::NotYet;
-    }
-    // Only a `cur` location is about where the avatar sits, and a script
-    // may ask for one.
-    let wants_position = rest || matches!(setting, Persist::On { position: Source::Cur, .. });
-    if wants_position && matches!(sit, SitState::Object(_)) && !arrival.seat_frame_known {
-        let deadline = since.unwrap_or(now) + SEAT_POSITION_WAIT;
-        if now < deadline {
-            return Startup::Wait(deadline);
-        }
-        return Startup::Now { settled: false };
-    }
-    Startup::Now { settled: true }
 }
 
 /// Seconds since the Unix epoch.
@@ -2659,18 +2406,12 @@ fn run_loop(bot: &mut Bot, incoming: &Receiver<Event>) -> i32 {
         bot.turn_modules();
         let mut wake = Instant::now() + IDLE_WAIT;
         if !bot.stopping {
+            // The handlers are asked for their next step in every pass,
+            // before the login is decided.
             match bot.reconcile() {
                 Ok(Some(until)) => wake = wake.min(until),
                 Ok(None) => {}
                 Err(code) => return code,
-            }
-            let pending = bot.startup.is_some();
-            if let Some(until) = bot.apply_startup(Instant::now()) {
-                wake = wake.min(until);
-            }
-            if pending && bot.startup.is_none() {
-                // What the bot holds may have changed: decide again.
-                continue;
             }
             match bot.startup_rest() {
                 // A command of the script may have changed it as well.
@@ -2678,18 +2419,13 @@ fn run_loop(bot: &mut Bot, incoming: &Receiver<Event>) -> i32 {
                 Ok(false) => {}
                 Err(code) => return code,
             }
-            // The answers the commands of the handlers' actions got since.
+            // The answers the commands of the handlers got since, and
+            // what the handlers make of what the script did.
             if bot.service_handlers(Instant::now()) {
                 continue;
             }
         }
-        if let Some(session) = &bot.session {
-            wake = wake.min(session.next_deadline());
-        }
-        if let Some(deadline) = bot.recorder.next_deadline() {
-            wake = wake.min(deadline);
-        }
-        if let Some(deadline) = bot.commands.next_deadline() {
+        if let Some(deadline) = bot.next_deadline() {
             wake = wake.min(deadline);
         }
         match incoming.recv_timeout(wake.saturating_duration_since(Instant::now())) {
@@ -2792,6 +2528,112 @@ pub mod testing {
         !bot.script.waiting() && !bot.script.running()
     }
 
+    /// Whether the rest of the startup script still waits for the avatar
+    /// to be in place.
+    pub fn script_waits(bot: &Bot) -> bool {
+        bot.script.waiting()
+    }
+
+    /// Goes on with the rest of the startup script, as the main loop does
+    /// in every pass. Returns whether anything happened.
+    pub fn run_script(bot: &mut Bot) -> bool {
+        bot.startup_rest().expect("a script that does not stop the bot")
+    }
+
+    /// Goes on with the handlers as the main loop does in every pass, at
+    /// the moment `now`. Returns whether anything was done.
+    pub fn serve(bot: &mut Bot, now: Instant) -> bool {
+        bot.service_handlers(now)
+    }
+
+    /// What the bot does about logging in at `now`, after the handlers
+    /// have had their say: where it asks to be placed, or how long it
+    /// waits.
+    pub fn login_decision(bot: &mut Bot, now: Instant) -> Decision {
+        bot.decide(now)
+    }
+
+    /// What the bot does once the commands have dealt with something of
+    /// the session's that did not come through `hear`: the movements they
+    /// began are events for the handlers.
+    pub fn moved(bot: &mut Bot) {
+        let now = Instant::now();
+        bot.take_moves(now);
+        bot.service_handlers(now);
+    }
+
+    /// The avatar's surroundings as a session would tell them, for a bot
+    /// that has none.
+    #[derive(Clone)]
+    pub struct Around {
+        pub here: Location,
+        pub sitting: persist::Sitting,
+        /// The position the simulator last reported.
+        pub reported: Option<Vector3>,
+        /// The simulator has said where the seat is.
+        pub placed: bool,
+        pub seat_name: &'static str,
+        /// An object the simulator has described in this region.
+        pub learned: Option<Uuid>,
+    }
+
+    impl Around {
+        /// Standing at this place, where the simulator reported it.
+        pub fn standing(region: &str, position: Vector3) -> Around {
+            Around {
+                here: Location {
+                    region: region.to_string(),
+                    position,
+                },
+                sitting: persist::Sitting::Standing,
+                reported: Some(position),
+                placed: false,
+                seat_name: "",
+                learned: None,
+            }
+        }
+
+        /// Seated on `prim`, which puts the avatar at `position` once the
+        /// simulator has said where it is; until then `position` is where
+        /// the avatar was before the sit.
+        pub fn seated(region: &str, prim: Uuid, position: Vector3, placed: bool) -> Around {
+            Around {
+                sitting: persist::Sitting::Object(prim),
+                reported: Some([0.0, 0.5, 0.6]),
+                placed,
+                ..Around::standing(region, position)
+            }
+        }
+    }
+
+    impl World for Around {
+        fn here(&self) -> Location {
+            self.here.clone()
+        }
+        fn sitting(&self) -> persist::Sitting {
+            self.sitting
+        }
+        fn region_of(&self, object: Uuid) -> Option<String> {
+            (self.learned == Some(object)).then(|| self.here.region.clone())
+        }
+        fn reported(&self) -> Option<Vector3> {
+            self.reported
+        }
+        fn seat_placed(&self) -> bool {
+            self.placed
+        }
+        fn seat_name(&self) -> String {
+            self.seat_name.to_string()
+        }
+    }
+
+    /// The bot has taken in what the simulators sent, which left the
+    /// avatar's surroundings as `around`: none without a session.
+    pub fn looks(bot: &mut Bot, around: Option<Around>) {
+        bot.world = around.map(|around| Box::new(around) as Box<dyn World>);
+        assert!(matches!(bot.service_session(), Flow::Continue));
+    }
+
     /// An object of the avatar's that sends RLV commands.
     pub fn collar() -> Issuer {
         Issuer {
@@ -2880,9 +2722,15 @@ pub mod testing {
             self.stopping
         }
 
-        /// The operator placed the avatar by hand.
+        /// The placement mode as the bot has been told it: the avatar
+        /// stays where commands put it.
         pub fn is_manual(&self) -> bool {
-            self.reconciler.is_manual()
+            self.manual
+        }
+
+        /// The held placement as the bot has been told it.
+        pub fn held(&self) -> &Placement {
+            &self.placement
         }
 
         /// The lines the event handlers wrote to the operator log since
@@ -2922,12 +2770,14 @@ pub mod testing {
 mod tests {
     use super::testing::*;
     use super::*;
+    use crate::config::Sit;
+    use crate::rlv::Who;
     use crate::{config, msglog, perms};
     use std::path::Path;
 
     // ------------------------------------------------------- placement
 
-    use config::testing::{bare, full, rlv_on, rules, script, transactions_at, unlimited, OBJECT, PERSIST_CFG, PERSIST_CUR};
+    use config::testing::{bare, full, rlv_on, rules, script, transactions_at, unlimited, OBJECT};
 
     fn object() -> Uuid {
         Uuid::parse_str(OBJECT).unwrap()
@@ -2946,7 +2796,7 @@ mod tests {
 
     #[test]
     fn the_config_describes_the_placement_to_start_with() {
-        let placement = config_placement(&full());
+        let placement = Placement::of_config(&full());
         assert_eq!(
             placement,
             Placement {
@@ -2960,7 +2810,7 @@ mod tests {
             ..bare()
         };
         assert_eq!(
-            config_placement(&ground),
+            Placement::of_config(&ground),
             Placement {
                 location: None,
                 sit: SitState::Ground
@@ -2969,57 +2819,13 @@ mod tests {
         assert_eq!(config_start(&ground), login::Start::Home);
         let bare = bare();
         assert_eq!(
-            config_placement(&bare),
+            Placement::of_config(&bare),
             Placement {
                 location: None,
                 sit: SitState::Stand
             }
         );
         assert_eq!(config_start(&bare), login::Start::Last);
-    }
-
-    #[test]
-    fn the_goal_follows_the_held_placement() {
-        let held = |location: Option<Location>, sit| Placement { location, sit };
-        let here = Some(at("Blue Lagoon", 1.0, 2.0, 3.0));
-        let seats = [
-            (SitState::Object(object()), Some(SeatGoal::Object)),
-            (SitState::Ground, Some(SeatGoal::Ground)),
-            (SitState::Stand, None),
-            (SitState::Unchanged, None),
-        ];
-        for (sit, seat) in seats {
-            // With a location: its region, and logins go there whatever the config says.
-            let with = goal(&held(here.clone(), sit), login::Start::Home);
-            assert_eq!(
-                with,
-                Goal {
-                    region: Some("Blue Lagoon".to_string()),
-                    start: login::Start::Target,
-                    seat
-                }
-            );
-            // Without one: no region, and logins go where the config's `start` says.
-            let without = goal(&held(None, sit), login::Start::Home);
-            assert_eq!(
-                without,
-                Goal {
-                    region: None,
-                    start: login::Start::Home,
-                    seat
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn the_first_location_becomes_the_goal_of_a_config_without_one() {
-        let bare = bare();
-        let mut book = Book::new(config_placement(&bare));
-        assert_eq!(goal(book.held(), config_start(&bare)).region, None);
-        assert!(book.first_location(at("Home", 60.0, 70.0, 22.0)));
-        let goal = goal(book.held(), config_start(&bare));
-        assert_eq!((goal.region.as_deref(), goal.start), (Some("Home"), login::Start::Target));
     }
 
     #[test]
@@ -3038,26 +2844,6 @@ mod tests {
         }
         assert!(!on_target(SitState::Object(child), Seat::None));
         assert!(!on_target(SitState::Object(child), Seat::Other));
-    }
-
-    #[test]
-    fn a_persist_stands_the_avatar_up_only_when_its_sit_state_needs_it() {
-        let seated = sat(object(), None);
-        // `stand`: from an object, from something unnamed, from the ground.
-        assert!(needs_stand(SitState::Stand, seated, false));
-        assert!(needs_stand(SitState::Stand, Seat::Other, false));
-        assert!(needs_stand(SitState::Stand, Seat::None, true));
-        assert!(!needs_stand(SitState::Stand, Seat::None, false));
-        assert!(!needs_stand(SitState::Stand, Seat::Unknown, false));
-        // `ground`: only off an object.
-        assert!(needs_stand(SitState::Ground, seated, false));
-        assert!(!needs_stand(SitState::Ground, Seat::None, true));
-        assert!(!needs_stand(SitState::Ground, Seat::None, false));
-        // An object and `unchanged`: never.
-        for sit in [SitState::Unchanged, SitState::Object(Uuid::from_u128(9))] {
-            assert!(!needs_stand(sit, seated, false));
-            assert!(!needs_stand(sit, Seat::None, true));
-        }
     }
 
     #[test]
@@ -3162,253 +2948,6 @@ mod tests {
         );
     }
 
-    // --------------------------------------------- the config's persist
-
-    const CUR: Persist = Persist::On {
-        position: Source::Cur,
-        sit: Source::Cur,
-    };
-    const CFG: Persist = Persist::On {
-        position: Source::Cfg,
-        sit: Source::Cfg,
-    };
-
-    /// In the target region, nothing more.
-    fn arrived() -> Arrival {
-        Arrival {
-            present: true,
-            in_target_region: true,
-            seated_on_target: false,
-            ground_sat: false,
-            seat_frame_known: false,
-        }
-    }
-
-    #[test]
-    fn the_config_placement_is_reached_according_to_its_sit() {
-        let now = Instant::now();
-        let due = |sit, arrival| startup_due(sit, CFG, false, arrival, None, now);
-        // No seat: being there is enough.
-        assert_eq!(due(SitState::Stand, arrived()), Startup::Now { settled: true });
-        // An object: seated on it.
-        assert_eq!(due(SitState::Object(object()), arrived()), Startup::NotYet);
-        let seated = Arrival {
-            seated_on_target: true,
-            ..arrived()
-        };
-        assert_eq!(due(SitState::Object(object()), seated), Startup::Now { settled: true });
-        // The ground: the ground sit sent.
-        assert_eq!(due(SitState::Ground, arrived()), Startup::NotYet);
-        assert_eq!(
-            due(
-                SitState::Ground,
-                Arrival {
-                    ground_sat: true,
-                    ..arrived()
-                }
-            ),
-            Startup::Now { settled: true }
-        );
-        // Never before the avatar is in the target region and staying.
-        for sit in [SitState::Stand, SitState::Ground, SitState::Object(object())] {
-            let reached = Arrival {
-                seated_on_target: true,
-                ground_sat: true,
-                seat_frame_known: true,
-                ..arrived()
-            };
-            assert_eq!(
-                due(
-                    sit,
-                    Arrival {
-                        in_target_region: false,
-                        ..reached
-                    }
-                ),
-                Startup::NotYet
-            );
-            assert_eq!(due(sit, Arrival { present: false, ..reached }), Startup::NotYet);
-        }
-    }
-
-    #[test]
-    fn a_current_location_waits_ten_seconds_for_the_seat() {
-        let now = Instant::now();
-        let seated = Arrival {
-            seated_on_target: true,
-            ..arrived()
-        };
-        let sit = SitState::Object(object());
-        // The seat's position is known: at once.
-        let known = Arrival {
-            seat_frame_known: true,
-            ..seated
-        };
-        assert_eq!(startup_due(sit, CUR, false, known, None, now), Startup::Now { settled: true });
-        // Not known: wait, from when the wait began.
-        assert_eq!(
-            startup_due(sit, CUR, false, seated, None, now),
-            Startup::Wait(now + SEAT_POSITION_WAIT)
-        );
-        let later = now + Duration::from_secs(4);
-        assert_eq!(
-            startup_due(sit, CUR, false, seated, Some(now), later),
-            Startup::Wait(now + SEAT_POSITION_WAIT)
-        );
-        assert_eq!(
-            startup_due(sit, CUR, false, known, Some(now), later),
-            Startup::Now { settled: true }
-        );
-        // After ten seconds it goes ahead with what it has.
-        let late = now + SEAT_POSITION_WAIT;
-        assert_eq!(
-            startup_due(sit, CUR, false, seated, Some(now), late),
-            Startup::Now { settled: false }
-        );
-        // Only a current location is about the seat's position.
-        let seat_only = Persist::On {
-            position: Source::Cfg,
-            sit: Source::Cur,
-        };
-        for setting in [CFG, seat_only, Persist::Off] {
-            assert_eq!(startup_due(sit, setting, false, seated, None, now), Startup::Now { settled: true });
-        }
-        // And only a seat on an object has one.
-        let on_ground = Arrival {
-            ground_sat: true,
-            ..arrived()
-        };
-        assert_eq!(
-            startup_due(SitState::Ground, CUR, false, on_ground, None, now),
-            Startup::Now { settled: true }
-        );
-        assert_eq!(
-            startup_due(SitState::Stand, CUR, false, arrived(), None, now),
-            Startup::Now { settled: true }
-        );
-    }
-
-    // ------------------------------------------ persist without a session
-
-    fn next_login(bot: &Bot) -> Decision {
-        bot.reconciler.decide(Instant::now())
-    }
-
-    #[test]
-    fn persist_while_disconnected_takes_values_that_need_no_simulator() {
-        let mut bot = bot(full());
-        let answer = command(&mut bot, "persist\tBlue Lagoon/128/128/25\tground");
-        assert_eq!(answer, Response::Ok(Some("Blue Lagoon/128/128/25 ground".to_string())));
-        assert_eq!(bot.book.held().to_string(), "Blue Lagoon/128/128/25 ground");
-        assert_eq!(bot.reconciler.goal().region.as_deref(), Some("Blue Lagoon"));
-        assert_eq!(bot.reconciler.goal().seat, Some(SeatGoal::Ground));
-        assert!(bot
-            .status(Interface::Ctl)
-            .ends_with("persist: Blue Lagoon/128/128/25 ground\nmode: holding"));
-        // Back to the config.
-        let answer = command(&mut bot, "persist\tcfg\tcfg");
-        assert_eq!(answer, Response::Ok(Some(format!("Target/128/128/25 {OBJECT}"))));
-        assert_eq!(bot.reconciler.goal().region.as_deref(), Some("Target"));
-        assert_eq!(next_login(&bot), Decision::Start(Action::Login(login::Start::Target)));
-    }
-
-    #[test]
-    fn persist_of_current_values_is_refused_while_disconnected() {
-        let mut bot = bot(full());
-        bot.set_manual(true);
-        for line in ["persist", "persist\tcur", "persist\tcfg\tcur", "persist\tcur\tstand"] {
-            assert_eq!(
-                command(&mut bot, line),
-                Response::Error(session::NOT_CONNECTED.to_string()),
-                "{line}"
-            );
-        }
-        // Nothing changed: not the placement, not the mode, not the pending setting.
-        assert_eq!(bot.book.held(), &config_placement(&full()));
-        assert!(bot.reconciler.is_manual());
-        assert!(bot.startup.is_some());
-    }
-
-    #[test]
-    fn malformed_persist_arguments_change_nothing() {
-        let mut bot = bot(full());
-        bot.set_manual(true);
-        let Response::Error(reason) = command(&mut bot, "persist\tTarget/128/128\tstand") else {
-            panic!("accepted")
-        };
-        assert!(
-            reason.contains("Target/128/128") && reason.contains("<region>/<x>/<y>/<z>"),
-            "{reason}"
-        );
-        let Response::Error(reason) = command(&mut bot, "persist\tcfg\tchair") else {
-            panic!("accepted")
-        };
-        assert!(reason.contains("chair") && reason.contains("unchanged"), "{reason}");
-        // Too many arguments do not get as far as the bot.
-        assert!(Request::decode(b"persist\tTarget/128/128/25\tstand\tnow")
-            .unwrap_err()
-            .contains("`persist`"));
-        assert_eq!(bot.book.held(), &config_placement(&full()));
-        assert!(bot.reconciler.is_manual());
-    }
-
-    #[test]
-    fn home_returns_to_the_last_persist_or_else_to_the_config() {
-        let mut bot = bot(full());
-        bot.set_manual(true);
-        // No persist yet: the config placement.
-        assert_eq!(command(&mut bot, "home"), Response::Ok(Some(format!("Target/128/128/25 {OBJECT}"))));
-        assert!(!bot.reconciler.is_manual());
-        // After a persist: that one, also from manual mode.
-        command(&mut bot, "persist\tBlue Lagoon/10/20/30\tunchanged");
-        bot.set_manual(true);
-        assert_eq!(
-            command(&mut bot, "home"),
-            Response::Ok(Some("Blue Lagoon/10/20/30 unchanged".to_string()))
-        );
-        assert!(!bot.reconciler.is_manual());
-        assert_eq!(bot.reconciler.goal().seat, None);
-        assert_eq!(bot.reconciler.goal().region.as_deref(), Some("Blue Lagoon"));
-    }
-
-    #[test]
-    fn a_persist_or_home_command_replaces_the_configs_persist() {
-        for line in ["home", "persist\tcfg\tcfg"] {
-            let mut bot = bot(Config {
-                persist: Persist::Off,
-                ..full()
-            });
-            assert_eq!(bot.startup, Some(Persist::Off));
-            assert!(matches!(command(&mut bot, line), Response::Ok(_)));
-            assert_eq!(bot.startup, None, "{line}");
-            assert_eq!(bot.apply_startup(Instant::now()), None);
-            assert!(!bot.reconciler.is_manual());
-        }
-        // A refused one does not.
-        let mut bot = bot(Config {
-            persist: PERSIST_CUR,
-            ..full()
-        });
-        assert!(matches!(command(&mut bot, "persist"), Response::Error(_)));
-        assert_eq!(bot.startup, Some(CUR));
-    }
-
-    #[test]
-    fn a_config_without_a_position_holds_no_location_before_the_first_login() {
-        let mut bot = bot(bare());
-        assert_eq!(
-            bot.status(Interface::Ctl),
-            "connected: no\navatar: Sit Bot\npersist: unknown stand\nmode: holding"
-        );
-        assert_eq!(next_login(&bot), Decision::Start(Action::Login(login::Start::Last)));
-        // `cfg` is accepted all the same, and still waits for that login.
-        assert_eq!(
-            command(&mut bot, "persist\tcfg\tcfg"),
-            Response::Ok(Some("unknown stand".to_string()))
-        );
-        assert_eq!(next_login(&bot), Decision::Start(Action::Login(login::Start::Last)));
-    }
-
     // ------------------------------------------------------------------ RLV
 
     /// What an object named `Collar` says to its owner.
@@ -3447,14 +2986,14 @@ mod tests {
             "rlv: off\npersist: follow\npersist override: none\nrestrictions: none"
         );
         // That table holds nothing at the start, whatever RLV does later.
-        assert_eq!(following.startup, Some(Persist::Off));
+        assert!(!following.is_manual());
     }
 
     #[test]
     fn rlv_mode_and_persist_are_switched_by_command_in_any_state() {
         // Between logins, in holding mode.
         let mut bot = bot(full());
-        let held = bot.book.held().clone();
+        let held = bot.held().clone();
         assert_eq!(ok(&mut bot, "rlv\tmode\ton"), "rlv: on");
         assert_eq!(ok(&mut bot, "rlv\tmode\ton"), "rlv: on");
         assert_eq!(
@@ -3476,9 +3015,8 @@ mod tests {
         );
         assert_eq!(ok(&mut bot, "rlv\tpersist\tdrop"), "rlv persist: drop");
         // None of it touches the placement.
-        assert!(!bot.reconciler.is_manual());
-        assert_eq!(bot.book.held(), &held);
-        assert_eq!(bot.startup, Some(Persist::Off));
+        assert!(!bot.is_manual());
+        assert_eq!(bot.held(), &held);
     }
 
     #[test]
@@ -3486,7 +3024,7 @@ mod tests {
         let mut bot = bot(full());
         let reason = refused(&mut bot, "rlv\tcmd\t@unsit=force");
         assert!(reason.contains("RLV is off") && reason.contains("rlv mode on"), "{reason}");
-        assert!(!bot.reconciler.is_manual());
+        assert!(!bot.is_manual());
     }
 
     #[test]
@@ -3511,56 +3049,12 @@ mod tests {
         let reason = refused(&mut bot, "rlv\tcmd\t@");
         assert!(reason.contains("no RLV command"), "{reason}");
         // Nothing was carried out, so nothing changed.
-        assert!(!bot.reconciler.is_manual());
+        assert!(!bot.is_manual());
         assert!(!bot.rlv.has_waiting());
-    }
-
-    #[test]
-    fn a_followed_sit_that_cannot_be_persisted_changes_nothing() {
-        let mut bot = bot(Config {
-            rlv_persist: RlvPersist::Follow,
-            ..rlv_on()
-        });
-        let held = bot.book.held().clone();
-        // `cur` needs the avatar in a region.
-        let reason = refused(&mut bot, &format!("rlv\tcmd\t@sit:{}=force", Uuid::from_bytes([9; 16])));
-        assert!(reason.contains("not connected"), "{reason}");
-        assert_eq!(bot.book.held(), &held);
-        assert!(!bot.reconciler.is_manual());
-        // The config's setting is still to be applied, and not for RLV.
-        assert_eq!(bot.startup, Some(Persist::Off));
-        assert!(!bot.follow_seat);
-    }
-
-    /// Where the avatar is said to be while a test has no session.
-    struct Somewhere(Location, persist::Sitting);
-
-    impl World for Somewhere {
-        fn here(&self) -> Location {
-            self.0.clone()
-        }
-        fn sitting(&self) -> persist::Sitting {
-            self.1
-        }
-        fn region_of(&self, _: Uuid) -> Option<String> {
-            None
-        }
     }
 
     fn bench() -> Uuid {
         Uuid::from_bytes([9; 16])
-    }
-
-    /// A bot with RLV on and following, holding the config placement, whose
-    /// avatar stands at 40, 50, 22 in `Home` as far as `persist` can tell.
-    fn follower() -> Bot {
-        let mut bot = bot(Config {
-            persist: PERSIST_CFG,
-            ..rlv_on()
-        });
-        ok(&mut bot, "rlv\tpersist\tfollow");
-        bot.world = Some(Box::new(Somewhere(at("Home", 40.0, 50.0, 22.0), persist::Sitting::Standing)));
-        bot
     }
 
     // ------------------------------------------------------- restrictions
@@ -3649,7 +3143,7 @@ mod tests {
         }];
         bot.grid = Some(grid);
         ok(&mut bot, "rlv\tmode\toverride");
-        let held = bot.book.held().to_string();
+        let held = bot.held().to_string();
 
         // The answer comes once the waiting scans are looked at.
         let (reply, answer) = mpsc::channel();
@@ -3669,8 +3163,8 @@ mod tests {
         assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: on\n"));
         assert!(refused(&mut bot, "scan\t-x").contains("`-x`"));
         // Nor did it move the avatar or change what the bot holds.
-        assert!(!bot.reconciler.is_manual());
-        assert_eq!(bot.book.held().to_string(), held);
+        assert!(!bot.is_manual());
+        assert_eq!(bot.held().to_string(), held);
         assert!(ok(&mut bot, "status").ends_with("mode: holding"));
         let calls = &bot.grid.as_ref().unwrap().calls;
         assert_eq!(calls[..], [commands::testing::Call::Reach(Some(20.0))]);
@@ -3712,14 +3206,14 @@ mod tests {
     fn scan_avatars_reads_only() {
         let mut bot = among_others(&[]);
         bot.grid.as_mut().unwrap().sitting = Sitting::Object;
-        let held = bot.book.held().to_string();
+        let held = bot.held().to_string();
         let listed = waited(&mut bot, "scan\tavatars").unwrap().unwrap();
         assert!(
             listed.starts_with(&format!("{}\t5.0\t105,100,25\t", Uuid::from_bytes([1; 16]))),
             "{listed}"
         );
-        assert!(!bot.reconciler.is_manual());
-        assert_eq!(bot.book.held().to_string(), held);
+        assert!(!bot.is_manual());
+        assert_eq!(bot.held().to_string(), held);
         assert!(ok(&mut bot, "status").ends_with("mode: holding"));
         // No sit, no teleport, no object scan: nothing asked of the grid.
         assert_eq!(bot.grid.as_ref().unwrap().calls, []);
@@ -3779,7 +3273,7 @@ mod tests {
         );
         assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: override\n"));
         assert!(ok(&mut bot, "status").ends_with("mode: holding"));
-        assert!(!bot.reconciler.is_manual());
+        assert!(!bot.is_manual());
     }
 
     #[test]
@@ -3810,24 +3304,6 @@ mod tests {
         let mut bot = bot(full());
         assert_eq!(refused(&mut bot, "scan"), session::NOT_CONNECTED);
         assert_eq!(refused(&mut bot, "scan\t96\t-s"), session::NOT_CONNECTED);
-    }
-
-    #[test]
-    fn an_exempt_persist_exempts_the_way_to_what_it_holds() {
-        let mut bot = bot(rlv_on());
-        ok(&mut bot, "rlv\tmode\toverride");
-        ok(&mut bot, "persist\tcfg\tcfg");
-        assert!(bot.exempt_placement);
-        assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: on\n"));
-        // The next persist is an ordinary one again.
-        ok(&mut bot, "persist\tcfg\tcfg");
-        assert!(!bot.exempt_placement);
-        // `home` likewise, and manual mode ends it.
-        ok(&mut bot, "rlv\tmode\toverride");
-        ok(&mut bot, "home");
-        assert!(bot.exempt_placement);
-        bot.set_manual(true);
-        assert!(!bot.exempt_placement);
     }
 
     #[test]
@@ -3885,14 +3361,14 @@ mod tests {
         let mut bot = bot(rlv_on());
         says(&mut bot, &collar(), "@detach=n,sendim=n");
         ok(&mut bot, "rlv\tcmd\t@tploc=n");
-        let held = bot.book.held().clone();
+        let held = bot.held().clone();
         assert_eq!(ok(&mut bot, "rlv\treset"), "rlv reset: 3 restrictions cleared");
         assert_eq!(restriction_lines(&mut bot), ["restrictions: none"]);
         assert_eq!(ok(&mut bot, "rlv\treset"), "rlv reset: 0 restrictions cleared");
         // Nothing else changed, and an object may set a restriction again.
         assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: on\npersist: drop\n"));
-        assert!(!bot.reconciler.is_manual());
-        assert_eq!(bot.book.held(), &held);
+        assert!(!bot.is_manual());
+        assert_eq!(bot.held(), &held);
         says(&mut bot, &collar(), "@detach=n");
         assert_eq!(restriction_lines(&mut bot).len(), 2);
         // While RLV is off as well, and it stays off.
@@ -3957,7 +3433,7 @@ mod tests {
         });
         assert_eq!(line(&mut both), "persist override: sit, tp");
         // By command, in any mode, also when nothing changes.
-        let held = plain.book.held().clone();
+        let held = plain.held().clone();
         assert_eq!(ok(&mut plain, "rlv\tpersist\toverride\ttp"), "rlv persist override: tp");
         assert_eq!(ok(&mut plain, "rlv\tpersist\toverride\ttp"), "rlv persist override: tp");
         assert_eq!(line(&mut plain), "persist override: tp");
@@ -3971,308 +3447,11 @@ mod tests {
             ok(&mut plain, "rlv\tstatus"),
             "rlv: off\npersist: follow\npersist override: tp\nrestrictions: none"
         );
-        assert!(!plain.reconciler.is_manual());
-        assert_eq!(plain.book.held(), &held);
+        assert!(!plain.is_manual());
+        assert_eq!(plain.held(), &held);
         // It lasts across a session loss.
         hear(&mut plain, SessionEvent::Lost("kicked".to_string()));
         assert_eq!(line(&mut plain), "persist override: tp");
-    }
-
-    #[test]
-    fn a_followed_sit_remembers_who_sent_it() {
-        let mut bot = follower();
-        says(&mut bot, &collar(), &format!("@sit:{}=force", bench()));
-        assert_eq!(bot.seat_sender, Some(Who::Object(collar().id)));
-        // The second persist, once the avatar sits there, keeps it.
-        ok(&mut bot, &format!("rlv\tcmd\t@sit:{}=force", bench()));
-        assert_eq!(bot.seat_sender, Some(Who::Operator));
-        // Another persist, and the operator taking over, end it.
-        ok(&mut bot, "persist\tcfg\tcfg");
-        assert_eq!(bot.seat_sender, None);
-        ok(&mut bot, &format!("rlv\tcmd\t@sit:{}=force", bench()));
-        moved(&mut bot, commands::Origin::Operator, Request::Stand);
-        bot.follow_commands();
-        assert_eq!(bot.seat_sender, None);
-    }
-
-    #[test]
-    fn a_followed_sit_that_waits_persists_nothing_until_its_seat_is_described() {
-        let mut bot = follower();
-        let held = bot.book.held().clone();
-        // What the bot keeps when `deal` answers `Step::Sought`.
-        let sought = || {
-            let command = rlv::parse(&format!("@sit:{}=force", bench())).remove(0).unwrap();
-            (collar(), command, bench())
-        };
-        bot.seats_sought.push(sought());
-        // Another object described changes nothing.
-        hear(&mut bot, SessionEvent::Described(Uuid::from_bytes([0x55; 16])));
-        assert_eq!(bot.book.held(), &held);
-        assert!(!bot.follow_seat && bot.seat_sender.is_none());
-        assert_eq!(bot.seats_sought.len(), 1);
-        // The bench described: dealt with again, and held as a followed sit.
-        hear(&mut bot, SessionEvent::Described(bench()));
-        assert!(bot.seats_sought.is_empty());
-        assert_eq!(bot.book.held().to_string(), format!("Home/40/50/22 {}", bench()));
-        assert!(bot.follow_seat);
-        assert_eq!(bot.seat_sender, Some(Who::Object(collar().id)));
-        assert!(!bot.reconciler.is_manual());
-        // A session lost forgets what waited, and persists nothing.
-        let mut bot = follower();
-        bot.seats_sought.push(sought());
-        hear(&mut bot, SessionEvent::Lost("kicked".to_string()));
-        assert!(bot.seats_sought.is_empty());
-        assert_eq!(bot.book.held(), &held);
-    }
-
-    #[test]
-    fn a_followed_sit_holds_the_seat_at_once() {
-        let mut bot = follower();
-        let sit = format!("sit:{}=force", bench());
-        assert_eq!(ok(&mut bot, &format!("rlv\tcmd\t@{sit}")), format!("{sit}: ok"));
-        // The seat is held with the place the avatar is at, and the bot
-        // is the one to sit: it holds, it was not sent off by hand.
-        assert_eq!(bot.book.held().to_string(), format!("Home/40/50/22 {}", bench()));
-        assert!(!bot.reconciler.is_manual());
-        assert_eq!(bot.reconciler.goal().seat, Some(SeatGoal::Object));
-        // The seated position is persisted when the avatar sits there, the
-        // way the config's setting would be.
-        assert_eq!(
-            bot.startup,
-            Some(Persist::On {
-                position: Source::Cur,
-                sit: Source::Cur
-            })
-        );
-        assert!(bot.follow_seat);
-        // It is no `sit` command of the operator's.
-        assert_eq!(bot.commands.last_sit(), None);
-        // `home` returns to it: it was a persist.
-        assert_eq!(ok(&mut bot, "home"), format!("Home/40/50/22 {}", bench()));
-    }
-
-    #[test]
-    fn a_followed_sit_also_holds_for_a_bot_that_held_nothing() {
-        let mut bot = follower();
-        bot.set_manual(true);
-        ok(&mut bot, &format!("rlv\tcmd\t@sit:{}=force", bench()));
-        assert!(!bot.reconciler.is_manual());
-        assert_eq!(bot.book.held().sit, SitState::Object(bench()));
-    }
-
-    #[test]
-    fn the_second_persist_of_a_followed_sit_is_given_up_for_the_operator() {
-        for line in ["persist\tcfg\tcfg", "home"] {
-            let mut bot = follower();
-            ok(&mut bot, &format!("rlv\tcmd\t@sit:{}=force", bench()));
-            ok(&mut bot, line);
-            assert_eq!((bot.startup, bot.follow_seat), (None, false), "{line}");
-        }
-        // Switching the setting afterwards does not undo what was accepted.
-        let mut bot = follower();
-        ok(&mut bot, &format!("rlv\tcmd\t@sit:{}=force", bench()));
-        ok(&mut bot, "rlv\tpersist\tdrop");
-        assert!(bot.startup.is_some() && bot.follow_seat);
-        // A later forced sit takes its place.
-        let other = Uuid::from_bytes([8; 16]);
-        ok(&mut bot, "rlv\tpersist\tfollow");
-        ok(&mut bot, &format!("rlv\tcmd\t@sit:{other}=force"));
-        assert_eq!(bot.book.held().sit, SitState::Object(other));
-        assert!(bot.startup.is_some() && bot.follow_seat);
-    }
-
-    #[test]
-    fn a_followed_sit_on_an_object_elsewhere_is_refused() {
-        let mut bot = follower();
-        // The avatar sat on the bench in `Target` earlier, and is in `Home`.
-        bot.book.seated(bench(), "Target");
-        let held = bot.book.held().clone();
-        let reason = refused(&mut bot, &format!("rlv\tcmd\t@sit:{}=force", bench()));
-        assert!(reason.contains("Home") && reason.contains("Target"), "{reason}");
-        assert_eq!(bot.book.held(), &held);
-        assert!(!bot.reconciler.is_manual() && !bot.follow_seat);
-    }
-
-    #[test]
-    fn a_followed_sit_outlasts_a_lost_session() {
-        let mut bot = follower();
-        ok(&mut bot, &format!("rlv\tcmd\t@sit:{}=force", bench()));
-        hear(&mut bot, SessionEvent::Lost("kicked".to_string()));
-        // The seat is held, so the next login goes there and sits; the
-        // seated position is still to be persisted then.
-        assert_eq!(bot.book.held().sit, SitState::Object(bench()));
-        assert!(!bot.reconciler.is_manual());
-        assert!(bot.startup.is_some() && bot.follow_seat);
-    }
-
-    /// Carries a movement out on a simulator that takes everything, as
-    /// the operator's command or as one for RLV.
-    fn moved(bot: &mut Bot, origin: commands::Origin, request: Request) {
-        let (reply, _answer) = mpsc::channel();
-        let mut grid = commands::testing::FakeGrid::default();
-        bot.commands.handle_from(origin, request, reply, Some(&mut grid), Instant::now());
-    }
-
-    #[test]
-    fn the_operator_ends_a_followed_sit_that_has_not_seated_the_avatar() {
-        let mut bot = follower();
-        ok(&mut bot, &format!("rlv\tcmd\t@sit:{}=force", bench()));
-        moved(&mut bot, commands::Origin::Operator, Request::Stand);
-        bot.follow_commands();
-        // Manual mode, by the operator's command; nothing more follows the
-        // forced sit, and the bench stays what `home` returns to.
-        assert!(bot.reconciler.is_manual());
-        assert_eq!((bot.startup, bot.follow_seat), (None, false));
-        assert_eq!(bot.book.held().to_string(), format!("Home/40/50/22 {}", bench()));
-    }
-
-    #[test]
-    fn a_forced_stand_ends_a_followed_sit_that_has_not_seated_the_avatar() {
-        let mut bot = follower();
-        ok(&mut bot, &format!("rlv\tcmd\t@sit:{}=force", bench()));
-        // What `rlv_message` does once the commands have taken the stand.
-        let was_manual = bot.reconciler.is_manual();
-        moved(&mut bot, commands::Origin::Rlv(Who::Operator), Request::Stand);
-        let after = bot.follow.moved(rlv::Movement::Stand, true, was_manual);
-        assert!(bot.go_manual());
-        bot.after_forced(after, "", Instant::now());
-        // Standing is what is held now, and no seat is waited for.
-        assert_eq!(bot.book.held().to_string(), "Home/40/50/22 stand");
-        assert!(!bot.reconciler.is_manual());
-        assert_eq!((bot.startup, bot.follow_seat), (None, false));
-    }
-
-    #[test]
-    fn a_dropped_movement_goes_manual_and_keeps_what_was_held() {
-        let mut bot = follower();
-        ok(&mut bot, "rlv\tpersist\tdrop");
-        let held = bot.book.held().clone();
-        let was_manual = bot.reconciler.is_manual();
-        moved(&mut bot, commands::Origin::Rlv(Who::Operator), Request::Stand);
-        let after = bot.follow.moved(rlv::Movement::Stand, false, was_manual);
-        assert!(bot.go_manual());
-        bot.after_forced(after, "", Instant::now());
-        assert!(bot.reconciler.is_manual());
-        assert_eq!(bot.book.held(), &held);
-        // `home` returns to it.
-        assert_eq!(ok(&mut bot, "home"), held.to_string());
-        assert!(!bot.reconciler.is_manual());
-    }
-
-    #[test]
-    fn a_dropped_sit_is_a_sit_command_and_holds_nothing() {
-        let mut bot = follower();
-        ok(&mut bot, "rlv\tpersist\tdrop");
-        let held = bot.book.held().clone();
-        // Between logins the `sit` it is carried out as cannot be sent.
-        let reason = refused(&mut bot, &format!("rlv\tcmd\t@sit:{}=force", bench()));
-        assert!(reason.ends_with(session::NOT_CONNECTED), "{reason}");
-        assert_eq!(bot.book.held(), &held);
-        assert!(!bot.reconciler.is_manual() && !bot.follow_seat);
-    }
-
-    #[test]
-    fn the_seated_position_of_a_followed_sit_is_waited_for() {
-        // What `apply_startup` asks once the followed seat is held.
-        let cur = Persist::On {
-            position: Source::Cur,
-            sit: Source::Cur,
-        };
-        let held = SitState::Object(bench());
-        let now = Instant::now();
-        assert_eq!(startup_due(held, cur, false, arrived(), None, now), Startup::NotYet);
-        let seated = Arrival {
-            seated_on_target: true,
-            ..arrived()
-        };
-        assert_eq!(
-            startup_due(held, cur, false, seated, None, now),
-            Startup::Wait(now + SEAT_POSITION_WAIT)
-        );
-        let later = now + SEAT_POSITION_WAIT;
-        assert_eq!(
-            startup_due(held, cur, false, seated, Some(now), later),
-            Startup::Now { settled: false }
-        );
-        let described = Arrival {
-            seat_frame_known: true,
-            ..seated
-        };
-        assert_eq!(
-            startup_due(held, cur, false, described, Some(now), now),
-            Startup::Now { settled: true }
-        );
-    }
-
-    #[test]
-    fn a_followed_teleport_is_persisted_when_the_avatar_has_arrived() {
-        let mut bot = follower();
-        // As the bot is after it has accepted a forced teleport while holding.
-        bot.follow.moved(rlv::Movement::Teleport, true, false);
-        bot.set_manual(true);
-        hear(&mut bot, SessionEvent::RegionEntered("Home".to_string()));
-        assert_eq!(bot.book.held().to_string(), "Home/40/50/22 stand");
-        assert!(!bot.reconciler.is_manual());
-        // Once: the next arrival is not that teleport's.
-        bot.world = Some(Box::new(Somewhere(at("Target", 1.0, 2.0, 3.0), persist::Sitting::Standing)));
-        hear(&mut bot, SessionEvent::TeleportArrived);
-        assert_eq!(bot.book.held().to_string(), "Home/40/50/22 stand");
-    }
-
-    #[test]
-    fn a_followed_teleport_that_fails_leaves_everything_as_it_was() {
-        for was_manual in [false, true] {
-            for event in [
-                SessionEvent::TeleportFailed("region \"Nowhere\" not found".to_string()),
-                SessionEvent::Lost("kicked".to_string()),
-            ] {
-                let mut bot = follower();
-                bot.set_manual(was_manual);
-                let held = bot.book.held().clone();
-                bot.follow.moved(rlv::Movement::Teleport, true, was_manual);
-                bot.set_manual(true);
-                hear(&mut bot, event.clone());
-                assert_eq!(bot.reconciler.is_manual(), was_manual, "{event:?}");
-                assert_eq!(bot.book.held(), &held, "{event:?}");
-                // And an arrival later on is not followed.
-                hear(&mut bot, SessionEvent::RegionEntered("Home".to_string()));
-                assert_eq!(bot.book.held(), &held, "{event:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_followed_teleport_is_given_up_when_something_else_is_persisted() {
-        let mut bot = follower();
-        bot.follow.moved(rlv::Movement::Teleport, true, false);
-        bot.set_manual(true);
-        ok(&mut bot, "persist\tcfg\tcfg");
-        let held = bot.book.held().clone();
-        hear(&mut bot, SessionEvent::RegionEntered("Home".to_string()));
-        assert_eq!(bot.book.held(), &held);
-        assert!(!bot.reconciler.is_manual());
-    }
-
-    #[test]
-    fn a_followed_stand_or_ground_sit_is_persisted_at_once() {
-        for (movement, sit) in [(rlv::Movement::Stand, "stand"), (rlv::Movement::Ground, "ground")] {
-            let mut bot = follower();
-            // As after the command was handed to the simulator connection.
-            let after = bot.follow.moved(movement, true, false);
-            bot.set_manual(true);
-            bot.after_forced(after, "", Instant::now());
-            assert_eq!(bot.book.held().to_string(), format!("Home/40/50/22 {sit}"));
-            assert!(!bot.reconciler.is_manual());
-        }
-        // A persist that cannot be carried out leaves the bot in manual mode.
-        let mut bot = follower();
-        bot.world = None;
-        let held = bot.book.held().clone();
-        let after = bot.follow.moved(rlv::Movement::Stand, true, false);
-        bot.set_manual(true);
-        bot.after_forced(after, "", Instant::now());
-        assert!(bot.reconciler.is_manual());
-        assert_eq!(bot.book.held(), &held);
     }
 
     #[test]
@@ -4353,18 +3532,41 @@ mod tests {
         bot
     }
 
-    /// The same on a simulator that takes everything, with the avatar
-    /// where the config puts it: seated on the configured object.
-    fn in_place(config: Config, text: &str) -> Bot {
-        let mut bot = scripted(config, text);
+    /// The same on a simulator that takes everything, with a recording
+    /// handler where `rslbot` has the handler that holds the placement:
+    /// it answers `persist` and `home`, is handed the movements, and
+    /// raises what the test tells it to.
+    fn scripted_with(config: Config, text: &str) -> (Bot, Recording) {
+        let (handler, got) = recording("keeper", &["moved:tp", "moved:sit", "moved:stand"]);
+        got.own("persist", Ok("held"));
+        got.own("home", Ok("held"));
+        let config = Config {
+            startup: script(text),
+            ..config
+        };
+        let mut bot = bot_with(config, vec![handler]);
+        bot.startup_head(Instant::now()).unwrap();
         bot.grid = Some(commands::testing::FakeGrid::default());
-        bot.world = Some(Box::new(Somewhere(
-            at("Target", 129.33, 127.6, 26.45),
-            persist::Sitting::Object(object()),
-        )));
-        let setting = bot.startup.expect("the config's persist is still to be applied");
-        bot.startup_reached(setting, true, Instant::now());
-        bot
+        (bot, got)
+    }
+
+    /// The handler raises `placed`: the avatar was found in place.
+    fn raise_placed(bot: &mut Bot, got: &Recording) {
+        got.raise(events::Event::Placed { time: 0 });
+        assert!(bot.service_handlers(Instant::now()));
+    }
+
+    /// A bot as `scripted_with` makes it, whose avatar was found in place.
+    fn in_place(config: Config, text: &str) -> (Bot, Recording) {
+        let (mut bot, got) = scripted_with(config, text);
+        raise_placed(&mut bot, &got);
+        (bot, got)
+    }
+
+    /// The avatar of a bot without handlers was found in place, as far
+    /// as the bot is told.
+    fn found_in_place(bot: &mut Bot) {
+        bot.fire(&events::Event::Placed { time: 0 }, Instant::now());
     }
 
     fn said(text: &str) -> commands::testing::Call {
@@ -4395,8 +3597,8 @@ mod tests {
         }
         assert!(ok(&mut scripted, "rlv\tstatus").starts_with("rlv: on\npersist: follow\npersist override: sit, tp"));
         // None of it touched the placement, and nothing is left to run.
-        assert!(!scripted.reconciler.is_manual());
-        assert_eq!(scripted.startup, Some(Persist::Off));
+        assert!(!scripted.is_manual());
+        assert_eq!(scripted.held(), keyed.held());
         assert!(script_is_over(&scripted));
     }
 
@@ -4449,114 +3651,40 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_script_waits_for_the_seats_position() {
-        let now = Instant::now();
-        let seated = Arrival {
-            seated_on_target: true,
-            ..arrived()
-        };
-        let known = Arrival {
-            seat_frame_known: true,
-            ..seated
-        };
-        let sit = SitState::Object(object());
-        for setting in [CFG, Persist::Off] {
-            // With a rest of the script: as a current location waits.
-            assert_eq!(
-                startup_due(sit, setting, true, seated, None, now),
-                Startup::Wait(now + SEAT_POSITION_WAIT),
-                "{setting:?}"
-            );
-            assert_eq!(
-                startup_due(sit, setting, true, seated, Some(now), now + SEAT_POSITION_WAIT),
-                Startup::Now { settled: false }
-            );
-            assert_eq!(startup_due(sit, setting, true, known, None, now), Startup::Now { settled: true });
-            // Without one: as before.
-            assert_eq!(startup_due(sit, setting, false, seated, None, now), Startup::Now { settled: true });
-        }
-        // Nothing is waited for when the avatar is not to sit on an object,
-        // and nothing is due before the placement is reached.
-        assert_eq!(
-            startup_due(SitState::Stand, Persist::Off, true, arrived(), None, now),
-            Startup::Now { settled: true }
-        );
-        assert_eq!(startup_due(sit, Persist::Off, true, arrived(), None, now), Startup::NotYet);
-    }
-
-    #[test]
     fn the_rest_starts_when_the_config_placement_is_reached() {
-        let mut bot = scripted(full(), "rlv mode on\nsay hello\n");
-        bot.grid = Some(commands::testing::FakeGrid::default());
+        let (mut bot, got) = scripted_with(full(), "rlv mode on\nsay hello\n");
         // Not before: the avatar is not in place.
         assert_eq!(bot.startup_rest(), Ok(false));
         assert!(asked(&mut bot).is_empty());
         assert!(bot.script.waiting());
-        bot.startup_reached(Persist::Off, true, Instant::now());
-        // Without `persist` the bot goes to manual mode, and the rest runs.
-        assert!(bot.reconciler.is_manual());
+        // What is held, and in which mode, does not start it.
+        got.raise(events::Event::Placement(events::PlacementChange {
+            time: 0,
+            mode: events::PlacementMode::Holding,
+            location: None,
+            sit: SitState::Ground,
+        }));
+        assert!(bot.service_handlers(Instant::now()));
+        assert!(bot.script.waiting());
+        assert_eq!(bot.startup_rest(), Ok(false));
+        // The first `placed` lets the rest run.
+        raise_placed(&mut bot, &got);
         assert!(bot.script.running());
         assert_eq!(bot.startup_rest(), Ok(true));
         assert_eq!(asked(&mut bot), [said("hello")]);
         assert!(script_is_over(&bot));
         assert_eq!(bot.startup_rest(), Ok(false));
-    }
-
-    #[test]
-    fn persist_in_the_script_holds_what_the_deprecated_setting_held() {
-        // `persist`: where the avatar is and what it sits on.
-        let mut scripted = in_place(full(), "persist\n");
-        assert!(scripted.reconciler.is_manual());
-        assert_eq!(scripted.startup_rest(), Ok(true));
-        let mut keyed = in_place(
-            Config {
-                persist: PERSIST_CUR,
-                ..full()
-            },
-            "",
-        );
-        assert_eq!(scripted.book.held(), keyed.book.held());
-        assert_eq!(scripted.book.held().location, Some(at("Target", 129.33, 127.6, 26.45)));
-        assert!(!scripted.reconciler.is_manual() && !keyed.reconciler.is_manual());
-        assert_eq!(ok(&mut scripted, "status"), ok(&mut keyed, "status"));
-        // `persist cfg cfg`: the config placement.
-        let mut scripted = in_place(full(), "persist cfg cfg\n");
-        assert_eq!(scripted.startup_rest(), Ok(true));
-        let mut keyed = in_place(
-            Config {
-                persist: PERSIST_CFG,
-                ..full()
-            },
-            "",
-        );
-        assert_eq!(scripted.book.held(), keyed.book.held());
-        assert_eq!(scripted.book.held().location, Some(at("Target", 128.0, 128.0, 25.0)));
-        assert_eq!(ok(&mut scripted, "status"), ok(&mut keyed, "status"));
-        // Neither asked the simulator for anything.
-        assert!(asked(&mut scripted).is_empty());
-    }
-
-    #[test]
-    fn the_deprecated_persist_is_applied_before_the_rest_runs() {
-        let mut bot = in_place(
-            Config {
-                persist: PERSIST_CFG,
-                ..full()
-            },
-            "say hello\n",
-        );
-        assert!(!bot.reconciler.is_manual());
-        assert_eq!(bot.book.held().location, Some(at("Target", 128.0, 128.0, 25.0)));
-        // Applying it did not give the script up.
-        assert!(bot.script.running());
-        assert_eq!(bot.startup_rest(), Ok(true));
-        assert_eq!(asked(&mut bot), [said("hello")]);
+        // A later one starts nothing again.
+        raise_placed(&mut bot, &got);
+        assert!(script_is_over(&bot));
+        assert_eq!(bot.startup_rest(), Ok(false));
+        assert!(asked(&mut bot).is_empty());
     }
 
     #[test]
     fn the_rest_runs_one_command_at_a_time() {
         let seat = Uuid::from_bytes([9; 16]);
-        let mut bot = in_place(full(), &format!("tp 128 128 25 Home\nsit {seat}\nsay hello\n"));
+        let (mut bot, got) = in_place(full(), &format!("tp 128 128 25 Home\nsit {seat}\nsay hello\n"));
         assert_eq!(bot.startup_rest(), Ok(true));
         assert_eq!(
             asked(&mut bot),
@@ -4574,32 +3702,34 @@ mod tests {
         assert_eq!(asked(&mut bot), [said("hello")]);
         assert!(script_is_over(&bot));
         // The script's commands are the operator's: they moved the avatar.
-        assert!(bot.reconciler.is_manual());
+        let by: Vec<events::SentBy> = moves(&got).iter().map(|moved| moved.by).collect();
+        assert_eq!(by, [events::SentBy::Operator, events::SentBy::Operator]);
     }
 
     #[test]
     fn a_refused_command_stops_the_script_and_not_the_bot() {
-        let mut bot = in_place(full(), "sit chair\nsay hello\nsay again\n");
+        let (mut bot, _got) = in_place(full(), "sit chair\nsay hello\nsay again\n");
         assert_eq!(bot.startup_rest(), Ok(true));
         assert!(asked(&mut bot).is_empty());
         assert!(script_is_over(&bot));
         assert_eq!(bot.startup_rest(), Ok(false));
         assert!(asked(&mut bot).is_empty());
         // The bot goes on taking commands.
-        assert!(ok(&mut bot, "status").contains("mode: manual"));
+        assert!(ok(&mut bot, "status").starts_with("connected"));
         // A command that fails later stops it as well.
         let seat = Uuid::from_bytes([9; 16]);
-        let mut bot = in_place(full(), &format!("sit {seat}\npersist\n"));
+        let (mut bot, got) = in_place(full(), &format!("sit {seat}\npersist\n"));
         assert_eq!(bot.startup_rest(), Ok(true));
-        assert!(bot.commands.sit_failed("there is no such object"));
+        assert!(bot.commands.sit_failed("there is no such object").is_some());
         assert_eq!(bot.startup_rest(), Ok(true));
         assert!(script_is_over(&bot));
-        assert!(bot.reconciler.is_manual());
+        // Its `persist` was never given.
+        assert_eq!(got.asked(), []);
     }
 
     #[test]
     fn a_setting_command_in_the_rest_that_is_refused_stops_the_script_only() {
-        let mut bot = in_place(full(), "say hello\nautoreply pause soon\nsay again\n");
+        let (mut bot, _got) = in_place(full(), "say hello\nautoreply pause soon\nsay again\n");
         assert_eq!(bot.startup_rest(), Ok(true));
         assert_eq!(asked(&mut bot), [said("hello")]);
         assert!(script_is_over(&bot));
@@ -4607,7 +3737,7 @@ mod tests {
 
     #[test]
     fn quit_in_the_script_stops_the_bot() {
-        let mut bot = in_place(full(), "say done\nquit\nsay never\n");
+        let (mut bot, _got) = in_place(full(), "say done\nquit\nsay never\n");
         assert_eq!(bot.startup_rest(), Err(EXIT_OK));
         assert_eq!(asked(&mut bot), [said("done")]);
         assert!(bot.stopping);
@@ -4621,29 +3751,47 @@ mod tests {
     #[test]
     fn the_operator_acting_first_gives_the_rest_up_and_keeps_the_settings() {
         for line in ["tp\t128\t128\t25\tHome", "persist\tcfg\tcfg", "home"] {
-            let mut bot = scripted(full(), "rlv mode on\nsay hello\npersist\n");
-            bot.grid = Some(commands::testing::FakeGrid::default());
+            let (mut bot, _got) = scripted_with(full(), "rlv mode on\nsay hello\npersist\n");
             assert!(bot.script.waiting(), "{line}");
             let _answer = send(&mut bot, line);
             asked(&mut bot);
             assert!(script_is_over(&bot), "{line}");
-            assert_eq!(bot.startup, None, "{line}");
             assert_eq!(bot.startup_rest(), Ok(false), "{line}");
             assert!(asked(&mut bot).is_empty(), "{line}");
             assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: on"), "{line}");
         }
+        // A forced RLV movement gives it up as the operator's does.
+        let (mut bot, _got) = scripted_with(full(), "rlv mode on\nsay hello\n");
+        says(&mut bot, &collar(), "@unsit=force");
+        assert!(script_is_over(&bot));
         // A command that moves nothing, or is refused, leaves it waiting.
-        let mut bot = scripted(full(), "rlv mode on\nsay hello\npersist\n");
-        bot.grid = Some(commands::testing::FakeGrid::default());
-        for line in ["status", "say\thi", "sit\tchair", "persist\tcur\tchair", "rlv\tmode\toff"] {
+        let (mut bot, got) = scripted_with(full(), "rlv mode on\nsay hello\npersist\n");
+        for line in ["status", "say\thi", "sit\tchair", "rlv\tmode\toff"] {
             let _answer = send(&mut bot, line);
             assert!(bot.script.waiting(), "{line}");
         }
+        // So does a movement of a handler's own: bringing the avatar to
+        // its place is what the script waits for.
+        got.give("stand");
+        assert!(bot.service_handlers(Instant::now()));
+        assert_eq!(moves(&got).len(), 1);
+        assert!(bot.script.waiting());
+        // And a `persist` that the handler refuses.
+        let (handler, got) = recording("keeper", &[]);
+        got.own("persist", Err("the avatar is not connected to a region"));
+        let config = Config {
+            startup: script("say hello\n"),
+            ..full()
+        };
+        let mut bot = bot_with(config, vec![handler]);
+        bot.startup_head(Instant::now()).unwrap();
+        assert_eq!(refused(&mut bot, "persist\tcur\tchair"), "the avatar is not connected to a region");
+        assert!(bot.script.waiting());
     }
 
     #[test]
     fn a_running_script_is_not_stopped_by_the_operator_or_by_its_own_persist() {
-        let mut bot = in_place(full(), "tp 128 128 25 Home\npersist cfg cfg\nsay hello\n");
+        let (mut bot, got) = in_place(full(), "tp 128 128 25 Home\npersist cfg cfg\nsay hello\n");
         assert_eq!(bot.startup_rest(), Ok(true));
         asked(&mut bot);
         // The operator's commands while the teleport is on its way.
@@ -4658,65 +3806,45 @@ mod tests {
         assert_eq!(bot.startup_rest(), Ok(true));
         assert_eq!(asked(&mut bot), [said("hello")]);
         assert!(script_is_over(&bot));
-        assert!(!bot.reconciler.is_manual());
-    }
-
-    #[test]
-    fn a_followed_forced_sit_neither_starts_nor_stops_the_script() {
-        // While the script runs.
-        let mut bot = in_place(full(), "tp 128 128 25 Home\nsay hello\n");
-        assert_eq!(bot.startup_rest(), Ok(true));
-        asked(&mut bot);
-        bot.startup = Some(CUR);
-        bot.follow_seat = true;
-        bot.startup_reached(CUR, true, Instant::now());
-        assert!(bot.script.running());
-        bot.commands.arrived("Home");
-        assert_eq!(bot.startup_rest(), Ok(true));
-        assert_eq!(asked(&mut bot), [said("hello")]);
-        // And when it is done.
-        assert!(script_is_over(&bot));
-        bot.startup = Some(CUR);
-        bot.follow_seat = true;
-        bot.startup_reached(CUR, true, Instant::now());
-        assert!(script_is_over(&bot));
-        assert_eq!(bot.startup_rest(), Ok(false));
-        assert!(asked(&mut bot).is_empty());
+        // Both persists were the handler's to answer, as the operator's.
+        let persist = Request::decode(b"persist\tcfg\tcfg").unwrap();
+        assert_eq!(
+            got.asked(),
+            [(persist.clone(), commands::Origin::Operator), (persist, commands::Origin::Operator)]
+        );
     }
 
     #[test]
     fn the_script_is_carried_out_once_in_a_run() {
         // Done, then the session is lost and the bot logs in again.
-        let mut bot = in_place(full(), "say hello\n");
+        let (mut bot, got) = in_place(full(), "say hello\n");
         assert_eq!(bot.startup_rest(), Ok(true));
         assert_eq!(asked(&mut bot), [said("hello")]);
         bot.drop_session();
-        assert_eq!(bot.startup, None);
-        assert_eq!(bot.apply_startup(Instant::now()), None);
+        raise_placed(&mut bot, &got);
         assert_eq!(bot.startup_rest(), Ok(false));
         assert!(asked(&mut bot).is_empty());
         assert!(script_is_over(&bot));
         // Stopped by a session loss in the middle: not taken up again.
-        let mut bot = in_place(full(), "tp 128 128 25 Home\nsit ground\n");
+        let (mut bot, got) = in_place(full(), "tp 128 128 25 Home\nsit ground\n");
         assert_eq!(bot.startup_rest(), Ok(true));
         asked(&mut bot);
         bot.drop_session();
         assert_eq!(bot.startup_rest(), Ok(true));
         assert!(script_is_over(&bot));
+        raise_placed(&mut bot, &got);
         assert_eq!(bot.startup_rest(), Ok(false));
         assert!(asked(&mut bot).is_empty());
     }
 
     #[test]
     fn a_session_lost_before_the_placement_is_reached_keeps_the_rest_waiting() {
-        let mut bot = scripted(full(), "rlv mode on\nsay hello\n");
-        bot.grid = Some(commands::testing::FakeGrid::default());
+        let (mut bot, got) = scripted_with(full(), "rlv mode on\nsay hello\n");
         bot.drop_session();
         assert!(bot.script.waiting());
-        assert_eq!(bot.startup, Some(Persist::Off));
         assert_eq!(bot.startup_rest(), Ok(false));
         // The next login gets the avatar in place.
-        bot.startup_reached(Persist::Off, true, Instant::now());
+        raise_placed(&mut bot, &got);
         assert_eq!(bot.startup_rest(), Ok(true));
         assert_eq!(asked(&mut bot), [said("hello")]);
     }
@@ -5063,18 +4191,145 @@ mod tests {
 
     #[test]
     fn a_handlers_movement_command_leaves_the_placement_mode() {
-        let (mut bot, got) = recorded_by(full(), &[]);
+        // The mode is the placement handler's to keep: the bot tells it
+        // whose a movement was. For its own part it gives a startup
+        // script that still waits up only for one that is not a
+        // handler's.
+        let (handler, got) = recording("recorder", &["moved:stand"]);
+        let config = Config {
+            startup: script("say hello\n"),
+            ..full()
+        };
+        let mut bot = bot_with(config, vec![handler]);
+        bot.startup_head(Instant::now()).unwrap();
+        bot.grid = Some(commands::testing::FakeGrid::default());
         got.give("stand");
         assert!(bot.service_handlers(Instant::now()));
         assert_eq!(asked(&mut bot), [commands::testing::Call::Stand]);
         let answered = got.answers();
         assert!(matches!(&answered[..], [Response::Ok(_)]), "{answered:?}");
-        // The operator's next command moves nothing: the bot holds on.
+        let fired = moves(&got);
+        assert_eq!((fired.len(), fired[0].by), (1, events::SentBy::Handler));
+        assert!(bot.script.waiting());
+        // The operator's next command moves nothing.
         command(&mut bot, "say\thello");
-        assert!(!bot.is_manual());
+        assert!(bot.script.waiting());
         // The operator's own `stand` is what takes the avatar over.
         command(&mut bot, "stand");
+        assert_eq!(moves(&got)[0].by, events::SentBy::Operator);
+        assert!(script_is_over(&bot));
+    }
+
+    #[test]
+    fn the_handler_that_answers_persist_and_home_is_told_the_exempt_command() {
+        let (handler, got) = recording("keeper", &[]);
+        let mut bot = bot_with(rlv_on(), vec![handler]);
+        got.own("home", Ok("Target/128/128/25 stand"));
+        got.own("persist", Err("the object is elsewhere"));
+        let home = Request::decode(b"home").unwrap();
+        // The operator's, as any command a handler answers.
+        assert_eq!(ok(&mut bot, "home"), "Target/128/128/25 stand");
+        assert_eq!(got.asked(), [(home.clone(), commands::Origin::Operator)]);
+        // Under an override it is the exempt one, and uses it up.
+        ok(&mut bot, "rlv\tmode\toverride");
+        ok(&mut bot, "home");
+        assert_eq!(got.asked(), [(home, commands::Origin::Exempt)]);
+        assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: on"));
+        // A refusal is the command's answer, and uses the override up too.
+        ok(&mut bot, "rlv\tmode\toverride");
+        assert_eq!(refused(&mut bot, "persist\tcur\tstand"), "the object is elsewhere");
+        let persist = Request::decode(b"persist\tcur\tstand").unwrap();
+        assert_eq!(got.asked(), [(persist, commands::Origin::Exempt)]);
+        assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: on"));
+        // An operator's persist that was carried out ends the wait of
+        // an earlier `requesttp`; the handler's event of what is held
+        // does so as well.
+        bot.grid = Some(commands::testing::FakeGrid::default());
+        ok(&mut bot, &format!("requesttp\t{}", jane_id()));
+        ok(&mut bot, "home");
+        hear(
+            &mut bot,
+            SessionEvent::TeleportOffer {
+                from: jane_id(),
+                name: "Jane Doe".to_string(),
+                lure: Uuid::from_bytes([1; 16]),
+                text: String::new(),
+            },
+        );
+        assert_eq!(asked(&mut bot), [commands::testing::Call::RequestTp(jane_id(), String::new())]);
+    }
+
+    #[test]
+    fn the_bot_keeps_what_a_placement_event_says_is_held() {
+        let (handler, got) = recording("keeper", &[]);
+        let mut bot = bot_with(full(), vec![handler]);
+        // Until it is told, what the config describes, in holding mode.
+        assert_eq!(bot.held(), &Placement::of_config(&full()));
+        assert!(!bot.is_manual());
+        let raise = |mode, location: Option<Location>, sit| {
+            got.raise(events::Event::Placement(events::PlacementChange {
+                time: 0,
+                mode,
+                location,
+                sit,
+            }));
+        };
+        raise(
+            events::PlacementMode::Holding,
+            Some(at("Blue Lagoon", 10.0, 20.0, 30.0)),
+            SitState::Ground,
+        );
+        assert!(bot.service_handlers(Instant::now()));
+        assert_eq!(bot.held().to_string(), "Blue Lagoon/10/20/30 ground");
+        assert!(ok(&mut bot, "status").ends_with("persist: Blue Lagoon/10/20/30 ground\nmode: holding"));
+        // A login asks for the held location.
+        assert_eq!(bot.decide(Instant::now()), Decision::Login(login::Start::Target));
+        // Manual mode: the held placement as it was, and a login at the
+        // last location.
+        raise(
+            events::PlacementMode::Manual,
+            Some(at("Blue Lagoon", 10.0, 20.0, 30.0)),
+            SitState::Ground,
+        );
+        assert!(bot.service_handlers(Instant::now()));
         assert!(bot.is_manual());
+        assert!(ok(&mut bot, "status").ends_with("persist: Blue Lagoon/10/20/30 ground\nmode: manual"));
+        assert_eq!(bot.decide(Instant::now()), Decision::Login(login::Start::Last));
+        // No location held: where the config's `start` says.
+        raise(events::PlacementMode::Holding, None, SitState::Stand);
+        assert!(bot.service_handlers(Instant::now()));
+        assert!(ok(&mut bot, "status").ends_with("persist: unknown stand\nmode: holding"));
+        assert_eq!(bot.decide(Instant::now()), Decision::Login(login::Start::Last));
+    }
+
+    #[test]
+    fn a_bot_without_the_placement_logs_in_and_holds_nothing_by_itself() {
+        let mut bot = bot_with(full(), Vec::new());
+        bot.grid = Some(commands::testing::FakeGrid::default());
+        // It logs in asking for the configured place.
+        assert_eq!(bot.decide(Instant::now()), Decision::Login(login::Start::Target));
+        assert_eq!(
+            ok(&mut bot, "status"),
+            format!("connected: no\navatar: Sit Bot\npersist: Target/128/128/25 {OBJECT}\nmode: holding")
+        );
+        // In another region, and not seated: it neither teleports nor
+        // sits the avatar.
+        hear(&mut bot, SessionEvent::RegionEntered("Home".to_string()));
+        looks(&mut bot, Some(standing_at(128.0, 128.0, 25.0)));
+        bot.service_handlers(Instant::now() + Duration::from_secs(3600));
+        assert_eq!(asked(&mut bot), []);
+        assert_eq!(bot.decide(Instant::now()), Decision::Wait(None));
+        // `persist` and `home` are a handler's to answer.
+        for line in ["persist\tcur\tstand", "persist", "home"] {
+            let command = line.split('\t').next().unwrap_or_default();
+            let reason = refused(&mut bot, line);
+            assert!(reason.contains(&format!("`{command}`")), "{reason}");
+        }
+        // The session lost: it logs in again after the delay.
+        hear(&mut bot, SessionEvent::Lost("kicked".to_string()));
+        assert!(matches!(bot.decide(Instant::now()), Decision::Wait(Some(_))));
+        let later = Instant::now() + Duration::from_secs(11);
+        assert_eq!(bot.decide(later), Decision::Login(login::Start::Target));
     }
 
     #[test]
@@ -5094,38 +4349,6 @@ mod tests {
 
     // ------------------------------------------------ the avatar's state
 
-    /// The avatar's surroundings as a session would tell them, for a
-    /// bot that has none.
-    #[derive(Clone)]
-    struct Around {
-        here: Location,
-        sitting: persist::Sitting,
-        reported: Option<Vector3>,
-        placed: bool,
-        seat_name: &'static str,
-    }
-
-    impl World for Around {
-        fn here(&self) -> Location {
-            self.here.clone()
-        }
-        fn sitting(&self) -> persist::Sitting {
-            self.sitting
-        }
-        fn region_of(&self, _: Uuid) -> Option<String> {
-            None
-        }
-        fn reported(&self) -> Option<Vector3> {
-            self.reported
-        }
-        fn seat_placed(&self) -> bool {
-            self.placed
-        }
-        fn seat_name(&self) -> String {
-            self.seat_name.to_string()
-        }
-    }
-
     /// Standing in `Blue Lagoon`, where the simulator reported it.
     fn standing_at(x: f32, y: f32, z: f32) -> Around {
         Around {
@@ -5134,6 +4357,7 @@ mod tests {
             reported: Some([x, y, z]),
             placed: false,
             seat_name: "",
+            learned: None,
         }
     }
 
@@ -5146,14 +4370,8 @@ mod tests {
             reported: Some([0.0, 0.5, 0.6]),
             placed,
             seat_name: "",
+            learned: None,
         }
-    }
-
-    /// The bot has taken in what the simulators sent, which left the
-    /// avatar's surroundings as `around`: none without a session.
-    fn looks(bot: &mut Bot, around: Option<Around>) {
-        bot.world = around.map(|around| Box::new(around) as Box<dyn World>);
-        assert!(matches!(bot.service_session(), Flow::Continue));
     }
 
     /// The `state` events the handler was handed since the last look.
@@ -5324,13 +4542,526 @@ mod tests {
         assert_eq!(bot.take_handler_lines(), ["second: saw the avatar arrive"]);
     }
 
+    // ------------------------------------ what a handler can ask the bot
+
+    #[test]
+    fn a_handler_reads_the_avatars_state_from_the_bot_without_an_event() {
+        let (handler, got) = recording("recorder", &[]);
+        let mut bot = bot_with(full(), vec![handler]);
+        got.own("handler", Ok("mine"));
+        got.own("persist", Ok("held"));
+        got.watch(&[], &[bench(), object()]);
+        // No session: the avatar has no state.
+        ok(&mut bot, "persist\tcur\tcur");
+        let seen = got.seen();
+        assert_eq!((seen.state, seen.follows), (None, false));
+        assert_eq!(seen.regions, [None, None]);
+        // Seated on a prim: its region, its position and its seat, though
+        // no event was fired for it.
+        let mut around = on_bench(true);
+        around.learned = Some(bench());
+        bot.world = Some(Box::new(around));
+        ok(&mut bot, "persist\tcur\tcur");
+        let seen = got.seen();
+        let state = seen.state.expect("a state");
+        assert_eq!(
+            (state.region.as_str(), state.position, state.sitting),
+            ("Blue Lagoon", Some([131.0, 64.5, 23.0]), events::SitKind::Object)
+        );
+        assert_eq!(state.seat.and_then(|seat| seat.uuid), Some(bench()));
+        assert_eq!(got.events(), []);
+        // The region an object is known to be in: the one it was learned in.
+        assert_eq!(seen.regions, [Some("Blue Lagoon".to_string()), None]);
+        // Whether forced movements are followed is the RLV persist setting.
+        ok(&mut bot, "rlv\tpersist\tfollow");
+        ok(&mut bot, "handler\tlist");
+        assert!(got.seen().follows);
+        // The same when it is handed an event and asked for its next step.
+        got.want(&["im:avatar"]);
+        hear(&mut bot, janes("hi"));
+        assert!(got.seen().state.is_some());
+        bot.world = None;
+        bot.service_handlers(Instant::now());
+        assert_eq!(got.seen().state, None);
+    }
+
+    fn described(distance: f32) -> session::Thing {
+        session::Thing {
+            placement: session::Placement::InWorld,
+            prims: vec![bench()],
+            distance: Some(distance),
+        }
+    }
+
+    #[test]
+    fn the_bot_says_what_rlv_makes_of_a_step_before_it_is_given() {
+        use handler::{Step, Verdict};
+        let (mut bot, got) = recorded_by(rlv_on(), &[]);
+        let steps = [
+            Step::Teleport(at("Target", 128.0, 128.0, 25.0)),
+            Step::Sit(bench()),
+            Step::SitGround,
+            Step::Stand,
+        ];
+        got.watch(&steps.map(|step| (step, Standing::Held)), &[]);
+        let verdicts = |bot: &mut Bot| {
+            bot.service_handlers(Instant::now());
+            got.seen().verdicts
+        };
+        // Nothing holds anything.
+        assert_eq!(verdicts(&mut bot), [Verdict::Go, Verdict::Go, Verdict::Go, Verdict::Go]);
+        // Held back: the restriction and who holds it.
+        says(&mut bot, &collar(), "@tploc=n");
+        let said = verdicts(&mut bot);
+        assert!(
+            matches!(&said[0], Verdict::HeldBack { why, look: false } if why.contains("tploc") && why.contains("Collar")),
+            "{said:?}"
+        );
+        assert_eq!(said[1..], [Verdict::Go, Verdict::Go, Verdict::Go]);
+        // Let through: the persist override setting names its sort.
+        ok(&mut bot, "rlv\tpersist\toverride\ttp");
+        let said = verdicts(&mut bot);
+        assert!(
+            matches!(&said[0], Verdict::LetThrough(why) if why.contains("tploc") && why.contains("Collar")),
+            "{said:?}"
+        );
+        ok(&mut bot, "rlv\tpersist\toverride\tnone");
+        // Not described: held back only for want of the object's distance.
+        says(&mut bot, &collar(), "@tploc=y,sittp:20=n");
+        let said = verdicts(&mut bot);
+        assert!(
+            matches!(&said[1], Verdict::HeldBack { why, look: true } if why.contains("sittp")),
+            "{said:?}"
+        );
+        // Described within reach, and out of it.
+        bot.grid_mut().things.push((bench(), described(5.0)));
+        assert_eq!(verdicts(&mut bot)[1], Verdict::Go);
+        bot.grid_mut().things[0].1.distance = Some(30.0);
+        let said = verdicts(&mut bot);
+        assert!(matches!(&said[1], Verdict::HeldBack { look: false, .. }), "{said:?}");
+        // A stand, and a sit on the ground, off an object `unsit` holds
+        // the avatar on.
+        says(&mut bot, &collar(), "@sittp:20=y,unsit=n");
+        bot.grid_mut().sitting = Sitting::Object;
+        let said = verdicts(&mut bot);
+        assert!(
+            matches!(&said[2], Verdict::HeldBack { why, .. } if why.contains("unsit")),
+            "{said:?}"
+        );
+        assert!(
+            matches!(&said[3], Verdict::HeldBack { why, .. } if why.contains("unsit")),
+            "{said:?}"
+        );
+        ok(&mut bot, "rlv\tpersist\toverride\tsit");
+        let said = verdicts(&mut bot);
+        assert!(matches!(&said[3], Verdict::LetThrough(why) if why.contains("unsit")), "{said:?}");
+        // A step that is to be given as one no restriction holds, or as
+        // one held by all but the holder's, is asked about as that.
+        ok(&mut bot, "rlv\tpersist\toverride\tnone");
+        got.watch(
+            &[
+                (Step::Stand, Standing::Exempt),
+                (Step::Stand, Standing::ExemptFrom(Who::Object(collar().id))),
+                (Step::Stand, Standing::ExemptFrom(Who::Operator)),
+            ],
+            &[],
+        );
+        let said = verdicts(&mut bot);
+        assert_eq!(said[..2], [Verdict::Go, Verdict::Go]);
+        assert!(matches!(&said[2], Verdict::HeldBack { .. }), "{said:?}");
+        // Between logins nothing can hold a step.
+        let (handler, got) = recording("recorder", &[]);
+        let mut bot = bot_with(rlv_on(), vec![handler]);
+        says(&mut bot, &collar(), "@tploc=n");
+        got.watch(&[(Step::Teleport(at("Target", 128.0, 128.0, 25.0)), Standing::Held)], &[]);
+        bot.service_handlers(Instant::now());
+        assert_eq!(got.seen().verdicts, [Verdict::Go]);
+    }
+
+    // -------------------------------- commands restrictions do not hold
+
+    const TP_HOME: &str = "tp\t128\t128\t25\tHome";
+
+    #[test]
+    fn a_handlers_command_is_held_to_the_restrictions_as_its_standing_says() {
+        use commands::testing::Call;
+        let (mut bot, got) = recorded_by(rlv_on(), &[]);
+        says(&mut bot, &collar(), "@tploc=n");
+        // Held by default.
+        got.give(TP_HOME);
+        assert!(bot.service_handlers(Instant::now()));
+        assert_eq!(asked(&mut bot), []);
+        let answered = got.answers();
+        assert!(
+            matches!(&answered[..], [Response::Error(reason)] if reason.contains("tploc")),
+            "{answered:?}"
+        );
+        // Exempt: no restriction holds it.
+        ok(&mut bot, "rlv\tmode\toverride");
+        got.give_as(TP_HOME, Standing::Exempt);
+        assert!(bot.service_handlers(Instant::now()));
+        assert_eq!(asked(&mut bot), [Call::Teleport("Home".to_string(), [128.0, 128.0, 25.0])]);
+        // It is the handler's all the same: the override is still there
+        // for the operator's next command.
+        assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: override"));
+        // All but one sender's: the bench's own `sittp` does not hold the
+        // sit, the collar's `sit` does.
+        let (mut bot, got) = recorded_by(rlv_on(), &[]);
+        let sit = format!("sit\t{}", bench());
+        let all_but_the_cage = Standing::ExemptFrom(Who::Object(cage().id));
+        says(&mut bot, &cage(), "@sittp=n");
+        got.give(&sit);
+        assert!(bot.service_handlers(Instant::now()));
+        // Held to it, the sit waits for the bench to be described.
+        assert_eq!(asked(&mut bot), [Call::LookFor(bench())]);
+        got.give_as(&sit, all_but_the_cage);
+        assert!(bot.service_handlers(Instant::now()));
+        assert_eq!(asked(&mut bot), [Call::Sit(bench())]);
+        let (mut bot, got) = recorded_by(rlv_on(), &[]);
+        says(&mut bot, &cage(), "@sittp=n");
+        says(&mut bot, &collar(), "@sit=n");
+        got.give_as(&sit, all_but_the_cage);
+        assert!(bot.service_handlers(Instant::now()));
+        assert_eq!(asked(&mut bot), []);
+        let answered = got.answers();
+        assert!(
+            matches!(&answered[..], [Response::Error(reason)] if reason.contains("sit, held by") && reason.contains("Collar")),
+            "{answered:?}"
+        );
+    }
+
+    // -------------------------------------- events a handler raises
+
+    #[test]
+    fn an_event_a_handler_raises_goes_to_every_handler_that_wants_it() {
+        let journal = crate::handler::testing::Journal::default();
+        let (first, first_got) = journal.handler("first", &["im:avatar"]);
+        let (second, second_got) = journal.handler("second", &["im:avatar", "sent:im"]);
+        let (third, third_got) = journal.handler("third", &["sent:im"]);
+        let mut bot = bot_with(full(), vec![first, second, third]);
+        bot.grid = Some(commands::testing::FakeGrid::default());
+        // Two, one after the other: in that order, to every handler
+        // that wants them, the one that raised them among them.
+        second_got.raise(events::testing::janes("one"));
+        second_got.raise(events::testing::sent_to_jane("two", false, events::SentBy::Handler));
+        // What a handler does about a raised event is carried out too.
+        third_got.give("say\theard");
+        assert!(bot.service_handlers(Instant::now()));
+        assert_eq!(
+            journal.take(),
+            ["first: im:avatar", "second: im:avatar", "second: sent:im", "third: sent:im"]
+        );
+        assert_eq!(first_got.events(), [events::testing::janes("one")]);
+        assert_eq!(second_got.events().len(), 2);
+        assert_eq!(asked(&mut bot), [said("heard")]);
+        // Nothing is left to do.
+        assert!(!bot.service_handlers(Instant::now()));
+    }
+
+    #[test]
+    fn a_handler_has_the_bot_look_for_an_object() {
+        use handler::{Step, Verdict};
+        let (mut bot, got) = recorded_by(rlv_on(), &[]);
+        says(&mut bot, &collar(), "@sittp:20=n");
+        got.watch(&[(Step::Sit(bench()), Standing::Held)], &[]);
+        got.look_for(bench());
+        assert!(bot.service_handlers(Instant::now()));
+        assert_eq!(asked(&mut bot), [commands::testing::Call::LookFor(bench())]);
+        assert!(matches!(&got.seen().verdicts[..], [Verdict::HeldBack { look: true, .. }]));
+        // The simulator describes it: the next question about the sit is
+        // answered with its distance.
+        bot.grid_mut().things.push((bench(), described(5.0)));
+        bot.service_handlers(Instant::now());
+        assert_eq!(got.seen().verdicts, [Verdict::Go]);
+        // Between logins there is nothing to look in.
+        let (handler, got) = recording("recorder", &[]);
+        let mut bot = bot_with(rlv_on(), vec![handler]);
+        got.look_for(bench());
+        assert!(bot.service_handlers(Instant::now()));
+    }
+
+    // ------------------------------------------ asking a handler again
+
+    #[test]
+    fn a_handler_is_asked_again_no_later_than_it_says() {
+        let (mut bot, got) = recorded_by(full(), &[]);
+        let now = Instant::now();
+        assert_eq!(bot.next_deadline(), None);
+        let in_ten = now + Duration::from_secs(10);
+        got.ask_again(Some(in_ten));
+        // The main loop wakes no later than then, and asks every handler
+        // in every pass.
+        assert_eq!(bot.next_deadline(), Some(in_ten));
+        got.nexts();
+        bot.service_handlers(in_ten);
+        assert_eq!(got.nexts(), 1);
+        got.ask_again(None);
+        assert_eq!(bot.next_deadline(), None);
+    }
+
+    #[test]
+    fn every_handler_is_asked_before_the_first_login() {
+        let journal = crate::handler::testing::Journal::default();
+        let (first, _first_got) = journal.handler("first", &["im:avatar"]);
+        let (second, second_got) = journal.handler("second", &[]);
+        let mut bot = bot_with(full(), vec![first, second]);
+        // What a handler raises the first time it is asked has been
+        // handed on by the time the bot decides to log in.
+        second_got.raise(events::testing::janes("ready"));
+        let decision = bot.decide(Instant::now());
+        assert_eq!(journal.take(), ["first: im:avatar"]);
+        assert_eq!(second_got.nexts(), 2);
+        assert_eq!(decision, Decision::Login(login::Start::Target));
+    }
+
+    // ------------------------------------------ the events of a movement
+
+    /// The `moved` events the handler was handed since the last look.
+    fn moves(got: &Recording) -> Vec<events::Moved> {
+        let moved = |event| match event {
+            events::Event::Moved(moved) => Some(moved),
+            _ => None,
+        };
+        got.events().into_iter().filter_map(moved).collect()
+    }
+
+    /// The names of the events the handler was handed since the last look.
+    fn names(got: &Recording) -> Vec<&'static str> {
+        got.events().iter().map(events::Event::name).collect()
+    }
+
+    const MOVEMENTS: [&str; 5] = ["moved:tp", "moved:sit", "moved:stand", "teleport:arrived", "teleport:failed"];
+
+    #[test]
+    fn a_movement_command_handed_to_the_simulator_fires_one_event() {
+        use events::{MoveKind, SentBy};
+        let (mut bot, got) = recorded_by(full(), &MOVEMENTS);
+        // The operator's teleport: where it goes, with the region and the
+        // height it resolved to.
+        let _answer = send(&mut bot, "tp\t100\t120\t30\tHome");
+        let fired = moves(&got);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!((fired[0].kind, fired[0].by), (MoveKind::Tp, SentBy::Operator));
+        assert_eq!(fired[0].to, Some(at("Home", 100.0, 120.0, 30.0)));
+        assert_eq!((&fired[0].handler, fired[0].sender, fired[0].object), (&None, None, None));
+        let _answer = send(&mut bot, "tp\t10\t10");
+        assert_eq!(moves(&got)[0].to, Some(at("Home", 10.0, 10.0, 30.0)));
+        // A sit: the object, and none for the ground.
+        let _answer = send(&mut bot, &format!("sit\t{}", bench()));
+        let fired = moves(&got);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!(
+            (fired[0].kind, fired[0].object, &fired[0].to),
+            (MoveKind::Sit, Some(bench()), &None)
+        );
+        command(&mut bot, "sit\tground");
+        let fired = moves(&got);
+        assert_eq!((fired.len(), fired[0].kind, fired[0].object), (1, MoveKind::Sit, None));
+        command(&mut bot, "stand");
+        let fired = moves(&got);
+        assert_eq!((fired.len(), fired[0].kind, fired[0].by), (1, MoveKind::Stand, SentBy::Operator));
+        // An accepted teleport offer: a teleport without a destination.
+        hear(&mut bot, janes_offer(1));
+        assert_eq!(moves(&got), []);
+        let _answer = send(&mut bot, "accept\ttp");
+        let fired = moves(&got);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!((fired[0].kind, fired[0].by, &fired[0].to), (MoveKind::Tp, SentBy::Operator, &None));
+        // Asking for a teleport puts the avatar on its way as well.
+        ok(&mut bot, &format!("requesttp\t{}", jane_id()));
+        let fired = moves(&got);
+        assert_eq!((fired.len(), fired[0].kind, &fired[0].to), (1, MoveKind::Tp, &None));
+        // What moves nothing fires nothing.
+        command(&mut bot, "say\thello");
+        ok(&mut bot, "status");
+        assert_eq!(names(&got), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn a_requesttp_fires_the_event_and_the_offer_that_answers_it_none() {
+        use events::{MoveKind, SentBy};
+        let (mut bot, got) = recorded_by(full(), &MOVEMENTS);
+        // Nothing moves yet, but the avatar is on its way.
+        ok(&mut bot, &format!("requesttp\t{}", jane_id()));
+        let fired = moves(&got);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!((fired[0].kind, fired[0].by, &fired[0].to), (MoveKind::Tp, SentBy::Operator, &None));
+        // The offer that answers it is accepted by the bot itself; the
+        // request's event stands for that teleport.
+        let offered = bot.with_grid(|commands, grid| {
+            commands.teleport_offer(jane_id(), "Jane Doe", Uuid::from_bytes([2; 16]), "", Some(grid), Instant::now());
+        });
+        assert!(offered.is_some());
+        assert_eq!(
+            asked(&mut bot).last(),
+            Some(&commands::testing::Call::AcceptTp(Uuid::from_bytes([2; 16])))
+        );
+        bot.take_moves(Instant::now());
+        assert_eq!(moves(&got), []);
+    }
+
+    #[test]
+    fn a_refused_movement_fires_no_event() {
+        let (handler, got) = recording("recorder", &MOVEMENTS);
+        let mut bot = among_others(&["unsit"]);
+        bot.handlers = Set::new(vec![handler]);
+        bot.grid_mut().sitting = Sitting::Object;
+        assert!(refused(&mut bot, "stand").contains("unsit"));
+        assert!(refused(&mut bot, "sit\tchair").contains("chair"));
+        assert_eq!(names(&got), [] as [&str; 0]);
+        // Nor does one between logins.
+        let (mut bot, got) = recorded_by(full(), &MOVEMENTS);
+        bot.grid_mut().offline = true;
+        refused(&mut bot, "stand");
+        refused(&mut bot, "tp\t128\t128\t25\tHome");
+        assert_eq!(names(&got), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn a_movement_event_says_whose_command_it_was() {
+        use events::{MoveKind, SentBy};
+        let (mut bot, got) = recorded_by(rlv_on(), &MOVEMENTS);
+        // A forced RLV command: `rlv`, naming the object that sent it.
+        says(&mut bot, &collar(), "@unsit=force");
+        let fired = moves(&got);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!((fired[0].kind, fired[0].by), (MoveKind::Stand, SentBy::Rlv));
+        assert_eq!((fired[0].sender, &fired[0].handler), (Some(Who::Object(collar().id)), &None));
+        // The operator's own through `rlv cmd` is the operator as a sender.
+        ok(&mut bot, "rlv\tcmd\t@sitground=force");
+        let fired = moves(&got);
+        assert_eq!(
+            (fired[0].kind, fired[0].by, fired[0].sender),
+            (MoveKind::Sit, SentBy::Rlv, Some(Who::Operator))
+        );
+        // A forced teleport by region and by a place on the map.
+        says(&mut bot, &collar(), "@tpto:Home/100/120/30=force");
+        let fired = moves(&got);
+        assert_eq!((fired[0].kind, fired[0].by), (MoveKind::Tp, SentBy::Rlv));
+        assert_eq!(fired[0].to, Some(at("Home", 100.0, 120.0, 30.0)));
+        says(&mut bot, &collar(), "@tpto:256100/256120/30=force");
+        let fired = moves(&got);
+        assert_eq!(
+            (fired.len(), fired[0].kind, fired[0].by, &fired[0].to),
+            (1, MoveKind::Tp, SentBy::Rlv, &None)
+        );
+        // A handler's own: `handler`, naming the handler.
+        got.give(&format!("sit\t{}", bench()));
+        assert!(bot.service_handlers(Instant::now()));
+        let fired = moves(&got);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!(
+            (fired[0].kind, fired[0].by, fired[0].object),
+            (MoveKind::Sit, SentBy::Handler, Some(bench()))
+        );
+        assert_eq!((fired[0].handler.as_deref(), fired[0].sender), (Some("recorder"), None));
+        // The operator through a module: the operator.
+        let (reply, _answer) = mpsc::channel();
+        bot.control_as(Request::Stand, reply, false, Interface::Xmpp, Instant::now());
+        let fired = moves(&got);
+        assert_eq!((fired.len(), fired[0].kind, fired[0].by), (1, MoveKind::Stand, SentBy::Operator));
+        // What the bot does by itself: an offer accepted by rule.
+        ok(&mut bot, "perms\tautoaccept\ttp\tJane Doe");
+        let moved = bot.with_grid(|commands, grid| {
+            commands.teleport_offer(
+                Uuid::from_bytes([2; 16]),
+                "Jane Doe",
+                Uuid::from_bytes([1; 16]),
+                "",
+                Some(grid),
+                Instant::now(),
+            );
+        });
+        assert!(moved.is_some());
+        bot.take_moves(Instant::now());
+        let fired = moves(&got);
+        assert_eq!(
+            (fired.len(), fired[0].kind, fired[0].by, &fired[0].to),
+            (1, MoveKind::Tp, SentBy::Bot, &None)
+        );
+    }
+
+    #[test]
+    fn how_a_teleport_ended_is_an_event() {
+        let (mut bot, got) = recorded_by(full(), &MOVEMENTS);
+        // Inside the region: it arrived.
+        let _answer = send(&mut bot, "tp\t10\t10\t25");
+        hear(&mut bot, SessionEvent::TeleportArrived);
+        let handed = got.events();
+        assert_eq!(
+            handed.iter().map(events::Event::name).collect::<Vec<_>>(),
+            ["moved:tp", "teleport:arrived"]
+        );
+        assert!(matches!(&handed[1], events::Event::Teleport(ended) if ended.failed.is_none()));
+        // A region the grid does not have: it failed, after it was begun.
+        let _answer = send(&mut bot, "tp\t128\t128\t25\tNowhere");
+        hear(&mut bot, SessionEvent::TeleportFailed("region \"Nowhere\" not found".to_string()));
+        let handed = got.events();
+        assert_eq!(
+            handed.iter().map(events::Event::name).collect::<Vec<_>>(),
+            ["moved:tp", "teleport:failed"]
+        );
+        assert!(matches!(&handed[1], events::Event::Teleport(ended) if ended.failed.as_deref() == Some("region \"Nowhere\" not found")));
+        // Whoever asked for it: one nobody here did fires too.
+        hear(&mut bot, SessionEvent::TeleportFailed("timed out".to_string()));
+        assert_eq!(names(&got), ["teleport:failed"]);
+        // An arrival in another region shows as the avatar's state.
+        got.want(&["state", "teleport:arrived", "teleport:failed"]);
+        looks(&mut bot, Some(standing_at(128.0, 128.0, 25.0)));
+        got.events();
+        hear(&mut bot, SessionEvent::RegionEntered("Home".to_string()));
+        let mut home = standing_at(128.0, 128.0, 25.0);
+        home.here.region = "Home".to_string();
+        looks(&mut bot, Some(home));
+        let handed = got.events();
+        let [events::Event::State(change)] = &handed[..] else {
+            panic!("{handed:?}")
+        };
+        assert_eq!(change.state.as_ref().map(|state| state.region.as_str()), Some("Home"));
+    }
+
+    #[test]
+    fn a_handover_between_simulators_is_no_change_of_the_state() {
+        let here = Some(events::avatar_state(
+            "Target",
+            Some([128.0, 128.0, 25.0]),
+            None,
+            false,
+            persist::Sitting::Standing,
+            "",
+        ));
+        // On the way to another region the session names none: the
+        // avatar keeps the state it had until it has arrived.
+        assert!(between_simulators(&None, &here, true));
+        // A session that has ended, a login that has not arrived, and an
+        // arrival are what they are.
+        assert!(!between_simulators(&None, &here, false));
+        assert!(!between_simulators(&None, &None, true));
+        assert!(!between_simulators(&here, &None, true));
+        assert!(!between_simulators(&here, &here, true));
+    }
+
+    #[test]
+    fn after_a_teleport_inside_the_region_the_avatar_stands_where_it_arrived() {
+        use persist::Sitting;
+        let seat = Sitting::Object(bench());
+        // Arrived, and the simulator has not reported the avatar since:
+        // the session still has it on the seat it left.
+        assert_eq!(after_landing(true, None, seat, false), (Sitting::Standing, true));
+        // Reported again: what the session says.
+        assert_eq!(after_landing(true, Some([0.0, 0.5, 0.6]), seat, true), (seat, true));
+        assert_eq!(
+            after_landing(true, Some([10.0, 10.0, 25.0]), Sitting::Standing, false),
+            (Sitting::Standing, false)
+        );
+        // No teleport: a new seat that has not been placed yet.
+        assert_eq!(after_landing(false, None, seat, false), (seat, false));
+    }
+
     // ------------------------------------------------ permission requests
 
     fn holder(config: Config) -> Bot {
-        bot(Config {
-            persist: PERSIST_CFG,
-            ..config
-        })
+        bot(config)
     }
 
     fn janes_offer(byte: u8) -> SessionEvent {
@@ -5363,38 +5094,6 @@ mod tests {
     }
 
     #[test]
-    fn perms_commands_work_between_logins_and_leave_the_placement_mode() {
-        let mut bot = holder(full());
-        assert_eq!(ok(&mut bot, "perms\tautoaccept\ttp\tJane Doe"), "tp: Jane Doe is auto-accepted");
-        assert_eq!(
-            ok(&mut bot, "perms\tautoaccept\ttp\tjane.doe"),
-            "warning: jane.doe was auto-accepted for tp already"
-        );
-        assert_eq!(ok(&mut bot, "perms\trevoke\ttp\tall"), "tp: nothing is auto-accepted any more");
-        assert!(refused(&mut bot, "perms\tautoaccept\tmoney\tall").contains("no kind of request"));
-        assert!(!bot.reconciler.is_manual());
-        // `accept` needs the avatar in a region, under either name.
-        for line in ["accept\ttp", "accepttp", "accept\tanim", "accepttp\tJane Doe"] {
-            assert_eq!(refused(&mut bot, line), session::NOT_CONNECTED, "{line}");
-        }
-        assert!(!bot.reconciler.is_manual());
-    }
-
-    #[test]
-    fn a_teleport_offer_that_waits_leaves_the_bot_holding() {
-        let mut bot = holder(full());
-        assert!(matches!(bot.apply(janes_offer(1), Instant::now()), Flow::Continue));
-        assert!(!bot.reconciler.is_manual());
-        assert_eq!(
-            ok(&mut bot, "perms\tstatus").lines().last(),
-            Some("waiting: tp from Jane Doe <02020202-0202-0202-0202-020202020202>")
-        );
-        // The session's end takes the offer with it.
-        bot.drop_session();
-        assert_eq!(ok(&mut bot, "perms\tstatus").lines().count(), 10);
-    }
-
-    #[test]
     fn perms_waiting_and_the_newer_requests_reach_the_commands_from_the_session() {
         let mut bot = holder(rlv_on());
         assert_eq!(command(&mut bot, "perms\twaiting"), Response::Ok(None));
@@ -5413,7 +5112,7 @@ mod tests {
             text: "may I come over?".to_string(),
         };
         assert!(matches!(bot.apply(asked, Instant::now()), Flow::Continue));
-        assert!(!bot.reconciler.is_manual());
+        assert!(!bot.is_manual());
         let kinds = |bot: &mut Bot| -> Vec<String> {
             let listing = ok(bot, "perms\twaiting");
             listing.lines().map(|line| line.split('\t').nth(2).unwrap().to_string()).collect()
@@ -5441,66 +5140,7 @@ mod tests {
         for line in ["decline\ttp", "decline\tfriend\t#2", "addfriend\tAnn Poe"] {
             assert_eq!(refused(&mut bot, line), session::NOT_CONNECTED, "{line}");
         }
-        assert!(!bot.reconciler.is_manual());
-    }
-
-    #[test]
-    fn a_teleport_offer_accepted_by_rule_puts_a_holding_bot_in_manual_mode() {
-        let mut bot = holder(Config {
-            perms: rules(&[(perms::Kind::Tp, &["Jane Doe"])], &[], &[]),
-            ..full()
-        });
-        let held = bot.book.held().clone();
-        assert!(!bot.reconciler.is_manual());
-        // On a simulator that takes everything, as in `apply`.
-        let mut grid = commands::testing::FakeGrid::default();
-        let (jane, lure) = (Uuid::from_bytes([2; 16]), Uuid::from_bytes([1; 16]));
-        bot.commands
-            .teleport_offer(jane, "Jane Doe", lure, "", Some(&mut grid), Instant::now());
-        bot.follow_commands();
-        assert_eq!(grid.calls, [commands::testing::Call::AcceptTp(lure)]);
-        assert!(bot.reconciler.is_manual());
-        // What was held is what `home` returns to.
-        assert_eq!(bot.book.held(), &held);
-        assert_eq!(ok(&mut bot, "home"), held.to_string());
-        assert!(!bot.reconciler.is_manual());
-
-        // An avatar that is not listed changes nothing.
-        let mut grid = commands::testing::FakeGrid::default();
-        bot.commands
-            .teleport_offer(Uuid::from_bytes([3; 16]), "John Roe", lure, "", Some(&mut grid), Instant::now());
-        bot.follow_commands();
-        assert!(grid.calls.is_empty());
-        assert!(!bot.reconciler.is_manual());
-    }
-
-    #[test]
-    fn granting_a_script_or_accepting_inventory_leaves_the_bot_holding() {
-        let mut bot = holder(Config {
-            perms: rules(&[], &[perms::Kind::Anim, perms::Kind::Inventory], &[]),
-            ..full()
-        });
-        let mut grid = commands::testing::FakeGrid::default();
-        let (ball, script, jane) = (Uuid::from_bytes([7; 16]), Uuid::from_bytes([8; 16]), Uuid::from_bytes([2; 16]));
-        let now = Instant::now();
-        bot.commands
-            .permission_request(ball, script, "Dance Ball", "Jane Doe", 0x10, None, Some(&mut grid), now);
-        bot.commands.object_owner(ball, jane, Uuid::nil(), Some(&mut grid), now);
-        let offer = session::InventoryOffer {
-            from: jane,
-            name: "Jane Doe".to_string(),
-            from_group: false,
-            from_object: false,
-            transaction: Uuid::from_bytes([9; 16]),
-            asset_type: inventory::ASSET_NOTECARD,
-            text: "Rules".to_string(),
-            item: None,
-        };
-        bot.commands.inventory_offer(offer, Some(&mut grid), now);
-        bot.follow_commands();
-        assert!(grid.calls.contains(&commands::testing::Call::Grant(ball, script, 0x10)));
-        assert_eq!(grid.jobs.len(), 1, "the folder for the notecard is being looked for");
-        assert!(!bot.reconciler.is_manual());
+        assert!(!bot.is_manual());
     }
 
     // ---------------------------------------------------------- modules
@@ -5893,7 +5533,7 @@ mod tests {
                 &script,
             );
             ctl.grid = Some(FakeGrid::default());
-            ctl.startup_reached(Persist::Off, true, Instant::now());
+            found_in_place(&mut ctl);
             assert_eq!(ctl.startup_rest(), Ok(true));
             let (id, names) = janes_names();
             ctl.names_resolved(vec![(id, names)], Vec::new(), Instant::now());
@@ -5908,7 +5548,7 @@ mod tests {
                 &script,
             );
             web.grid = Some(FakeGrid::default());
-            web.startup_reached(Persist::Off, true, Instant::now());
+            found_in_place(&mut web);
             assert_eq!(web.startup_rest(), Ok(true));
             assert!(!paid(&mut web));
             assert!(script_is_over(&web));

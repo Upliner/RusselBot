@@ -12,9 +12,8 @@ use crate::commands::{Commands, Grid, Origin};
 use crate::config::{PersistOverride, RlvPersist};
 pub use crate::control::RlvMode as Mode;
 use crate::control::{Request, Response};
-use crate::persist::SitState;
 use russel_protocol::inventory;
-use russel_protocol::session::{Look, Message, Placement, Source, Thing, NOT_CONNECTED};
+use russel_protocol::session::{Message, Placement, Source, Thing, NOT_CONNECTED};
 use russel_protocol::udp::messages::Vector3;
 use std::collections::VecDeque;
 use std::fmt;
@@ -1435,16 +1434,8 @@ pub enum Step {
     /// Carried out or begun; the placement is not concerned.
     Done,
     /// A forced movement, carried out or begun as the control-socket
-    /// command is: the commands went manual.
+    /// command is: the commands have noted the movement.
     Moved(Movement),
-    /// A forced sit that is to be followed: nothing was done yet. The bot
-    /// persists this object as its seat, which seats the avatar.
-    HoldSeat(Uuid),
-    /// A forced sit that is to be followed, on this object, which the
-    /// simulator has not described: it is being looked for, and the
-    /// command is to be dealt with again once it is described or the
-    /// time to look has passed.
-    Sought(Uuid),
     /// Not carried out, and why.
     Failed(String),
 }
@@ -1534,16 +1525,11 @@ fn carry<G: Grid>(request: Request, who: Who, commands: &mut Commands, grid: Opt
     }
 }
 
-/// Deals with one command of `issuer`. `follow` is the RLV persist
-/// setting: a forced sit is then left to the bot (`Step::HoldSeat`).
-pub fn deal<G: Grid>(
-    command: &Command,
-    issuer: &Issuer,
-    follow: bool,
-    commands: &mut Commands,
-    grid: Option<&mut G>,
-    now: Instant,
-) -> Step {
+/// Deals with one command of `issuer`. A forced movement is carried out
+/// as the control-socket command it stands for, whatever the RLV persist
+/// setting: what becomes of the held placement is for the handler that
+/// holds it to say, from the movement the commands note.
+pub fn deal<G: Grid>(command: &Command, issuer: &Issuer, commands: &mut Commands, grid: Option<&mut G>, now: Instant) -> Step {
     let text = &command.text;
     let refused = |reason: String| {
         crate::info!("rlv: {issuer}: {text}: refused: {reason}");
@@ -1600,34 +1586,6 @@ pub fn deal<G: Grid>(
             let Ok(object) = Uuid::parse_str(given) else {
                 return refused(format!("\"{given}\" is not an object's UUID"));
             };
-            if follow {
-                // Left to the bot, which is held to the restrictions as
-                // the sit would be: all but the sender's own.
-                if let Some(grid) = grid {
-                    let check = Limits::new(grid.restrictions(), Some(issuer.who())).sit_on(grid.sitting(), &grid.thing(object));
-                    match check {
-                        Check::Allowed => {}
-                        Check::Refused(refusal) => return refused(refusal.short()),
-                        Check::LookFirst(why) => match grid.look_for(object, now) {
-                            Ok(Look::Waiting) => {
-                                let why = why.map(|refusal| format!(": {}", refusal.short())).unwrap_or_default();
-                                crate::info!("rlv: {issuer}: {text}: looking for {object} first{why}");
-                                return Step::Sought(object);
-                            }
-                            // Decided by what is known now: too far when
-                            // it was not found.
-                            Ok(Look::Known | Look::GaveUp) => {
-                                let limits = Limits::new(grid.restrictions(), Some(issuer.who()));
-                                if let Err(refusal) = limits.sit(grid.sitting(), grid.thing(object).distance) {
-                                    return refused(refusal.short());
-                                }
-                            }
-                            Err(reason) => return refused(reason),
-                        },
-                    }
-                }
-                return Step::HoldSeat(object);
-            }
             as_command(
                 format!("sit {object}"),
                 Request::Sit(object.to_string()),
@@ -1703,10 +1661,10 @@ fn counted(count: usize) -> String {
     }
 }
 
-/// RLV as the bot runs it: its mode, what a forced movement does to the
-/// held placement, which of the bot's own steps restrictions do not hold
-/// back, the restrictions that are kept, and the messages that wait for
-/// the avatar.
+/// RLV as the bot runs it: its mode, whether a forced movement is
+/// followed, which steps towards the held placement restrictions do not
+/// hold back, the restrictions that are kept, and the messages that wait
+/// for the avatar.
 pub struct Rlv {
     mode: Mode,
     persist: RlvPersist,
@@ -1900,70 +1858,6 @@ impl Rlv {
     }
 }
 
-// --------------------------------------------------------------- following
-
-/// What the bot does about its placement after a step of a forced movement.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum After {
-    Nothing,
-    /// Carry out `persist cur <sit state>`.
-    Persist(SitState),
-    /// The movement came to nothing: back to the placement mode from
-    /// before it.
-    Restore {
-        manual: bool,
-    },
-}
-
-/// Follows forced movements that end later than they are accepted: a
-/// teleport is persisted when the avatar has arrived. (A followed sit is a
-/// persist from the start, and is the bot's own business.)
-#[derive(Debug, Default)]
-pub struct Follow {
-    /// A followed teleport is under way; whether the bot was in manual
-    /// mode before it.
-    teleport: Option<bool>,
-}
-
-impl Follow {
-    /// The commands accepted a forced movement while the bot was in the
-    /// placement mode `was_manual`. An earlier teleport under way is given
-    /// up; its mode is the one to go back to.
-    pub fn moved(&mut self, movement: Movement, follow: bool, was_manual: bool) -> After {
-        let before = self.teleport.take().unwrap_or(was_manual);
-        match (follow, movement) {
-            (false, _) | (true, Movement::Sit) => After::Nothing,
-            (true, Movement::Stand) => After::Persist(SitState::Stand),
-            (true, Movement::Ground) => After::Persist(SitState::Ground),
-            (true, Movement::Teleport) => {
-                self.teleport = Some(before);
-                After::Nothing
-            }
-        }
-    }
-
-    /// The avatar has arrived somewhere.
-    pub fn arrived(&mut self) -> After {
-        match self.teleport.take() {
-            Some(_) => After::Persist(SitState::Stand),
-            None => After::Nothing,
-        }
-    }
-
-    /// A teleport failed, or the session was lost.
-    pub fn failed(&mut self) -> After {
-        match self.teleport.take() {
-            Some(manual) => After::Restore { manual },
-            None => After::Nothing,
-        }
-    }
-
-    /// The operator has taken over, or something else was persisted.
-    pub fn give_up(&mut self) {
-        self.teleport = None;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2103,7 +1997,6 @@ mod tests {
     struct Rig {
         commands: Commands,
         grid: FakeGrid,
-        follow: bool,
         now: Instant,
     }
 
@@ -2112,7 +2005,6 @@ mod tests {
             Rig {
                 commands: Commands::default(),
                 grid: FakeGrid::default(),
-                follow: false,
                 now: Instant::now(),
             }
         }
@@ -2124,7 +2016,7 @@ mod tests {
             if let Some(step) = self.grid.kept.apply(issuer, &command) {
                 return step;
             }
-            deal(&command, issuer, self.follow, &mut self.commands, Some(&mut self.grid), self.now)
+            deal(&command, issuer, &mut self.commands, Some(&mut self.grid), self.now)
         }
 
         fn deal(&mut self, text: &str) -> Step {
@@ -2182,14 +2074,7 @@ mod tests {
         assert_eq!(failed(rig.deal("@versionnew=99999999999")), "the channel is out of range");
         assert_eq!(rig.calls(), []);
         let mut commands = Commands::default();
-        let step = deal(
-            &command("@versionnum=5"),
-            &collar(),
-            false,
-            &mut commands,
-            None::<&mut FakeGrid>,
-            rig.now,
-        );
+        let step = deal(&command("@versionnum=5"), &collar(), &mut commands, None::<&mut FakeGrid>, rig.now);
         assert_eq!(failed(step), NOT_CONNECTED);
     }
 
@@ -2238,9 +2123,11 @@ mod tests {
         // An option on these two changes nothing.
         assert_eq!(rig.deal("@unsit:now=force"), Step::Moved(Movement::Stand));
         assert_eq!(rig.calls(), [Call::SitGround, Call::Stand, Call::Stand]);
-        assert!(rig.commands.take_manual());
-        // None of it is the operator's last command.
-        assert_eq!(rig.commands.last_sit(), None);
+        // Each is a movement the commands began, and none of them the
+        // operator's: what RLV did is not what `last_cmd` stands for.
+        let moves = rig.commands.take_moves();
+        assert_eq!(moves.len(), 3);
+        assert!(moves.iter().all(|began| began.origin == Origin::Rlv(collar().who())));
     }
 
     #[test]
@@ -2256,35 +2143,27 @@ mod tests {
     }
 
     #[test]
-    fn a_followed_sit_is_left_to_the_bot() {
-        let mut rig = Rig::new();
-        rig.follow = true;
-        assert_eq!(rig.deal(&format!("@sit:{}=force", chair())), Step::HoldSeat(chair()));
-        assert_eq!(rig.calls(), []);
-        assert!(!rig.commands.take_manual());
-        assert_eq!(failed(rig.deal("@sit:chair=force")), "\"chair\" is not an object's UUID");
-        // The others are carried out all the same.
-        assert_eq!(rig.deal("@unsit=force"), Step::Moved(Movement::Stand));
-        assert_eq!(rig.calls(), [Call::Stand]);
-    }
-
-    #[test]
     fn a_forced_sit_takes_the_place_of_a_waiting_one() {
         let mut rig = Rig::new();
         let (reply, answer) = mpsc::channel();
         let other = Uuid::from_bytes([8; 16]);
         rig.commands
             .handle(Request::Sit(other.to_string()), reply, Some(&mut rig.grid), rig.now);
-        assert_eq!(rig.commands.last_sit(), Some(SitState::Object(other)));
         assert_eq!(rig.deal(&format!("@sit:{}=force", chair())), Step::Moved(Movement::Sit));
         assert_eq!(
             answer.try_recv(),
             Ok(Response::Error("superseded by a newer sit command".to_string()))
         );
-        // The operator's sit stays what `last_cmd` stands for.
-        assert_eq!(rig.commands.last_sit(), Some(SitState::Object(other)));
+        // The operator's sit stays what `last_cmd` stands for: the two
+        // movements say whose each was.
+        let moves = rig.commands.take_moves();
+        let whose: Vec<(Origin, Option<Uuid>)> = moves.iter().map(|began| (began.origin, began.object)).collect();
+        assert_eq!(
+            whose,
+            [(Origin::Operator, Some(other)), (Origin::Rlv(collar().who()), Some(chair()))]
+        );
         // The simulator's verdict on the forced one goes to nobody.
-        assert!(rig.commands.sit_failed("no such object"));
+        assert_eq!(rig.commands.sit_failed("no such object"), Some(Origin::Rlv(collar().who())));
     }
 
     #[test]
@@ -2317,11 +2196,16 @@ mod tests {
                 Call::TeleportTo(handle(256, 0), [44.0, 10.0, 20.0]),
             ]
         );
-        assert!(rig.commands.take_manual());
-        // Where RLV went is not where the operator's last `tp` went.
-        assert_eq!(rig.commands.last_tp(), None);
+        // Where RLV went is not where the operator's last `tp` went: the
+        // movements are RLV's, and one by a point of the grid names no
+        // destination.
+        let moves = rig.commands.take_moves();
+        assert_eq!(moves.len(), 3);
+        assert!(moves
+            .iter()
+            .all(|began| began.origin == Origin::Rlv(collar().who()) && began.to.is_none()));
         // The outcome is nobody's to read, but it is the commands' teleport.
-        assert!(rig.commands.teleport_failed("no such region"));
+        assert_eq!(rig.commands.teleport_failed("no such region"), Some(Origin::Rlv(collar().who())));
     }
 
     #[test]
@@ -2555,67 +2439,6 @@ mod tests {
     }
 
     // ------------------------------------------------------------ following
-
-    #[test]
-    fn dropped_movements_are_followed_by_nothing() {
-        let mut follow = Follow::default();
-        for movement in [Movement::Sit, Movement::Ground, Movement::Stand, Movement::Teleport] {
-            assert_eq!(follow.moved(movement, false, false), After::Nothing);
-        }
-        assert_eq!(follow.arrived(), After::Nothing);
-        assert_eq!(follow.failed(), After::Nothing);
-    }
-
-    #[test]
-    fn a_followed_stand_and_ground_sit_are_persisted_at_once() {
-        let mut follow = Follow::default();
-        assert_eq!(follow.moved(Movement::Stand, true, false), After::Persist(SitState::Stand));
-        assert_eq!(follow.moved(Movement::Ground, true, true), After::Persist(SitState::Ground));
-        // Nothing is left under way.
-        assert_eq!(follow.arrived(), After::Nothing);
-        assert_eq!(follow.failed(), After::Nothing);
-    }
-
-    #[test]
-    fn a_followed_teleport_is_persisted_on_arrival() {
-        let mut follow = Follow::default();
-        assert_eq!(follow.moved(Movement::Teleport, true, false), After::Nothing);
-        assert_eq!(follow.arrived(), After::Persist(SitState::Stand));
-        // Once: a later arrival is not this teleport's.
-        assert_eq!(follow.arrived(), After::Nothing);
-    }
-
-    #[test]
-    fn a_followed_teleport_that_fails_gives_the_earlier_mode_back() {
-        for was_manual in [false, true] {
-            let mut follow = Follow::default();
-            follow.moved(Movement::Teleport, true, was_manual);
-            assert_eq!(follow.failed(), After::Restore { manual: was_manual });
-            assert_eq!(follow.failed(), After::Nothing);
-        }
-    }
-
-    #[test]
-    fn a_followed_teleport_is_given_up_for_what_comes_next() {
-        // The operator steps in.
-        let mut follow = Follow::default();
-        follow.moved(Movement::Teleport, true, false);
-        follow.give_up();
-        assert_eq!(follow.arrived(), After::Nothing);
-        // A forced stand during it is persisted by itself.
-        follow.moved(Movement::Teleport, true, false);
-        assert_eq!(follow.moved(Movement::Stand, true, true), After::Persist(SitState::Stand));
-        assert_eq!(follow.arrived(), After::Nothing);
-        // A second teleport keeps the mode from before the first: the bot
-        // was holding then, and is in manual mode only because of the first.
-        follow.moved(Movement::Teleport, true, false);
-        follow.moved(Movement::Teleport, true, true);
-        assert_eq!(follow.failed(), After::Restore { manual: false });
-        // A movement that is dropped ends a teleport that was followed.
-        follow.moved(Movement::Teleport, true, false);
-        assert_eq!(follow.moved(Movement::Teleport, false, true), After::Nothing);
-        assert_eq!(follow.arrived(), After::Nothing);
-    }
 
     // --------------------------------------------------------- restrictions
 
@@ -3635,20 +3458,6 @@ mod tests {
         assert_eq!(failed(rig.deal("@unsit=force")), "unsit, held by the operator");
     }
 
-    #[test]
-    fn a_followed_sit_is_held_to_the_restrictions_before_the_seat_is_held() {
-        let mut rig = Rig::new();
-        rig.follow = true;
-        far_chair(&mut rig);
-        let sit = format!("@sit:{}=force", chair());
-        // The cage's own `sittp` does not keep the cage from seating the avatar.
-        rig.deal("@sittp=n");
-        assert_eq!(rig.deal(&sit), Step::HoldSeat(chair()));
-        // Another object's does.
-        assert!(failed(rig.deal_from(&cuff(), &sit)).starts_with("sittp, held by Collar"));
-        assert_eq!(rig.calls(), []);
-    }
-
     /// The simulator has described the chair now, this far away.
     fn chair_described(rig: &mut Rig, distance: f32) {
         let thing = Thing {
@@ -3678,54 +3487,6 @@ mod tests {
         rig.deal_from(&cuff(), "@sittp:20=n");
         assert_eq!(rig.deal_from(&operator(), &sit), Step::Moved(Movement::Sit));
         assert_eq!(rig.calls(), [Call::LookFor(chair())]);
-    }
-
-    #[test]
-    fn a_followed_sit_waits_for_its_seat_to_be_described() {
-        let mut rig = Rig::new();
-        rig.follow = true;
-        rig.deal_from(&cuff(), "@sittp:20=n");
-        let sit = format!("@sit:{}=force", chair());
-        // Followed sit that waits: looked for, and not held yet.
-        assert_eq!(rig.deal(&sit), Step::Sought(chair()));
-        assert_eq!(rig.deal_from(&operator(), &sit), Step::Sought(chair()));
-        assert_eq!(rig.calls(), [Call::LookFor(chair()), Call::LookFor(chair())]);
-        // Dealt with again once described: within 20 m it is held.
-        chair_described(&mut rig, 3.0);
-        assert_eq!(rig.deal(&sit), Step::HoldSeat(chair()));
-        // Its own `sittp` would not have held it either: nothing to look for.
-        let mut rig = Rig::new();
-        rig.follow = true;
-        rig.deal("@sittp=n");
-        assert_eq!(rig.deal(&sit), Step::HoldSeat(chair()));
-        assert_eq!(rig.calls(), []);
-    }
-
-    #[test]
-    fn a_followed_sit_is_refused_after_the_wait() {
-        let mut rig = Rig::new();
-        rig.follow = true;
-        rig.deal_from(&cuff(), "@sittp=n");
-        let sit = format!("@sit:{}=force", chair());
-        assert_eq!(rig.deal(&sit), Step::Sought(chair()));
-        // Described 10 m away: refused, naming the restriction.
-        chair_described(&mut rig, 10.0);
-        let reason = failed(rig.deal(&sit));
-        assert!(
-            reason.starts_with("sittp, held by Cuff") && reason.contains("10.0 m away"),
-            "{reason}"
-        );
-        // Never described: refused once the scan has had its time.
-        let mut rig = Rig::new();
-        rig.follow = true;
-        rig.deal_from(&cuff(), "@sittp=n");
-        assert_eq!(rig.deal(&sit), Step::Sought(chair()));
-        rig.grid.look = Ok(Look::GaveUp);
-        let reason = failed(rig.deal(&sit));
-        assert!(reason.contains("does not know how far"), "{reason}");
-        // Not in a region: refused as well.
-        rig.grid.offline = true;
-        assert_eq!(failed(rig.deal(&sit)), NOT_CONNECTED);
     }
 
     #[test]

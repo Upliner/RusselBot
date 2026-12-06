@@ -13,7 +13,7 @@ use russel_core::commands::Origin;
 use russel_core::config::Config;
 use russel_core::control::{AutoreplyRequest, HandlerForm, HandlerRequest, ImType, Request, Response};
 use russel_core::events::{self, Event, EventDef, Key, Record, Type, Value};
-use russel_core::handler::Job;
+use russel_core::handler::{Act, Job, Standing, View};
 use russel_core::startup;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -1232,6 +1232,7 @@ impl Handlers {
                     handler: handler.name.clone(),
                     request: Request::Im { to, text, kind: *kind },
                     reply,
+                    standing: Standing::Held,
                 })
             }
             Command::PauseStart { handler: target, keys } => {
@@ -1441,15 +1442,15 @@ impl russel_core::handler::Handler for Handlers {
         (0..self.list.len()).any(|index| self.active(index) && events::covers(self.list[index].event.name, event))
     }
 
-    fn fire(&mut self, event: &Event, _now: Instant) {
+    fn fire(&mut self, event: &Event, _view: &dyn View, _now: Instant) {
         Handlers::fire(self, event);
     }
 
-    fn next(&mut self, now: Instant) -> Option<Job> {
-        Handlers::next(self, now)
+    fn next(&mut self, _view: &dyn View, now: Instant) -> Option<Act> {
+        Handlers::next(self, now).map(Act::Command)
     }
 
-    fn command(&mut self, request: &Request, _origin: Origin, now: Instant) -> Option<Result<String, String>> {
+    fn command(&mut self, request: &Request, _origin: Origin, _view: &dyn View, now: Instant) -> Option<Result<String, String>> {
         match request {
             Request::Handler(request) => Some(Handlers::command(self, request.clone(), now)),
             Request::Autoreply(request) => Some(self.autoreply(request.clone(), now)),

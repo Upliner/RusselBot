@@ -7,10 +7,11 @@
 use crate::avatars::{self, Seen};
 use crate::config::DEFAULT_REQUESTTP_TIMEOUT;
 use crate::control::{ImType, PermsRequest, Request, Response};
-use crate::events::SentBy;
+use crate::events::{MoveKind, SentBy};
 use crate::friends::Friends;
+use crate::handler::Standing;
 use crate::perms::{self, Ask, Kind, Owner, Rules};
-use crate::persist::{Location, SitState};
+use crate::persist::Location;
 use crate::profile::Profile;
 use crate::reconciler::same_region;
 use crate::rlv::{Check, Limits, Refusal, Restrictions, Sitting, Who};
@@ -201,11 +202,25 @@ pub enum Origin {
     /// list up to date: the operator's, but never the exempt one, and
     /// with no line in the operator log.
     Page,
-    /// A command of an event handler's action: held to the restrictions
-    /// as what the bot does by itself, and never the exempt one. The
-    /// handlers write its line in the operator log, with the handler's
-    /// name.
-    Handler,
+    /// A command of a handler: held to the restrictions as its standing
+    /// says, as what the bot does by itself unless the handler said
+    /// otherwise, and never the exempt one of an override. The handlers
+    /// write its line in the operator log, with the handler's name.
+    Handler(Standing),
+}
+
+/// A movement of the avatar that a command began: it has been handed to
+/// the simulator connection, whatever comes of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Move {
+    pub kind: MoveKind,
+    /// Whose command it was.
+    pub origin: Origin,
+    /// Where a `tp` command goes, with the region and the height it
+    /// resolved to.
+    pub to: Option<Location>,
+    /// What a `sit` command names; none for the ground.
+    pub object: Option<Uuid>,
 }
 
 /// How the operator log marks the operator's commands.
@@ -218,17 +233,17 @@ impl Origin {
             Origin::Operator | Origin::Exempt | Origin::Page => CONTROL,
             Origin::Rlv(_) => "rlv",
             Origin::Bot => "bot",
-            Origin::Handler => "handler",
+            Origin::Handler(_) => "handler",
         }
     }
 
-    /// Who the `by` of a `sent` event says this is.
-    fn sent_by(self) -> SentBy {
+    /// Who the `by` of a `sent` or a `moved` event says this is.
+    pub fn sent_by(self) -> SentBy {
         match self {
             Origin::Operator | Origin::Exempt | Origin::Page => SentBy::Operator,
             Origin::Rlv(_) => SentBy::Rlv,
             Origin::Bot => SentBy::Bot,
-            Origin::Handler => SentBy::Handler,
+            Origin::Handler(_) => SentBy::Handler,
         }
     }
 
@@ -239,17 +254,17 @@ impl Origin {
 
     /// Whether what this origin asks for stays out of the operator log.
     fn quiet(self) -> bool {
-        matches!(self, Origin::Page | Origin::Handler)
+        matches!(self, Origin::Page | Origin::Handler(_))
     }
 
     /// The restrictions that are in force for what this origin does: none
-    /// for the exempt command, and for a sender of RLV commands all but
-    /// its own.
+    /// for the exempt command, for a sender of RLV commands all but its
+    /// own, and for a handler what the standing of its command says.
     pub fn limits(self, kept: Option<&Restrictions>) -> Limits<'_> {
         match self {
-            Origin::Exempt => Limits::none(),
-            Origin::Rlv(who) => Limits::new(kept, Some(who)),
-            Origin::Operator | Origin::Bot | Origin::Page | Origin::Handler => Limits::new(kept, None),
+            Origin::Exempt | Origin::Handler(Standing::Exempt) => Limits::none(),
+            Origin::Rlv(who) | Origin::Handler(Standing::ExemptFrom(who)) => Limits::new(kept, Some(who)),
+            Origin::Operator | Origin::Bot | Origin::Page | Origin::Handler(Standing::Held) => Limits::new(kept, None),
         }
     }
 
@@ -802,12 +817,9 @@ pub struct Commands {
     owner_lookups: HashSet<Uuid>,
     /// Whose command is being carried out.
     origin: Origin,
-    /// A command moved the avatar since `take_manual` was last asked.
-    went_manual: bool,
-    /// Where the last `tp` command that was carried out went.
-    last_tp: Option<Location>,
-    /// What the last `sit` command that was carried out named.
-    last_sit: Option<SitState>,
+    /// The movements the commands began since `take_moves` was last
+    /// asked, in their order.
+    moves: Vec<Move>,
     /// Inventory jobs under way, by their id.
     jobs: HashMap<u64, Pending>,
     job_ids: u64,
@@ -912,9 +924,7 @@ impl Commands {
             owners: HashMap::new(),
             owner_lookups: HashSet::new(),
             origin: Origin::Operator,
-            went_manual: false,
-            last_tp: None,
-            last_sit: None,
+            moves: Vec::new(),
             jobs: HashMap::new(),
             job_ids: 0,
             notes: HashMap::new(),
@@ -990,7 +1000,7 @@ impl Commands {
     }
 
     /// `handle` for a command of `origin`. One carried out for RLV is
-    /// marked so in the log and is not what `last_cmd` stands for.
+    /// marked so in the log.
     pub fn handle_from<G: Grid>(
         &mut self,
         origin: Origin,
@@ -1023,7 +1033,7 @@ impl Commands {
             Request::Im { to, text, kind } => {
                 // What `default` stands for is the origin's to say.
                 let auto = match kind {
-                    ImType::Default => origin == Origin::Handler,
+                    ImType::Default => matches!(origin, Origin::Handler(_)),
                     ImType::Regular => false,
                     ImType::Autoresponse => true,
                 };
@@ -1098,22 +1108,24 @@ impl Commands {
         self.asked.clear();
     }
 
-    /// Whether a command has moved the avatar since this was last asked, so
-    /// that the bot should stop putting it back.
+    /// The movements the commands began since this was last asked: each
+    /// is an event for the handlers, and all but a handler's own put the
+    /// bot in manual mode.
+    pub fn take_moves(&mut self) -> Vec<Move> {
+        std::mem::take(&mut self.moves)
+    }
+
+    /// Whether a command has moved the avatar since the movements were
+    /// last taken.
+    #[cfg(test)]
     pub fn take_manual(&mut self) -> bool {
-        std::mem::take(&mut self.went_manual)
+        !self.take_moves().is_empty()
     }
 
-    /// Where the last `tp` command went that was handed to the simulator,
-    /// whatever became of it: what `last_cmd` stands for as a location.
-    pub fn last_tp(&self) -> Option<&Location> {
-        self.last_tp.as_ref()
-    }
-
-    /// What the last `sit` command named that was handed to the simulator,
-    /// an object or the ground: what `last_cmd` stands for as a sit state.
-    pub fn last_sit(&self) -> Option<SitState> {
-        self.last_sit
+    /// The command that is being carried out began a movement.
+    fn moved(&mut self, kind: MoveKind, to: Option<Location>, object: Option<Uuid>) {
+        let origin = self.origin;
+        self.moves.push(Move { kind, origin, to, object });
     }
 
     fn say<G: Grid>(&mut self, message: &str, grid: Option<&mut G>, now: Instant) -> Result<Done, String> {
@@ -1159,7 +1171,7 @@ impl Commands {
         let allowed = self.limits(&*grid).stand(grid.sitting());
         allowed.map_err(|refusal| self.refused(refusal))?;
         grid.stand(now)?;
-        self.went_manual = true;
+        self.moved(MoveKind::Stand, None, None);
         crate::info!("{}: standing up", self.origin.tag());
         self.stood_up();
         Ok(Done::Answer(None))
@@ -1169,7 +1181,7 @@ impl Commands {
     /// `sit` command still waiting for its seat will not get it.
     pub fn stood_up(&mut self) {
         if let Some((sit, origin)) = self.pending_sit.take() {
-            refuse(origin.tag(), "sit", &sit, "the avatar was told to stand up".to_string());
+            refuse_from(origin, "sit", &sit, "the avatar was told to stand up".to_string());
         }
     }
 
@@ -1187,8 +1199,7 @@ impl Commands {
                 let allowed = self.limits(&*grid).sit_ground(leaving);
                 allowed.map_err(|refusal| self.refused(refusal))?;
                 grid.sit_ground(now)?;
-                self.went_manual = true;
-                self.remember_sit(SitState::Ground);
+                self.moved(MoveKind::Sit, None, None);
                 crate::info!("{}: sitting on the ground", self.origin.tag());
                 return Ok(Done::Answer(None));
             }
@@ -1208,11 +1219,10 @@ impl Commands {
             },
         }
         grid.sit(object, now)?;
-        self.went_manual = true;
-        self.remember_sit(SitState::Object(object));
+        self.moved(MoveKind::Sit, None, Some(object));
         crate::info!("{}: sitting on {object}", self.origin.tag());
         if let Some((earlier, origin)) = self.pending_sit.replace((reply.clone(), self.origin)) {
-            refuse(origin.tag(), "sit", &earlier, "superseded by a newer sit command".to_string());
+            refuse_from(origin, "sit", &earlier, "superseded by a newer sit command".to_string());
         }
         Ok(Done::Parked)
     }
@@ -1248,28 +1258,21 @@ impl Commands {
         };
         self.may_teleport(&*grid, &region, [to.x, to.y, z])?;
         grid.teleport(&region, [to.x, to.y, z], now)?;
-        self.went_manual = true;
-        crate::info!("{}: teleporting to \"{region}\" at {}, {}, {z}", self.origin.tag(), to.x, to.y);
-        if self.origin.is_operator() {
-            self.last_tp = Some(Location {
-                region,
-                position: [to.x, to.y, z],
-            });
-        }
+        // To the centimetre, as a placement is printed.
+        let [x, y, height] = [to.x, to.y, z].map(crate::persist::coordinate);
+        crate::info!("{}: teleporting to \"{region}\" at {x}, {y}, {height}", self.origin.tag());
+        let to = Location {
+            region,
+            position: [to.x, to.y, z],
+        };
+        self.moved(MoveKind::Tp, Some(to), None);
         self.park_teleport(reply);
         Ok(Done::Parked)
     }
 
     fn park_teleport(&mut self, reply: &Sender<Response>) {
         if let Some((earlier, origin)) = self.pending_teleport.replace((reply.clone(), self.origin)) {
-            refuse(origin.tag(), "tp", &earlier, "superseded by a newer teleport".to_string());
-        }
-    }
-
-    /// What a `sit` command named, for `last_cmd`: the operator's only.
-    fn remember_sit(&mut self, sit: SitState) {
-        if self.origin.is_operator() {
-            self.last_sit = Some(sit);
+            refuse_from(origin, "tp", &earlier, "superseded by a newer teleport".to_string());
         }
     }
 
@@ -1289,7 +1292,12 @@ impl Commands {
         let allowed = origin.limits(grid.restrictions()).forced_teleport(grid.sitting());
         allowed.map_err(|refusal| refusal.short())?;
         grid.teleport_to(handle, position, now)?;
-        self.went_manual = true;
+        self.moves.push(Move {
+            kind: MoveKind::Tp,
+            origin,
+            to: None,
+            object: None,
+        });
         let [x, y, z] = position;
         let (east, north) = (handle >> 32, handle & 0xffff_ffff);
         crate::info!("rlv: teleporting to {x}, {y}, {z} in the region at {east}, {north}");
@@ -2099,7 +2107,7 @@ impl Commands {
                 let allowed = self.limits(&*grid).landmark(grid.sitting());
                 allowed.map_err(|refusal| self.refused(refusal))?;
                 grid.teleport_landmark(landmark, now)?;
-                self.went_manual = true;
+                self.moved(MoveKind::Tp, None, None);
                 crate::info!("{}: teleporting to the landmark {}", self.origin.tag(), item.show());
                 self.park_teleport(reply);
                 Ok(Done::Parked)
@@ -2520,7 +2528,9 @@ impl Commands {
             After::RequestTp(message) => {
                 grid.request_teleport(id, &message, now)?;
                 self.asked.insert(id, (now, self.origin == Origin::Exempt));
-                self.went_manual = true;
+                // No teleport yet, but the avatar is on its way: the bot
+                // stops holding its place as for one.
+                self.moved(MoveKind::Tp, None, None);
                 crate::info!("control: asked {who} for a teleport");
                 Ok(Done::Answer(Some(format!("asked {who} for a teleport"))))
             }
@@ -2701,10 +2711,10 @@ impl Commands {
             refuse_from(command.origin, command.then.command(), &command.reply, NOT_CONNECTED.to_string());
         }
         if let Some((reply, origin)) = self.pending_sit.take() {
-            refuse(origin.tag(), "sit", &reply, "the session was lost".to_string());
+            refuse_from(origin, "sit", &reply, "the session was lost".to_string());
         }
         if let Some((reply, origin)) = self.pending_teleport.take() {
-            refuse(origin.tag(), "tp", &reply, "the session was lost".to_string());
+            refuse_from(origin, "tp", &reply, "the session was lost".to_string());
         }
         for (_, reply) in std::mem::take(&mut self.touches) {
             refuse(CONTROL, "touch", &reply, "the session was lost".to_string());
@@ -2786,15 +2796,13 @@ impl Commands {
         }
     }
 
-    /// A sit came to nothing. Returns whether a command was waiting for it.
-    pub fn sit_failed(&mut self, reason: &str) -> bool {
-        match self.pending_sit.take() {
-            Some((reply, origin)) => {
-                refuse(origin.tag(), "sit", &reply, reason.to_string());
-                true
-            }
-            None => false,
-        }
+    /// A sit came to nothing. Returns whose command was waiting for it,
+    /// if one was. A handler's is answered and not logged: the handler
+    /// says what it makes of it.
+    pub fn sit_failed(&mut self, reason: &str) -> Option<Origin> {
+        let (reply, origin) = self.pending_sit.take()?;
+        refuse_from(origin, "sit", &reply, reason.to_string());
+        Some(origin)
     }
 
     /// A teleport ended with the avatar in `region`.
@@ -2804,16 +2812,12 @@ impl Commands {
         }
     }
 
-    /// A teleport came to nothing. Returns whether a command was waiting
-    /// for it.
-    pub fn teleport_failed(&mut self, reason: &str) -> bool {
-        match self.pending_teleport.take() {
-            Some((reply, origin)) => {
-                refuse(origin.tag(), "tp", &reply, reason.to_string());
-                true
-            }
-            None => false,
-        }
+    /// A teleport came to nothing. Returns whose command was waiting for
+    /// it, if one was; a handler's is answered and not logged.
+    pub fn teleport_failed(&mut self, reason: &str) -> Option<Origin> {
+        let (reply, origin) = self.pending_teleport.take()?;
+        refuse_from(origin, "tp", &reply, reason.to_string());
+        Some(origin)
     }
 
     /// A touch that waited for its object went out.
@@ -3021,7 +3025,14 @@ impl Commands {
         match &request.ask {
             Ask::Tp { lure, .. } => {
                 grid.accept_teleport(*lure, now)?;
-                self.went_manual = true;
+                // Without a command it is the bot's own doing.
+                let origin = if reply.is_some() { self.origin } else { Origin::Bot };
+                self.moves.push(Move {
+                    kind: MoveKind::Tp,
+                    origin,
+                    to: None,
+                    object: None,
+                });
                 match reply {
                     Some(reply) => {
                         self.park_teleport(reply);
@@ -3230,7 +3241,12 @@ impl Commands {
             (Ok(()), Some(_)) => self.tell(format!("{}: accepted, as requested", request.describe())),
             (Ok(()), None) => {
                 // Nobody asked for this one: the bot stops holding its place.
-                self.went_manual = true;
+                self.moves.push(Move {
+                    kind: MoveKind::Tp,
+                    origin: Origin::Bot,
+                    to: None,
+                    object: None,
+                });
                 self.tell(format!("{}: accepted for RLV, which holds `accepttp`", request.describe()));
             }
             (Err(reason), _) => self.wait(request, &format!("cannot be accepted now: {reason}")),
@@ -4124,10 +4140,10 @@ mod tests {
         assert_eq!(ok(&answer), Some(format!("seated on {}", other_object())));
 
         let answer = rig.command(Request::Sit(other_object().to_string()));
-        assert!(rig.commands.sit_failed("no room to sit here"));
+        assert!(rig.commands.sit_failed("no room to sit here").is_some());
         assert_eq!(error(&answer), "no room to sit here");
         // Nobody waiting: the failure was the bot's own.
-        assert!(!rig.commands.sit_failed("the simulator did not confirm"));
+        assert!(rig.commands.sit_failed("the simulator did not confirm").is_none());
     }
 
     #[test]
@@ -4153,9 +4169,9 @@ mod tests {
 
         let answer = rig.command(Request::Tp(Rig::words(&["128", "128", "25", "Blue", "Lagoon"])));
         assert_eq!(rig.calls(), [Call::Teleport("Blue Lagoon".into(), [128.0, 128.0, 25.0])]);
-        assert!(rig.commands.teleport_failed("region \"Blue Lagoon\" not found"));
+        assert!(rig.commands.teleport_failed("region \"Blue Lagoon\" not found").is_some());
         assert!(error(&answer).contains("not found"));
-        assert!(!rig.commands.teleport_failed("no answer within 60 s"));
+        assert!(rig.commands.teleport_failed("no answer within 60 s").is_none());
     }
 
     #[test]
@@ -4168,10 +4184,18 @@ mod tests {
         assert_eq!(rig.calls(), [Call::Teleport("Home".into(), [100.0, 120.0, 40.0])]);
     }
 
+    /// The movements the commands began since the last look: which way,
+    /// where a `tp` goes and what a `sit` names.
+    fn began(rig: &mut Rig) -> Vec<(MoveKind, Option<Location>, Option<Uuid>)> {
+        let moves = rig.commands.take_moves();
+        assert!(moves.iter().all(|began| began.origin == Origin::Operator), "{moves:?}");
+        moves.into_iter().map(|began| (began.kind, began.to, began.object)).collect()
+    }
+
     #[test]
-    fn the_last_tp_and_sit_are_remembered_for_persist() {
+    fn a_movement_names_where_a_tp_goes_and_what_a_sit_is_on() {
         let mut rig = Rig::new();
-        assert_eq!((rig.commands.last_tp(), rig.commands.last_sit()), (None, None));
+        assert_eq!(began(&mut rig), []);
 
         // The region and the height are the ones the command resolved to.
         rig.command(Request::Tp(Rig::words(&["100", "120"])));
@@ -4179,24 +4203,24 @@ mod tests {
             region: "Home".to_string(),
             position: [100.0, 120.0, 30.0],
         };
-        assert_eq!(rig.commands.last_tp(), Some(&here));
+        assert_eq!(began(&mut rig), [(MoveKind::Tp, Some(here), None)]);
         // The outcome does not matter.
         rig.command(Request::Tp(Rig::words(&["128", "128", "25", "Blue", "Lagoon"])));
-        assert!(rig.commands.teleport_failed("region \"Blue Lagoon\" not found"));
+        assert!(rig.commands.teleport_failed("region \"Blue Lagoon\" not found").is_some());
         let lagoon = Location {
             region: "Blue Lagoon".to_string(),
             position: [128.0, 128.0, 25.0],
         };
-        assert_eq!(rig.commands.last_tp(), Some(&lagoon));
+        assert_eq!(began(&mut rig), [(MoveKind::Tp, Some(lagoon), None)]);
 
         rig.command(Request::Sit(other_object().to_string()));
-        assert_eq!(rig.commands.last_sit(), Some(SitState::Object(other_object())));
-        assert!(rig.commands.sit_failed("no room to sit here"));
-        assert_eq!(rig.commands.last_sit(), Some(SitState::Object(other_object())));
+        assert!(rig.commands.sit_failed("no room to sit here").is_some());
+        assert_eq!(began(&mut rig), [(MoveKind::Sit, None, Some(other_object()))]);
         rig.command(Request::Sit("ground".into()));
-        assert_eq!(rig.commands.last_sit(), Some(SitState::Ground));
+        assert_eq!(began(&mut rig), [(MoveKind::Sit, None, None)]);
 
-        // Neither is a `tp` or a `sit`.
+        // Neither is a `tp` or a `sit`: a stand, and teleports that name
+        // no place, which `last_cmd` cannot stand for.
         rig.command(Request::Stand);
         rig.offer(jane(), "Jane Doe", Uuid::from_bytes([0x44; 16]));
         rig.accept("tp", Some(&jane().to_string()));
@@ -4204,17 +4228,18 @@ mod tests {
             to: jane().to_string(),
             message: String::new(),
         });
-        assert_eq!(rig.commands.last_tp(), Some(&lagoon));
-        assert_eq!(rig.commands.last_sit(), Some(SitState::Ground));
-
-        // They outlive the session.
-        rig.commands.session_lost();
-        assert_eq!(rig.commands.last_tp(), Some(&lagoon));
-        assert_eq!(rig.commands.last_sit(), Some(SitState::Ground));
+        assert_eq!(
+            began(&mut rig),
+            [
+                (MoveKind::Stand, None, None),
+                (MoveKind::Tp, None, None),
+                (MoveKind::Tp, None, None)
+            ]
+        );
     }
 
     #[test]
-    fn refused_tp_and_sit_commands_are_not_remembered() {
+    fn refused_tp_and_sit_commands_begin_no_movement() {
         let mut rig = Rig::new();
         rig.command(Request::Sit("chair".into()));
         rig.command(Request::Tp(Rig::words(&["north", "1"])));
@@ -4222,7 +4247,7 @@ mod tests {
         rig.command(Request::Sit(other_object().to_string()));
         rig.command(Request::Sit("ground".into()));
         rig.command(Request::Tp(Rig::words(&["1", "2", "3"])));
-        assert_eq!((rig.commands.last_tp(), rig.commands.last_sit()), (None, None));
+        assert_eq!(began(&mut rig), []);
     }
 
     #[test]
@@ -4388,7 +4413,7 @@ mod tests {
         rig.offer(jane(), "Jane Doe", lure(2));
         let answer = rig.accept("tp", Some("Jane Doe"));
         assert_eq!(rig.calls(), [Call::AcceptTp(lure(2))]);
-        assert!(rig.commands.teleport_failed("the offer has expired"));
+        assert!(rig.commands.teleport_failed("the offer has expired").is_some());
         assert_eq!(error(&answer), "the offer has expired");
     }
 
@@ -6570,7 +6595,6 @@ mod tests {
         assert!(reason.contains("held by the operator"), "{reason}");
         assert_eq!(rig.calls(), []);
         assert!(!rig.commands.take_manual());
-        assert_eq!(rig.commands.last_tp(), None);
     }
 
     #[test]
@@ -6586,7 +6610,11 @@ mod tests {
         // It counts as the operator's command where that matters.
         let answer = rig.exempt(Request::Tp(Rig::words(&["128", "128", "25", "Elsewhere"])));
         not_answered(&answer);
-        assert!(rig.commands.last_tp().is_some());
+        let moves = rig.commands.take_moves();
+        assert!(
+            matches!(moves.last(), Some(began) if began.to.is_some() && began.origin.sent_by() == SentBy::Operator),
+            "{moves:?}"
+        );
         rig.calls();
         // And the next one is held to them again.
         held_back(&rig.command(Request::Stand), "unsit");
@@ -6712,11 +6740,11 @@ mod tests {
         assert_eq!(answer.try_recv(), Ok(Response::Ok(Some(format!("sent to {}", jane())))));
         assert_eq!(rig.calls(), [Call::AutoIm(jane(), "back in an hour".into())]);
         // A plain message from a handler.
-        let (_, went) = im_as(&mut rig, Origin::Handler, ImType::Regular, "hello");
+        let (_, went) = im_as(&mut rig, Origin::Handler(Standing::Held), ImType::Regular, "hello");
         assert_eq!(went, sent("hello", false, SentBy::Handler));
         assert_eq!(rig.calls(), [Call::Im(jane(), "hello".into())]);
         // What `default` stands for is the origin's to say.
-        let (_, went) = im_as(&mut rig, Origin::Handler, ImType::Default, "hello");
+        let (_, went) = im_as(&mut rig, Origin::Handler(Standing::Held), ImType::Default, "hello");
         assert_eq!(went, sent("hello", true, SentBy::Handler));
         assert_eq!(rig.calls(), [Call::AutoIm(jane(), "hello".into())]);
         for origin in [Origin::Operator, Origin::Exempt, Origin::Page, Origin::Bot] {
@@ -6728,7 +6756,7 @@ mod tests {
         assert_eq!(went, sent("hello", false, SentBy::Operator));
         // An automatic response that cannot be sent is refused like any.
         rig.grid.offline = true;
-        let (answer, went) = im_as(&mut rig, Origin::Handler, ImType::Default, "hello");
+        let (answer, went) = im_as(&mut rig, Origin::Handler(Standing::Held), ImType::Default, "hello");
         assert_eq!((error(&answer).as_str(), went), (NOT_CONNECTED, None));
     }
 
@@ -6738,7 +6766,7 @@ mod tests {
         take_refusals();
         rig.hold(&["sendim"]);
         rig.commands.im_received(jane());
-        let (answer, sent) = im_as(&mut rig, Origin::Handler, ImType::Default, "Away");
+        let (answer, sent) = im_as(&mut rig, Origin::Handler(Standing::Held), ImType::Default, "Away");
         // It is told without the way past it, which is the operator's.
         let reason = error(&answer);
         assert!(reason.starts_with("sendim, held by "), "{reason}");
@@ -6749,12 +6777,12 @@ mod tests {
         // `startim` does not hold back an answer to one who wrote first.
         rig.lift_all();
         rig.hold(&["startim"]);
-        let (_, sent) = im_as(&mut rig, Origin::Handler, ImType::Default, "Away");
+        let (_, sent) = im_as(&mut rig, Origin::Handler(Standing::Held), ImType::Default, "Away");
         assert!(sent.is_some());
         assert_eq!(rig.calls(), [Call::AutoIm(jane(), "Away".into())]);
         // To one who has not, it does.
         rig.commands.session_lost();
-        let (answer, sent) = im_as(&mut rig, Origin::Handler, ImType::Default, "Away");
+        let (answer, sent) = im_as(&mut rig, Origin::Handler(Standing::Held), ImType::Default, "Away");
         assert!(error(&answer).starts_with("startim, held by "));
         assert_eq!(sent, None);
         // A lookup that fails is the handlers' to write down as well.
@@ -6767,7 +6795,7 @@ mod tests {
         };
         let sent = rig
             .commands
-            .handle_from(Origin::Handler, request, reply, Some(&mut rig.grid), rig.now);
+            .handle_from(Origin::Handler(Standing::Held), request, reply, Some(&mut rig.grid), rig.now);
         assert_eq!(sent, None);
         let query = rig.lookup("nobody here");
         rig.found(query, &[]);
@@ -6814,7 +6842,7 @@ mod tests {
         let reason = held_back(&rig.command(sit(bench)), "sittp");
         assert!(reason.contains("does not know how far"), "{reason}");
         assert_eq!(rig.calls(), [Call::Sit(stool), Call::LookFor(bench)]);
-        assert_eq!(rig.commands.last_sit(), Some(SitState::Object(stool)));
+        assert_eq!(rig.commands.take_moves().last().and_then(|began| began.object), Some(stool));
     }
 
     #[test]
@@ -6872,12 +6900,12 @@ mod tests {
         assert!(!rig.commands.take_manual());
         rig.answer(id, Ok(Outcome::Found(club())));
         assert_eq!(rig.calls(), [Call::Landmark(club().asset_id)]);
-        assert!(rig.commands.take_manual());
+        // It is no place for `last_cmd`: the bot does not know where it led.
+        let moves = rig.commands.take_moves();
+        assert!(!moves.is_empty() && moves.iter().all(|began| began.to.is_none()), "{moves:?}");
         not_answered(&answer);
         rig.commands.arrived("Blue Lagoon");
         assert_eq!(ok(&answer), Some("arrived in Blue Lagoon".to_string()));
-        // It is no place for `last_cmd`: the bot does not know where it led.
-        assert_eq!(rig.commands.last_tp(), None);
 
         // By its UUID.
         let request = rig.tplm(&club().id.to_string());
@@ -6888,9 +6916,9 @@ mod tests {
         rig.answer(id, Ok(Outcome::Found(club())));
         assert_eq!(rig.calls(), [Call::Landmark(club().asset_id)]);
         // The grid's failure is the command's error; later ones are nobody's.
-        assert!(rig.commands.teleport_failed("Could not find the landmark asset data"));
+        assert!(rig.commands.teleport_failed("Could not find the landmark asset data").is_some());
         assert_eq!(error(&answer), "Could not find the landmark asset data");
-        assert!(!rig.commands.teleport_failed("no answer within 60 s"));
+        assert!(rig.commands.teleport_failed("no answer within 60 s").is_none());
     }
 
     #[test]
@@ -7057,12 +7085,10 @@ mod tests {
         not_answered(&answer);
         assert_eq!(rig.calls(), [Call::LookFor(chair)]);
         assert!(!rig.commands.take_manual());
-        assert_eq!(rig.commands.last_sit(), None);
         // Described 3 m away: the sit goes out, and is answered as without the wait.
         rig.now_described(chair, Placement::InWorld, 3.0);
         assert_eq!(rig.calls(), [Call::Sit(chair)]);
-        assert!(rig.commands.take_manual());
-        assert_eq!(rig.commands.last_sit(), Some(SitState::Object(chair)));
+        assert_eq!(rig.commands.take_moves().last().and_then(|began| began.object), Some(chair));
         not_answered(&answer);
         rig.commands.seated(chair);
         assert!(matches!(answer.try_recv(), Ok(Response::Ok(_))));
@@ -8036,7 +8062,6 @@ mod tests {
         assert_eq!(listed(&answer), ["Bench", "Lamp"]);
         assert_eq!(rig.calls(), [Call::Reach(Some(96.0))]);
         assert!(!rig.commands.take_manual());
-        assert_eq!((rig.commands.last_tp(), rig.commands.last_sit()), (None, None));
     }
 
     // ----------------------------------------------------- scan avatars

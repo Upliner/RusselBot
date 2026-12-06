@@ -9,8 +9,10 @@ them.
 The change `add-event-handlers` has built the first part of it, specified
 in `openspec/specs/bot-events` and `openspec/specs/event-handlers`. The
 change `add-pluggable-handlers` has built what the `state` event carries,
-for handlers written in Rust (`openspec/specs/bot-handlers`). Everything
-else here is design, for later changes.
+for handlers written in Rust (`openspec/specs/bot-handlers`), and the
+change `add-placement-handler` what the `moved` and `placement` events
+carry, for the same handlers. Everything else here is design, for later
+changes.
 
 Built:
 
@@ -29,12 +31,17 @@ Built:
   `state` event carries it: as typed values for a handler written in
   Rust (`events::AvatarState`). No filter can read it, and no `$` value
   stands for it.
+- `Location`, as `to` of `moved:tp` and `location` of `placement` carry
+  it, and the held placement with the enum `PlacementMode`, as the
+  `placement` event carries them (see "The held placement"): likewise as
+  typed values for a handler written in Rust, which no filter can read.
 
 Not built: `float`, `amount`, `channel` and `list<T>`; the other enums;
 "Order and text"; casts; `$me` and `$nearby`; "Lists", the lists the bot
 keeps among them; `state` and `online` of an `Avatar`; `AvatarState`,
 `Vector` and `Sitting` as types a filter knows; `placement` and
-`distance` of an `Object`; `Location`, `Item`, `Experience`, `Request`,
+`distance` of an `Object`; `Location`, the held placement and
+`PlacementMode` as types a filter knows; `Item`, `Experience`, `Request`,
 `Dialog` and `Transaction`.
 
 The types follow what the bot already keeps, not the handler examples of
@@ -77,8 +84,9 @@ type, and in a filter when the handler is checked.
 | `RequestKind` | `tp`, `tprequest`, `friend`, `inventory`, `group`, `anim`, `attach`, `controls`, `camera`, `experience`, `multiple` | `Request.kind`, and the elements of `kinds` and `permissions` | `perms::Kind`, which has no `multiple` |
 | `DialogKind` | `buttons`, `text` | `Dialog.kind` | `dialogs::Kind` |
 | `TransactionKind` | `paid`, `unconfirmed`, `failed`, `received`, `spent` | `Transaction.kind` | `txlog::Kind` |
-| `SentBy` | `operator`, `handler`, `rlv`, `bot` | `by` of the `sent` events | `events::SentBy`, from `commands::Origin` |
+| `SentBy` | `operator`, `handler`, `rlv`, `bot` | `by` of the `sent` and the `moved` events. A `sent:im` gives `operator` or `handler`; a `moved` gives any of the four | `events::SentBy`, from `commands::Origin::sent_by` |
 | `Sitting` | `object`, `ground`, `none` | `AvatarState.sitting` | `events::SitKind`; the name `Sitting` is taken in the code by what the session tells (`surroundings::Sitting`) |
+| `PlacementMode` | `holding`, `manual` | `mode` of the `placement` event | `events::PlacementMode` |
 
 The names of the types are decided as the table gives them.
 
@@ -465,6 +473,30 @@ an avatar and never the owner of an object.
 
 In the code: `surroundings::Location`. As text it is `Region/X/Y/Z`, the
 form `persist` takes.
+
+Built for handlers written in Rust: `to` of a `moved:tp` event and
+`location` of a `placement` event are such values.
+
+### The held placement
+
+What the bot holds the avatar to: where, and how it is to sit. The
+`placement` event carries its two parts beside the mode.
+
+| Field | Type | Notes |
+|---|---|---|
+| `location` | `Location?` | Absent while no location is held |
+| `sit` | the held sit state | An object's UUID, `ground`, `stand` or `unchanged` |
+
+In the code: `persist::Placement`, with `persist::SitState`. As text it
+is `Region/X/Y/Z SIT`, as `persist` answers and `status` shows on its
+`persist` line.
+
+The code calls this record `Placement`, a name the enum of "Enums" has in
+this document for where an object is (`Object.placement`). Neither is a
+type a filter knows yet; the change that makes one of them such a type
+has to settle which keeps the name. The sit state has no type here
+either: it is a UUID or one of three words, which the type rules of this
+document have no form for.
 
 ### Item
 

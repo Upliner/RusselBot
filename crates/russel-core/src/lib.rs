@@ -1,10 +1,11 @@
-//! The bot: what it holds of its avatar's session and placement, the
+//! The bot: what it holds of its avatar's session, the login, the
 //! commands it carries out and the socket they come over, permission
 //! requests, the events it fires, payments, RLV and the logs. The
 //! modules that put it within the operator's reach in ways of their own
-//! plug into `module`, and what acts on its events plugs into `handler`;
-//! reading a config file and putting the parts together is left to the
-//! program.
+//! plug into `module`, and what acts on its events plugs into `handler`:
+//! the placement the avatar is held to is such a handler, and no part of
+//! this crate. Reading a config file and putting the parts together is
+//! left to the program.
 
 pub mod autoreply;
 pub mod avatars;

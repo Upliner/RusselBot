@@ -10,8 +10,9 @@ part does is specified in `openspec/specs/bot-events` and
 `openspec/specs/event-handlers`, and the README says how it is used under
 "Event handlers". The change `add-pluggable-handlers` has added handlers
 written in Rust, specified in `openspec/specs/bot-handlers`, and the first
-event that is for them only. Everything else here is design, for later
-changes.
+event that is for them only. The change `add-placement-handler` has made
+the placement such a handler, and has added the events it needs and the
+ones it raises. Everything else here is design, for later changes.
 
 Built:
 
@@ -22,8 +23,20 @@ Built:
 - The `state` event, for handlers written in Rust only: the `handler`
   command does not accept its name, and no filter can read what it
   carries (see "The avatar and its session").
+- The `moved:tp`, `moved:sit` and `moved:stand` events, with `by`, `to`
+  and `object`, and `teleport:arrived` and `teleport:failed`, with
+  `reason`: for handlers written in Rust only, as `state` is (see
+  "`moved`: a command moved the avatar" and "The avatar and its
+  session"). The families `moved` and `teleport` stand for them.
+- The `placement` event, which the handler that holds the placement
+  raises, for handlers written in Rust only; and the `placed` event, which
+  it raises too and which the `handler` command accepts: the first event
+  of the bot's own doing that a scripted handler can be made for (see
+  "`placement` and `placed`: what the bot holds").
 - Of "What a handler sees": rules 1, 3, 4 and 5, for these events. Of the
-  exceptions to rule 5, `by` of `sent:im` and that `state` always fires.
+  exceptions to rule 5, `by` of `sent:im` and of `moved`, that `state`
+  always fires, and that an event a handler written in Rust raises goes
+  to every handler that wants it.
 - The `--type` option of `im`, with its three values.
 - Of "Filters": tests with `==` and `!=`; `filter add`, `filter remove N`
   and `filter clear`; a written right side read as the left side's type;
@@ -75,6 +88,9 @@ dialog        buttons | text
 dialog_closed answered | ignored
 money         received | spent | paid | failed | unconfirmed
 sent          im | chat | group
+moved         tp | sit | stand
+placement
+placed
 session       login | lost | logout
 region        entered | left
 teleport      arrived | failed
@@ -119,9 +135,10 @@ matches something the bot already does for the operator.
    offline carries `offline = true`. Today's autoreply does not answer one.
 5. **Not the handlers' own doing.** What a handler's action causes fires no
    event to any handler, with these exceptions:
-   - The `sent` events fire, and say whose doing it was in `by`. So will
-     the event for a movement command that was carried out, once there
-     is one (see "The changes").
+   - The `sent` events fire, and say whose doing it was in `by`. So do
+     the `moved` events, for a movement command that was handed to the
+     simulator: a handler that holds the avatar somewhere has to tell
+     its own teleport from the operator's.
    - `state` always fires. It says what is, not what was done, and a
      handler that holds the avatar somewhere has to see where its own
      command left it.
@@ -315,8 +332,8 @@ handed to a module.
 | `session:logout` | The logout was confirmed | | raised (`LoggedOut`) |
 | `region:entered` | The avatar arrived in a region | `region: string` | raised (`RegionEntered`) |
 | `region:left` | The avatar left a region for another | | raised (`RegionLeft`) |
-| `teleport:arrived` | A teleport inside the region finished | | raised (`TeleportArrived`) |
-| `teleport:failed` | | `reason: string` | raised (`TeleportFailed`) |
+| `teleport:arrived` | A teleport inside the region finished | | built (`TeleportArrived`), for handlers written in Rust |
+| `teleport:failed` | The grid reported that a teleport failed | `reason: string` | built (`TeleportFailed`), for handlers written in Rust |
 | `sit:seated` | The simulator confirmed a sit | `object: uuid`, `requested: uuid?` | raised (`Seated`) |
 | `sit:stood` | The avatar is no longer seated on an object | | raised (`Standing`) |
 | `sit:failed` | | `reason: string` | raised (`SitFailed`) |
@@ -370,6 +387,87 @@ Decided:
 and not as what happened. Those stay in the table for a handler that
 wants the one occurrence and not every change of position.
 
+Built: `teleport:arrived` and `teleport:failed` fire whoever asked for
+the teleport: the operator, a forced RLV command, a handler, or an offer
+the bot accepted. An arrival in another region fires no
+`teleport:arrived`: it shows as a `state` whose region is not the old
+one. In the code: `events::TeleportEnded`.
+
+### `moved`: a command moved the avatar
+
+| Type | Fires for | Status |
+|---|---|---|
+| `moved:tp` | `tp`; a teleport to a landmark (`tplm`); a teleport to a place on the map (a forced `@tpto` by global coordinates); a teleport offer that was accepted, by `accept tp` or by the bot itself under the auto-accept rules; a `requesttp` that was sent (the offer that answers it fires none) | built (`commands::Move`), for handlers written in Rust |
+| `moved:sit` | `sit`, on an object or on the ground | built, likewise |
+| `moved:stand` | `stand` | built, likewise |
+
+| Field | Type | Notes |
+|---|---|---|
+| `by` | `SentBy` | `operator` for a command of the operator or of a module, `rlv` for a forced RLV command, `handler` for a command of a handler, `bot` for what the bot does by itself |
+| `handler` | `string?` | The handler that gave the command, with `by` as `handler` |
+| `sender` | `uuid?` | Who sent the forced command, with `by` as `rlv`: the object, or nothing for the operator's own `rlv cmd`. In the code it is an `rlv::Who` |
+| `to` | `Location?` | Where a `tp` command goes: the region and the position it resolved to. Absent on every other teleport |
+| `object` | `uuid?` | What a sit is on. Absent for the ground |
+
+In the code: `events::Moved`, fired by `Bot::fire_moves` for each
+`commands::Move` the commands began.
+
+Decided:
+
+- **When the command has been handed to the simulator connection,
+  whatever comes of it.** A teleport that then fails has fired its
+  `moved:tp`, and a `teleport:failed` follows. A command that is refused
+  fires none.
+- **Where the bot went to manual mode.** The events take the place of
+  the flag the commands kept for that. This is why a `requesttp` fires a
+  `moved:tp` though nothing moves yet: the bot stops holding the avatar
+  in its place for it. That event stands for the teleport that follows:
+  the offer that answers the request, accepted for it, fires none.
+- **Not for the `handler` command yet.** `to` needs a `Location` in the
+  table of types. `handler x event moved:tp` is refused with the list of
+  the events.
+
+### `placement` and `placed`: what the bot holds
+
+| Type | Fires for | Status |
+|---|---|---|
+| `placement` | The placement mode or the held placement is not what the last such event said | built, raised by the handler that holds the placement (`placement::Keeper`), for handlers written in Rust |
+| `placed` | The bot, holding a placement, found the avatar where it holds it | built, raised by the same handler; the `handler` command accepts it |
+
+| Field | Type | On | Notes |
+|---|---|---|---|
+| `mode` | `PlacementMode` | `placement` | `holding` or `manual` |
+| `location` | `Location?` | `placement` | The held location; absent while none is held, which is until the first login of a config without `region` |
+| `sit` | the held sit state | `placement` | An object's UUID, `ground`, `stand` or `unchanged`. In the code a `persist::SitState`; no type of `docs/objects.md` stands for it yet |
+
+`placed` carries nothing beside `type` and `time`.
+
+In the code: `events::PlacementChange` and `Event::Placed`.
+
+Decided:
+
+- **The bot learns what is held from `placement`.** The bot itself logs
+  in, and asks for the held location when it does; `status` shows what is
+  held. Both read what the last `placement` event said, and until the
+  first one what the config describes. The first is raised before the
+  first login.
+- **`placed` is for each time the avatar comes to be in its place.** In
+  the held region, and seated as the held sit state says: after a login,
+  after the held placement changed, or after the bot had found the avatar
+  out of place. Not while it stays there, and not in manual mode, where
+  the bot looks for nothing.
+- **It waits for the seated position.** Right after a sit on an object,
+  until the simulator has said where the seat is or 10 seconds have
+  passed, so that a handler that asks where the avatar is gets the seated
+  position.
+- **The first `placed` of a run starts the rest of the startup script**,
+  and comes before the config's `persist` setting is applied, which
+  raises a `placement` of its own.
+- **`placement` is not for the `handler` command yet.** It needs
+  `Location`, `PlacementMode` and a type for the sit state in the table
+  of types. `handler x event placement` is refused with the list of the
+  events.
+
 ## Candidates nothing raises yet
 
 | Type | What it would be | Status |
@@ -378,7 +476,6 @@ wants the one occurrence and not every change of position.
 | `object:gone` | An object the simulator had described is gone | inside (`ObjectGone`, used by RLV only) |
 | `request_closed` | A waiting request was accepted, declined, replaced or dropped | inside (`module::Change::Requests` says only that the list changed) |
 | `rlv:restricted`, `rlv:released` | A restriction was set or lifted | inside (`rlv::Restrictions`) |
-| `placed` | The config placement was reached, which is when the rest of the startup script runs | inside (`startup::Script::release`) |
 | `timer` | A period ran out | new |
 
 ## Filters
@@ -777,12 +874,14 @@ Rust into handlers.
    plugs into the bot as the scripted handlers do, which become the first
    such handler, in a crate of their own (`russel-handlers`); and the
    `state` event, which nothing subscribes to yet.
-2. The placement as a handler: `persist`, `home` and the steps that put
-   the avatar back, subscribed to `state`. It adds what a handler needs
-   for that: a deadline the main loop wakes for, a way to ask whether RLV
-   would hold a step back, a step exempt from restrictions, an event for
-   a movement command that was carried out, with `by` as `sent` has, and
-   events a handler raises itself, `placed` among them.
+2. `add-placement-handler`, which is built: the placement as a handler,
+   `persist`, `home` and the steps that put the avatar back, subscribed
+   to `state`, `moved` and `teleport`. It added what a handler needs for
+   that: a deadline the main loop wakes for, a way to ask the bot about
+   the avatar and whether RLV would hold a step back, a command exempt
+   from restrictions, the `moved` events for a movement command that was
+   handed to the simulator, with `by` as `sent` has, and events a handler
+   raises itself: `placement` and `placed`.
 3. Auto-accept as a handler: `perms autoaccept` subscribed to typed
    `request` events, which fire where the rules are asked today
    (`Commands::decide`).

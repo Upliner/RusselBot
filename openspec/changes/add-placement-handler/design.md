@@ -87,7 +87,7 @@ The bot asks every handler for its next act once before the first login decision
 
 | Event | Commands | Fields beside `by` |
 |---|---|---|
-| `moved:tp` | `tp`; a teleport by map position; a landmark teleport; an accepted teleport offer | `to`, a `Location`, for `tp` only |
+| `moved:tp` | `tp`; a teleport by map position; a landmark teleport; an accepted teleport offer; a `requesttp` that was sent, which `avatar-commands` puts in manual mode like the others; the offer that answers it fires none | `to`, a `Location`, for `tp` only |
 | `moved:sit` | `sit` | `object`, absent for the ground |
 | `moved:stand` | `stand` | |
 

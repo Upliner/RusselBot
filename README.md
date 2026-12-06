@@ -297,8 +297,8 @@ and test all of it. Its crates are in `crates/`:
 | Crate | What it is |
 |---|---|
 | `russel-protocol` | A library that talks to a Second Life or OpenSimulator grid: login, the simulator circuit and its messages, capabilities, a session, and the workers that ask the grid for names, profiles and inventory. It needs nothing of the bot, reads no config and writes no file. |
-| `russel-core` | The bot itself: its main loop, the control commands and their socket, placement, permission requests, the events it fires and what a handler of them plugs into, payments, RLV and the logs. |
-| `russel-handlers` | The handlers: what the bot does by itself when an event fires. The [event handlers](#event-handlers) of the `handler` command and [autoreply](#autoreplies) are the first of them. |
+| `russel-core` | The bot itself: its main loop and the login, the control commands and their socket, permission requests, the events it fires and what a handler of them plugs into, payments, RLV and the logs. |
+| `russel-handlers` | The handlers: what the bot does by itself when an event fires. The placement is one: it [holds the avatar's place](#holding-a-place), answers `persist` and `home`, and brings the avatar back with commands it gives the bot. The [event handlers](#event-handlers) of the `handler` command and [autoreply](#autoreplies) are the others. |
 | `russel-xmpp` | The [XMPP gateway](#xmpp-gateway). |
 | `russel-web` | The [web interface](#web-interface). |
 | `russel-bot` | The `rslbot` program: the command line, the config file, and putting the bot together with its handlers and its modules. |
@@ -631,6 +631,41 @@ Configs written for earlier versions still load, but these things changed:
 * `status` has a second line, `avatar`, with the avatar's name, and, for
   an interface that may pay, two lines `balance` and `limit` at its end. A
   script that reads `status` by line number needs adjusting.
+* With `rlv persist follow`, a forced `@sit` is carried out as the sit it
+  is, and the bot holds the seat from the moment that sit has gone out.
+  Until now the bot held the seat first and sat the avatar with a step of
+  its own in place of the forced sit. What you see of it: the log has
+  `rlv: sitting on UUID` before `rlv: following: persist cur UUID`, the
+  bot's own first try at a seat that the forced sit missed comes 5 seconds
+  later, and a forced sit on an object the bot knows to be in another
+  region is no longer refused before it is tried. It goes out, fails at
+  the simulator, and the log says that nothing is held for it. See [Forced
+  movement and the place the bot
+  holds](#forced-movement-and-the-place-the-bot-holds).
+* The placement is a [handler](#event-handlers) now, and the teleports,
+  sits and stands the bot does by itself to keep the avatar in its place
+  are commands it gives. `persist`, `home` and `status` answer as they
+  did, and the bot holds its place as it did. The log differs in these
+  lines:
+
+  | Before | Now |
+  |---|---|
+  | `teleporting to "Target" at 128, 128, 25` | `handler: teleporting to "Target" at 128, 128, 25` |
+  | `sitting on UUID`, `sitting on the ground`, `standing up` | `handler: sitting on UUID`, `handler: sitting on the ground`, `handler: standing up` |
+  | `rlv: Collar <...>: sit:UUID=force: persist cur UUID` | `rlv: following: persist cur UUID`, after the lines of the forced sit |
+  | `placement: holding ...` after every `persist` and `home` | Only when the mode or what is held has changed, and once when the bot starts |
+  | `placement: holding ...`, then `connected, in region "Home" (the target region)`, at the first login of a config without `region` | `connected, in region "Home"`, then `placement: holding ...` |
+  | `sitting on UUID`, then `not seated on the target`, after an arrival | `not seated on the target`, then `handler: sitting on UUID` |
+
+  The other lines of the placement keep their text: `seated on UUID`,
+  `unseated; sitting again in 5 s`, `sit failed: ...; next attempt in 5
+  s`, `teleport failed: ...; next attempt in 10 s`, `config: persist cur
+  cur`, `the avatar is in place and persist is off`, the `rlv: holding
+  back ...` lines and `placement: manual; ...`. With a `sit` in the
+  config, `persist = "off"` or no `persist` at all, and no startup script,
+  the bot used to go to manual mode the moment the avatar was seated; it
+  now waits for the seated position first, for at most 10 seconds, as it
+  always did with `persist = "cur"`.
 
 To keep the plain password out of the file:
 
@@ -2095,22 +2130,26 @@ holds, whether or not it held anything before:
 
 | Forced movement | The bot carries out | When |
 |---|---|---|
-| `@sit:UUID=force` | `persist cur UUID` | at once, in place of the `sit` |
+| `@sit:UUID=force` | `persist cur UUID` | when the sit has gone out |
 | | `persist cur cur` | when the avatar sits on that object and its seated position is known, or 10 seconds after it sat down |
 | `@sitground=force` | `persist cur ground` | when the ground sit has gone out |
 | `@unsit=force` | `persist cur stand` | when the stand has gone out |
 | `@tpto:...=force` | `persist cur stand` | when the avatar has arrived |
 
-So a forced seat is held from the moment it is forced, with the place the
-avatar was at: the bot sits there the way it sits on any held seat, tries
-again with growing delays when the sit fails, and what it held before is
-gone, also when the object does not exist or cannot be sat on. A
+The forced sit is carried out as the `sit` it is, and the seat is held
+from the moment it has gone out, with the place the avatar was at. From
+then on the bot seats the avatar there the way it does on any held seat:
+when the forced sit fails it tries again, first after 5 seconds and then
+with growing delays, and what it held before is gone, also when the
+object does not exist or cannot be sat on. A
 `persist` of something else (`persist cur stand`, `persist cfg cfg`) or
 any `rslbot ctl` command that moves the avatar ends that; `home` does not,
 since the forced seat is what it returns to. Once
 the avatar sits, the seat's own position becomes the place the bot returns
-to. A forced sit is refused, and changes nothing, when the avatar is not
-in a region or the object is known to be in another region.
+to. A forced sit that is refused, as the `sit` command would be, changes
+nothing. One on an object the bot knows to be in another region is tried
+and fails at the simulator; the bot then holds nothing for it, keeps the
+place and the mode it had, and says so in the log.
 
 A forced teleport that fails leaves everything as it was: the bot goes
 back to holding, or to manual mode, whichever it was in before. When the
@@ -2598,6 +2637,23 @@ rslbot ctl handler greet show
 | `im:object` | An instant message a script sent it (`llInstantMessage`) |
 | `im:system` | An instant message with neither an avatar nor an object behind it |
 | `sent:im` | An instant message an `im` command sent, whoever gave it: you, an XMPP owner, or a handler |
+| `placed` | The bot, [holding a place](#holding-a-place), found the avatar there: in the held region, and seated as it is to be |
+
+`placed` fires once for each time the avatar comes to be in its place:
+after a login, after a `persist` or `home` that changed what is held, and
+after the bot has brought it back. It does not fire while the avatar
+stays there, nor in manual mode. Right after a sit on an object it waits
+until the bot knows the seated position, for at most 10 seconds. It
+carries nothing but `type` and `time`. This handler tells Jane Doe each
+time the avatar is back:
+
+```toml
+startup = '''
+handler back event placed
+handler back action im "Jane Doe" The avatar is back in its place.
+handler back enable
+'''
+```
 
 `im` stands for the three events that start with it, and `sent` for
 `sent:im`. An `im` event fires for every message the bot records as `im`

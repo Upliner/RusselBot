@@ -1,15 +1,31 @@
 //! What the bot offers a handler: a part of the program that is handed
 //! the events it asks for and acts on them by giving the bot commands,
-//! which the bot carries out as the handler's and answers. A handler may
-//! answer control commands of its own too. The bot keeps its handlers in
-//! a `Set`, in the order it was made with, and neither knows more of the
-//! other than what is here.
+//! which the bot carries out as the handler's and answers, and by
+//! raising events of its own. A handler may answer control commands of
+//! its own too, and may ask the bot about the avatar whenever the bot
+//! calls it. The bot keeps its handlers in a `Set`, in the order it was
+//! made with, and neither knows more of the other than what is here.
 
 use crate::commands::Origin;
 use crate::control::{Request, Response};
-use crate::events::Event;
+use crate::events::{AvatarState, Event};
+use crate::rlv::Who;
+use russel_protocol::surroundings::Location;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
+use uuid::Uuid;
+
+/// How a command of a handler stands to the RLV restrictions.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Standing {
+    /// Held to every restriction, as what the bot does by itself.
+    #[default]
+    Held,
+    /// No restriction holds it.
+    Exempt,
+    /// Held to every restriction but those of this sender.
+    ExemptFrom(Who),
+}
 
 /// A command the bot is to carry out as a handler's, and where its
 /// answer goes.
@@ -19,6 +35,74 @@ pub struct Job {
     pub handler: String,
     pub request: Request,
     pub reply: Sender<Response>,
+    /// Which restrictions hold the command. Whatever this says, the
+    /// command is the handler's: it never uses up `rlv mode override`.
+    pub standing: Standing,
+}
+
+/// What a handler has the bot do next.
+// One is made, handed over and taken apart: nothing is gained by boxing
+// the larger variants to one size.
+#[allow(clippy::large_enum_variant)]
+pub enum Act {
+    /// Carry out this command as the handler's.
+    Command(Job),
+    /// Hand this event to every handler that wants it.
+    Raise(Event),
+    /// Look for an object the simulator has not described.
+    Look(Uuid),
+}
+
+/// A step a handler means to give as a command, for the bot to say what
+/// RLV makes of it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Step {
+    /// `tp` to this place.
+    Teleport(Location),
+    /// `sit` on this object.
+    Sit(Uuid),
+    /// `sit ground`.
+    SitGround,
+    Stand,
+}
+
+impl Step {
+    /// The word of the persist override setting this step goes by.
+    pub fn sort(&self) -> &'static str {
+        match self {
+            Step::Teleport(_) => "tp",
+            _ => "sit",
+        }
+    }
+}
+
+/// What RLV says of a step. The texts are what the operator log names: a
+/// restriction and who holds it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
+    /// Nothing holds it.
+    Go,
+    /// This restriction would hold it, and the persist override setting
+    /// lets it through.
+    LetThrough(String),
+    /// This restriction holds it back. `look` when that is only because
+    /// the bot does not know how far the object is.
+    HeldBack { why: String, look: bool },
+}
+
+/// The bot as a handler sees it, whenever the bot calls the handler.
+pub trait View {
+    /// The avatar's state, while it is in a region and not on its way
+    /// out of it: none without a session, before the avatar has entered
+    /// a region, and during a teleport or a logout.
+    fn state(&self) -> Option<&AvatarState>;
+    /// What RLV says of a step of the handler's own, given as a command
+    /// with this standing.
+    fn step(&self, step: &Step, standing: Standing) -> Verdict;
+    /// The current region's name, if `object` has been learned in it.
+    fn region_of(&self, object: Uuid) -> Option<String>;
+    /// Whether a forced RLV movement is to be followed.
+    fn follows(&self) -> bool;
 }
 
 /// A handler of the bot.
@@ -32,17 +116,27 @@ pub trait Handler {
 
     /// An event the handler wants fired. The handler only takes note:
     /// what it does about it, it gives out through `next`.
-    fn fire(&mut self, event: &Event, now: Instant);
+    fn fire(&mut self, event: &Event, view: &dyn View, now: Instant);
 
-    /// The next command the bot is to carry out as this handler's. The
-    /// answer comes over the channel of the `Job`; `None` when nothing
-    /// more can start before an answer or an event comes.
-    fn next(&mut self, now: Instant) -> Option<Job>;
+    /// What the bot is to do next for this handler: carry out a command,
+    /// whose answer comes over the channel of the `Job`, hand on an
+    /// event, or look for an object. `None` when nothing more can start
+    /// before an answer, an event or the handler's deadline comes: the
+    /// bot asks again until it is told so.
+    fn next(&mut self, view: &dyn View, now: Instant) -> Option<Act>;
 
     /// A control command of the handler's own: its answer, or `None` for
     /// any other command. `origin` is `Origin::Page` for a command a
-    /// module sent by itself and `Origin::Operator` for the operator's.
-    fn command(&mut self, request: &Request, origin: Origin, now: Instant) -> Option<Result<String, String>>;
+    /// module sent by itself, `Origin::Exempt` for the one command of
+    /// the operator's that `rlv mode override` exempts, and
+    /// `Origin::Operator` for the operator's otherwise.
+    fn command(&mut self, request: &Request, origin: Origin, view: &dyn View, now: Instant) -> Option<Result<String, String>>;
+
+    /// When the handler is to be asked for its next step again although
+    /// no event came.
+    fn deadline(&self) -> Option<Instant> {
+        None
+    }
 
     /// Lines for the operator log since this was last asked.
     fn take_log(&mut self) -> Vec<String>;
@@ -61,25 +155,33 @@ impl Set {
     }
 
     /// Hands the event to every handler that wants it, in their order.
-    pub fn fire(&mut self, event: &Event, now: Instant) {
+    pub fn fire(&mut self, event: &Event, view: &dyn View, now: Instant) {
         let name = event.name();
         for handler in &mut self.handlers {
             if handler.wants(name) {
-                handler.fire(event, now);
+                handler.fire(event, view, now);
             }
         }
     }
 
-    /// The next command to carry out: that of the first handler that has
-    /// one.
-    pub fn next(&mut self, now: Instant) -> Option<Job> {
-        self.handlers.iter_mut().find_map(|handler| handler.next(now))
+    /// What to do next: what the first handler that has something asks
+    /// for. Every handler before it has been asked.
+    pub fn next(&mut self, view: &dyn View, now: Instant) -> Option<Act> {
+        self.handlers.iter_mut().find_map(|handler| handler.next(view, now))
     }
 
     /// Offers a control command to the handlers in their order: the
     /// answer of the first that takes it, or `None` when none does.
-    pub fn command(&mut self, request: &Request, origin: Origin, now: Instant) -> Option<Result<String, String>> {
-        self.handlers.iter_mut().find_map(|handler| handler.command(request, origin, now))
+    pub fn command(&mut self, request: &Request, origin: Origin, view: &dyn View, now: Instant) -> Option<Result<String, String>> {
+        self.handlers
+            .iter_mut()
+            .find_map(|handler| handler.command(request, origin, view, now))
+    }
+
+    /// The earliest moment a handler is to be asked again at, if any
+    /// named one.
+    pub fn deadline(&self) -> Option<Instant> {
+        self.handlers.iter().filter_map(|handler| handler.deadline()).min()
     }
 
     /// The lines the handlers wrote for the operator log since this was
@@ -132,13 +234,35 @@ pub mod testing {
         Journal::default().handler(name, wants)
     }
 
+    /// What the handler is still to give out.
+    // A few of these are made in a test: nothing is gained by boxing the
+    // event to the size of the others.
+    #[allow(clippy::large_enum_variant)]
+    enum Give {
+        Command(Request, Standing),
+        Raise(Event),
+        Look(Uuid),
+    }
+
+    /// What the bot told the handler when it last called it.
+    #[derive(Debug, Clone, PartialEq, Default)]
+    pub struct Seen {
+        pub state: Option<AvatarState>,
+        pub follows: bool,
+        /// What the bot said of the steps the test has the handler ask
+        /// about, in their order.
+        pub verdicts: Vec<Verdict>,
+        /// The region of each object the test has it ask about.
+        pub regions: Vec<Option<String>>,
+    }
+
     #[derive(Default)]
     struct Tape {
         /// The full names of the events the handler wants.
         wants: Vec<String>,
         events: Vec<Event>,
-        /// The commands still to give out.
-        giving: VecDeque<Request>,
+        /// What it is still to give out, in order.
+        giving: VecDeque<Give>,
         /// Where the answers of the commands given out come.
         flying: Vec<Receiver<Response>>,
         /// The commands the handler answers, by their names, with the
@@ -147,6 +271,26 @@ pub mod testing {
         /// The commands it answered, and the origin it was told.
         asked: Vec<(Request, Origin)>,
         log: Vec<String>,
+        /// When it says it is to be asked again.
+        deadline: Option<Instant>,
+        /// The steps and the objects it asks the bot about whenever it is
+        /// called.
+        steps: Vec<(Step, Standing)>,
+        objects: Vec<Uuid>,
+        seen: Option<Seen>,
+        /// How often it was asked for its next step.
+        nexts: usize,
+    }
+
+    impl Tape {
+        fn look(&mut self, view: &dyn View) {
+            self.seen = Some(Seen {
+                state: view.state().cloned(),
+                follows: view.follows(),
+                verdicts: self.steps.iter().map(|(step, standing)| view.step(step, *standing)).collect(),
+                regions: self.objects.iter().map(|object| view.region_of(*object)).collect(),
+            });
+        }
     }
 
     /// The test's hold on a recording handler that the bot has.
@@ -167,8 +311,48 @@ pub mod testing {
         /// The handler gives this command, written as a line of the
         /// control socket, the next time the bot asks it.
         pub fn give(&self, line: &str) {
+            self.give_as(line, Standing::Held);
+        }
+
+        /// The same, as a command with this standing.
+        pub fn give_as(&self, line: &str, standing: Standing) {
             let request = Request::decode(line.as_bytes()).unwrap_or_else(|reason| panic!("{line}: {reason}"));
-            self.0.borrow_mut().giving.push_back(request);
+            self.0.borrow_mut().giving.push_back(Give::Command(request, standing));
+        }
+
+        /// The handler raises this event when the bot asks it, after what
+        /// it was told to give before.
+        pub fn raise(&self, event: Event) {
+            self.0.borrow_mut().giving.push_back(Give::Raise(event));
+        }
+
+        /// The handler has the bot look for this object, likewise.
+        pub fn look_for(&self, object: Uuid) {
+            self.0.borrow_mut().giving.push_back(Give::Look(object));
+        }
+
+        /// The handler says it is to be asked again at this moment.
+        pub fn ask_again(&self, at: Option<Instant>) {
+            self.0.borrow_mut().deadline = at;
+        }
+
+        /// Whenever the bot calls the handler from now on, it asks the
+        /// bot about these steps and these objects.
+        pub fn watch(&self, steps: &[(Step, Standing)], objects: &[Uuid]) {
+            let mut tape = self.0.borrow_mut();
+            tape.steps = steps.to_vec();
+            tape.objects = objects.to_vec();
+        }
+
+        /// What the bot told the handler the last time it called it.
+        pub fn seen(&self) -> Seen {
+            self.0.borrow().seen.clone().expect("the bot has called the handler")
+        }
+
+        /// How often the bot asked the handler for its next step since
+        /// this was last asked.
+        pub fn nexts(&self) -> usize {
+            std::mem::take(&mut self.0.borrow_mut().nexts)
         }
 
         /// The answers that have come to the commands given out, in the
@@ -217,32 +401,95 @@ pub mod testing {
             self.recording.0.borrow().wants.iter().any(|wanted| wanted == event)
         }
 
-        fn fire(&mut self, event: &Event, _now: Instant) {
+        fn fire(&mut self, event: &Event, view: &dyn View, _now: Instant) {
             self.journal.0.borrow_mut().push(format!("{}: {}", self.name, event.name()));
-            self.recording.0.borrow_mut().events.push(event.clone());
+            let mut tape = self.recording.0.borrow_mut();
+            tape.look(view);
+            tape.events.push(event.clone());
         }
 
-        fn next(&mut self, _now: Instant) -> Option<Job> {
+        fn next(&mut self, view: &dyn View, _now: Instant) -> Option<Act> {
             let mut tape = self.recording.0.borrow_mut();
-            let request = tape.giving.pop_front()?;
-            let (reply, answer) = mpsc::channel();
-            tape.flying.push(answer);
-            Some(Job {
-                handler: self.name.to_string(),
-                request,
-                reply,
+            tape.look(view);
+            tape.nexts += 1;
+            Some(match tape.giving.pop_front()? {
+                Give::Command(request, standing) => {
+                    let (reply, answer) = mpsc::channel();
+                    tape.flying.push(answer);
+                    Act::Command(Job {
+                        handler: self.name.to_string(),
+                        request,
+                        reply,
+                        standing,
+                    })
+                }
+                Give::Raise(event) => Act::Raise(event),
+                Give::Look(object) => Act::Look(object),
             })
         }
 
-        fn command(&mut self, request: &Request, origin: Origin, _now: Instant) -> Option<Result<String, String>> {
+        fn command(&mut self, request: &Request, origin: Origin, view: &dyn View, _now: Instant) -> Option<Result<String, String>> {
             let mut tape = self.recording.0.borrow_mut();
             let answer = tape.owned.iter().find(|(command, _)| command == request.name())?.1.clone();
+            tape.look(view);
             tape.asked.push((request.clone(), origin));
             Some(answer)
         }
 
+        fn deadline(&self) -> Option<Instant> {
+            self.recording.0.borrow().deadline
+        }
+
         fn take_log(&mut self) -> Vec<String> {
             std::mem::take(&mut self.recording.0.borrow_mut().log)
+        }
+    }
+
+    /// A view for tests of a handler without a bot: it says what the
+    /// test set it to.
+    #[derive(Debug, Clone, Default)]
+    pub struct Sight {
+        pub state: Option<AvatarState>,
+        pub follows: bool,
+        /// What is said of a teleport, of a sit on an object, of a sit on
+        /// the ground and of a stand; `Go` where nothing is set.
+        pub teleport: Option<Verdict>,
+        pub sit: Option<Verdict>,
+        pub sit_ground: Option<Verdict>,
+        pub stand: Option<Verdict>,
+        /// The objects learned in the current region.
+        pub learned: Vec<Uuid>,
+        /// The steps the handler asked about, with their standing.
+        pub asked: RefCell<Vec<(Step, Standing)>>,
+    }
+
+    impl View for Sight {
+        fn state(&self) -> Option<&AvatarState> {
+            self.state.as_ref()
+        }
+
+        fn step(&self, step: &Step, standing: Standing) -> Verdict {
+            self.asked.borrow_mut().push((step.clone(), standing));
+            // No restriction holds a step that is given as exempt.
+            if standing == Standing::Exempt {
+                return Verdict::Go;
+            }
+            let said = match step {
+                Step::Teleport(_) => &self.teleport,
+                Step::Sit(_) => &self.sit,
+                Step::SitGround => &self.sit_ground,
+                Step::Stand => &self.stand,
+            };
+            said.clone().unwrap_or(Verdict::Go)
+        }
+
+        fn region_of(&self, object: Uuid) -> Option<String> {
+            let state = self.state.as_ref()?;
+            self.learned.contains(&object).then(|| state.region.clone())
+        }
+
+        fn follows(&self) -> bool {
+            self.follows
         }
     }
 }
@@ -258,13 +505,27 @@ mod tests {
         Request::decode(b"handler\tlist").unwrap()
     }
 
+    /// A view that says nothing: these tests are about the set.
+    fn blind() -> Sight {
+        Sight::default()
+    }
+
+    fn job(act: Option<Act>) -> Job {
+        match act {
+            Some(Act::Command(job)) => job,
+            Some(Act::Raise(event)) => panic!("raised {event:?}"),
+            Some(Act::Look(object)) => panic!("a look for {object}"),
+            None => panic!("nothing to do"),
+        }
+    }
+
     #[test]
     fn an_event_goes_to_every_handler_that_wants_it_in_their_order() {
         let journal = Journal::default();
         let (first, first_got) = journal.handler("first", &["im:avatar"]);
         let (second, second_got) = journal.handler("second", &["im:avatar", "sent:im"]);
         let mut set = Set::new(vec![first, second]);
-        set.fire(&janes("hi"), Instant::now());
+        set.fire(&janes("hi"), &blind(), Instant::now());
         assert_eq!(journal.take(), ["first: im:avatar", "second: im:avatar"]);
         assert_eq!(first_got.events(), [janes("hi")]);
         assert_eq!(second_got.events(), [janes("hi")]);
@@ -276,16 +537,16 @@ mod tests {
         let (first, first_got) = journal.handler("first", &["im:avatar"]);
         let (second, _) = journal.handler("second", &["sent:im"]);
         let mut set = Set::new(vec![first, second]);
-        set.fire(&sent_to_jane("one moment", false, SentBy::Operator), Instant::now());
+        set.fire(&sent_to_jane("one moment", false, SentBy::Operator), &blind(), Instant::now());
         assert_eq!(journal.take(), ["second: sent:im"]);
         assert_eq!(first_got.events(), []);
         // What a handler wants may change while the bot runs.
         first_got.want(&["sent:im"]);
-        set.fire(&sent_to_jane("again", false, SentBy::Operator), Instant::now());
+        set.fire(&sent_to_jane("again", false, SentBy::Operator), &blind(), Instant::now());
         assert_eq!(journal.take(), ["first: sent:im", "second: sent:im"]);
         // A name is the full one: a family is not asked for.
         first_got.want(&["im"]);
-        set.fire(&janes("hi"), Instant::now());
+        set.fire(&janes("hi"), &blind(), Instant::now());
         assert_eq!(journal.take(), [] as [String; 0]);
     }
 
@@ -295,19 +556,22 @@ mod tests {
         let (second, second_got) = recording("second", &[]);
         let mut set = Set::new(vec![first, second]);
         let now = Instant::now();
-        assert!(set.next(now).is_none());
+        assert!(set.next(&blind(), now).is_none());
         second_got.give("say\tfrom the second");
-        let job = set.next(now).unwrap();
+        let job = job(set.next(&blind(), now));
         assert_eq!(job.handler, "second");
         first_got.give("say\tfrom the first");
         second_got.give("say\tone more");
-        let said = |job: Job| match job.request {
-            Request::Say(text) => (job.handler, text),
-            other => panic!("{other:?}"),
+        let said = |act: Option<Act>| {
+            let job = super::tests::job(act);
+            match job.request {
+                Request::Say(text) => (job.handler, text),
+                other => panic!("{other:?}"),
+            }
         };
-        assert_eq!(said(set.next(now).unwrap()), ("first".to_string(), "from the first".to_string()));
-        assert_eq!(said(set.next(now).unwrap()), ("second".to_string(), "one more".to_string()));
-        assert!(set.next(now).is_none());
+        assert_eq!(said(set.next(&blind(), now)), ("first".to_string(), "from the first".to_string()));
+        assert_eq!(said(set.next(&blind(), now)), ("second".to_string(), "one more".to_string()));
+        assert!(set.next(&blind(), now).is_none());
         // The answer goes to the handler that gave the command.
         job.reply.send(Response::Ok(None)).unwrap();
         assert_eq!(second_got.answers(), [Response::Ok(None)]);
@@ -322,20 +586,26 @@ mod tests {
         let mut set = Set::new(vec![first, second, third]);
         let now = Instant::now();
         // No handler answers it.
-        assert_eq!(set.command(&list(), Origin::Operator, now), None);
+        assert_eq!(set.command(&list(), Origin::Operator, &blind(), now), None);
         second_got.own("handler", Ok("from the second"));
         third_got.own("handler", Err("from the third"));
-        assert_eq!(set.command(&list(), Origin::Page, now), Some(Ok("from the second".to_string())));
+        assert_eq!(
+            set.command(&list(), Origin::Page, &blind(), now),
+            Some(Ok("from the second".to_string()))
+        );
         assert_eq!(second_got.asked(), [(list(), Origin::Page)]);
         assert_eq!(first_got.asked(), []);
         assert_eq!(third_got.asked(), []);
         // A refusal is an answer too.
         first_got.own("handler", Err("from the first"));
-        assert_eq!(set.command(&list(), Origin::Operator, now), Some(Err("from the first".to_string())));
+        assert_eq!(
+            set.command(&list(), Origin::Operator, &blind(), now),
+            Some(Err("from the first".to_string()))
+        );
         assert_eq!(second_got.asked(), []);
         // Another command is none of theirs.
         let status = Request::decode(b"autoreply\tstatus").unwrap();
-        assert_eq!(set.command(&status, Origin::Operator, now), None);
+        assert_eq!(set.command(&status, Origin::Operator, &blind(), now), None);
     }
 
     #[test]
@@ -348,5 +618,79 @@ mod tests {
         first_got.write("first: two");
         assert_eq!(set.take_log(), ["first: one", "first: two", "second: one"]);
         assert_eq!(set.take_log(), [] as [String; 0]);
+    }
+
+    #[test]
+    fn a_handler_raises_events_and_asks_for_looks_in_the_order_given() {
+        let (first, first_got) = recording("first", &[]);
+        let (second, second_got) = recording("second", &[]);
+        let mut set = Set::new(vec![first, second]);
+        let now = Instant::now();
+        let bench = Uuid::from_bytes([9; 16]);
+        second_got.raise(janes("one"));
+        second_got.look_for(bench);
+        second_got.give_as("stand", Standing::Exempt);
+        assert!(matches!(set.next(&blind(), now), Some(Act::Raise(event)) if event == janes("one")));
+        assert!(matches!(set.next(&blind(), now), Some(Act::Look(object)) if object == bench));
+        let job = job(set.next(&blind(), now));
+        assert_eq!((job.request, job.standing), (Request::Stand, Standing::Exempt));
+        assert!(set.next(&blind(), now).is_none());
+        // Every handler was asked each time: the first had nothing.
+        assert_eq!((first_got.nexts(), second_got.nexts()), (4, 4));
+        // A command is held to the restrictions unless it says otherwise.
+        first_got.give("stand");
+        assert_eq!(super::tests::job(set.next(&blind(), now)).standing, Standing::Held);
+    }
+
+    #[test]
+    fn the_deadline_of_the_set_is_the_earliest_of_its_handlers() {
+        let (first, first_got) = recording("first", &[]);
+        let (second, second_got) = recording("second", &[]);
+        let set = Set::new(vec![first, second]);
+        let now = Instant::now();
+        assert_eq!(set.deadline(), None);
+        second_got.ask_again(Some(now + std::time::Duration::from_secs(10)));
+        assert_eq!(set.deadline(), Some(now + std::time::Duration::from_secs(10)));
+        first_got.ask_again(Some(now + std::time::Duration::from_secs(30)));
+        assert_eq!(set.deadline(), Some(now + std::time::Duration::from_secs(10)));
+        second_got.ask_again(None);
+        assert_eq!(set.deadline(), Some(now + std::time::Duration::from_secs(30)));
+    }
+
+    #[test]
+    fn a_handler_sees_what_the_view_says_whenever_it_is_called() {
+        let (handler, got) = recording("only", &["im:avatar"]);
+        let mut set = Set::new(vec![handler]);
+        let now = Instant::now();
+        let bench = Uuid::from_bytes([9; 16]);
+        got.watch(&[(Step::Sit(bench), Standing::Held), (Step::Stand, Standing::Exempt)], &[bench]);
+        let sight = Sight {
+            follows: true,
+            sit: Some(Verdict::HeldBack {
+                why: "sittp (Collar)".to_string(),
+                look: true,
+            }),
+            ..Sight::default()
+        };
+        set.fire(&janes("hi"), &sight, now);
+        let seen = got.seen();
+        assert_eq!((seen.state, seen.follows), (None, true));
+        assert_eq!(
+            seen.verdicts,
+            [
+                Verdict::HeldBack {
+                    why: "sittp (Collar)".to_string(),
+                    look: true
+                },
+                Verdict::Go
+            ]
+        );
+        assert_eq!(seen.regions, [None]);
+        // And when it is asked for its next step or given a command.
+        set.next(&blind(), now);
+        assert!(!got.seen().follows);
+        got.own("handler", Ok("mine"));
+        set.command(&list(), Origin::Operator, &sight, now);
+        assert!(got.seen().follows);
     }
 }

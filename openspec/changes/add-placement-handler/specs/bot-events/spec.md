@@ -43,7 +43,7 @@ A closed set of names SHALL be a type with a name of its own, and its written fo
 ## ADDED Requirements
 
 ### Requirement: Movement events
-The bot SHALL fire one `moved` event when a command that moves the avatar has been handed to the simulator connection, whatever comes of it: `moved:tp` for `tp`, for a teleport to a landmark or a place on the map, and for a teleport offer that is accepted; `moved:sit` for `sit`, on an object or the ground; `moved:stand` for `stand`. A command that is refused SHALL fire none.
+The bot SHALL fire one `moved` event when a command that moves the avatar has been handed to the simulator connection, whatever comes of it: `moved:tp` for `tp`, for a teleport to a landmark or a place on the map, for a teleport offer that is accepted, and for a `requesttp`; `moved:sit` for `sit`, on an object or the ground; `moved:stand` for `stand`. A command that is refused SHALL fire none.
 
 #### Scenario: The operator's teleport
 - **WHEN** `rslbot ctl tp 128 128 25 Home` is run and handed to the simulator
@@ -60,6 +60,17 @@ The bot SHALL fire one `moved` event when a command that moves the avatar has be
 #### Scenario: An accepted offer
 - **WHEN** Jane Doe offers a teleport and `rslbot ctl accept tp` is run
 - **THEN** one `moved:tp` event fires
+
+### Requirement: A request for a teleport is a movement
+A `requesttp` moves nothing by itself. Its `moved:tp` SHALL fire when the request has been handed to the simulator connection, and SHALL stand for the teleport that follows: the offer that answers the request and is accepted for it (see `avatar-commands`, "Request a teleport from an avatar") SHALL fire no `moved` event.
+
+#### Scenario: A request for a teleport
+- **WHEN** `rslbot ctl requesttp "Jane Doe"` is run and handed to the simulator
+- **THEN** one `moved:tp` event fires, though the avatar has not moved
+
+#### Scenario: The answer to a request
+- **WHEN** Jane Doe then answers the request with a teleport offer and the bot accepts it
+- **THEN** no further `moved` event fires
 
 ### Requirement: Whose movement it was
 A `moved` event SHALL carry `by`, a `SentBy`: `operator` for a command of the operator or a module, `rlv` for a forced RLV command, `handler` for a command of a handler, `bot` for what the bot does by itself. With `handler` it SHALL name the handler, and with `rlv` the sender of the forced command.
@@ -89,6 +100,10 @@ A `moved:tp` of a `tp` command SHALL carry `to`, the region and position the com
 
 #### Scenario: No destination
 - **WHEN** a teleport offer is accepted
+- **THEN** the `moved:tp` event has no `to`
+
+#### Scenario: No destination for a request
+- **WHEN** `rslbot ctl requesttp "Jane Doe"` is handed to the simulator
 - **THEN** the `moved:tp` event has no `to`
 
 #### Scenario: The ground

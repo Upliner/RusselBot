@@ -8,9 +8,11 @@
 
 use crate::autoreply::{format_duration, parse_duration};
 use crate::commands::{self, whom};
+use crate::persist::SitState;
+use crate::rlv::Who;
 use russel_protocol::names::{full_name, Names};
 use russel_protocol::session::{Message, Source};
-use russel_protocol::surroundings::Sitting;
+use russel_protocol::surroundings::{Location, Sitting};
 use russel_protocol::udp::messages::Vector3;
 use std::fmt;
 use std::time::Duration;
@@ -221,10 +223,14 @@ const SENT_IM: [Field; 6] = [
     has("by", Type::SentBy),
 ];
 
+/// `placed` carries nothing of its own.
+const PLACED: [Field; 2] = [has("type", Type::String), has("time", Type::Time)];
+
 /// Every name a handler can be made for with the `handler` command: the
 /// events, and the families that stand for the events below them. The
-/// `state` event is not among them: it is for handlers written in Rust.
-static EVENTS: [EventDef; 6] = [
+/// `state`, `moved`, `teleport` and `placement` events are not among
+/// them: they are for handlers written in Rust.
+static EVENTS: [EventDef; 7] = [
     EventDef { name: "im", fields: &IM },
     EventDef {
         name: "im:avatar",
@@ -245,6 +251,10 @@ static EVENTS: [EventDef; 6] = [
     EventDef {
         name: "sent:im",
         fields: &SENT_IM,
+    },
+    EventDef {
+        name: "placed",
+        fields: &PLACED,
     },
 ];
 
@@ -827,6 +837,75 @@ pub struct StateChange {
     pub old: Option<AvatarState>,
 }
 
+/// Which way a command moved the avatar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveKind {
+    /// A teleport: `tp`, to a landmark, to a place on the map, or by a
+    /// teleport offer.
+    Tp,
+    /// A sit, on an object or on the ground.
+    Sit,
+    Stand,
+}
+
+/// A command that moves the avatar has been handed to the simulator
+/// connection, whatever comes of it: `moved:tp`, `moved:sit` or
+/// `moved:stand`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Moved {
+    pub time: u64,
+    pub kind: MoveKind,
+    /// Whose command it was.
+    pub by: SentBy,
+    /// The handler that gave it, with `by` as `handler`.
+    pub handler: Option<String>,
+    /// Who sent the forced RLV command, with `by` as `rlv`.
+    pub sender: Option<Who>,
+    /// Where a `tp` command goes: the region and the position it
+    /// resolved to. Absent on every other teleport.
+    pub to: Option<Location>,
+    /// What a sit is on. Absent for the ground.
+    pub object: Option<Uuid>,
+}
+
+/// How a teleport ended: `teleport:arrived` for one inside the region
+/// the avatar is in, `teleport:failed` with the grid's reason.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TeleportEnded {
+    pub time: u64,
+    /// Why it failed, when it did.
+    pub failed: Option<String>,
+}
+
+/// Whether the bot works towards the placement it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlacementMode {
+    Holding,
+    /// The avatar stays where commands put it.
+    Manual,
+}
+
+impl PlacementMode {
+    pub fn name(self) -> &'static str {
+        match self {
+            PlacementMode::Holding => "holding",
+            PlacementMode::Manual => "manual",
+        }
+    }
+}
+
+/// The placement mode or the held placement changed: `placement`. The
+/// handler that holds the placement raises it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacementChange {
+    pub time: u64,
+    pub mode: PlacementMode,
+    /// The held location; absent while none is held.
+    pub location: Option<Location>,
+    /// The held sit state.
+    pub sit: SitState,
+}
+
 /// An event as it is handed to the handlers. One is made when it fires
 /// and handed on by reference, so the variants are not boxed to one size.
 #[allow(clippy::large_enum_variant)]
@@ -835,6 +914,14 @@ pub enum Event {
     Im(Im),
     SentIm(SentIm),
     State(StateChange),
+    Moved(Moved),
+    Teleport(TeleportEnded),
+    Placement(PlacementChange),
+    /// The bot, holding a placement, found the avatar where it holds
+    /// it: `placed`.
+    Placed {
+        time: u64,
+    },
 }
 
 impl Event {
@@ -848,6 +935,17 @@ impl Event {
             },
             Event::SentIm(_) => "sent:im",
             Event::State(_) => "state",
+            Event::Moved(moved) => match moved.kind {
+                MoveKind::Tp => "moved:tp",
+                MoveKind::Sit => "moved:sit",
+                MoveKind::Stand => "moved:stand",
+            },
+            Event::Teleport(ended) => match ended.failed {
+                None => "teleport:arrived",
+                Some(_) => "teleport:failed",
+            },
+            Event::Placement(_) => "placement",
+            Event::Placed { .. } => "placed",
         }
     }
 
@@ -857,6 +955,10 @@ impl Event {
             Event::Im(im) => im.time,
             Event::SentIm(sent) => sent.time,
             Event::State(change) => change.time,
+            Event::Moved(moved) => moved.time,
+            Event::Teleport(ended) => ended.time,
+            Event::Placement(change) => change.time,
+            Event::Placed { time } => *time,
         }
     }
 
@@ -883,8 +985,9 @@ impl Event {
                 ("auto", Value::Bool(sent.auto)),
                 ("by", Value::Enum(Type::SentBy, sent.by.name())),
             ],
-            // The table of the events has no types for what it carries.
-            Event::State(_) => return None,
+            Event::Placed { .. } => Vec::new(),
+            // The table of the events has no types for what they carry.
+            Event::State(_) | Event::Moved(_) | Event::Teleport(_) | Event::Placement(_) => return None,
         };
         let mut all = vec![("type", Value::Text(self.name().to_string())), ("time", Value::Time(self.time()))];
         all.extend(fields);
@@ -1552,5 +1655,90 @@ mod tests {
             by: SentBy::Operator,
         };
         assert_eq!(at(&sent_im(&sent, &nobody, 0), "to.name"), Value::Absent);
+    }
+
+    fn moved(kind: MoveKind) -> Event {
+        Event::Moved(Moved {
+            time: 1_700_000_000,
+            kind,
+            by: SentBy::Operator,
+            handler: None,
+            sender: None,
+            to: None,
+            object: None,
+        })
+    }
+
+    fn teleport(failed: Option<&str>) -> Event {
+        Event::Teleport(TeleportEnded {
+            time: 1_700_000_000,
+            failed: failed.map(str::to_string),
+        })
+    }
+
+    #[test]
+    fn the_families_moved_and_teleport_stand_for_their_events() {
+        let names = [MoveKind::Tp, MoveKind::Sit, MoveKind::Stand].map(|kind| moved(kind).name());
+        assert_eq!(names, ["moved:tp", "moved:sit", "moved:stand"]);
+        for name in names {
+            assert!(covers("moved", name) && covers(name, name), "{name}");
+            assert!(!covers("teleport", name) && !covers("moved:t", name), "{name}");
+        }
+        assert!(!covers("moved:tp", "moved:sit") && !covers("moved:tp", "moved"));
+        let names = [teleport(None).name(), teleport(Some("no such region")).name()];
+        assert_eq!(names, ["teleport:arrived", "teleport:failed"]);
+        for name in names {
+            assert!(covers("teleport", name) && !covers("moved", name), "{name}");
+        }
+        assert!(!covers("teleport:arrived", "teleport:failed"));
+        // Neither family stands for the placement's own events.
+        for name in ["placement", "placed"] {
+            assert!(!covers("moved", name) && !covers("teleport", name) && covers(name, name));
+        }
+        assert!(!covers("placed", "placement") && !covers("place", "placed"));
+    }
+
+    #[test]
+    fn of_the_placements_events_only_placed_is_for_the_handler_command() {
+        let placement = Event::Placement(PlacementChange {
+            time: 1_700_000_000,
+            mode: PlacementMode::Manual,
+            location: None,
+            sit: SitState::Stand,
+        });
+        assert_eq!((placement.name(), placement.time()), ("placement", 1_700_000_000));
+        assert_eq!(
+            [PlacementMode::Holding, PlacementMode::Manual].map(PlacementMode::name),
+            ["holding", "manual"]
+        );
+        // No filter can read these, and no handler can be made for them.
+        for event in [placement, moved(MoveKind::Tp), teleport(None), teleport(Some("no"))] {
+            assert_eq!(event.record(), None, "{}", event.name());
+            assert_eq!(event.time(), 1_700_000_000);
+        }
+        let listed = event_names();
+        for name in [
+            "moved",
+            "moved:tp",
+            "moved:sit",
+            "moved:stand",
+            "teleport",
+            "teleport:arrived",
+            "placement",
+        ] {
+            assert!(super::event(name).is_none(), "{name}");
+            assert!(!listed.contains(&format!("`{name}`")), "{listed}");
+        }
+        // `placed` is: it carries its type and its time, and nothing else.
+        let placed = Event::Placed { time: 1_700_000_000 };
+        assert_eq!(placed.name(), "placed");
+        assert!(listed.contains("`placed`"), "{listed}");
+        let def = super::event("placed").expect("an event of the table");
+        assert_eq!(def.resolve(&path("type")), Ok(Type::String));
+        assert_eq!(def.resolve(&path("time")), Ok(Type::Time));
+        assert!(def.resolve(&path("by")).is_err());
+        assert_eq!(at(&placed, "type"), text("placed"));
+        assert_eq!(at(&placed, "time"), Value::Time(1_700_000_000));
+        assert_eq!(at(&placed, "sender"), Value::Absent);
     }
 }
