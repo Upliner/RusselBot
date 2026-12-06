@@ -1539,6 +1539,26 @@ fn decline_group_declines_and_forgets() {
 }
 
 #[test]
+fn a_handlers_decline_of_an_invitation_writes_no_line_of_the_bots() {
+    let mut rig = three_waiting();
+    rig.told();
+    let (reply, answer) = mpsc::channel();
+    let request = Request::Decline {
+        kind: "group".to_string(),
+        who: Some(dancers().to_string()),
+    };
+    let origin = Origin::Handler(crate::handler::Standing::Held);
+    rig.commands.handle_from(origin, request, reply, Some(&mut rig.grid), rig.now);
+    assert!(ok(&answer).unwrap().contains("Dancers"));
+    assert_eq!(rig.calls(), [Call::Answer(dancers(), invitation(2), false)]);
+    assert_eq!(rig.told(), [] as [String; 0]);
+    // The operator's has its line still.
+    ok(&rig.line("decline group Builders"));
+    let told = rig.told();
+    assert!(told.len() == 1 && told[0].contains("decline group"), "{told:?}");
+}
+
+#[test]
 fn invitations_that_wait_are_replaced_forgotten_and_bounded() {
     let mut rig = Rig::new();
     rig.list(vec![]);

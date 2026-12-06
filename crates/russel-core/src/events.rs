@@ -8,6 +8,7 @@
 
 use crate::autoreply::{format_duration, parse_duration};
 use crate::commands::{self, whom};
+use crate::payments::MAX_AMOUNT;
 use crate::perms;
 use crate::persist::SitState;
 use crate::rlv::Who;
@@ -17,6 +18,7 @@ use russel_protocol::session::{Message, Source};
 use russel_protocol::surroundings::{Location, Sitting};
 use russel_protocol::udp::messages::Vector3;
 use std::fmt;
+use std::sync::OnceLock;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -46,6 +48,20 @@ pub enum Type {
     Owner,
     /// An event as a whole, which `$ev` stands for.
     Event,
+    /// A sum of L$, from 0 to `payments::MAX_AMOUNT`.
+    Amount,
+    /// A kind of request as `perms` names it, or `multiple`.
+    RequestKind,
+    /// The type of an item or a folder, as `inventory` names it.
+    ItemType,
+    /// Something of the inventory, as far as an event tells of it.
+    Item,
+    Experience,
+    /// A `request` event as a whole: the request `accept` and `decline`
+    /// of an action take.
+    Request,
+    /// Values of one type, in order.
+    List(&'static Type),
 }
 
 /// One field of a record or of an event.
@@ -87,6 +103,16 @@ const fn narrowed(name: &'static str, ty: Type, of: Type) -> Field {
     }
 }
 
+/// A narrowed field that has no value at times.
+const fn narrowed_may(name: &'static str, ty: Type, of: Type) -> Field {
+    Field {
+        name,
+        ty,
+        of: Some(of),
+        optional: true,
+    }
+}
+
 const AVATAR: [Field; 3] = [
     has("uuid", Type::Uuid),
     may("name", Type::String),
@@ -100,9 +126,38 @@ const OBJECT: [Field; 4] = [
 ];
 const GROUP: [Field; 2] = [has("uuid", Type::Uuid), may("name", Type::String)];
 const SYSTEM: [Field; 1] = [has("name", Type::String)];
+const ITEM: [Field; 3] = [may("uuid", Type::Uuid), has("name", Type::String), has("type", Type::ItemType)];
+const EXPERIENCE: [Field; 2] = [has("uuid", Type::Uuid), may("name", Type::String)];
 
 const ENTITY_KINDS: [&str; 4] = ["avatar", "object", "group", "system"];
 const SENT_BY: [&str; 4] = ["operator", "handler", "rlv", "bot"];
+
+/// The names of `RequestKind`: the kinds of `perms`, and `multiple`.
+fn request_kinds() -> &'static [&'static str] {
+    static NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let kinds = perms::Kind::ALL.into_iter().map(RequestKind::One);
+        kinds.chain([RequestKind::Multiple]).map(RequestKind::name).collect()
+    })
+}
+
+/// The names of `ItemType`: every name `inventory::type_name` gives, with
+/// `other`, its name for a type it has none for, last.
+fn item_types() -> &'static [&'static str] {
+    static NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+    NAMES.get_or_init(|| {
+        let other = inventory::type_name(-1);
+        let mut names: Vec<&'static str> = Vec::new();
+        // An asset type is one byte on the wire.
+        for name in (0..=255).map(inventory::type_name) {
+            if name != other && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names.push(other);
+        names
+    })
+}
 
 impl Type {
     /// The type's name, as the operator writes and reads it.
@@ -124,6 +179,15 @@ impl Type {
             Type::Sender => "Sender",
             Type::Owner => "Avatar | Group",
             Type::Event => "event",
+            Type::Amount => "amount",
+            Type::RequestKind => "RequestKind",
+            Type::ItemType => "ItemType",
+            Type::Item => "Item",
+            Type::Experience => "Experience",
+            Type::Request => "Request",
+            // The only lists an event carries.
+            Type::List(Type::RequestKind) => "list<RequestKind>",
+            Type::List(_) => "list",
         }
     }
 
@@ -141,6 +205,8 @@ impl Type {
             Type::Object => &OBJECT,
             Type::Group => &GROUP,
             Type::System => &SYSTEM,
+            Type::Item => &ITEM,
+            Type::Experience => &EXPERIENCE,
             _ => &[],
         }
     }
@@ -159,6 +225,8 @@ impl Type {
         match self {
             Type::EntityKind => Some(&ENTITY_KINDS),
             Type::SentBy => Some(&SENT_BY),
+            Type::RequestKind => Some(request_kinds()),
+            Type::ItemType => Some(item_types()),
             _ => None,
         }
     }
@@ -180,11 +248,22 @@ impl Type {
         self != Type::Any && (self == wanted || wanted.members().contains(&self))
     }
 
-    /// Whether a filter test takes a value of this type on its left, and
+    /// Whether `==` and `!=` take a value of this type on their left, and
     /// a pause key one as a value: a scalar other than `any`, an enum, an
-    /// `Avatar`, an `Object` or a `Group`.
+    /// `Avatar`, an `Object`, a `Group` or an `Experience`.
     pub fn comparable(self) -> bool {
-        !matches!(self, Type::Any | Type::System | Type::Sender | Type::Owner | Type::Event)
+        !matches!(
+            self,
+            Type::Any | Type::System | Type::Sender | Type::Owner | Type::Event | Type::Item | Type::Request | Type::List(_)
+        )
+    }
+
+    /// The type of the values of a list.
+    pub fn element(self) -> Option<Type> {
+        match self {
+            Type::List(of) => Some(*of),
+            _ => None,
+        }
     }
 }
 
@@ -194,11 +273,31 @@ impl fmt::Display for Type {
     }
 }
 
-/// An event of the table: its name and its fields.
+/// An event of the table: its name, the type of the event as a whole,
+/// and its fields.
 #[derive(Debug, PartialEq)]
 pub struct EventDef {
     pub name: &'static str,
+    /// What `$ev` is in a handler for the event: a `Request` for a
+    /// `request` event, an `event` for every other.
+    pub ty: Type,
     fields: &'static [Field],
+}
+
+const fn plain(name: &'static str, fields: &'static [Field]) -> EventDef {
+    EventDef {
+        name,
+        ty: Type::Event,
+        fields,
+    }
+}
+
+const fn asking(name: &'static str, fields: &'static [Field]) -> EventDef {
+    EventDef {
+        name,
+        ty: Type::Request,
+        fields,
+    }
 }
 
 const fn im_fields(sender: Field) -> [Field; 6] {
@@ -228,36 +327,81 @@ const SENT_IM: [Field; 6] = [
 /// `placed` carries nothing of its own.
 const PLACED: [Field; 2] = [has("type", Type::String), has("time", Type::Time)];
 
+const KINDS: Type = Type::List(&Type::RequestKind);
+
+/// What every `request` event has, with its `sender`, and what the sort
+/// adds.
+const fn request_fields<const N: usize, const M: usize>(sender: Field, adds: [Field; N]) -> [Field; M] {
+    let common = [
+        has("type", Type::String),
+        has("time", Type::Time),
+        has("number", Type::Int),
+        has("kind", Type::RequestKind),
+        has("kinds", KINDS),
+        sender,
+        may("text", Type::String),
+    ];
+    assert!(M == common.len() + N);
+    let mut fields = [common[0]; M];
+    let mut at = 0;
+    while at < M {
+        fields[at] = if at < common.len() { common[at] } else { adds[at - common.len()] };
+        at += 1;
+    }
+    fields
+}
+
+const FROM_AVATAR: Field = narrowed("sender", Type::Avatar, Type::Sender);
+const FROM_OBJECT: Field = narrowed("sender", Type::Object, Type::Sender);
+
+const REQUEST_AVATAR: [Field; 7] = request_fields(FROM_AVATAR, []);
+const REQUEST_INVENTORY: [Field; 8] = request_fields(has("sender", Type::Sender), [has("item", Type::Item)]);
+/// The inviter is absent when the grid did not find them.
+const REQUEST_GROUP: [Field; 10] = request_fields(
+    narrowed_may("sender", Type::Avatar, Type::Sender),
+    [
+        has("group", Type::Group),
+        has("fee", Type::Amount),
+        has("inviter_name", Type::String),
+    ],
+);
+const REQUEST_SCRIPT: [Field; 9] = request_fields(FROM_OBJECT, [has("permissions", KINDS), has("granted", KINDS)]);
+const REQUEST_EXPERIENCE: [Field; 8] = request_fields(FROM_OBJECT, [has("experience", Type::Experience)]);
+/// The family: what every request has, and every field of a sort as one
+/// that only some of them carry.
+const REQUEST: [Field; 14] = request_fields(
+    may("sender", Type::Sender),
+    [
+        may("item", Type::Item),
+        may("group", Type::Group),
+        may("fee", Type::Amount),
+        may("inviter_name", Type::String),
+        may("permissions", KINDS),
+        may("granted", KINDS),
+        may("experience", Type::Experience),
+    ],
+);
+
 /// Every name a handler can be made for with the `handler` command: the
 /// events, and the families that stand for the events below them. The
-/// `state`, `moved`, `teleport`, `placement` and `request` events are not
-/// among them: they are for handlers written in Rust.
-static EVENTS: [EventDef; 7] = [
-    EventDef { name: "im", fields: &IM },
-    EventDef {
-        name: "im:avatar",
-        fields: &IM_AVATAR,
-    },
-    EventDef {
-        name: "im:object",
-        fields: &IM_OBJECT,
-    },
-    EventDef {
-        name: "im:system",
-        fields: &IM_SYSTEM,
-    },
-    EventDef {
-        name: "sent",
-        fields: &SENT_IM,
-    },
-    EventDef {
-        name: "sent:im",
-        fields: &SENT_IM,
-    },
-    EventDef {
-        name: "placed",
-        fields: &PLACED,
-    },
+/// `state`, `moved`, `teleport` and `placement` events are not among
+/// them: they are for handlers written in Rust.
+static EVENTS: [EventDef; 15] = [
+    plain("im", &IM),
+    plain("im:avatar", &IM_AVATAR),
+    plain("im:object", &IM_OBJECT),
+    plain("im:system", &IM_SYSTEM),
+    plain("sent", &SENT_IM),
+    plain("sent:im", &SENT_IM),
+    plain("placed", &PLACED),
+    asking("request", &REQUEST),
+    asking("request:tp", &REQUEST_AVATAR),
+    asking("request:tprequest", &REQUEST_AVATAR),
+    asking("request:friend", &REQUEST_AVATAR),
+    asking("request:inventory", &REQUEST_INVENTORY),
+    asking("request:group", &REQUEST_GROUP),
+    asking("request:script", &REQUEST_SCRIPT),
+    asking("request:experience", &REQUEST_EXPERIENCE),
 ];
 
 /// The event or family of this name.
@@ -300,12 +444,13 @@ impl EventDef {
     /// path is the event itself. The error names the step that no value
     /// there has.
     pub fn resolve(&self, path: &[String]) -> Result<Type, String> {
-        let mut at = (Type::Event, None);
+        let mut at = (self.ty, None);
         for step in path {
             let (ty, of) = at;
-            let fields = match ty {
-                Type::Event => self.fields,
-                ty => ty.fields(),
+            let whole = matches!(ty, Type::Event | Type::Request);
+            let fields = match whole {
+                true => self.fields,
+                false => ty.fields(),
             };
             let field = fields.iter().find(|field| field.name == step);
             at = match field {
@@ -314,7 +459,7 @@ impl EventDef {
                     let union = if ty.members().is_empty() { of } else { Some(ty) };
                     match union.and_then(|union| union_step(union, step)) {
                         Some(found) => (found, None),
-                        None if ty == Type::Event => return Err(format!("an `{}` event has no field `{step}`", self.name)),
+                        None if whole => return Err(format!("{} `{}` event has no field `{step}`", an(self.name), self.name)),
                         None if fields.is_empty() && union.is_none() => {
                             return Err(format!("{} `{ty}` has no fields, so no `{step}`", article(ty)))
                         }
@@ -327,6 +472,14 @@ impl EventDef {
             };
         }
         Ok(at.0)
+    }
+}
+
+/// `a` or `an` in front of an event's name.
+fn an(name: &str) -> &'static str {
+    match name.starts_with(['a', 'e', 'i', 'o', 'u']) {
+        true => "an",
+        false => "a",
     }
 }
 
@@ -378,9 +531,13 @@ pub enum Value {
     Duration(Duration),
     /// A moment, in seconds since 1970.
     Time(u64),
+    /// A sum of L$.
+    Amount(u32),
     /// A name of an enum, with the enum.
     Enum(Type, &'static str),
     Record(Record),
+    /// Values of one type, in order.
+    List(Vec<Value>),
     /// An avatar written by name: the full name in lower case, as
     /// `names::full_name` gives it.
     Name(String),
@@ -438,6 +595,19 @@ impl Value {
         })
     }
 
+    pub fn experience(uuid: Uuid, name: &str) -> Value {
+        Value::Record(Record {
+            ty: Type::Experience,
+            fields: vec![("uuid", Value::Uuid(uuid)), ("name", text_or_absent(name))],
+        })
+    }
+
+    /// The names of an enum as a list of its values.
+    fn kinds(kinds: &[perms::Kind]) -> Value {
+        let named = |kind: &perms::Kind| Value::Enum(Type::RequestKind, kind.name());
+        Value::List(kinds.iter().map(named).collect())
+    }
+
     pub fn is_absent(&self) -> bool {
         matches!(self, Value::Absent)
     }
@@ -465,9 +635,11 @@ impl Value {
             Value::Uuid(uuid) => uuid.to_string(),
             Value::Duration(duration) => format_duration(*duration),
             Value::Time(seconds) => seconds.to_string(),
+            Value::Amount(sum) => sum.to_string(),
             Value::Enum(_, name) => name.to_string(),
             Value::Name(name) => name.clone(),
             Value::Absent => "(absent)".to_string(),
+            Value::List(values) => values.iter().map(Value::show).collect::<Vec<_>>().join(", "),
             Value::Record(record) => {
                 let name = match record.field("name") {
                     Value::Text(name) => name.as_str(),
@@ -483,8 +655,8 @@ impl Value {
 }
 
 /// Whether two values are equal: of one type and the same. Texts letter
-/// for letter; an avatar, an object and a group by UUID, an object
-/// without a UUID being equal to nothing; an avatar written by name by
+/// for letter; an avatar, an object, a group and an experience by UUID,
+/// an object without a UUID being equal to nothing; an avatar written by name by
 /// its legacy name as `names::full_name` reads it. `None` when one of
 /// them is absent, or when an avatar is to be compared by a name the bot
 /// does not know: neither `==` nor `!=` holds then.
@@ -516,6 +688,7 @@ pub enum Key {
     Uuid(Uuid),
     Duration(Duration),
     Time(u64),
+    Amount(u32),
     Enum(&'static str),
 }
 
@@ -528,6 +701,7 @@ impl Key {
             Key::Uuid(uuid) => uuid.to_string(),
             Key::Duration(duration) => format_duration(*duration),
             Key::Time(seconds) => seconds.to_string(),
+            Key::Amount(sum) => sum.to_string(),
             Key::Enum(name) => name.to_string(),
         }
     }
@@ -543,17 +717,18 @@ pub fn key(value: &Value) -> Option<Key> {
         Value::Uuid(uuid) => Key::Uuid(*uuid),
         Value::Duration(duration) => Key::Duration(*duration),
         Value::Time(seconds) => Key::Time(*seconds),
+        Value::Amount(sum) => Key::Amount(*sum),
         Value::Enum(_, name) => Key::Enum(name),
         Value::Record(record) => match record.field("uuid") {
             Value::Uuid(uuid) => Key::Uuid(*uuid),
             _ => return None,
         },
-        Value::Name(_) | Value::Absent => return None,
+        Value::Name(_) | Value::List(_) | Value::Absent => return None,
     })
 }
 
 /// Reads a word of a command as a value of the type `ty`. An `Avatar` is
-/// a UUID or a name, an `Object` and a `Group` a UUID.
+/// a UUID or a name, an `Object`, a `Group` and an `Experience` a UUID.
 pub fn read(ty: Type, word: &str) -> Result<Value, String> {
     let not = |form: &str| format!("`{word}` is not {} `{ty}`: {form}", article(ty));
     match ty {
@@ -567,7 +742,13 @@ pub fn read(ty: Type, word: &str) -> Result<Value, String> {
         Type::Uuid => Uuid::parse_str(word).map(Value::Uuid).map_err(|_| not("a UUID")),
         Type::Duration => parse_duration(word).map(Value::Duration),
         Type::Time => Err("a `time` has no written form; it is compared with another `$` value only".to_string()),
-        Type::EntityKind | Type::SentBy => {
+        Type::Amount => {
+            let digits = !word.is_empty() && word.bytes().all(|byte| byte.is_ascii_digit());
+            let sum = word.parse::<u32>().ok().filter(|sum| digits && *sum <= MAX_AMOUNT);
+            sum.map(Value::Amount)
+                .ok_or_else(|| not(&format!("a sum of L$ in digits, from 0 to {MAX_AMOUNT}")))
+        }
+        Type::EntityKind | Type::SentBy | Type::RequestKind | Type::ItemType => {
             let names = ty.names().unwrap_or_default();
             match names.iter().find(|name| **name == word) {
                 Some(name) => Ok(Value::Enum(ty, name)),
@@ -591,7 +772,13 @@ pub fn read(ty: Type, word: &str) -> Result<Value, String> {
             Ok(uuid) => Ok(Value::group(uuid, "")),
             Err(_) => Err(not("a group is written as its UUID")),
         },
-        Type::System | Type::Sender | Type::Owner | Type::Event => Err(format!("{} `{ty}` has no written form", article(ty))),
+        Type::Experience => match Uuid::parse_str(word) {
+            Ok(uuid) => Ok(Value::experience(uuid, "")),
+            Err(_) => Err(not("an experience is written as its UUID")),
+        },
+        Type::System | Type::Sender | Type::Owner | Type::Event | Type::Item | Type::Request | Type::List(_) => {
+            Err(format!("{} `{ty}` has no written form", article(ty)))
+        }
     }
 }
 
@@ -605,9 +792,19 @@ pub fn read_key(ty: Type, word: &str) -> Result<Key, String> {
     key(&value).ok_or_else(|| format!("`{word}` cannot be a value of a pause key"))
 }
 
-fn article(ty: Type) -> &'static str {
+/// `a` or `an`, as the type's name asks for.
+pub fn article(ty: Type) -> &'static str {
     match ty {
-        Type::Int | Type::Avatar | Type::Object | Type::EntityKind | Type::Event | Type::Owner => "an",
+        Type::Int
+        | Type::Avatar
+        | Type::Object
+        | Type::EntityKind
+        | Type::Event
+        | Type::Owner
+        | Type::Amount
+        | Type::ItemType
+        | Type::Item
+        | Type::Experience => "an",
         _ => "a",
     }
 }
@@ -920,12 +1117,31 @@ pub struct Item {
     pub ty: &'static str,
 }
 
+impl Item {
+    fn value(&self) -> Value {
+        Value::Record(Record {
+            ty: Type::Item,
+            fields: vec![
+                ("uuid", self.uuid.map_or(Value::Absent, Value::Uuid)),
+                ("name", Value::Text(self.name.clone())),
+                ("type", Value::Enum(Type::ItemType, self.ty)),
+            ],
+        })
+    }
+}
+
 /// An experience a script asks the avatar to take part in.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Experience {
     pub uuid: Uuid,
     /// Its name, once the grid has told it.
     pub name: Option<String>,
+}
+
+impl Experience {
+    fn value(&self) -> Value {
+        Value::experience(self.uuid, self.name.as_deref().unwrap_or_default())
+    }
 }
 
 /// What a request asks for, as one value: its kind, or `multiple` for a
@@ -1006,6 +1222,53 @@ impl Request {
     /// The permissions a script asks for: the same as `kinds`.
     pub fn permissions(&self) -> &[perms::Kind] {
         &self.kinds
+    }
+
+    /// The kind and the `who` of the `accept` or `decline` command that
+    /// names this request: its first kind and `#` with its number, or
+    /// `group` and the group's UUID for an invitation, which those
+    /// commands name by its group.
+    pub fn command_words(&self) -> Option<(String, String)> {
+        match &self.asked {
+            Asked::Group { group, .. } => Some((perms::Kind::Group.name().to_string(), group.uuid.to_string())),
+            _ => {
+                let kind = self.kinds.first()?;
+                Some((kind.name().to_string(), format!("#{}", self.number)))
+            }
+        }
+    }
+
+    /// What a filter reads of the request beside its type and time.
+    fn fields(&self) -> Vec<(&'static str, Value)> {
+        let sender = match &self.sender {
+            Some(Sender::Avatar(avatar)) => avatar.value(),
+            Some(Sender::Object(object)) => object.value(),
+            Some(Sender::System(system)) => Value::system(&system.name),
+            None => Value::Absent,
+        };
+        let number = i64::try_from(self.number).unwrap_or(i64::MAX);
+        let mut fields = vec![
+            ("number", Value::Int(number)),
+            ("kind", Value::Enum(Type::RequestKind, self.kind().name())),
+            ("kinds", Value::kinds(&self.kinds)),
+            ("sender", sender),
+            ("text", self.text.as_deref().map_or(Value::Absent, text_or_absent)),
+        ];
+        match &self.asked {
+            Asked::Tp | Asked::TpRequest | Asked::Friend => {}
+            Asked::Inventory { item } => fields.push(("item", item.value())),
+            Asked::Group { group, fee, inviter_name } => fields.extend([
+                ("group", group.value()),
+                ("fee", Value::Amount(*fee)),
+                ("inviter_name", Value::Text(inviter_name.clone())),
+            ]),
+            Asked::Script { granted } => fields.extend([
+                ("permissions", Value::kinds(self.permissions())),
+                ("granted", Value::kinds(granted)),
+            ]),
+            Asked::Experience { experience } => fields.push(("experience", experience.value())),
+        }
+        fields
     }
 
     /// Who sent the request, as the operator log names them: an avatar
@@ -1167,15 +1430,17 @@ impl Event {
                 ("by", Value::Enum(Type::SentBy, sent.by.name())),
             ],
             Event::Placed { .. } => Vec::new(),
+            Event::Request(request) => request.fields(),
             // The table of the events has no types for what they carry.
-            Event::State(_) | Event::Moved(_) | Event::Teleport(_) | Event::Placement(_) | Event::Request(_) => return None,
+            Event::State(_) | Event::Moved(_) | Event::Teleport(_) | Event::Placement(_) => return None,
         };
         let mut all = vec![("type", Value::Text(self.name().to_string())), ("time", Value::Time(self.time()))];
         all.extend(fields);
-        Some(Record {
-            ty: Type::Event,
-            fields: all,
-        })
+        let ty = match self {
+            Event::Request(_) => Type::Request,
+            _ => Type::Event,
+        };
+        Some(Record { ty, fields: all })
     }
 }
 
@@ -1416,7 +1681,7 @@ mod tests {
         for name in ["im", "im:avatar", "im:object", "im:system", "sent", "sent:im"] {
             assert!(event(name).is_some(), "{name}");
         }
-        for name in ["request", "request:tp", "request:script", "sent:chat", "chat", "im:", "", "IM"] {
+        for name in ["request:money", "request:", "requests", "sent:chat", "chat", "im:", "", "IM"] {
             assert!(event(name).is_none(), "{name}");
         }
         let listed = event_names();
@@ -1728,9 +1993,20 @@ mod tests {
         for ty in [Type::String, Type::Time, Type::SentBy, Type::Avatar, Type::Object, Type::Group] {
             assert!(ty.comparable(), "{ty}");
         }
+        for ty in [Type::Amount, Type::RequestKind, Type::ItemType, Type::Experience] {
+            assert!(ty.comparable(), "{ty}");
+        }
         for ty in [Type::Any, Type::Sender, Type::System, Type::Owner, Type::Event] {
             assert!(!ty.comparable(), "{ty}");
         }
+        for ty in [Type::Item, Type::Request, KINDS] {
+            assert!(!ty.comparable(), "{ty}");
+        }
+        // A list is no value of the type it holds, and the other way round.
+        assert!(!KINDS.fits(Type::RequestKind) && !Type::RequestKind.fits(KINDS));
+        assert_eq!((KINDS.element(), Type::RequestKind.element()), (Some(Type::RequestKind), None));
+        assert!(Type::Experience.fits(Type::Experience) && !Type::Uuid.fits(Type::Experience));
+        assert!(!Type::Amount.fits(Type::Int) && !Type::Int.fits(Type::Amount));
     }
 
     #[test]
@@ -2127,12 +2403,12 @@ mod tests {
                 !covers("request:t", name) && !covers("im", name) && !covers("moved", name),
                 "{name}"
             );
-            // No handler can be made for it, and no filter can read it.
-            assert!(super::event(name).is_none(), "{name}");
+            // A handler can be made for it, and it is a request.
+            assert_eq!(super::event(name).map(|def| def.ty), Some(Type::Request), "{name}");
         }
         assert!(!covers("request:tp", "request:tprequest") && !covers("request:tp", "request"));
-        assert!(super::event("request").is_none() && !event_names().contains("request"));
-        assert_eq!(event.record(), None);
+        assert_eq!(super::event("request").map(|def| def.ty), Some(Type::Request));
+        assert_eq!(event.record().map(|record| record.ty), Some(Type::Request));
     }
 
     #[test]
@@ -2422,5 +2698,417 @@ mod tests {
             // The sender's own words are the ones the lists show.
             assert!(text.contains(&asked.sender.to_string()), "{text}: {}", asked.sender);
         }
+    }
+
+    // ------------------------------------- the types a request brings
+
+    #[test]
+    fn an_amount_is_written_in_digits() {
+        // Scenario "An amount" of "Scalar types".
+        assert_eq!(read(Type::Amount, "0"), Ok(Value::Amount(0)));
+        assert_eq!(read(Type::Amount, "250"), Ok(Value::Amount(250)));
+        assert_eq!(read(Type::Amount, "2147483647"), Ok(Value::Amount(2_147_483_647)));
+        let error = read(Type::Amount, "free").unwrap_err();
+        assert!(error.contains("`free`") && error.contains("`amount`"), "{error}");
+        for word in ["2147483648", "-1", "+5", "2.5", "L$5", ""] {
+            assert!(read(Type::Amount, word).is_err(), "{word}");
+        }
+        // Never with an `int`.
+        assert_eq!(equal(&Value::Amount(5), &Value::Int(5)), Some(false));
+        assert_eq!(equal(&Value::Amount(5), &Value::Amount(5)), Some(true));
+        assert_eq!(key(&Value::Amount(5)), Some(Key::Amount(5)));
+        assert_eq!(read_key(Type::Amount, "5"), Ok(Key::Amount(5)));
+        assert_eq!(
+            (Value::Amount(250).show(), Key::Amount(250).show()),
+            ("250".to_string(), "250".to_string())
+        );
+        assert_eq!(Type::Amount.to_string(), "amount");
+    }
+
+    #[test]
+    fn the_names_of_request_kind_and_item_type_come_from_the_code_that_has_them() {
+        let kinds = Type::RequestKind.names().expect("an enum");
+        let mut wanted: Vec<&str> = perms::Kind::ALL.iter().map(|kind| kind.name()).collect();
+        wanted.push("multiple");
+        assert_eq!(kinds, wanted);
+        for name in kinds {
+            assert_eq!(read(Type::RequestKind, name), Ok(Value::Enum(Type::RequestKind, name)));
+            assert!(RequestKind::parse(name).is_some(), "{name}");
+        }
+        let types = Type::ItemType.names().expect("an enum");
+        for asset_type in -300..=300 {
+            let name = inventory::type_name(asset_type);
+            assert!(types.contains(&name), "{asset_type}: {name}");
+        }
+        for name in ["notecard", "object", "folder", "landmark", "link", "other"] {
+            assert_eq!(read(Type::ItemType, name), Ok(Value::Enum(Type::ItemType, name)));
+        }
+        assert_eq!(types.iter().filter(|name| **name == "other").count(), 1);
+        assert_eq!(types.last(), Some(&"other"));
+        // A name outside the set is no value of the type.
+        let error = read(Type::RequestKind, "dance").unwrap_err();
+        assert!(error.contains("`dance`") && error.contains("`RequestKind`"), "{error}");
+        assert!(read(Type::RequestKind, "money").is_err() && read(Type::ItemType, "anim").is_err());
+        assert!(read(Type::ItemType, "Notecard").unwrap_err().contains("`ItemType`"));
+    }
+
+    #[test]
+    fn a_kind_of_request_is_one_kind_or_multiple() {
+        // Scenario "A kind of request" of "Enum types".
+        let anim = read(Type::RequestKind, "anim").unwrap();
+        let one = Event::Request(carried(ball_of(janes_owner()), script(0x10, None)));
+        assert_eq!(equal(&at(&one, "kind"), &anim), Some(true));
+        let both = Event::Request(carried(ball_of(janes_owner()), script(0x10 | 0x4, None)));
+        assert_eq!(at(&both, "kind"), Value::Enum(Type::RequestKind, "multiple"));
+        assert_eq!(equal(&at(&both, "kind"), &anim), Some(false));
+        assert_eq!(ty("request:script", "kind"), Ok(Type::RequestKind));
+    }
+
+    #[test]
+    fn a_type_of_item_is_one_of_the_inventorys_names() {
+        // Scenario "A type of item" of "Enum types".
+        let offered = Event::Request(carried(janes_own(), notecard(None, false)));
+        assert_eq!(ty("request:inventory", "item.type"), Ok(Type::ItemType));
+        let notecard = read(Type::ItemType, "notecard").unwrap();
+        assert_eq!(equal(&at(&offered, "item.type"), &notecard), Some(true));
+        assert_eq!(
+            equal(&at(&offered, "item.type"), &read(Type::ItemType, "object").unwrap()),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn an_experience_is_written_and_compared_by_its_uuid() {
+        // Scenario "Experience" of "Equality".
+        let asked = Event::Request(carried(ball_of(janes_owner()), script(0x1034, Some("Linden Realms"))));
+        assert_eq!(asked.name(), "request:experience");
+        assert_eq!(ty("request:experience", "experience"), Ok(Type::Experience));
+        let written = read(Type::Experience, &realms().to_string()).unwrap();
+        assert_eq!(equal(&at(&asked, "experience"), &written), Some(true));
+        let other = read(Type::Experience, &builders().to_string()).unwrap();
+        assert_eq!(equal(&at(&asked, "experience"), &other), Some(false));
+        // An experience is no group, whatever its UUID.
+        let group = read(Type::Group, &realms().to_string()).unwrap();
+        assert_eq!(equal(&at(&asked, "experience"), &group), Some(false));
+        assert!(read(Type::Experience, "Linden Realms").unwrap_err().contains("UUID"));
+        assert_eq!(key(&at(&asked, "experience")), Some(Key::Uuid(realms())));
+        assert_eq!(at(&asked, "experience.name"), text("Linden Realms"));
+        assert_eq!(at(&asked, "experience").show(), format!("Linden Realms <{}>", realms()));
+        assert_eq!(read_key(Type::Experience, &realms().to_string()), Ok(Key::Uuid(realms())));
+    }
+
+    #[test]
+    fn what_has_no_written_form_is_not_read() {
+        for ty in [Type::Item, Type::Request, KINDS] {
+            let error = read(ty, "x").unwrap_err();
+            assert!(error.contains("no written form") && error.contains(&format!("`{ty}`")), "{error}");
+        }
+        assert_eq!(KINDS.to_string(), "list<RequestKind>");
+        assert_eq!(Type::Request.to_string(), "Request");
+        assert_eq!(key(&Value::List(vec![Value::Int(1)])), None);
+        let kinds = Value::kinds(&[perms::Kind::Anim, perms::Kind::Controls]);
+        assert_eq!(kinds.show(), "anim, controls");
+    }
+
+    // ------------------------------------------- the rows of the requests
+
+    const REQUESTS: [&str; 7] = [
+        "request:tp",
+        "request:tprequest",
+        "request:friend",
+        "request:inventory",
+        "request:group",
+        "request:script",
+        "request:experience",
+    ];
+
+    #[test]
+    fn the_request_events_are_in_the_table() {
+        let listed = event_names();
+        for name in REQUESTS.into_iter().chain(["request"]) {
+            let def = super::event(name).expect(name);
+            assert!(listed.contains(&format!("`{name}`")), "{listed}");
+            // `$ev` is the request itself.
+            assert_eq!(def.resolve(&[]), Ok(Type::Request), "{name}");
+            assert_eq!(def.ty, Type::Request);
+        }
+        // An event of any other name is no request.
+        for name in ["im", "im:avatar", "sent", "sent:im", "placed"] {
+            assert_eq!(ty(name, ""), Ok(Type::Event), "{name}");
+        }
+        assert!(super::event("request:money").is_none());
+    }
+
+    #[test]
+    fn the_fields_of_a_request_have_their_types() {
+        // "Types of a request's fields".
+        for name in REQUESTS.into_iter().chain(["request"]) {
+            assert_eq!(ty(name, "type"), Ok(Type::String), "{name}");
+            assert_eq!(ty(name, "time"), Ok(Type::Time), "{name}");
+            assert_eq!(ty(name, "number"), Ok(Type::Int), "{name}");
+            assert_eq!(ty(name, "kind"), Ok(Type::RequestKind), "{name}");
+            assert_eq!(ty(name, "kinds"), Ok(KINDS), "{name}");
+            assert_eq!(ty(name, "text"), Ok(Type::String), "{name}");
+        }
+        assert_eq!(ty("request:inventory", "item"), Ok(Type::Item));
+        assert_eq!(ty("request:inventory", "item.uuid"), Ok(Type::Uuid));
+        assert_eq!(ty("request:inventory", "item.name"), Ok(Type::String));
+        assert_eq!(ty("request:group", "group"), Ok(Type::Group));
+        assert_eq!(ty("request:group", "group.uuid"), Ok(Type::Uuid));
+        assert_eq!(ty("request:group", "fee"), Ok(Type::Amount));
+        assert_eq!(ty("request:group", "inviter_name"), Ok(Type::String));
+        assert_eq!(ty("request:script", "permissions"), Ok(KINDS));
+        assert_eq!(ty("request:script", "granted"), Ok(KINDS));
+        assert_eq!(ty("request:experience", "experience.uuid"), Ok(Type::Uuid));
+        // What a sort does not carry, its event does not have.
+        let error = ty("request:tp", "fee").unwrap_err();
+        assert!(error.contains("`fee`") && error.contains("`request:tp`"), "{error}");
+        assert!(ty("request:script", "item").is_err() && ty("request:experience", "permissions").is_err());
+        // A list has no fields.
+        let error = ty("request:script", "permissions.first").unwrap_err();
+        assert!(error.contains("`first`") && error.contains("list<RequestKind>"), "{error}");
+    }
+
+    #[test]
+    fn the_sender_of_a_request_has_the_type_its_event_gives() {
+        // "Type of a request's sender".
+        for name in ["request:tp", "request:tprequest", "request:friend", "request:group"] {
+            assert_eq!(ty(name, "sender"), Ok(Type::Avatar), "{name}");
+            // A narrowed sender is a sender still.
+            assert_eq!(ty(name, "sender.person"), Ok(Type::Avatar), "{name}");
+            assert_eq!(ty(name, "sender.kind"), Ok(Type::EntityKind), "{name}");
+        }
+        for name in ["request:script", "request:experience"] {
+            assert_eq!(ty(name, "sender"), Ok(Type::Object), "{name}");
+            assert_eq!(ty(name, "sender.owner"), Ok(Type::Owner), "{name}");
+            assert_eq!(ty(name, "sender.person"), Ok(Type::Avatar), "{name}");
+        }
+        for name in ["request:inventory", "request"] {
+            assert_eq!(ty(name, "sender"), Ok(Type::Sender), "{name}");
+            assert_eq!(ty(name, "sender.Avatar"), Ok(Type::Avatar), "{name}");
+            assert_eq!(ty(name, "sender.person.uuid"), Ok(Type::Uuid), "{name}");
+        }
+        // Optional where an invitation's inviter may be absent.
+        let sender = |name: &str| {
+            let def = super::event(name).unwrap();
+            *def.fields.iter().find(|field| field.name == "sender").expect("a sender")
+        };
+        for name in ["request:group", "request"] {
+            assert!(sender(name).optional, "{name}");
+        }
+        for name in [
+            "request:tp",
+            "request:tprequest",
+            "request:friend",
+            "request:inventory",
+            "request:script",
+        ] {
+            assert!(!sender(name).optional, "{name}");
+        }
+        assert_eq!(sender("request:group").of, Some(Type::Sender));
+        assert_eq!(sender("request:experience").of, Some(Type::Sender));
+        // The inviter the grid did not find is absent.
+        let invited = Event::Request(request(&invitation(None, None, 0), &[], &nobody));
+        assert_eq!(at(&invited, "sender"), Value::Absent);
+        assert_eq!(at(&invited, "sender.uuid"), Value::Absent);
+    }
+
+    #[test]
+    fn the_family_request_has_every_field_of_its_events_as_an_optional_one() {
+        // "Fields of some events of a family".
+        let family = super::event("request").unwrap();
+        for name in REQUESTS {
+            let def = super::event(name).unwrap();
+            for field in def.fields {
+                let of_family = family.fields.iter().find(|known| known.name == field.name);
+                let of_family = of_family.unwrap_or_else(|| panic!("the family has no `{}` of {name}", field.name));
+                // What only some of them carry, or one of them at times
+                // only, is optional on the family.
+                let always = REQUESTS.iter().all(|other| {
+                    let other = super::event(other).unwrap();
+                    other.fields.iter().any(|known| known.name == field.name && !known.optional)
+                });
+                assert_eq!(of_family.optional, !always, "{name}: {}", field.name);
+                if field.name != "sender" {
+                    assert_eq!(of_family.ty, field.ty, "{name}: {}", field.name);
+                }
+            }
+        }
+        // And nothing that none of them carries.
+        for field in family.fields {
+            let carried = REQUESTS
+                .iter()
+                .any(|name| super::event(name).unwrap().fields.iter().any(|known| known.name == field.name));
+            assert!(carried, "{}", field.name);
+        }
+        // Scenario "No such field".
+        let error = ty("request", "price").unwrap_err();
+        assert!(error.contains("`price`") && error.contains("`request`"), "{error}");
+        assert_eq!(ty("request", "fee"), Ok(Type::Amount));
+        assert_eq!(ty("request", "item.type"), Ok(Type::ItemType));
+        assert_eq!(ty("request", "permissions"), Ok(KINDS));
+    }
+
+    // -------------------------------------------- the record of a request
+
+    /// One request of every sort, as its event.
+    fn one_of_every_sort() -> Vec<Event> {
+        let of = |sender: perms::Sender, ask: perms::Ask| Event::Request(carried(sender, ask));
+        vec![
+            of(janes_own(), tp("Join me in Ahern")),
+            of(janes_own(), perms::Ask::TpRequest { text: String::new() }),
+            of(janes_own(), friend("hello there")),
+            of(janes_own(), notecard(Some(Uuid::from_bytes([0x17; 16])), false)),
+            Event::Request(request(&invitation(Some(jane()), Some("Builders"), 250), &[], &nobody)),
+            Event::Request(request(
+                &perms::Request::new(ball_of(janes_owner()), script(0x10 | 0x4, None)),
+                &[perms::Kind::Controls],
+                &nobody,
+            )),
+            of(ball_of(janes_owner()), script(0x1034, Some("Linden Realms"))),
+        ]
+    }
+
+    #[test]
+    fn a_request_is_read_by_the_paths_of_its_fields() {
+        let events = one_of_every_sort();
+        let names: Vec<&str> = events.iter().map(Event::name).collect();
+        assert_eq!(names, REQUESTS);
+        let kind = |name: &'static str| Value::Enum(Type::RequestKind, name);
+        for (event, wanted) in events
+            .iter()
+            .zip(["tp", "tprequest", "friend", "inventory", "group", "multiple", "experience"])
+        {
+            let name = event.name();
+            assert_eq!(at(event, "type"), text(name));
+            assert_eq!(at(event, "time"), Value::Time(0), "{name}");
+            assert_eq!(at(event, "number"), Value::Int(0), "{name}");
+            assert_eq!(at(event, "kind"), kind(wanted), "{name}");
+            assert_eq!(event.record().unwrap().ty, Type::Request);
+            // Every field of the event's row that is not optional is there.
+            let def = super::event(name).unwrap();
+            for field in def.fields {
+                let value = at(event, field.name);
+                assert!(field.optional || !value.is_absent(), "{name}: {}", field.name);
+            }
+        }
+        let [tp, tprequest, friend, inventory, group, script, experience] = &events[..] else {
+            panic!("seven sorts")
+        };
+        assert_eq!(at(tp, "kinds"), Value::List(vec![kind("tp")]));
+        assert_eq!(at(tp, "text"), text("Join me in Ahern"));
+        assert_eq!(at(tp, "sender.uuid"), Value::Uuid(jane()));
+        assert_eq!(at(tp, "sender.name"), text("Jane Doe"));
+        assert_eq!(at(tp, "sender.kind"), Value::Enum(Type::EntityKind, "avatar"));
+        // One that says nothing has no text.
+        assert_eq!(at(tprequest, "text"), Value::Absent);
+        assert_eq!(at(friend, "text"), text("hello there"));
+        assert_eq!(at(inventory, "item.name"), text("Rules"));
+        assert_eq!(at(inventory, "item.type"), Value::Enum(Type::ItemType, "notecard"));
+        assert_eq!(at(inventory, "item.uuid"), Value::Uuid(Uuid::from_bytes([0x17; 16])));
+        assert_eq!(at(group, "group.uuid"), Value::Uuid(builders()));
+        assert_eq!(at(group, "group.name"), text("Builders"));
+        assert_eq!(at(group, "fee"), Value::Amount(250));
+        assert_eq!(at(group, "sender.uuid"), Value::Uuid(jane()));
+        assert_eq!(at(script, "kinds"), Value::List(vec![kind("anim"), kind("controls")]));
+        assert_eq!(at(script, "permissions"), at(script, "kinds"));
+        assert_eq!(at(script, "granted"), Value::List(vec![kind("controls")]));
+        assert_eq!(at(script, "sender.uuid"), Value::Uuid(ball()));
+        assert_eq!(at(script, "sender.person.uuid"), Value::Uuid(jane()));
+        assert_eq!(at(script, "sender.owner.kind"), Value::Enum(Type::EntityKind, "avatar"));
+        assert_eq!(at(experience, "experience.uuid"), Value::Uuid(realms()));
+        assert_eq!(at(experience, "sender.name"), text("Dance Ball"));
+    }
+
+    #[test]
+    fn an_objects_offer_does_not_say_which_item_it_is() {
+        // Scenario "Item of an object's offer" of "Who and what".
+        let vendor = perms::Sender::Object {
+            id: None,
+            name: "Vendor".to_string(),
+            owner: janes_owner(),
+        };
+        let offered = Event::Request(carried(vendor, notecard(None, true)));
+        assert_eq!(at(&offered, "item.name"), text("Rules"));
+        assert_eq!(at(&offered, "item.uuid"), Value::Absent);
+        assert_eq!(at(&offered, "sender.uuid"), Value::Absent);
+        assert_eq!(at(&offered, "sender.Avatar"), Value::Absent);
+        assert_eq!(at(&offered, "sender.person.uuid"), Value::Uuid(jane()));
+    }
+
+    #[test]
+    fn an_invitation_says_what_it_costs_and_who_invites() {
+        // Scenarios "A free invitation" and "The inviter's name" of "Types
+        // of a request's fields".
+        let free = Event::Request(request(&invitation(Some(jane()), Some("Builders"), 0), &[], &nobody));
+        let costly = Event::Request(request(&invitation(Some(jane()), Some("Builders"), 250), &[], &nobody));
+        let nothing = read(Type::Amount, "0").unwrap();
+        assert_eq!(equal(&at(&free, "fee"), &nothing), Some(true));
+        assert_eq!(equal(&at(&costly, "fee"), &nothing), Some(false));
+        let named = read(Type::String, "Jane Doe").unwrap();
+        assert_eq!(equal(&at(&free, "inviter_name"), &named), Some(true));
+        // The name is there whether the grid found the inviter or not.
+        let unfound = Event::Request(request(&invitation(None, None, 0), &[], &nobody));
+        assert_eq!(equal(&at(&unfound, "inviter_name"), &named), Some(true));
+        assert_eq!(at(&unfound, "group.name"), Value::Absent);
+    }
+
+    #[test]
+    fn a_field_of_one_sort_is_absent_on_the_others() {
+        // Scenario "A field of one sort" of "Fields of some events of a
+        // family".
+        let nothing = read(Type::Amount, "0").unwrap();
+        let free = Event::Request(request(&invitation(Some(jane()), None, 0), &[], &nobody));
+        assert_eq!(equal(&at(&free, "fee"), &nothing), Some(true));
+        let offer = Event::Request(carried_tp(""));
+        assert_eq!(at(&offer, "fee"), Value::Absent);
+        assert_eq!(equal(&at(&offer, "fee"), &nothing), None);
+        for field in ["item", "group", "inviter_name", "permissions", "granted", "experience", "item.type"] {
+            assert_eq!(at(&offer, field), Value::Absent, "{field}");
+        }
+        // Each sort carries its own and none of another's.
+        for event in one_of_every_sort() {
+            let def = super::event(event.name()).unwrap();
+            for field in super::event("request").unwrap().fields {
+                let carried = def.fields.iter().any(|known| known.name == field.name);
+                let absent = at(&event, field.name).is_absent();
+                assert!(carried || absent, "{}: {}", event.name(), field.name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_request_is_named_in_a_command_by_its_number_or_its_group() {
+        let mut waiting = perms::Waiting::default();
+        let asks = [
+            (janes_own(), tp(""), "tp"),
+            (janes_own(), perms::Ask::TpRequest { text: String::new() }, "tprequest"),
+            (janes_own(), friend(""), "friend"),
+            (janes_own(), notecard(None, false), "inventory"),
+            (ball_of(janes_owner()), script(0x10 | 0x4, None), "anim"),
+            (ball_of(janes_owner()), script(0x1034, Some("")), "experience"),
+        ];
+        for (place, (sender, ask, kind)) in asks.into_iter().enumerate() {
+            // Each from another avatar or object, so that all of them wait.
+            let sender = match sender {
+                perms::Sender::Avatar { name, .. } => perms::Sender::Avatar {
+                    id: Uuid::from_bytes([place as u8 + 1; 16]),
+                    name,
+                },
+                perms::Sender::Object { name, owner, .. } => perms::Sender::Object {
+                    id: Some(Uuid::from_bytes([place as u8 + 1; 16])),
+                    name,
+                    owner,
+                },
+                other => other,
+            };
+            waiting.push(perms::Request::new(sender, ask));
+            let number = place as u64 + 1;
+            let carried = request(waiting.get(number).expect("it waits"), &[], &nobody);
+            assert_eq!(carried.command_words(), Some((kind.to_string(), format!("#{number}"))));
+        }
+        // `accept group` names an invitation by its group.
+        let invited = request(&invitation(Some(jane()), Some("Builders"), 0), &[], &nobody);
+        assert_eq!(invited.command_words(), Some(("group".to_string(), builders().to_string())));
     }
 }

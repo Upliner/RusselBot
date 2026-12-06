@@ -1825,6 +1825,36 @@ mod tests {
         assert_eq!(listed, "greet\tim:avatar\tenabled\ngreet:pause\tsent:im\tenabled");
     }
 
+    #[test]
+    fn the_lists_of_the_startup_script_are_made_before_the_first_login() {
+        // Scenario "Lists from the start" of "Setting commands run before
+        // the first login", up to the login.
+        let head = |lines: &str| {
+            let mut config = parse(&base()).unwrap().config;
+            config.startup = startup::parse(lines).unwrap();
+            assert!(config.startup.iter().all(|line| startup::is_setting(&line.request)));
+            let handlers = russel_handlers::all(&config);
+            let mut bot = russel_core::bot::testing::bot_with(config, handlers);
+            let outcome = bot.startup_head(std::time::Instant::now());
+            (bot, outcome)
+        };
+        let (mut bot, outcome) = head(
+            "list trusted type Avatar\nlist trusted add \"Jane Doe\"\nhandler tp event request:tp\n\
+             handler tp filter add $ev.sender in trusted\nhandler tp action accept $ev\nhandler tp enable\n",
+        );
+        assert_eq!(outcome, Ok(()));
+        let ok = russel_core::bot::testing::ok;
+        assert_eq!(ok(&mut bot, "list"), "trusted\tAvatar\t1");
+        assert_eq!(ok(&mut bot, "list\ttrusted\tshow"), "trusted\tAvatar\t1\njane doe");
+        assert_eq!(ok(&mut bot, "handler\tlist"), "tp\trequest:tp\tenabled");
+        // Scenario "A value that does not read": a config error that names
+        // the line of `add`.
+        let (_, outcome) = head("list harmless type RequestKind\nlist harmless add dance\n");
+        let error = outcome.unwrap_err();
+        assert_eq!(error.line, 2);
+        assert!(error.reason.contains("`RequestKind`"), "{}", error.reason);
+    }
+
     fn perms_of(tables: &str) -> Rules {
         parse(&format!("{}{tables}", base())).unwrap().perms.clone()
     }

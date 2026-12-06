@@ -14,6 +14,8 @@ use russel_protocol::session::{self, SessionEvent};
 use std::time::Instant;
 use uuid::Uuid;
 
+mod requests;
+
 /// A bot that has not logged in, with the handlers `rslbot` gives its
 /// bot.
 fn rslbot(config: Config) -> Bot {
@@ -351,6 +353,26 @@ fn john_id() -> Uuid {
     Uuid::from_bytes([0x2b; 16])
 }
 
+/// An avatar offers the bot a teleport; `lure` tells the offers apart.
+fn teleport_offer(from: Uuid, name: &str, lure: u8) -> SessionEvent {
+    SessionEvent::TeleportOffer {
+        from,
+        name: name.to_string(),
+        lure: Uuid::from_bytes([lure; 16]),
+        text: String::new(),
+    }
+}
+
+/// An avatar offers the bot friendship.
+fn friendship_offer(from: Uuid, name: &str, transaction: u8) -> SessionEvent {
+    SessionEvent::FriendshipOffered {
+        from,
+        name: name.to_string(),
+        transaction: Uuid::from_bytes([transaction; 16]),
+        text: String::new(),
+    }
+}
+
 fn johns(text: &str) -> SessionEvent {
     im_from(john_id(), "John Roe", text)
 }
@@ -423,6 +445,16 @@ fn state_is_not_for_the_handler_command() {
     assert_eq!(ok(&mut bot, "handler\tlist"), "x\tim\tdisabled");
 }
 
+const REQUEST_EVENTS: [&str; 7] = [
+    "request:tp",
+    "request:tprequest",
+    "request:friend",
+    "request:inventory",
+    "request:group",
+    "request:script",
+    "request:experience",
+];
+
 #[test]
 fn requests_are_not_for_the_handler_command() {
     let mut bot = rslbot(full());
@@ -430,17 +462,45 @@ fn requests_are_not_for_the_handler_command() {
     let reason = refused(&mut bot, "handler\tx\tevent\tchat:say");
     assert!(reason.starts_with("`chat:say` is no event; the events are "), "{reason}");
     assert!(reason.contains("`im:avatar`") && reason.contains("`placed`"), "{reason}");
-    // Requests are not for the handler command: neither the family nor
-    // an event of it, and the list names none.
-    for name in ["request:tp", "request", "request:script", "request:experience"] {
+    // A name under `request` that is no event is refused, with a text
+    // that lists the events, the seven `request` events among them.
+    for name in ["request:money", "request:", "requests", "request:tp:now"] {
         let reason = refused(&mut bot, &format!("handler\tx\tevent\t{name}"));
         assert!(reason.starts_with(&format!("`{name}` is no event; the events are ")), "{reason}");
-        assert_eq!(reason.matches("request").count(), 1, "{reason}");
+        for event in REQUEST_EVENTS.into_iter().chain(["request"]) {
+            assert!(reason.contains(&format!("`{event}`")), "{name}: {reason}");
+        }
     }
     assert_eq!(ok(&mut bot, "handler\tlist"), "there are no handlers");
     // Neither is it one a pause can be started on.
     ok(&mut bot, "handler\tx\tevent\tim");
-    assert!(refused(&mut bot, "handler\tx\tpause\ton\trequest:tp").contains("`request:tp` is no event"));
+    assert!(refused(&mut bot, "handler\tx\tpause\ton\trequest:money").contains("`request:money` is no event"));
+}
+
+#[test]
+fn requests_are_for_the_handler_command() {
+    let mut bot = rslbot(full());
+    assert_eq!(
+        ok(&mut bot, "handler\tx\tevent\trequest:tp"),
+        "handler x: made, disabled, for request:tp"
+    );
+    assert_eq!(ok(&mut bot, "handler\ty\tevent\trequest"), "handler y: made, disabled, for request");
+    assert_eq!(ok(&mut bot, "handler\tlist"), "x\trequest:tp\tdisabled\ny\trequest\tdisabled");
+    // Every event of the family can have a handler of its own.
+    for (place, event) in REQUEST_EVENTS.into_iter().enumerate() {
+        ok(&mut bot, &format!("handler\th{place}\tevent\t{event}"));
+    }
+    // `x` is handed teleport offers only, and `y` every request that
+    // begins to wait.
+    bot.set_grid(FakeGrid::default());
+    for name in ["x", "y"] {
+        ok(&mut bot, &format!("handler\t{name}\taction\tim\t$ev.sender.person\tnoted"));
+        ok(&mut bot, &format!("handler\t{name}\tenable"));
+    }
+    hear(&mut bot, teleport_offer(jane_id(), "Jane Doe", 1));
+    assert_eq!(acted(&mut bot), ["x on request:tp", "y on request:tp"]);
+    hear(&mut bot, friendship_offer(jane_id(), "Jane Doe", 2));
+    assert_eq!(acted(&mut bot), ["y on request:friend"]);
 }
 
 #[test]
@@ -741,7 +801,7 @@ fn handlers_are_set_up_by_the_head_of_the_startup_script() {
     let error = head("handler greet event im:avatar\nhandler greet enable\n");
     assert_eq!(error.line, 2);
     assert!(error.reason.contains("action"), "{}", error.reason);
-    let error = head("# handlers\nhandler greet event request:tp\n");
+    let error = head("# handlers\nhandler greet event request:money\n");
     assert_eq!(error.line, 2);
     assert!(error.reason.contains("`im:avatar`"), "{}", error.reason);
     // An action of several commands is one quoted argument.

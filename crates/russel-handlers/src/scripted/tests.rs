@@ -2,6 +2,7 @@ use super::*;
 use russel_core::control::{request_line, split};
 use russel_core::events::testing::*;
 use russel_core::events::SentBy;
+use russel_core::handler::testing::Sight;
 use uuid::Uuid;
 
 /// The handlers with a stand-in for the bot: it carries out what they
@@ -14,6 +15,17 @@ struct Rig {
     done: Vec<(String, String, String, ImType)>,
     /// The texts of the instant messages the stand-in refuses.
     refused: Vec<&'static str>,
+    /// What the handlers are told when they ask the bot.
+    sight: Sight,
+    /// The `accept` and `decline` commands carried out: the handler and
+    /// the command as a line.
+    answers: Vec<(String, String)>,
+    /// What the stand-in answers such a command with, when it refuses.
+    refusal: Option<&'static str>,
+    /// The requests that wait at the stand-in, which numbers them, and
+    /// the number it gave last.
+    requests: russel_core::perms::Waiting,
+    numbered: u64,
 }
 
 impl Rig {
@@ -23,6 +35,41 @@ impl Rig {
             now: Instant::now(),
             done: Vec::new(),
             refused: Vec::new(),
+            sight: Sight::default(),
+            answers: Vec::new(),
+            refusal: None,
+            requests: russel_core::perms::Waiting::default(),
+            numbered: 0,
+        }
+    }
+
+    /// A request begins to wait: its event, with the number the bot
+    /// would give it. `granted` are the kinds RLV has the bot grant.
+    fn waits(&mut self, request: russel_core::perms::Request, granted: &[russel_core::perms::Kind]) -> Event {
+        self.requests.push(request);
+        self.numbered += 1;
+        let waiting = self.requests.get(self.numbered).expect("the request waits");
+        self.sight.waiting.push(self.numbered);
+        Event::Request(events::request(waiting, granted, &nobody))
+    }
+
+    /// Carries out `list LINE`, split as the startup script splits it.
+    fn list(&mut self, line: &str) -> Result<String, String> {
+        let args = split(&format!("list {line}")).unwrap();
+        match Request::decode(request_line(&args).as_bytes())? {
+            Request::List(request) => self.handlers.list_command(request),
+            other => panic!("{line}: not a list command: {other:?}"),
+        }
+    }
+
+    fn list_ok(&mut self, line: &str) -> String {
+        self.list(line).unwrap_or_else(|reason| panic!("list {line}: {reason}"))
+    }
+
+    fn list_err(&mut self, line: &str) -> String {
+        match self.list(line) {
+            Err(reason) => reason,
+            Ok(answer) => panic!("list {line}: expected an error, got: {answer}"),
         }
     }
 
@@ -54,9 +101,22 @@ impl Rig {
 
     /// Carries out what the handlers ask for until nothing more starts.
     fn carry_out(&mut self) {
-        while let Some(job) = self.handlers.next(self.now) {
-            let Request::Im { to, text, kind } = job.request else {
-                panic!("an action asked for {:?}", job.request);
+        while let Some(job) = self.handlers.next(&self.sight, self.now) {
+            assert_eq!(job.standing, Standing::Held);
+            let (to, text, kind) = match job.request {
+                Request::Im { to, text, kind } => (to, text, kind),
+                // An answer to a request: it no longer waits when the
+                // stand-in takes the answer.
+                Request::Accept { kind, who, pay } => {
+                    assert_eq!(pay, None, "an action pays nothing");
+                    self.answer(job.handler, "accept", &kind, who, &job.reply);
+                    continue;
+                }
+                Request::Decline { kind, who } => {
+                    self.answer(job.handler, "decline", &kind, who, &job.reply);
+                    continue;
+                }
+                other => panic!("an action asked for {other:?}"),
             };
             let answer = match self.refused.contains(&text.as_str()) {
                 true => Response::Error("the stand-in refuses it".to_string()),
@@ -67,9 +127,30 @@ impl Rig {
         }
     }
 
+    fn answer(&mut self, handler: String, verb: &str, kind: &str, who: Option<String>, reply: &mpsc::Sender<Response>) {
+        let who = who.expect("an action names the request");
+        self.answers.push((handler, format!("{verb} {kind} {who}")));
+        let answer = match self.refusal {
+            Some(reason) => Response::Error(reason.to_string()),
+            None => {
+                if let Some(number) = who.strip_prefix('#').and_then(|number| number.parse::<u64>().ok()) {
+                    self.sight.waiting.retain(|waits| *waits != number);
+                }
+                Response::Ok(None)
+            }
+        };
+        let _ = reply.send(answer);
+    }
+
     fn fire(&mut self, event: &Event) {
-        self.handlers.fire(event);
+        self.handlers.fire(event, &self.sight);
         self.carry_out();
+    }
+
+    /// The `accept` and `decline` commands carried out since the last
+    /// look, with the handlers that gave them.
+    fn answered(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.answers)
     }
 
     /// The texts of the instant messages sent since the last look, with
@@ -104,6 +185,9 @@ impl Rig {
             .to_string()
     }
 }
+
+mod lists;
+mod requests;
 
 const MINUTE: u64 = 60;
 const HOUR: u64 = 3600;
@@ -196,8 +280,8 @@ fn names_are_words_of_letters_digits_and_two_signs() {
 #[test]
 fn an_event_is_one_of_the_table() {
     let mut rig = Rig::new();
-    let reason = rig.err("x event request:tp");
-    assert!(reason.contains("`request:tp`") && reason.contains("`im:avatar`"), "{reason}");
+    let reason = rig.err("x event chat:say");
+    assert!(reason.contains("`chat:say`") && reason.contains("`im:avatar`"), "{reason}");
     assert!(reason.contains("`sent:im`"), "{reason}");
     assert_eq!(rig.ok("list"), "there are no handlers");
     rig.ok("x event sent:im");
@@ -948,7 +1032,7 @@ fn what_the_filter_or_a_pause_turns_away_is_not_counted() {
 fn the_firings_that_wait_are_dropped_with_the_limit() {
     let mut rig = greeting_with(&["greet rate limit 1"]);
     for number in 1..=4 {
-        rig.handlers.fire(&avatar(number));
+        rig.handlers.fire(&avatar(number), &rig.sight);
     }
     rig.carry_out();
     assert_eq!(rig.count(), 1);
@@ -1195,18 +1279,18 @@ fn a_refused_command_ends_the_action_unless_it_is_tried() {
 #[test]
 fn the_commands_of_an_action_run_one_at_a_time() {
     let mut rig = greeting_with(&["greet action \"im $ev.sender one\nim $ev.sender two\""]);
-    rig.handlers.fire(&janes("hi"));
-    let first = rig.handlers.next(rig.now).unwrap();
+    rig.handlers.fire(&janes("hi"), &rig.sight);
+    let first = rig.handlers.next(&rig.sight, rig.now).unwrap();
     assert!(matches!(&first.request, Request::Im { text, .. } if text == "one"));
     // The second waits for the answer to the first.
-    assert!(rig.handlers.next(rig.now).is_none());
+    assert!(rig.handlers.next(&rig.sight, rig.now).is_none());
     assert!(rig.handlers.in_flight());
     first.reply.send(Response::Ok(None)).unwrap();
-    let second = rig.handlers.next(rig.now).unwrap();
+    let second = rig.handlers.next(&rig.sight, rig.now).unwrap();
     assert!(matches!(&second.request, Request::Im { text, .. } if text == "two"));
     // A command nobody answers counts as refused.
     drop(second.reply);
-    assert!(rig.handlers.next(rig.now).is_none());
+    assert!(rig.handlers.next(&rig.sight, rig.now).is_none());
     assert!(!rig.handlers.in_flight());
     assert!(rig.log().last().unwrap().ends_with("two refused: the command got no answer"));
 }
@@ -1215,17 +1299,17 @@ fn the_commands_of_an_action_run_one_at_a_time() {
 fn a_firing_looks_at_its_pause_when_its_turn_comes() {
     let mut rig = greeting_with(&["greet pause period 2h", "greet pause key $ev.sender"]);
     // Two messages before the action for the first has been answered.
-    rig.handlers.fire(&janes("hi"));
-    rig.handlers.fire(&janes("hello?"));
-    rig.handlers.fire(&johns("hi"));
-    let first = rig.handlers.next(rig.now).unwrap();
-    assert!(rig.handlers.next(rig.now).is_none());
+    rig.handlers.fire(&janes("hi"), &rig.sight);
+    rig.handlers.fire(&janes("hello?"), &rig.sight);
+    rig.handlers.fire(&johns("hi"), &rig.sight);
+    let first = rig.handlers.next(&rig.sight, rig.now).unwrap();
+    assert!(rig.handlers.next(&rig.sight, rig.now).is_none());
     first.reply.send(Response::Ok(None)).unwrap();
     // Jane's second firing finds the pause; John's turn comes after it.
-    let third = rig.handlers.next(rig.now).unwrap();
+    let third = rig.handlers.next(&rig.sight, rig.now).unwrap();
     assert!(matches!(&third.request, Request::Im { to, .. } if *to == john().to_string()));
     third.reply.send(Response::Ok(None)).unwrap();
-    assert!(rig.handlers.next(rig.now).is_none());
+    assert!(rig.handlers.next(&rig.sight, rig.now).is_none());
     assert_eq!(rig.log().len(), 2);
 }
 
@@ -1289,16 +1373,16 @@ fn the_log_has_a_line_for_an_action_and_none_for_what_is_turned_away() {
 #[test]
 fn a_disabled_handler_ends_its_firing_after_the_command_in_flight() {
     let mut rig = greeting_with(&["greet action \"im $ev.sender one\nim $ev.sender two\""]);
-    rig.handlers.fire(&janes("hi"));
-    rig.handlers.fire(&johns("hi"));
-    let first = rig.handlers.next(rig.now).unwrap();
+    rig.handlers.fire(&janes("hi"), &rig.sight);
+    rig.handlers.fire(&johns("hi"), &rig.sight);
+    let first = rig.handlers.next(&rig.sight, rig.now).unwrap();
     rig.ok("greet disable");
     first.reply.send(Response::Ok(None)).unwrap();
-    assert!(rig.handlers.next(rig.now).is_none());
+    assert!(rig.handlers.next(&rig.sight, rig.now).is_none());
     assert!(!rig.handlers.in_flight());
     // Nothing of it is left when the handler is enabled again.
     rig.ok("greet enable");
-    assert!(rig.handlers.next(rig.now).is_none());
+    assert!(rig.handlers.next(&rig.sight, rig.now).is_none());
 }
 
 // ------------------------------------------------------- pause helper

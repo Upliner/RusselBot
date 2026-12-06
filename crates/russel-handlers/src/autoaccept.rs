@@ -7,7 +7,7 @@
 //! answers one in no other way than the operator can.
 
 #[cfg(test)]
-mod bot_tests;
+pub(crate) mod bot_tests;
 #[cfg(test)]
 mod tests;
 
@@ -135,15 +135,9 @@ impl Accepter {
             }
             return;
         }
-        let (kind, who) = match &request.asked {
-            // `accept group` names an invitation by its group.
-            Asked::Group { group, .. } => ("group".to_string(), group.uuid.to_string()),
-            _ => {
-                let Some(kind) = request.kinds.first() else {
-                    return;
-                };
-                (kind.name().to_string(), format!("#{}", request.number))
-            }
+        // The words every handler names a request with in a command.
+        let Some((kind, who)) = request.command_words() else {
+            return;
         };
         self.queue.push_back(Accept {
             described: request.describe(),

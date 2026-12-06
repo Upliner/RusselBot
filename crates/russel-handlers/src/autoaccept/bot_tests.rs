@@ -27,91 +27,91 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 use uuid::Uuid;
 
-const ANIM: i32 = 0x10;
-const ATTACH: i32 = 0x20;
-const CONTROLS: i32 = 0x4;
+pub(crate) const ANIM: i32 = 0x10;
+pub(crate) const ATTACH: i32 = 0x20;
+pub(crate) const CONTROLS: i32 = 0x4;
 /// Controls, animations, attaching and the teleport: what an experience
 /// asks for.
-const EXPERIENCE: i32 = 0x1034;
+pub(crate) const EXPERIENCE: i32 = 0x1034;
 
-fn jane() -> Uuid {
+pub(crate) fn jane() -> Uuid {
     Uuid::from_bytes([1; 16])
 }
 
-fn john() -> Uuid {
+pub(crate) fn john() -> Uuid {
     Uuid::from_bytes([9; 16])
 }
 
-fn ann() -> Uuid {
+pub(crate) fn ann() -> Uuid {
     Uuid::from_bytes([0xA1; 16])
 }
 
-fn ball() -> Uuid {
+pub(crate) fn ball() -> Uuid {
     Uuid::from_bytes([0xBA; 16])
 }
 
-fn other_ball() -> Uuid {
+pub(crate) fn other_ball() -> Uuid {
     Uuid::from_bytes([0xBB; 16])
 }
 
-fn group() -> Uuid {
+pub(crate) fn group() -> Uuid {
     Uuid::from_bytes([0x66; 16])
 }
 
-fn realms() -> Uuid {
+pub(crate) fn realms() -> Uuid {
     Uuid::from_bytes([0xE1; 16])
 }
 
-fn lure(byte: u8) -> Uuid {
+pub(crate) fn lure(byte: u8) -> Uuid {
     Uuid::from_bytes([byte; 16])
 }
 
 /// The script in an object: one per object here.
-fn script_of(object: Uuid) -> Uuid {
+pub(crate) fn script_of(object: Uuid) -> Uuid {
     Uuid::from_u128(object.as_u128() ^ 0xFF)
 }
 
-fn transaction(byte: u8) -> Uuid {
+pub(crate) fn transaction(byte: u8) -> Uuid {
     Uuid::from_bytes([byte; 16])
 }
 
-fn notecards() -> Uuid {
+pub(crate) fn notecards() -> Uuid {
     Uuid::from_bytes([0x70; 16])
 }
 
-fn calling_cards() -> Uuid {
+pub(crate) fn calling_cards() -> Uuid {
     Uuid::from_bytes([0x71; 16])
 }
 
 /// The attached collar that holds the restrictions here.
-fn collar() -> Uuid {
+pub(crate) fn collar() -> Uuid {
     Uuid::from_bytes([0xC0; 16])
 }
 
-fn invitation(byte: u8) -> Uuid {
+pub(crate) fn invitation(byte: u8) -> Uuid {
     Uuid::from_bytes([0x1D, byte, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
 }
 
-fn fishers() -> Uuid {
+pub(crate) fn fishers() -> Uuid {
     Uuid::from_bytes([0xAB; 16])
 }
 
 /// The groups the avatar is in on the tests of invitations.
-fn usual() -> Vec<Membership> {
+pub(crate) fn usual() -> Vec<Membership> {
     vec![
         member(builders(), "Builders", POWER_INVITE, true),
         member(dancers(), "Dancers", 0, true),
     ]
 }
 
-fn answered(answer: &Receiver<Response>) -> Option<String> {
+pub(crate) fn answered(answer: &Receiver<Response>) -> Option<String> {
     match answer.try_recv() {
         Ok(Response::Ok(text)) => text,
         other => panic!("expected an answer, got {other:?}"),
     }
 }
 
-fn error(answer: &Receiver<Response>) -> String {
+pub(crate) fn error(answer: &Receiver<Response>) -> String {
     match answer.try_recv() {
         Ok(Response::Error(reason)) => reason,
         other => panic!("expected an error, got {other:?}"),
@@ -120,22 +120,22 @@ fn error(answer: &Receiver<Response>) -> String {
 
 /// A bot that has not logged in, with the handlers `rslbot` gives its
 /// bot.
-fn rslbot(config: Config) -> Bot {
+pub(crate) fn rslbot(config: Config) -> Bot {
     let handlers = crate::all(&config);
     bot_with(config, handlers)
 }
 
 /// A bot on a stand-in for the simulator, with what a test drives it by
 /// and looks at.
-struct Rig {
-    bot: Bot,
-    now: Instant,
+pub(crate) struct Rig {
+    pub(crate) bot: Bot,
+    pub(crate) now: Instant,
     /// A handler after the others, which is handed the movements.
-    watcher: Recording,
+    pub(crate) watcher: Recording,
 }
 
 /// The events the watcher is handed: every movement and every request.
-const WATCHED: [&str; 10] = [
+pub(crate) const WATCHED: [&str; 10] = [
     "moved:tp",
     "moved:sit",
     "moved:stand",
@@ -150,28 +150,28 @@ const WATCHED: [&str; 10] = [
 
 impl Rig {
     /// A bot whose one handler holds the auto-accept rules, logged in.
-    fn new() -> Rig {
+    pub(crate) fn new() -> Rig {
         Rig::with(bare())
     }
 
     /// The same, with the rules of this config.
-    fn with(config: Config) -> Rig {
+    pub(crate) fn with(config: Config) -> Rig {
         let accepter = Accepter::from_config(&config);
         Rig::of(config, vec![Box::new(accepter)])
     }
 
     /// A bot with the handlers `rslbot` gives its bot.
-    fn rslbot(config: Config) -> Rig {
+    pub(crate) fn rslbot(config: Config) -> Rig {
         let handlers = crate::all(&config);
         Rig::of(config, handlers)
     }
 
     /// A bot with no handler of the program's.
-    fn bare_bot(config: Config) -> Rig {
+    pub(crate) fn bare_bot(config: Config) -> Rig {
         Rig::of(config, Vec::new())
     }
 
-    fn of(config: Config, mut handlers: Vec<Box<dyn Handler>>) -> Rig {
+    pub(crate) fn of(config: Config, mut handlers: Vec<Box<dyn Handler>>) -> Rig {
         let (watcher, watched) = recording("watcher", &WATCHED);
         handlers.push(watcher);
         let mut bot = bot_with(config, handlers);
@@ -188,32 +188,32 @@ impl Rig {
     }
 
     /// Logged in, in the usual groups.
-    fn listed() -> Rig {
+    pub(crate) fn listed() -> Rig {
         let mut rig = Rig::new();
         rig.list(usual());
         rig.told();
         rig
     }
 
-    fn grid(&mut self) -> &mut FakeGrid {
+    pub(crate) fn grid(&mut self) -> &mut FakeGrid {
         self.bot.grid_mut()
     }
 
-    fn commands(&mut self) -> &mut Commands {
+    pub(crate) fn commands(&mut self) -> &mut Commands {
         self.bot.commands_mut()
     }
 
-    fn hear(&mut self, event: SessionEvent) {
+    pub(crate) fn hear(&mut self, event: SessionEvent) {
         hear_at(&mut self.bot, event, self.now);
     }
 
-    fn command(&mut self, request: Request) -> Receiver<Response> {
+    pub(crate) fn command(&mut self, request: Request) -> Receiver<Response> {
         let (reply, answer) = mpsc::channel();
         let _ = self.bot.control(request, reply, self.now);
         answer
     }
 
-    fn accept(&mut self, kind: &str, who: Option<&str>) -> Receiver<Response> {
+    pub(crate) fn accept(&mut self, kind: &str, who: Option<&str>) -> Receiver<Response> {
         self.command(Request::Accept {
             kind: kind.to_string(),
             who: who.map(str::to_string),
@@ -221,14 +221,14 @@ impl Rig {
         })
     }
 
-    fn decline(&mut self, kind: &str, who: Option<&str>) -> Receiver<Response> {
+    pub(crate) fn decline(&mut self, kind: &str, who: Option<&str>) -> Receiver<Response> {
         self.command(Request::Decline {
             kind: kind.to_string(),
             who: who.map(str::to_string),
         })
     }
 
-    fn perms(&mut self, command: &str, kind: &str, who: &[&str]) -> Receiver<Response> {
+    pub(crate) fn perms(&mut self, command: &str, kind: &str, who: &[&str]) -> Receiver<Response> {
         let (kind, who) = (kind.to_string(), who.iter().map(|who| who.to_string()).collect());
         self.command(Request::Perms(match command {
             "autoaccept" => PermsRequest::Autoaccept { kind, who },
@@ -237,18 +237,18 @@ impl Rig {
     }
 
     /// `perms autoaccept KIND WHO...`, carried out.
-    fn allow(&mut self, kind: &str, who: &[&str]) {
+    pub(crate) fn allow(&mut self, kind: &str, who: &[&str]) {
         answered(&self.perms("autoaccept", kind, who));
         self.told();
     }
 
-    fn perms_status(&mut self) -> Vec<String> {
+    pub(crate) fn perms_status(&mut self) -> Vec<String> {
         let status = answered(&self.command(Request::Perms(PermsRequest::Status))).unwrap();
         status.lines().map(str::to_string).collect()
     }
 
     /// The requests that wait, as `perms status` shows them.
-    fn waiting(&mut self) -> Vec<String> {
+    pub(crate) fn waiting(&mut self) -> Vec<String> {
         self.perms_status()
             .into_iter()
             .filter(|line| line.starts_with("waiting:"))
@@ -256,31 +256,31 @@ impl Rig {
     }
 
     /// The fields of each line of `perms waiting`.
-    fn waiting_lines(&mut self) -> Vec<Vec<String>> {
+    pub(crate) fn waiting_lines(&mut self) -> Vec<Vec<String>> {
         let listing = answered(&self.command(Request::Perms(PermsRequest::Waiting))).unwrap_or_default();
         listing.lines().map(|line| line.split('\t').map(str::to_string).collect()).collect()
     }
 
     /// The numbers of the requests that wait.
-    fn numbers(&mut self) -> Vec<String> {
+    pub(crate) fn numbers(&mut self) -> Vec<String> {
         self.waiting_lines().into_iter().map(|fields| fields[0].clone()).collect()
     }
 
     /// What the simulator was asked for since the last call.
-    fn calls(&mut self) -> Vec<Call> {
+    pub(crate) fn calls(&mut self) -> Vec<Call> {
         std::mem::take(&mut self.grid().calls)
     }
 
     /// The lines written to the operator log since the last call, the
     /// bot's and the handlers' in the order they were written, after a
     /// pass of the main loop.
-    fn told(&mut self) -> Vec<String> {
+    pub(crate) fn told(&mut self) -> Vec<String> {
         pass(&mut self.bot, self.now);
         commands::take_log()
     }
 
     /// The movements that began since the last call.
-    fn moves(&mut self) -> Vec<Moved> {
+    pub(crate) fn moves(&mut self) -> Vec<Moved> {
         let moved = |event| match event {
             Event::Moved(moved) => Some(moved),
             _ => None,
@@ -289,13 +289,13 @@ impl Rig {
     }
 
     /// Whether a movement began since the last call.
-    fn moved(&mut self) -> bool {
+    pub(crate) fn moved(&mut self) -> bool {
         !self.moves().is_empty()
     }
 
     /// The `request` events that fired since the last call, by name and
     /// number.
-    fn fired(&mut self) -> Vec<(&'static str, u64)> {
+    pub(crate) fn fired(&mut self) -> Vec<(&'static str, u64)> {
         let events = self.watcher.events();
         let request = |event: &Event| match event {
             Event::Request(request) => Some((event.name(), request.number)),
@@ -304,7 +304,7 @@ impl Rig {
         events.iter().filter_map(request).collect()
     }
 
-    fn offer(&mut self, from: Uuid, name: &str, lure: Uuid) {
+    pub(crate) fn offer(&mut self, from: Uuid, name: &str, lure: Uuid) {
         self.hear(SessionEvent::TeleportOffer {
             from,
             name: name.to_string(),
@@ -314,7 +314,7 @@ impl Rig {
     }
 
     /// A script in `object`, which says Jane Doe owns it, asks.
-    fn asks(&mut self, object: Uuid, permissions: i32) {
+    pub(crate) fn asks(&mut self, object: Uuid, permissions: i32) {
         self.hear(SessionEvent::PermissionRequest {
             object,
             item: script_of(object),
@@ -326,7 +326,7 @@ impl Rig {
     }
 
     /// The simulator says who owns `object`.
-    fn owned(&mut self, object: Uuid, owner: Uuid, group: Uuid) {
+    pub(crate) fn owned(&mut self, object: Uuid, owner: Uuid, group: Uuid) {
         self.hear(SessionEvent::ObjectOwner {
             object,
             owner,
@@ -337,7 +337,7 @@ impl Rig {
 
     /// A script in an object of Jane Doe's asks, and the simulator
     /// confirms the owner.
-    fn janes_asks(&mut self, object: Uuid, permissions: i32) {
+    pub(crate) fn janes_asks(&mut self, object: Uuid, permissions: i32) {
         self.asks(object, permissions);
         self.owned(object, jane(), Uuid::nil());
         self.grid().calls.retain(|call| !matches!(call, Call::OwnerOf(_)));
@@ -345,7 +345,7 @@ impl Rig {
 
     /// An offer of a notecard. An avatar's offer says which item it is;
     /// an object's does not.
-    fn gives(&mut self, from: Uuid, name: &str, from_object: bool, from_group: bool, byte: u8) {
+    pub(crate) fn gives(&mut self, from: Uuid, name: &str, from_object: bool, from_group: bool, byte: u8) {
         let offer = InventoryOffer {
             from,
             name: name.to_string(),
@@ -360,32 +360,32 @@ impl Rig {
     }
 
     /// The one inventory job handed over since the last call.
-    fn job(&mut self) -> (u64, What) {
+    pub(crate) fn job(&mut self) -> (u64, What) {
         match &std::mem::take(&mut self.grid().jobs)[..] {
             [(id, _, what)] => (*id, what.clone()),
             other => panic!("expected one inventory job, got {other:?}"),
         }
     }
 
-    fn answer(&mut self, id: u64, result: Result<Outcome, Failed>) {
+    pub(crate) fn answer(&mut self, id: u64, result: Result<Outcome, Failed>) {
         inventory_answered(&mut self.bot, id, result);
     }
 
     /// The inventory worker says where notecards go.
-    fn files(&mut self) {
+    pub(crate) fn files(&mut self) {
         let (id, what) = self.job();
         assert_eq!(what, What::SystemFolder(inventory::ASSET_NOTECARD));
         self.answer(id, Ok(Outcome::Folder(notecards())));
     }
 
     /// The inventory worker says where the folder of this type is.
-    fn finds(&mut self, folder_type: i32, folder: Uuid) {
+    pub(crate) fn finds(&mut self, folder_type: i32, folder: Uuid) {
         let (id, what) = self.job();
         assert_eq!(what, What::FolderOfType(folder_type));
         self.answer(id, Ok(Outcome::Folder(folder)));
     }
 
-    fn janes_name(&mut self) {
+    pub(crate) fn janes_name(&mut self) {
         let names = Names {
             legacy: "Jane Doe".to_string(),
             display: "Jane".to_string(),
@@ -395,16 +395,16 @@ impl Rig {
 
     /// The requests the grid has not said in time who is behind begin to
     /// wait with what is known.
-    fn decide_late(&mut self) {
+    pub(crate) fn decide_late(&mut self) {
         requests_due(&mut self.bot, self.now);
     }
 
-    fn advance(&mut self, seconds: u64) {
+    pub(crate) fn advance(&mut self, seconds: u64) {
         self.now += Duration::from_secs(seconds);
         self.decide_late();
     }
 
-    fn befriends(&mut self, from: Uuid, name: &str, byte: u8) {
+    pub(crate) fn befriends(&mut self, from: Uuid, name: &str, byte: u8) {
         self.hear(SessionEvent::FriendshipOffered {
             from,
             name: name.to_string(),
@@ -413,7 +413,7 @@ impl Rig {
         });
     }
 
-    fn asks_to_come(&mut self, from: Uuid, name: &str) {
+    pub(crate) fn asks_to_come(&mut self, from: Uuid, name: &str) {
         self.hear(SessionEvent::TeleportRequested {
             from,
             name: name.to_string(),
@@ -423,7 +423,7 @@ impl Rig {
 
     /// A script in `object`, which says Jane Doe owns it, asks the
     /// avatar to take part in `experience`.
-    fn invites_into(&mut self, object: Uuid, permissions: i32, experience: Uuid) {
+    pub(crate) fn invites_into(&mut self, object: Uuid, permissions: i32, experience: Uuid) {
         self.hear(SessionEvent::PermissionRequest {
             object,
             item: script_of(object),
@@ -434,12 +434,12 @@ impl Rig {
         });
     }
 
-    fn named(&mut self, experience: Uuid, name: Option<&str>) {
+    pub(crate) fn named(&mut self, experience: Uuid, name: Option<&str>) {
         russel_core::bot::testing::experience_named(&mut self.bot, experience, name);
     }
 
     /// The collar sets these restrictions.
-    fn hold(&mut self, texts: &[&str]) {
+    pub(crate) fn hold(&mut self, texts: &[&str]) {
         for text in texts {
             let (behaviour, option) = match text.split_once(':') {
                 Some((behaviour, option)) => (behaviour, Some(option)),
@@ -449,15 +449,15 @@ impl Rig {
         }
     }
 
-    fn lift_all(&mut self) {
+    pub(crate) fn lift_all(&mut self) {
         self.grid().kept.reset();
     }
 
-    fn list(&mut self, groups: Vec<Membership>) {
+    pub(crate) fn list(&mut self, groups: Vec<Membership>) {
         self.hear(SessionEvent::Groups(groups));
     }
 
-    fn invited(&mut self, group: Uuid, id: Uuid, inviter: &str, fee: i32) {
+    pub(crate) fn invited(&mut self, group: Uuid, id: Uuid, inviter: &str, fee: i32) {
         self.hear(SessionEvent::GroupInvitation {
             group,
             id,
@@ -467,19 +467,19 @@ impl Rig {
         });
     }
 
-    fn profile(&mut self, profile: Profile) {
+    pub(crate) fn profile(&mut self, profile: Profile) {
         self.hear(SessionEvent::GroupProfile(profile));
     }
 
     /// The grid finds no avatar for the search with this query but those
     /// given.
-    fn found(&mut self, query: Uuid, avatars: &[(Uuid, String)]) {
+    pub(crate) fn found(&mut self, query: Uuid, avatars: &[(Uuid, String)]) {
         self.bot.avatars_found(query, avatars, self.now);
     }
 
     /// An invitation of Jane Doe into `Fishers`, whose group the grid
     /// has named and whose inviter it has found, or has not.
-    fn invited_into_fishers(&mut self, byte: u8, fee: i32, inviter_found: bool) {
+    pub(crate) fn invited_into_fishers(&mut self, byte: u8, fee: i32, inviter_found: bool) {
         self.invited(fishers(), invitation(byte), "Jane Doe", fee);
         let calls = self.calls();
         let query = calls.iter().find_map(|call| match call {
@@ -1146,7 +1146,7 @@ fn the_configs_perms_are_the_rules_the_bot_starts_with() {
     assert!(ok(&mut bot, "perms\tstatus").starts_with("tp: none\ninventory: none\n"));
 }
 
-const JANE_OBJECT: &str = "01234567-9abc-defe-dcba-987654321000";
+pub(crate) const JANE_OBJECT: &str = "01234567-9abc-defe-dcba-987654321000";
 
 #[test]
 fn the_head_of_the_script_sets_what_the_deprecated_keys_set() {

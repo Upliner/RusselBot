@@ -92,7 +92,7 @@ pub fn parse(text: &str) -> Result<Vec<Line>, ScriptError> {
 /// carried out before the first login.
 pub fn is_setting(request: &Request) -> bool {
     match request {
-        Request::Perms(_) | Request::Autoreply(_) | Request::Handler(_) | Request::Xmpp(_) => true,
+        Request::Perms(_) | Request::Autoreply(_) | Request::Handler(_) | Request::List(_) | Request::Xmpp(_) => true,
         Request::Rlv(rlv) => !matches!(rlv, RlvRequest::Cmd(_)),
         _ => false,
     }
@@ -403,6 +403,13 @@ mod tests {
             "xmpp disable local",
             "xmpp objects channel",
             "xmpp status",
+            "list",
+            "list trusted type Avatar",
+            "list trusted add \"Jane Doe\"",
+            "list trusted remove jane.doe",
+            "list trusted clear",
+            "list trusted show",
+            "list trusted delete",
         ] {
             assert!(is_setting(&requests(line)[0]), "{line}");
         }

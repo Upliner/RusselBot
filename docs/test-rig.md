@@ -2152,3 +2152,83 @@ relay's script repeats what the bot says on channel 77, which would do
 it, and was not attached in this run), and a bot without the auto-accept
 handler, which `rslbot` cannot be started as. All of these are
 unit-tested. Nothing of this has been tried on Second Life.
+
+## Scripted handlers for requests
+
+Run on 2026-12-06 after the `request` events became events a scripted
+handler can be made for (`add-scripted-requests`): the `list` command,
+the filter tests `in` and `not in` with `$friends`, and `accept $ev` and
+`decline $ev` in an action. An operator is to notice the lines `handler
+NAME: <request>: accepted` and `: declined`, and that a request a
+handler answered has no line saying that it waits. The debug build, the
+seat and the two asker boxes left in `Target` by earlier runs, and
+`Rig Owner` as the second avatar through `listen.py`, `friend.py`,
+`asker.py` and `group.py`; `ctl` is `rslbot ctl` on the run's own
+socket. The friendship of the two accounts was made with `friend.py
+make` before the bot was started.
+
+Items 584 to 589 were run with the config of item 1 plus `socket = true`
+and this startup script, which is the example of the README's
+"Requests" with `Rig Owner` in the place of `Jane Doe`:
+
+```toml
+startup = '''
+list trusted type Avatar
+list trusted add "Rig Owner"
+list harmless type RequestKind
+list harmless add anim controls
+handler tp event request:tp
+handler tp filter add $ev.sender in $friends
+handler tp action accept $ev
+handler tp enable
+handler scripts event request:script
+handler scripts filter add $ev.permissions in harmless
+handler scripts filter add $ev.sender.person in trusted
+handler scripts action accept $ev
+handler scripts enable
+handler nofriends event request:friend
+handler nofriends action decline $ev
+handler nofriends enable
+persist cur cfg
+'''
+```
+
+| # | Inject | Expected | Result (2026-12-06, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 584 | The start of the bot | The lists and the handlers are made before the login, and the list of friends is there with it | Pass: `control: list trusted: made, of the type Avatar`, `control: list trusted: added 1 value; it holds 1 value`, the same two for `harmless` with `added 2 values`, each handler `enabled`, all before `logging in as Sit Bot`; then `the grid lists 1 friend of the avatar` |
+| 585 | A friend's offer: `listen.py 16 offer=5`; `ctl status`; `ctl perms waiting` | The handler `tp` accepts it; the avatar goes, in manual mode; no line that the offer waits | Pass: `handler tp: acting on request:tp`, `placement: manual; ...`, `teleport arrived`, then `handler tp: teleport offer from Rig Owner <uuid>: accepted`, which comes when the teleport has ended; `seat: none`, `mode: manual`; nothing waits. `ctl home` sits again |
+| 586 | The rules first: `ctl perms autoaccept tp all`; `listen.py 16 offer=5`; `ctl handler tp show`; `ctl perms revoke tp all`; `ctl home` | The rules accept the offer, and the scripted handler writes no line | Pass: `autoaccept: teleport offer from Rig Owner <uuid>: accepted` and no line of `handler tp`; `handler tp: enabled` with `running: 0` |
+| 587 | Harmless permissions: `ctl say /78 ask 16`; `ctl say /78 ask 20`; `ctl say /78 ask 48`; `ctl perms waiting` | Animations, and animations with controls, are accepted through `$ev.permissions in harmless`; a request that adds `attach` waits | Pass: `handler scripts: acting on request:script` and `handler scripts: permission request (anim) from Asker box <uuid> of Rig Owner <uuid>: accepted`, the box saying `granted: 16`; for `ask 20` the line `autoaccept: permission request (anim, controls) ...: anim is not auto-accepted for it` of the rules, which a request of several kinds gets, and then `handler scripts: ... (anim, controls) ...: accepted` and `granted: 20`; for `ask 48` the same line of the rules and `permission request (anim, attach) ...: waits; \`rslbot ctl accept anim\` accepts it`, as request 5 with `anim,attach`. The avatar stays seated, `mode: holding` |
+| 588 | A stranger's offer: `friend.py end`; `listen.py 14 offer=4`; `ctl perms waiting` | The bot hears that the friendship ended; `$ev.sender in $friends` does not hold, and the offer waits | Pass: `<uuid> ended the friendship with the avatar`; `teleport offer from Rig Owner <uuid>: waits; \`rslbot ctl accept tp\` accepts it` and no line of `handler tp`; request 6 in `perms waiting` |
+| 589 | A friendship offer: `friend.py offer be my friend`; `ctl perms waiting`; `ctl friends` | The handler `nofriends` declines it, and the other viewer is told | Pass: `handler nofriends: acting on request:friend` and `handler nofriends: friendship offer from Rig Owner <uuid>: declined`, with no `control: decline` line; the helper prints `declined`; no friendship offer waits and `friends` prints nothing. See item 590 for the first run |
+| 590 | Item 589 with the helper as it was | The helper prints `declined` | The helper printed `no answer within a minute`, while the bot's log had the two lines of item 589. `friend.py offer` read and threw away whatever came in the two seconds after its offer, and a handler's answer comes within the second; with `nofriends` disabled and `ctl decline friend` given 14 seconds after the offer, the same helper printed `declined`. The helper now waits for the answer from the moment it has offered (`offer_friendship(..., settle=0)`), and item 589 was run again with it. Not a matter of the bot |
+| 591 | An invitation: `ctl handler clubs event request:group`, `filter add $ev.fee == 0`, `action accept $ev`, `enable`; `group.py create Free open`; `group.py create Dancers fee=250 open`; `group.py invite Free`; `group.py invite Dancers`; `ctl group list` | The free invitation is accepted by the handler; one with a fee would wait | The first passes: `handler clubs: acting on request:group`, `groups: the avatar is in "Free" <uuid> now`, `handler clubs: invitation from Rig Owner <uuid> into "Free" <uuid>: accepted`. The second cannot be shown here: Groups V2 tells the invited avatar that there is no cost whatever the group's fee is (see [Groups](#groups)), so the invitation into `Dancers` had `fee` 0, passed the test and was accepted in the same way |
+
+Items 592 to 596 were run with the same build and no scripted handler:
+the config and the two `perms` tables of [Permission
+requests](#permission-requests), a `[web]` table on `127.0.0.1:8765`,
+and `--verbose`. They are the items of [Auto-accept as a
+handler](#auto-accept-as-a-handler), whose results are the ones to
+compare with.
+
+| # | Inject | Expected | Result (2026-12-06, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 592 | Items 569, 570, 572 and 573: items 125 to 141 of [Permission requests](#permission-requests) | As recorded there | Pass, line for line: the `autoaccept:` lines of the requests the rules accept (126, 130 to 135, 137), the two lines for `ask 20` (128), the debit request refused (129), every answer and status of `perms autoaccept` and `perms revoke` (130 to 132, 136), the newer request of a script in the older's place (133), the offers of the two boxes waiting with their owner's name and accepted on command (136), `answer 5 from Sit Bot` (135), the teleport offers (137 to 139), the rules kept and nothing waiting after `kick user Sit Bot bye` (140), and the inventory offer accepted from `Home` (141) |
+| 593 | Items 574 to 577: the numbers, and `acceptpermission`, `denypermission`, `accepttp` and `tplure` held by the operator | As recorded | Pass: `accepted for RLV, which holds \`acceptpermission\``, `dropped: denypermission, held by the operator`, `refused by RLV: denypermission, ...` with status 1, `accepted for RLV, which holds \`accepttp\`` with `mode: manual`, `dropped: tplure, held by the operator` with `mode: holding`; requests 26 and 27 began to wait with the offer accepted for `accepttp` and the dropped ones between them and no number left out |
+| 594 | Item 578: the invitations into `Builders`, `Free` and `Closed` | As recorded | Pass: the invitation into `Builders` waits and is in `group invitations` and `perms status`, `accept group builders` answers `joined "Builders" <uuid>, invited by Rig Owner <uuid>`; `autoaccept: invitation from Rig Owner <uuid> into "Free" <uuid>: accepted`; `declined the invitation of Rig Owner <uuid> into "Closed" <uuid>` and none waits |
+| 595 | Items 579 and 581: the friendship offers and the requests to be teleported from the socket; a script's two requests and its inventory offer | As recorded | Pass: `hello there` on the line of the waiting offer, `accept friend` and the helper's `accepted`, `Rig Owner` `online`; `decline friend` and the helper's `declined`; `accept tprequest '#33'` and the helper's `teleport offer: "Join me in Target"`; with the rule `autoaccept: request of Rig Owner <uuid> to be teleported here: accepted`; `decline tprequest` and `no teleport offer within a minute`; one request of the script waiting, declined by its number; `accepted script 'Asker script'. ...` |
+| 596 | Items 580 and 582: the page in the desktop app's browser, with a teleport offer, a script's request for animations and controls, and an object's inventory offer waiting | As recorded | Pass: the labels of IM, Dialogs and Inventory marked; `Rig Owner offers a teleport.`, `Join me, unasked`, Accept and Decline, and after "Decline" `The offer was declined.` and the IM mark gone; `#40 Asker box`, `owned by Rig Owner`, `The script wants to animate the avatar and to take the avatar's controls.`, and after "Accept" `No dialog waits.`; the offer's row above the tree, gone after "Decline", with `Asker script` in the Trash; `control: decline tp`, `control: accept anim` and `control: decline inventory` in the log. With `perms autoaccept anim all` the next request is accepted by the rules, the Dialogs tab says `No dialog waits.` and `perms waiting` prints nothing |
+| 597 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-scripted-requests --strict`; `cargo tree -p russel-core` | All pass; `russel-core` depends on `russel-protocol` alone; the default build runs the tests of before and the new ones | Pass: 1991 tests in the default build, 1 of them ignored (1884 before the change), 881 in `russel-core`, 388 in `russel-handlers`, 125 in `russel-bot`, 90 in `russel-web` and 124 in `russel-xmpp`; 107, 116 and 118 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy`; `cargo tree -p russel-core` lists `russel-protocol` and no other crate of the workspace |
+
+Not covered on this rig: an invitation with a fee, which Groups V2 does
+not send (item 591), and so that an action pays nothing; `$groups`, for
+want of an object owned by a group and of an invitation into a group
+the avatar is in already; `$friends` and `$groups` while the bot does
+not know them, which takes an event between the login and the grid's
+list of groups; a request of an experience and the `item` of an
+inventory offer in a filter; a handler's `accept` held back by a
+restriction, such as `unsit` on a seated avatar; two scripted handlers
+for one request; a request the
+operator answers while an action runs; and the `list` command through
+the XMPP control contact and the Console tab. All of these are
+unit-tested. Nothing of this has been tried on Second Life.

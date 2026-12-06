@@ -13,8 +13,11 @@ written in Rust, specified in `openspec/specs/bot-handlers`, and the first
 event that is for them only. The change `add-placement-handler` has made
 the placement such a handler, and has added the events it needs and the
 ones it raises. The change `add-autoaccept-handler` has made auto-accept
-such a handler too, and has added the `request` events it is handed.
-Everything else here is design, for later changes.
+such a handler too, and has added the `request` events it is handed. The
+change `add-scripted-requests` has made those events ones a scripted
+handler can be made for, and has built the lists, `in` and `not in`, and
+`accept $ev` and `decline $ev`; `openspec/specs/value-lists` specifies
+the lists. Everything else here is design, for later changes.
 
 Built:
 
@@ -35,35 +38,47 @@ Built:
   it raises too and which the `handler` command accepts: the first event
   of the bot's own doing that a scripted handler can be made for (see
   "`placement` and `placed`: what the bot holds").
-- The seven `request` events, for handlers written in Rust only, with
-  what a `Request` of `docs/objects.md` carries as typed values (see
+- The seven `request` events, with what a `Request` of
+  `docs/objects.md` carries: as typed values for a handler written in
+  Rust, and with the fields of its table for a scripted handler (see
   "`request`: something asks the avatar for an answer"). The family
-  `request` stands for them.
+  `request` stands for them, and a handler made for it reads every field
+  of the seven, one that only some of them carry as an optional one.
 - Of "What a handler sees": rules 1, 3, 4 and 5, for these events, and
   rule 2 for the `request` events. Of the
   exceptions to rule 5, `by` of `sent:im` and of `moved`, that `state`
   always fires, and that an event a handler written in Rust raises goes
   to every handler that wants it.
 - The `--type` option of `im`, with its three values.
-- Of "Filters": tests with `==` and `!=`; `filter add`, `filter remove N`
-  and `filter clear`; a written right side read as the left side's type;
-  a test on an absent field that never holds; the filter before the
-  pause; the pause looked at when the firing's turn comes; the checks of
-  `enable`; a handler's structure changed only while it is disabled.
+- Of "Filters": tests with `==` and `!=`; `in` and `not in`, with a value
+  or a list of values on the left and, on the right, a list the operator
+  made or one the bot keeps, `$friends` and `$groups`; `filter add`,
+  `filter remove N` and `filter clear`; a written right side read as the
+  left side's type; a test on an absent field, or on a list the bot does
+  not know, that never holds; the filter before the pause; the pause
+  looked at when the firing's turn comes; the checks of `enable`, those
+  of a list among them; a handler's structure changed only while it is
+  disabled.
+- The `list` command and the lists (`docs/objects.md`, "Lists").
+- `accept $ev` and `decline $ev` in an action, carried out as the
+  `accept` and `decline` commands, which never pay; a firing dropped when
+  its request no longer waits; the rules of `perms autoaccept` asked
+  before the scripted handlers.
 - "Dependent handlers" and "Rate limit" as they stand.
 - "The `autoreply` short form" as it stands, the `[autoreply]` table of
   the config with it.
 - Of "The questions, as settled": pauses (2), an origin of its own for a
   handler's commands (3), the rate limit (4), typed arguments for `im`,
-  `handler NAME pause start` and `handler NAME pause reset` (5), and
-  actions of several commands with `try` (7).
+  `accept`, `decline`, `handler NAME pause start` and `handler NAME pause
+  reset` (5), answering a request (6), and actions of several commands
+  with `try` (7).
 
 Not built: every other event of this document, `sent:chat` and
-`sent:group` among them; `state` and `request` for the `handler` command; lists, `in` and `not in`, `$friends` and
-`$groups`; the comparisons of numbers and the tests on text; `accept $ev`
-and `decline $ev`; any command but `im` and the two `handler` forms in an
-action; an interface of its own for a handler's payments; and what "The
-changes" lists as waiting.
+`sent:group` among them; `state` for the `handler` command; the
+comparisons of numbers and the tests on text; any command but `im`,
+`accept`, `decline` and the two `handler` forms in an action; an
+interface of its own for a handler's payments; and what "The changes"
+lists as waiting.
 
 One thing the built part settles that this document leaves open: an
 avatar written by name is compared with the name the event carries, and
@@ -258,7 +273,7 @@ hand. Its values:
 
 | Type | Fires for | Viewer | Status |
 |---|---|---|---|
-| `request:tp` | A teleport offer | `IM_LURE_USER` (22) | built, for handlers written in Rust |
+| `request:tp` | A teleport offer | `IM_LURE_USER` (22) | built, for every handler |
 | `request:tprequest` | An avatar asks to be teleported to the bot | `IM_TELEPORT_REQUEST` (26) | built, likewise |
 | `request:friend` | A friendship offer | `IM_FRIENDSHIP_OFFERED` (38) | built, likewise |
 | `request:inventory` | An inventory offer of an avatar or an object | `IM_INVENTORY_OFFERED` (4), `IM_TASK_INVENTORY_OFFERED` (9) | built, likewise |
@@ -305,10 +320,25 @@ Decided, and built:
   whatever a handler decides, which are `attach` and `controls` while
   `acceptpermission` is in force. A handler that decides by permissions
   leaves them out.
-- **Not for the `handler` command yet.** `handler x event request:tp` and
-  `handler x event request` are refused with the list of the events.
-  The table of types has no `Request`, `Item` or `Experience` for a
-  filter to read, and `accept $ev` waits with them.
+- **For the `handler` command too.** `handler x event request:tp` and
+  `handler x event request` make a handler, whose filter reads the
+  fields of the table in `docs/objects.md` and whose action answers the
+  request with `accept $ev` or `decline $ev`. In the code: the eight
+  rows of `events::EVENTS`, `Event::record` for an `Event::Request`, and
+  `scripted::Answer`, which keeps beside the record what the `accept` or
+  `decline` command names the request by (`events::Request::command_words`,
+  which the handler that holds the rules uses too).
+- **The scripted handlers come after the rules.** The handler that holds
+  the `perms autoaccept` rules is in front of them, and its `accept`
+  takes the request out of the waiting ones. A firing whose request no
+  longer waits when its turn comes is dropped before its pause is looked
+  at, without a line and without counting towards the rate limit
+  (`handler::View::waits`). So are the firings of a second scripted
+  handler for a request the first one answered.
+- **A scripted handler's answer is the handler's line.** `handler NAME:
+  <request>: accepted` or `: declined`, written when the answer has come;
+  the commands write no `control:` line for it, and the bot none that
+  the request waits.
 
 ### `dialog`: a script shows a dialog
 
@@ -825,19 +855,21 @@ The first change left auto-accept as it was (question 8). The change
 `autoaccept::Accepter` in `russel-handlers`, which decides from the
 fields of the `request` event alone. The third column says where each
 row is in that handler; every row is built there. The second column is
-still the list to check the scripted handlers of a later change against.
+what a scripted handler says in its place, and `add-scripted-requests`
+has built every row of it; where a scripted handler says something
+other than the rule does, the cell says so.
 
 | Today | Needs from the event system | In `autoaccept` |
 |---|---|---|
-| A rule per kind: nobody, a list, or everyone | No handler; a handler with `filter add $ev.sender.person in LIST`; a handler with no test | Built: `perms::Rules`, which the handler holds, asked by `covers` for each kind |
-| Exceptions to "everyone" | `filter add $ev.sender.person not in LIST` | Built: `covers` refuses a kind when an exception stands for the request |
-| An avatar stands for its objects | `$ev.sender.person`. `$ev.sender in LIST` is the avatar itself and no object of it | Built: `stands_for` takes `sender` when it is an avatar, and the avatar that is the `owner` of an object |
-| A UUID stands for an object, an experience or the group of an invitation too | `$ev.sender.uuid in LIST`, `$ev.experience in LIST`, `$ev.group in LIST`, each in a handler of its own until `filter expression` exists | Built: `stands_for` takes the object's `uuid`, `experience.uuid` and `group.uuid` |
-| An unconfirmed owner matches nothing | Rule 2 above; `claimed_owner` is a `string` apart from `owner`; an absent `sender.person` fails closed | Built: `claimed_owner` is not looked at, nor a group that owns the object |
-| A script that asks for several kinds is accepted only when every kind is | `filter add $ev.permissions in LIST`: every one of them is in the list | Built: every kind of `kinds` but those in `granted` has to be covered |
-| An invitation with a fee is never accepted by itself and waits for `accept group --pay` | `fee`, and either the same rule for a handler's `accept` or a handler's own right to pay (see below) | Built: the handler leaves a request whose `fee` is not 0, and `accept group` without `--pay` refuses it for every handler as for the operator |
-| An invitation whose inviter's UUID was not found can still match a rule by the inviter's name | `inviter_name`; `docs/objects.md` leaves `sender` absent then, which is stricter than today | Built as today: a name entry is compared with `inviter_name`, whether `sender` is there or not |
-| What is not accepted waits for the operator | The event fires for a waiting request, and a handler that does not act leaves it waiting | Built: the handler accepts with `accept KIND #NUMBER`, or `accept group UUID`, and otherwise does nothing |
+| A rule per kind: nobody, a list, or everyone | No handler; a handler with `filter add $ev.sender.person in LIST`; a handler with no test. Built: a handler is made for an event, not for a kind, so `request:script` takes a test on `$ev.permissions` or `$ev.kind` beside it | Built: `perms::Rules`, which the handler holds, asked by `covers` for each kind |
+| Exceptions to "everyone" | `filter add $ev.sender.person not in LIST`. Built, and stricter: an object with no confirmed avatar owner has no `person`, so the test does not hold and the request waits, where the rule accepts it | Built: `covers` refuses a kind when an exception stands for the request |
+| An avatar stands for its objects | `$ev.sender.person`. `$ev.sender in LIST` is the avatar itself and no object of it. Built | Built: `stands_for` takes `sender` when it is an avatar, and the avatar that is the `owner` of an object |
+| A UUID stands for an object, an experience or the group of an invitation too | `$ev.sender.uuid in LIST`, `$ev.experience in LIST`, `$ev.group in LIST`, each in a handler of its own until `filter expression` exists. Built: the three lists have the types `uuid`, `Experience` and `Group`, so one list cannot hold all three as a rule does | Built: `stands_for` takes the object's `uuid`, `experience.uuid` and `group.uuid` |
+| An unconfirmed owner matches nothing | Rule 2 above; `claimed_owner` is a `string` apart from `owner`; an absent `sender.person` fails closed. Built | Built: `claimed_owner` is not looked at, nor a group that owns the object |
+| A script that asks for several kinds is accepted only when every kind is | `filter add $ev.permissions in LIST`: every one of them is in the list. Built, with one difference: the test reads all of `permissions`, those in `granted` too, so a list for a bot under `acceptpermission` holds `attach` and `controls` as well | Built: every kind of `kinds` but those in `granted` has to be covered |
+| An invitation with a fee is never accepted by itself and waits for `accept group --pay` | `fee`, and either the same rule for a handler's `accept` or a handler's own right to pay (see below). Built as the same rule: `accept $ev` never pays, and `filter add $ev.fee == 0` keeps a handler from trying | Built: the handler leaves a request whose `fee` is not 0, and `accept group` without `--pay` refuses it for every handler as for the operator |
+| An invitation whose inviter's UUID was not found can still match a rule by the inviter's name | `inviter_name`; `docs/objects.md` leaves `sender` absent then, which is stricter than today. Built: `$ev.inviter_name` is a `string`, compared letter for letter with `==` or against a list of the type `string`, and not as an avatar's name is | Built as today: a name entry is compared with `inviter_name`, whether `sender` is there or not |
+| What is not accepted waits for the operator | The event fires for a waiting request, and a handler that does not act leaves it waiting. Built | Built: the handler accepts with `accept KIND #NUMBER`, or `accept group UUID`, and otherwise does nothing |
 
 A test runs the handler's `stands_for` and the `accept KIND WHO` of the
 commands (`perms::Request::matched_by`) over the same requests and
@@ -890,7 +922,9 @@ none is left open. What waits for a later change is under "The changes".
    "still to be read".
 6. **Answering a request.** `accept $ev` and `decline $ev` take no kind,
    since the request knows what it is. The generic handler of the sketch
-   then needs no `try`.
+   then needs no `try`. Built: they are carried out as `accept KIND
+   #NUMBER` and `decline KIND #NUMBER`, or with the group's UUID for an
+   invitation.
 7. **Actions of several commands.** An action runs one command at a time
    and waits for each answer, as the startup script does
    (`startup::Script`). It stops at the first refused command, unless that
@@ -899,10 +933,11 @@ none is left open. What waits for a later change is under "The changes".
    A command with `try` that was refused does not count against it.
 8. **The old commands.** The design is built in several changes, and the
    first replaces only autoreply.
-   `perms autoaccept` stays as it is, and the `request` events, `accept
-   $ev` and whatever else the auto-accept table above asks for wait for a
-   later change. The `autoreply` command stays as a short form (see "The
-   `autoreply` short form").
+   `perms autoaccept` stays as it is. The `request` events, `accept $ev`
+   and what else the auto-accept table above asks for are built beside
+   it, and whether the command becomes a short form over scripted
+   handlers waits for a later change. The `autoreply` command stays as a
+   short form (see "The `autoreply` short form").
 9. **How far the language goes.** Event, filter, pause and a list of
    commands, and nothing with control flow. Whatever needs more is better
    served by handing the events to a program outside the bot, in the
@@ -942,11 +977,17 @@ Rust into handlers.
 
 Login, its backoff and the fatal exit stay in the bot itself.
 
+After those three, `add-scripted-requests`, which is built: the `request`
+events for the `handler` command, with the types a filter needs to read
+them; the `list` command; `in` and `not in`, with `$friends` and
+`$groups`; and `accept $ev` and `decline $ev` in an action. The handler
+that holds the rules is unchanged and comes first.
+
 Decided to wait for later changes:
 
-- the `request` events for the `handler` command, `accept $ev` and the
-  replacement of the `perms autoaccept` command by scripted handlers
+- the replacement of the `perms autoaccept` command by scripted handlers
   (question 8);
+- `$me`, the comparisons of numbers and the tests on text;
 - `state` for the `handler` command (see "The avatar and its session");
 - `handler NAME filter expression ...`;
 - a test that a field is present or absent. Since a test on an absent

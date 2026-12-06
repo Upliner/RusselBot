@@ -131,10 +131,13 @@ class Avatar:
         im += struct.pack("<H", len(text)) + text + struct.pack("<H", 0) + struct.pack("<I", 0) + bytes([0])
         self.send(low(254), im)
 
-    def offer_friendship(self, to, text="Will you be my friend?"):
-        """ImprovedInstantMessage with dialog 38, FriendshipOffered."""
+    def offer_friendship(self, to, text="Will you be my friend?", settle=2):
+        """ImprovedInstantMessage with dialog 38, FriendshipOffered. With
+        `settle` 0 nothing is read after it: an answer that comes at once,
+        as a handler of the bot gives it, is then left for `wait_im`."""
         self.im(to, 38, text)
-        self.idle(2)
+        if settle:
+            self.idle(settle)
 
     def wait_im(self, dialogs, sender, seconds):
         """Waits for an instant message from `sender` with one of these
@@ -189,7 +192,7 @@ BOT_ID = uuid.UUID("7e570000-0000-4000-8000-0000000000b0")
 if what == "offer":
     owner = Avatar(*OWNER)
     text = " ".join(sys.argv[2:]) or "Will you be my friend?"
-    owner.offer_friendship(BOT_ID, text)
+    owner.offer_friendship(BOT_ID, text, settle=0)
     print("offered Sit Bot friendship with \"%s\"; waiting a minute for an answer" % text, flush=True)
     # 39 is FriendshipAccepted; 40 the decline OpenSimulator passes on.
     got = owner.wait_im((39, 40), BOT_ID, 60)

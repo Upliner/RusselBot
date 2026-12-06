@@ -98,6 +98,7 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl handler NAME param add PARAM [TYPE]
        rslbot ctl handler NAME param set PARAM VALUE...
        rslbot ctl handler NAME filter add LEFT == | != RIGHT
+       rslbot ctl handler NAME filter add LEFT in | not in LIST
        rslbot ctl handler NAME filter remove N
        rslbot ctl handler NAME filter clear
        rslbot ctl handler NAME pause period DURATION
@@ -108,6 +109,10 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl handler NAME rate period DURATION
        rslbot ctl handler NAME rate limit NUMBER
        rslbot ctl handler NAME enable | disable | delete | show
+       rslbot ctl list
+       rslbot ctl list NAME type TYPE
+       rslbot ctl list NAME add | remove VALUE...
+       rslbot ctl list NAME clear | show | delete
        rslbot ctl xmpp enable | disable CHANNEL...
        rslbot ctl xmpp objects local | channel | separate
        rslbot ctl xmpp status
@@ -279,19 +284,28 @@ it at every start. `autoreply` is a short form: it makes the handler
 `handler` sets up event handlers: what the bot does by itself when
 something happens. `handler NAME event EVENT` makes the handler NAME,
 disabled, for an event: `im:avatar`, `im:object` or `im:system` (an instant
-message of an avatar, of a script, of the grid; `im` for all three) or
-`sent:im` (an instant message the bot sent). `action` sets what it does:
+message of an avatar, of a script, of the grid; `im` for all three),
+`sent:im` (an instant message the bot sent), `placed` (the avatar is in
+the place the bot holds), or a request that begins to wait: `request:tp`,
+`request:tprequest`, `request:friend`, `request:inventory`,
+`request:group`, `request:script` or `request:experience` (`request` for
+all seven). `action` sets what it does:
 one command, or several as the lines of one quoted argument, of which a
 line that starts with `try` may be refused without ending the action. An
-action may use `im`, and `handler NAME pause start` and `pause reset` on
-its own handler and those that depend on it. In an action, a test and a
+action may use `im`, `accept $ev` and `decline $ev` in a handler for a
+request, which answer that request and never pay a fee, and `handler NAME
+pause start` and `pause reset` on its own handler and those that depend
+on it. In an action, a test and a
 pause key, `$ev.FIELD` stands for a value of the event, such as
 `$ev.sender` and `$ev.text`, and `$params.PARAM` for a parameter, which
 `param add` makes, with the TYPE `string`, `int`, `bool`, `duration`,
 `uuid` or `any`, and `param set` gives a value. A value is one argument
 whatever it holds, and its type has to be the one the command takes.
 `filter add` adds a test every event has to pass, such as
-`$ev.offline == false` or `$ev.sender != jane.doe`; `filter remove` takes
+`$ev.offline == false` or `$ev.sender != jane.doe`. `LEFT in LIST` holds
+when the value is in a list, and `LEFT not in LIST` when it is not: LIST
+is a list made with `list`, `$friends` (the avatar's friends) or `$groups`
+(the groups it is in). `filter remove` takes
 the number `show` gives a test. `pause period` is how long the handler
 does not act again after it has acted, and `pause key` the values that
 have a pause each, such as `$ev.sender`; `pause start` starts a pause by
@@ -307,6 +321,18 @@ makes one for EVENT that starts NAME's pause, so that
 bot has written to. `handler list` lists the handlers and `show` prints
 one. A shell needs the `$` quoted: 'handler greet action im $ev.sender hi'.
 None of it is saved; the config's startup script sets it at every start.
+
+`list` keeps named lists of values for the tests `in` and `not in` of a
+handler's filter. `list NAME type TYPE` makes the list NAME and says what
+it holds: `Avatar`, `Object`, `Group`, `Experience`, `RequestKind`,
+`ItemType`, `EntityKind`, `SentBy`, `string`, `int`, `bool`, `uuid`,
+`duration`, `amount`, or `any`, which a new list has and no test takes.
+`list NAME add` adds values, read as that type: an avatar as a UUID or a
+name, which is not looked up, an object, a group and an experience as a
+UUID. `remove` takes values out, `clear` all of them, `show` prints the
+list, `delete` removes it, and `list` alone lists the lists. The type
+changes only while the list is empty. No list is saved; the config's
+startup script makes them at every start.
 
 `xmpp enable` and `xmpp disable` switch channels of the XMPP gateway on and
 off: `control` (commands, at `$control@...`), `local` (local chat, at
@@ -427,6 +453,7 @@ pub enum Request {
     Perms(PermsRequest),
     Autoreply(AutoreplyRequest),
     Handler(HandlerRequest),
+    List(ListRequest),
     Xmpp(XmppRequest),
     Quit,
 }
@@ -451,6 +478,7 @@ impl Request {
             Request::Perms(_) => "perms",
             Request::Autoreply(_) => "autoreply",
             Request::Handler(_) => "handler",
+            Request::List(_) => "list",
             Request::Xmpp(_) => "xmpp",
             Request::SendTp { .. } => "sendtp",
             Request::Tplm(_) => "tplm",
@@ -767,6 +795,39 @@ impl HandlerRequest {
     }
 }
 
+/// The operator of a filter test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterOp {
+    /// `==`
+    Eq,
+    /// `!=`
+    Ne,
+    /// `in`
+    In,
+    /// `not in`
+    NotIn,
+}
+
+impl FilterOp {
+    /// The operators, as an error lists them.
+    pub const NAMES: &'static str = "`==`, `!=`, `in` and `not in`";
+
+    /// The operator as it is written.
+    pub fn name(self) -> &'static str {
+        match self {
+            FilterOp::Eq => "==",
+            FilterOp::Ne => "!=",
+            FilterOp::In => "in",
+            FilterOp::NotIn => "not in",
+        }
+    }
+
+    /// Whether the operator asks for a list on its right.
+    pub fn membership(self) -> bool {
+        matches!(self, FilterOp::In | FilterOp::NotIn)
+    }
+}
+
 /// The forms of `handler NAME`. What may hold values of an event, and
 /// what is read as a type the handler gives, stays words.
 #[derive(Debug, Clone, PartialEq)]
@@ -786,10 +847,10 @@ pub enum HandlerForm {
         param: String,
         value: String,
     },
-    /// `filter add LEFT ==|!= RIGHT`
+    /// `filter add LEFT ==|!= RIGHT`, or `filter add LEFT in|not in LIST`
     FilterAdd {
         left: String,
-        equal: bool,
+        op: FilterOp,
         right: String,
     },
     /// `filter remove N`, still to be read.
@@ -819,7 +880,7 @@ pub enum HandlerForm {
 
 /// The forms of `handler`, as an error lists them.
 pub const HANDLER_FORMS: &str = "`handler` takes `list`, or a handler's name and one of `event EVENT`, `action COMMAND...`, \
-     `param add PARAM [TYPE]`, `param set PARAM VALUE...`, `filter add LEFT ==|!= RIGHT`, `filter remove N`, \
+     `param add PARAM [TYPE]`, `param set PARAM VALUE...`, `filter add LEFT ==|!=|in|not in RIGHT`, `filter remove N`, \
      `filter clear`, `pause period DURATION`, `pause key VALUE...`, `pause start [KEY...]`, `pause reset`, \
      `pause on EVENT [KEY...]`, `rate period DURATION`, `rate limit NUMBER`, `enable`, `disable`, `delete` or `show`";
 
@@ -869,23 +930,34 @@ fn handler_request(mut fields: Vec<String>) -> Result<HandlerRequest, String> {
             )
         }
         ["param", ..] => return takes("param", "`add PARAM [TYPE]` or `set PARAM VALUE...`"),
-        ["filter", "add", left, op @ ("==" | "!="), right] => HandlerForm::FilterAdd {
+        ["filter", "add", left, op @ ("==" | "!=" | "in"), right] => HandlerForm::FilterAdd {
             left: text(left),
-            equal: op == "==",
+            op: match op {
+                "==" => FilterOp::Eq,
+                "!=" => FilterOp::Ne,
+                _ => FilterOp::In,
+            },
+            right: text(right),
+        },
+        // `not in` is two words.
+        ["filter", "add", left, "not", "in", right] => HandlerForm::FilterAdd {
+            left: text(left),
+            op: FilterOp::NotIn,
             right: text(right),
         },
         ["filter", "add", ..] => {
             return takes(
                 "filter add",
-                "a test: `handler NAME filter add LEFT == RIGHT` or `handler NAME filter add LEFT != RIGHT`; \
-                 a value of several words has to be quoted",
+                "a test with one of the operators `==`, `!=`, `in` and `not in`: `handler NAME filter add LEFT == RIGHT`, \
+                 `handler NAME filter add LEFT != RIGHT`, `handler NAME filter add LEFT in LIST` or \
+                 `handler NAME filter add LEFT not in LIST`; a value of several words has to be quoted",
             )
         }
         ["filter", "remove", number] => HandlerForm::FilterRemove(text(number)),
         ["filter", "remove", ..] => return takes("filter remove", "1 argument, the number of a test as `show` gives it"),
         ["filter", "clear"] => HandlerForm::FilterClear,
         ["filter", "clear", ..] => return takes("filter clear", "no arguments"),
-        ["filter", ..] => return takes("filter", "`add LEFT ==|!= RIGHT`, `remove N` or `clear`"),
+        ["filter", ..] => return takes("filter", "`add LEFT ==|!=|in|not in RIGHT`, `remove N` or `clear`"),
         ["pause", "period", period] => HandlerForm::PausePeriod(text(period)),
         ["pause", "period", ..] => return takes("pause period", "1 argument, a duration such as `30m` or `2h`"),
         ["pause", "key", ref values @ ..] if !values.is_empty() => HandlerForm::PauseKey(texts(values)),
@@ -922,6 +994,65 @@ fn handler_request(mut fields: Vec<String>) -> Result<HandlerRequest, String> {
         _ => return Err(HANDLER_FORMS.to_string()),
     };
     Ok(HandlerRequest::On { name, form })
+}
+
+/// The `list` commands: `list` alone, or a list's name and one of the
+/// forms.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ListRequest {
+    /// `list`: the lists.
+    All,
+    On {
+        name: String,
+        form: ListForm,
+    },
+}
+
+impl ListRequest {
+    /// Whether the command changes anything, for the operator log.
+    pub fn changes(&self) -> bool {
+        !matches!(self, ListRequest::All | ListRequest::On { form: ListForm::Show, .. })
+    }
+}
+
+/// The forms of `list NAME`. A type and the values are read by what
+/// keeps the lists, and stay words.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ListForm {
+    /// `type TYPE`
+    Type(String),
+    /// `add VALUE...`
+    Add(Vec<String>),
+    /// `remove VALUE...`
+    Remove(Vec<String>),
+    Clear,
+    Show,
+    Delete,
+}
+
+/// The forms of `list`, as an error lists them.
+pub const LIST_FORMS: &str = "`list` takes no arguments, or a list's name and one of `type TYPE`, `add VALUE...`, \
+     `remove VALUE...`, `clear`, `show` or `delete`";
+
+/// Reads the arguments of `list`.
+fn list_request(mut fields: Vec<String>) -> Result<ListRequest, String> {
+    if fields.is_empty() {
+        return Ok(ListRequest::All);
+    }
+    let name = fields.remove(0);
+    let words: Vec<&str> = fields.iter().map(String::as_str).collect();
+    let texts = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<String>>();
+    let form = match words[..] {
+        ["type", ty] => ListForm::Type(ty.to_string()),
+        ["add", ref values @ ..] if !values.is_empty() => ListForm::Add(texts(values)),
+        ["remove", ref values @ ..] if !values.is_empty() => ListForm::Remove(texts(values)),
+        ["clear"] => ListForm::Clear,
+        ["show"] => ListForm::Show,
+        ["delete"] => ListForm::Delete,
+        // No form, an unknown one, or arguments the form does not take.
+        _ => return Err(LIST_FORMS.to_string()),
+    };
+    Ok(ListRequest::On { name, form })
 }
 
 /// A service channel: contacts that are the gateway's own.
@@ -1431,6 +1562,7 @@ impl Request {
                 }
             }
             "handler" => handler_request(fields).map(Request::Handler),
+            "list" => list_request(fields).map(Request::List),
             "xmpp" => {
                 const FORMS: &str = "`xmpp` takes `enable CHANNEL...`, `disable CHANNEL...`, `objects MODE` or `status`";
                 let mut fields = fields.into_iter();
@@ -2896,9 +3028,9 @@ mod tests {
     #[test]
     fn the_usage_points_at_the_startup_script_for_what_is_not_saved() {
         let flowed = CTL_USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
-        // Once each for `perms`, `rlv`, `autoreply`, `handler` and `xmpp`,
-        // and once for what the script is.
-        assert_eq!(flowed.matches("startup script").count(), 6);
+        // Once each for `perms`, `rlv`, `autoreply`, `handler`, `list` and
+        // `xmpp`, and once for what the script is.
+        assert_eq!(flowed.matches("startup script").count(), 7);
         assert!(flowed.contains("without `rslbot ctl` in front, are the lines of the config's startup script (`startup`)"));
         // The deprecated tables are no longer where the operator is sent.
         for table in ["[perms.autoaccept]", "[perms.except]", "[autoreply]", "[persist]"] {
@@ -2922,7 +3054,7 @@ mod tests {
         // What is not saved belongs in the startup script, not in the
         // deprecated tables; how `rslbot ctl` relates to it is left out.
         let flowed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert_eq!(flowed.matches("the config's startup script").count(), 5);
+        assert_eq!(flowed.matches("the config's startup script").count(), 6);
         assert!(!text.contains("[autoreply]") && !text.contains("[perms."), "{text}");
         assert!(!text.contains("are the lines of"), "{text}");
         assert!(text.contains("`say` speaks in local chat"), "{text}");
@@ -2989,7 +3121,7 @@ mod tests {
                 "filter add $ev.offline == false",
                 HandlerForm::FilterAdd {
                     left: "$ev.offline".into(),
-                    equal: true,
+                    op: FilterOp::Eq,
                     right: "false".into(),
                 },
             ),
@@ -2997,8 +3129,24 @@ mod tests {
                 "filter add $ev.sender != \"Jane Doe\"",
                 HandlerForm::FilterAdd {
                     left: "$ev.sender".into(),
-                    equal: false,
+                    op: FilterOp::Ne,
                     right: "Jane Doe".into(),
+                },
+            ),
+            (
+                "filter add $ev.sender in trusted",
+                HandlerForm::FilterAdd {
+                    left: "$ev.sender".into(),
+                    op: FilterOp::In,
+                    right: "trusted".into(),
+                },
+            ),
+            (
+                "filter add $ev.sender not in $friends",
+                HandlerForm::FilterAdd {
+                    left: "$ev.sender".into(),
+                    op: FilterOp::NotIn,
+                    right: "$friends".into(),
                 },
             ),
             ("filter remove 2", HandlerForm::FilterRemove("2".into())),
@@ -3062,11 +3210,22 @@ mod tests {
             ("handler greet param add", "`handler NAME param add PARAM [TYPE]`"),
             ("handler greet param add a string more", "`handler NAME param add PARAM [TYPE]`"),
             ("handler greet param set message", "`handler NAME param set PARAM VALUE...`"),
-            ("handler greet filter", "`add LEFT ==|!= RIGHT`, `remove N` or `clear`"),
+            ("handler greet filter", "`add LEFT ==|!=|in|not in RIGHT`, `remove N` or `clear`"),
             (
                 "handler greet filter add $ev.text contains help",
                 "`handler NAME filter add LEFT != RIGHT`",
             ),
+            // Scenario "Operator of a later change" of "Filter tests".
+            ("handler greet filter add $ev.text contains help", FilterOp::NAMES),
+            (
+                "handler greet filter add $ev.text contains help",
+                "`handler NAME filter add LEFT not in LIST`",
+            ),
+            ("handler greet filter add $ev.sender not trusted", FilterOp::NAMES),
+            ("handler greet filter add $ev.sender not in", FilterOp::NAMES),
+            ("handler greet filter add $ev.sender in a b", "has to be quoted"),
+            ("handler greet filter add $ev.sender not in a b", "has to be quoted"),
+            ("handler greet filter add $ev.sender In trusted", FilterOp::NAMES),
             ("handler greet filter add $ev.text == a b", "has to be quoted"),
             ("handler greet filter add $ev.text ==", "LEFT == RIGHT"),
             ("handler greet filter remove", "the number of a test"),
@@ -3098,6 +3257,7 @@ mod tests {
             "handler NAME param add PARAM [TYPE]",
             "handler NAME param set PARAM VALUE...",
             "handler NAME filter add LEFT == | != RIGHT",
+            "handler NAME filter add LEFT in | not in LIST",
             "handler NAME filter remove N",
             "handler NAME filter clear",
             "handler NAME pause period DURATION",
@@ -3117,6 +3277,127 @@ mod tests {
         assert!(flowed.contains("`handler` sets up event handlers"));
         assert!(flowed.contains("A shell needs the `$` quoted"));
         assert!(flowed.contains("`regular` as a plain instant message, `autoresponse` as an automatic response"));
+    }
+
+    #[test]
+    fn the_operators_of_a_test_are_written_as_they_are_named() {
+        let ops = [FilterOp::Eq, FilterOp::Ne, FilterOp::In, FilterOp::NotIn];
+        assert_eq!(ops.map(FilterOp::name), ["==", "!=", "in", "not in"]);
+        assert_eq!(ops.map(FilterOp::membership), [false, false, true, true]);
+        for op in ops {
+            assert!(FilterOp::NAMES.contains(&format!("`{}`", op.name())), "{}", op.name());
+            assert!(HANDLER_FORMS.contains("`filter add LEFT ==|!=|in|not in RIGHT`"));
+            // Each is read back from the line that writes it.
+            let line = format!("handler greet filter add $ev.sender {} trusted", op.name());
+            let read = on(
+                "greet",
+                HandlerForm::FilterAdd {
+                    left: "$ev.sender".into(),
+                    op,
+                    right: "trusted".into(),
+                },
+            );
+            assert_eq!(typed(&line), read, "{line}");
+        }
+    }
+
+    // ---------------------------------------------------------------- list
+
+    fn listed(name: &str, form: ListForm) -> Result<Request, String> {
+        Ok(Request::List(ListRequest::On {
+            name: name.to_string(),
+            form,
+        }))
+    }
+
+    #[test]
+    fn list_requests_are_read_from_their_lines() {
+        assert_eq!(Request::decode(b"list"), Ok(Request::List(ListRequest::All)));
+        assert_eq!(typed("list"), Ok(Request::List(ListRequest::All)));
+        for (line, form) in [
+            ("type Avatar", ListForm::Type("Avatar".into())),
+            (
+                "add \"Jane Doe\" 11111111-2222-3333-4444-555555555555",
+                ListForm::Add(strings(&["Jane Doe", "11111111-2222-3333-4444-555555555555"])),
+            ),
+            ("add anim", ListForm::Add(strings(&["anim"]))),
+            ("remove jane.doe", ListForm::Remove(strings(&["jane.doe"]))),
+            ("remove anim controls", ListForm::Remove(strings(&["anim", "controls"]))),
+            ("clear", ListForm::Clear),
+            ("show", ListForm::Show),
+            ("delete", ListForm::Delete),
+        ] {
+            assert_eq!(typed(&format!("list trusted {line}")), listed("trusted", form), "{line}");
+        }
+        // A name is checked by what keeps the lists.
+        assert_eq!(
+            typed("list $friends add \"Jane Doe\""),
+            listed("$friends", ListForm::Add(strings(&["Jane Doe"])))
+        );
+        assert_eq!(typed("list").unwrap().name(), "list");
+        assert_eq!(typed("list trusted show").unwrap().name(), "list");
+        // What changes something is told apart from what only shows.
+        let changes = |line: &str| match typed(line) {
+            Ok(Request::List(request)) => request.changes(),
+            other => panic!("{line}: {other:?}"),
+        };
+        for line in [
+            "list a type Avatar",
+            "list a add x",
+            "list a remove x",
+            "list a clear",
+            "list a delete",
+        ] {
+            assert!(changes(line), "{line}");
+        }
+        assert!(!changes("list") && !changes("list a show"));
+    }
+
+    #[test]
+    fn malformed_list_requests_name_the_forms() {
+        for line in [
+            // Scenarios "Unknown form" and "No form" of "List command".
+            "list trusted append \"Jane Doe\"",
+            "list trusted",
+            "list trusted type",
+            "list trusted type Avatar Group",
+            "list trusted add",
+            "list trusted remove",
+            "list trusted clear all",
+            "list trusted show all",
+            "list trusted delete now",
+            "list trusted Show",
+        ] {
+            assert_eq!(typed(line).unwrap_err(), LIST_FORMS, "{line}");
+        }
+        for form in [
+            "`type TYPE`",
+            "`add VALUE...`",
+            "`remove VALUE...`",
+            "`clear`",
+            "`show`",
+            "`delete`",
+        ] {
+            assert!(LIST_FORMS.contains(form), "{form}");
+        }
+    }
+
+    #[test]
+    fn the_usage_and_help_list_the_list_forms() {
+        let help = help();
+        for line in [
+            "list",
+            "list NAME type TYPE",
+            "list NAME add | remove VALUE...",
+            "list NAME clear | show | delete",
+        ] {
+            assert!(CTL_USAGE.contains(&format!("rslbot ctl {line}\n")), "{line}");
+            assert!(help.contains(&format!("\n{line}\n")), "{line}");
+        }
+        let flowed = CTL_USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flowed.contains("`list` keeps named lists of values"));
+        assert!(flowed.contains("`accept $ev` and `decline $ev` in a handler for a request"));
+        assert!(flowed.contains("`$friends` (the avatar's friends) or `$groups` (the groups it is in)"));
     }
 
     #[test]

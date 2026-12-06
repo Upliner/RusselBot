@@ -74,7 +74,13 @@ makes the bot exit with an error.
 verified by unit tests and on the local OpenSim (`docs/test-rig.md`, items
 520 to 541, 2026-12-05). Handlers for the instant messages of scripts and
 of the grid are unit-tested only, since the rig cannot produce those, and
-nothing of the handlers has been tried on Second Life.
+nothing of the handlers has been tried on Second Life. Handlers for
+[requests](#requests), with the [lists](#lists) and `$friends`, were run
+there on 2026-12-06 (items 584 to 597): a friend's teleport offer
+accepted and a stranger's left waiting, a script's permissions accepted
+by a list of harmless ones, a friendship offer declined, and the rules
+of `perms autoaccept` coming first. An invitation with a fee, `$groups`
+and a handler held back by RLV are unit-tested only.
 
 [RLV](#rlv) is verified by unit tests and on the local OpenSim
 (`docs/test-rig.md`, items 108 to 124, 2026-11-19), with a script of the
@@ -470,9 +476,10 @@ before the tables (`[xmpp]`) at the end of the file. `startup_file =
   belongs to the argument, so an autoreply text can have several lines.
   Blank lines and lines that start with `#` are skipped.
 * The **setting commands** at the head of the script are carried out
-  before the first login: `perms`, `autoreply`, `handler`, `xmpp`, and
-  `rlv` other than `rlv cmd`. RLV is then on, the rules and the
-  [event handlers](#event-handlers) are there, and the channels of the
+  before the first login: `perms`, `autoreply`, `handler`, `list`, `xmpp`,
+  and `rlv` other than `rlv cmd`. RLV is then on, the rules, the
+  [lists](#lists) and the [event handlers](#event-handlers) are there, and
+  the channels of the
   [XMPP gateway](#xmpp-gateway) are as you want them, when the avatar
   arrives. (`xmpp` in a config without an `[xmpp]` table is a config error.) The head ends at the first other command, so put the setting
   commands first: one further down waits with the rest.
@@ -485,9 +492,10 @@ before the tables (`[xmpp]`) at the end of the file. `startup_file =
   has arrived.
 * The script is checked before the bot contacts any server. An unknown
   command, a wrong number of arguments, an unclosed quote, and a setting
-  command at the head that is refused (`perms autoaccept money all`, or
-  `handler greet enable` for a handler that has no action) are config
-  errors: the bot names the line and exits with status 2.
+  command at the head that is refused (`perms autoaccept money all`,
+  `handler greet enable` for a handler that has no action, or a `list
+  NAME add` with a value that does not read as the list's type) are
+  config errors: the bot names the line and exits with status 2.
 * A command of the rest that is refused when it is due (`sit` on an object
   that is not there) stops the script: the commands after it are not
   carried out, the bot keeps running, and the log says how many were left
@@ -924,6 +932,7 @@ target/release/rslbot ctl rlv cmd @versionnum=5     # an RLV command, by hand
 | `rlv cmd COMMAND...` | Carry out RLV commands as if an object had sent them, and print what became of each. Restrictions given this way are held apart from every object's |
 | `autoreply message TEXT...`, `autoreply pause DURATION`, `autoreply refresh`, `on`, `off`, `status` | Answer instant messages by itself. See [Autoreplies](#autoreplies) |
 | `handler list`, `handler NAME ...` | Say what the bot does by itself when something happens: an event, a filter, a pause and an action. See [Event handlers](#event-handlers) |
+| `list`, `list NAME type TYPE`, `list NAME add VALUE...`, `list NAME remove VALUE...`, `list NAME clear`, `show`, `delete` | Keep named lists of values for the filters of handlers to test against. See [Lists](#lists) |
 | `xmpp enable CHANNEL...`, `xmpp disable CHANNEL...` | Switch channels of the [XMPP gateway](#xmpp-gateway) on or off: `control`, `local`, `dialogs`, `objects`, `groups`. See [Channels](#channels) |
 | `xmpp objects MODE` | Where the instant messages of objects go on the gateway: `local`, `channel` or `separate` |
 | `xmpp status` | Print whether the gateway is connected, each channel with its state and address, and the address of each group |
@@ -2273,7 +2282,11 @@ Without `perms` commands the bot accepts nothing by itself, except a
 teleport offer it asked for with `requesttp`. Every request is written to
 the log and waits. `perms autoaccept` and `perms revoke`, in the
 [startup script](#startup-script) or through `rslbot ctl`, say what is
-accepted without you:
+accepted without you. What these rules cannot say, such as "accept the
+teleport offers of my friends" or "decline every friendship offer", an
+[event handler](#event-handlers) for the `request` events can: see
+[Requests](#requests). The rules are asked first, and a request they do
+not accept waits for those handlers as well as for you.
 
 ```toml
 startup = '''
@@ -2663,6 +2676,7 @@ instant message, once in two hours for each avatar.
 | `handler NAME param add PARAM [TYPE]` | Gives it a parameter. `TYPE` is `string`, `int`, `bool`, `duration`, `uuid`, or `any` when it is left out |
 | `handler NAME param set PARAM VALUE...` | Sets the parameter's value: the words joined with single spaces, read as its type |
 | `handler NAME filter add LEFT == RIGHT`, `handler NAME filter add LEFT != RIGHT` | Adds a test; see [Filters](#filters) |
+| `handler NAME filter add LEFT in LIST`, `handler NAME filter add LEFT not in LIST` | Adds a test against a [list](#lists); see [Membership tests](#membership-tests) |
 | `handler NAME filter remove N`, `handler NAME filter clear` | Removes the test `show` gives the number `N`, or all of them |
 | `handler NAME pause period DURATION` | How long the handler does not act again after it has acted; `0`, which a new handler has, for no pause |
 | `handler NAME pause key VALUE...` | The values that have a pause each; see [Pauses](#pauses) |
@@ -2682,8 +2696,9 @@ arrive between two commands, and a handler whose filter has just been
 cleared would act on everyone. `param set`, `pause period`, `rate period`
 and `rate limit` work on an enabled handler and apply at once. `enable`
 checks what can be checked without an event: that there is an action,
-that every parameter has a value, that every field named exists, and that
-every value has the type its place asks for. What does not fit is named,
+that every parameter has a value, that every field named exists, that
+every value has the type its place asks for, and that every list a test
+names exists and has a type. What does not fit is named,
 and the handler stays disabled. In the startup script that is a config
 error, as with every setting command.
 
@@ -2710,6 +2725,7 @@ rslbot ctl handler greet show
 | `im:system` | An instant message with neither an avatar nor an object behind it |
 | `sent:im` | An instant message an `im` command sent, whoever gave it: you, an XMPP owner, or a handler |
 | `placed` | The bot, [holding a place](#holding-a-place), found the avatar there: in the held region, and seated as it is to be |
+| `request:tp`, `request:tprequest`, `request:friend`, `request:inventory`, `request:group`, `request:script`, `request:experience` | A [request](#permission-requests) began to wait: a teleport offer, an avatar's request to be teleported to the bot, a friendship offer, an inventory offer, an invitation into a group, a script's request for permissions, its request to take part in an experience. See [Requests](#requests) |
 
 `placed` fires once for each time the avatar comes to be in its place:
 after a login, after a `persist` or `home` that changed what is held, and
@@ -2727,8 +2743,8 @@ handler back enable
 '''
 ```
 
-`im` stands for the three events that start with it, and `sent` for
-`sent:im`. An `im` event fires for every message the bot records as `im`
+`im` stands for the three events that start with it, `sent` for
+`sent:im`, and `request` for the seven that start with it. An `im` event fires for every message the bot records as `im`
 or `object` in the [IM log](#chat-and-im-logs), at once, without waiting
 for a name. It does not fire for a message RLV `recvim` hides, nor for
 what is not recorded: group chat, typing notices, offers, and the
@@ -2765,7 +2781,9 @@ otherwise, so `$ev.sender.Avatar.uuid` is the UUID of an avatar only.
 
 In a test, a pause key and an action, an argument that is `$ev`,
 `$ev.FIELD` or `$params.PARAM` stands for a value. Any other word that
-starts with `$` and a letter is refused.
+starts with `$` and a letter is refused. `$friends` and `$groups` are no
+values but lists the bot keeps: they stand on the right of `in` and
+`not in` and nowhere else, so `im $friends hello` is refused.
 
 A value goes into a command as one argument whatever it holds, and is
 never read again as text: not split at its spaces, and not read for an
@@ -2825,6 +2843,124 @@ handler greet:pause filter add $ev.by == operator
   whatever its operator. A UUID on the right always works.
 
 `show` numbers the tests, and `filter remove N` takes the number.
+
+#### Membership tests
+
+`in` and `not in` test a value against a list: one you made with
+[`list`](#lists), written by its name, or one of the two the bot keeps
+itself, `$friends` (the avatar's friends) and `$groups` (the groups the
+avatar is in).
+
+```
+handler tp filter add $ev.sender in trusted
+handler tp filter add $ev.sender not in banned
+handler scripts filter add $ev.sender.person in trusted
+handler scripts filter add $ev.permissions in harmless
+handler tp filter add $ev.sender in $friends
+handler deeded filter add $ev.sender.owner in $groups
+handler clubs filter add $ev.group not in $groups
+```
+
+| Left | Right | `in` holds when | `not in` holds when |
+|---|---|---|---|
+| A value of the list's type: an `Avatar` for a list of the type `Avatar` and for `$friends`, a `Group` for `$groups`, `$ev.kind` for a list of `RequestKind` | The list | The value equals one of its elements | It equals none of them |
+| A value that is one of several types, the list's type among them: a `Sender` (`$ev.sender` in a handler for `request`) or the owner of an object (`$ev.sender.owner`) | The list | The value is of the list's type and equals an element | It equals none: an object is in no list of avatars |
+| A list of values: `$ev.kinds`, `$ev.permissions`, `$ev.granted` | A list of the type `RequestKind` | Every one of them is in the list | None of them is in the list |
+
+* Membership is the equality of `==`: nothing stands for anything else.
+  `$ev.sender in trusted` is the avatar itself and no object of it;
+  `$ev.sender.person in trusted` is the avatar and everything it owns.
+* With a list of values on the left, `not in` is not the opposite of `in`:
+  for a script that asks to animate the avatar and to attach, neither
+  `$ev.permissions in dangerous` nor `$ev.permissions not in dangerous`
+  holds when `dangerous` lists `attach`. A list that holds no value, such
+  as `$ev.granted` while RLV is off, passes both.
+* `enable` refuses a test whose list does not exist, whose list has the
+  type `any`, or whose left side is of another type than the list. A list
+  of values is read by these two operators only: `$ev.kinds == anim` is
+  refused.
+* `$friends` and `$groups` are asked when the event arrives, and compared
+  by UUID. `list` commands cannot make, change or show them.
+
+A membership test may be undecided, and then it does not hold, whether it
+says `in` or `not in`; the handler does not act and nothing is logged:
+
+* The left side is absent: `$ev.sender.person` of an object whose owner
+  the grid has not confirmed.
+* The list is one the bot does not know: `$groups` from a login until the
+  grid has listed the avatar's groups, and both `$friends` and `$groups`
+  while the avatar is not connected.
+* The list holds an avatar by name, the left side equals no element, and
+  the bot does not know the name of the avatar on the left. With
+  `John Roe` on the list `banned`,
+
+  ```
+  handler others filter add $ev.sender.person not in banned
+  ```
+
+  does not hold for the message of an object whose owner the bot knows by
+  UUID only: it cannot tell that the owner is not John Roe. List a UUID
+  where that matters; a UUID is always decided.
+
+#### Lists
+
+A list holds values for `in` and `not in` to test against: the avatars a
+handler trusts, the permissions it grants.
+
+```
+list trusted type Avatar
+list trusted add "Jane Doe" 11111111-2222-3333-4444-555555555555
+list harmless type RequestKind
+list harmless add anim controls
+list trusted remove jane.doe
+list trusted show
+list
+list trusted clear
+list trusted delete
+```
+
+| Form | Does |
+|---|---|
+| `list NAME type TYPE` | Makes the list `NAME` when there is none, and says what it holds |
+| `list NAME add VALUE...` | Adds the values the list does not hold yet, in the order given, and makes the list when there is none. Says how many were added and how many the list holds |
+| `list NAME remove VALUE...` | Removes the values, and says how many. A value the list does not hold is no error |
+| `list NAME clear` | Removes every value and keeps the list and its type |
+| `list NAME show` | Prints the list's name, type and number of values, separated by tabs, and then its values, one on a line, in the order they were added |
+| `list NAME delete` | Removes the list |
+| `list` | Prints a line for each list, in the order they were made: name, type, number of values |
+
+A name is 1 to 32 letters, digits, `_` and `-`. A name with `$` is the
+bot's.
+
+| `TYPE` | A value is written as |
+|---|---|
+| `Avatar` | A UUID, or a name: `"Jane Doe"`, `jane.doe`, one word for the last name `Resident` |
+| `Object`, `Group`, `Experience` | A UUID |
+| `RequestKind` | `tp`, `tprequest`, `friend`, `inventory`, `group`, `anim`, `attach`, `controls`, `camera`, `experience` or `multiple` |
+| `ItemType` | `notecard`, `object`, `folder`, `landmark`, ... as [`inventory`](#inventory) prints the type |
+| `EntityKind`, `SentBy` | `avatar`, `object`, `group`, `system`; `operator`, `handler`, `rlv`, `bot` |
+| `string`, `int`, `bool`, `uuid`, `duration`, `amount` | As on the right of `==`; an `amount` is a sum of L$ in digits |
+| `any` | Any word, kept as text. A new list has this type until `type` sets one, and no test takes such a list |
+
+* A value is read as the list's type when it is added. When one of them
+  does not read, `add` is refused and adds none.
+* The type changes only while the list is empty: `list trusted clear`
+  first.
+* An avatar added by name is kept as that name and is not looked up on the
+  grid, so `list` commands work before the first login, and a misspelt
+  name matches nobody. It is compared with the name an event carries, as a
+  name on the right of `==` is. An avatar by name and the same avatar by
+  UUID are two elements, and `remove` takes the one written the same.
+* `add`, `remove` and `clear` work at any time, and a filter reads the
+  list as it is when an event arrives. `delete`, and a `type` that would
+  change the type, are refused while an enabled handler has a test on the
+  list: `handler NAME disable` first.
+* `list` commands work whether or not the avatar is connected, no RLV
+  restriction refuses them, and they do not use up an
+  [override](#override). Every change is written to the log.
+* No list is saved. A restarted bot has the lists its
+  [startup script](#startup-script) makes, where `list` commands are
+  setting commands and run before the first login.
 
 #### Pauses
 
@@ -2914,6 +3050,7 @@ An action may use:
 |---|---|
 | `im [--type TYPE] AVATAR MESSAGE...` | The avatar is a value of the type `Avatar`, or written out as for `rslbot ctl im`. The message is words and `string` values, joined with single spaces. Without `--type` the message is an automatic response, see [Talking](#talking) |
 | `handler NAME pause start KEY...`, `handler NAME pause reset` | On the handler itself, the one it depends on, and those that depend on that one |
+| `accept $ev`, `decline $ev` | In a handler for a `request` event: accepts or declines the request the event tells of. See [Requests](#requests) |
 
 Every other command is refused when the action is set. A handler for a
 `sent` event may not use `im`: each message it sent would fire it again.
@@ -2923,6 +3060,119 @@ restrictions](#restrictions) apply to it as to what the bot does by
 itself, it is never the command an [override](#override) lets through,
 and it leaves the override and the placement mode as they are.
 
+#### Requests
+
+A `request` event fires when a [request](#permission-requests) has begun
+to wait: once for each request, after the bot has learned who is behind
+it, and after the rules of `perms autoaccept` have had their turn. A
+handler for one can answer it:
+
+```toml
+startup = '''
+list trusted type Avatar
+list trusted add "Jane Doe"
+list harmless type RequestKind
+list harmless add anim controls
+
+# Teleport offers of friends.
+handler tp event request:tp
+handler tp filter add $ev.sender in $friends
+handler tp action accept $ev
+handler tp enable
+
+# Harmless permissions, for the objects of those you trust.
+handler scripts event request:script
+handler scripts filter add $ev.permissions in harmless
+handler scripts filter add $ev.sender.person in trusted
+handler scripts action accept $ev
+handler scripts enable
+
+# Decline every friendship offer.
+handler nofriends event request:friend
+handler nofriends action decline $ev
+handler nofriends enable
+'''
+```
+
+`accept $ev` and `decline $ev` take the request as one value and nothing
+else: no kind, no name, no `--pay`. They are carried out as your own
+[`accept`](#requests-that-wait) and [`decline`](#declining) of that
+request are, with what holds for every command of an [action](#actions):
+RLV restrictions apply as to what the bot does by itself, so an offer the
+avatar may not follow is left waiting and the log says which restriction
+stood in the way. `$ev` is a request only in a handler for a `request`
+event; `accept $ev` in a handler for `im` is refused by `enable`. An
+action can answer and write:
+
+```
+handler tp action "
+  accept $ev
+  try im $ev.sender coming
+"
+```
+
+| Field | Type | On | Holds |
+|---|---|---|---|
+| `number` | `int` | every request | The number it waits under, as `perms waiting` lists it |
+| `kind` | `RequestKind` | every request | What is asked for: `tp`, `tprequest`, `friend`, `inventory`, `group`, `anim`, `attach`, `controls`, `camera` or `experience`; `multiple` for a script that asks for several permissions at once |
+| `kinds` | `list<RequestKind>` | every request | Every kind of the request: one, but for such a script. Never `multiple` |
+| `sender` | see below | every request | Who sent it |
+| `text` | `string` | every request | What the offer or request says; absent when it says nothing |
+| `item` | `Item` | `request:inventory` | What is offered: `uuid`, absent for an object's offer; `name`; `type`, an `ItemType` such as `notecard`, `object` or `folder` |
+| `group` | `Group` | `request:group` | The group of the invitation |
+| `fee` | `amount` | `request:group` | What joining costs in L$; `0` for nothing |
+| `inviter_name` | `string` | `request:group` | The inviter as the invitation names them |
+| `permissions` | `list<RequestKind>` | `request:script` | The permissions asked for: the same as `kinds` |
+| `granted` | `list<RequestKind>` | `request:script` | Those of them [RLV](#rlv) has the bot grant whatever a handler decides: `attach` and `controls` under `acceptpermission`, and none otherwise |
+| `experience` | `Experience` | `request:experience` | The experience: `uuid`; `name`, once the grid has told it |
+
+`sender` is an `Avatar` on `request:tp`, `request:tprequest`,
+`request:friend` and `request:group`, an `Object` on `request:script` and
+`request:experience`, and a `Sender` on `request:inventory` and on
+`request`, where it may be either. So `im $ev.sender coming` fits a
+handler for `request:tp` and is refused in one for `request`, which takes
+`$ev.sender.person`. The sender of an invitation is absent when the grid
+found no avatar of the inviter's name; `inviter_name` is there all the
+same.
+
+A handler for `request` can read every field of the table. One that only
+some requests carry is absent on the others, and a test on it does not
+hold there: `$ev.fee == 0` in a handler for `request` holds for a free
+invitation and for nothing else. With one handler for every sort,
+
+```
+handler all event request
+handler all filter add $ev.sender.person in trusted
+handler all action accept $ev
+handler all enable
+```
+
+accepts whatever those on the list `trusted` and their objects send.
+
+What to keep in mind:
+
+* **A handler with no filter answers every request of its event.**
+  `handler x event request` with the action `accept $ev` accepts
+  friendship offers, inventory, and every permission a script may be
+  granted, from anyone. What stays out of its reach is what the commands
+  refuse to everyone: a script that asks to take money never becomes a
+  request, and RLV restrictions hold.
+* **An action pays nothing.** An invitation into a group that costs L$ to
+  join is refused to `accept $ev` as it is to `accept group` without
+  `--pay`, and goes on waiting; the log names the handler and the fee.
+  `handler clubs filter add $ev.fee == 0` keeps a handler from trying.
+* **The rules of `perms autoaccept` come first.** They are asked about a
+  request before any handler of yours, and a request they accept is gone
+  when your handler's turn comes: it does not act, counts nothing towards
+  its rate limit and writes no line. The same holds for the second of two
+  handlers when the first has answered the request, and for a request you
+  answered yourself meanwhile. A bot that is to be steered by handlers
+  alone has no `perms autoaccept` rules. Nothing but a `decline`, yours or
+  a handler's, tells a sender that a request was turned down.
+* **A name is the name the request carries.** `list trusted add "Jane
+  Doe"` trusts whoever the grid names so, as a rule of `perms autoaccept`
+  does. Use UUIDs where that matters.
+
 #### Handlers in the log
 
 ```
@@ -2930,12 +3180,20 @@ handler greet: acting on im:avatar
 handler greet: im Jane Doe <11111111-...> hello refused: sendim, held by Collar <...>
 handler greet: gave up on im:avatar: `$ev.sender.display_name` is absent
 handler greet: disabled by its rate limit of 50 in 1m; `handler greet enable` switches it on again
+handler tp: teleport offer from Jane Doe <11111111-...>: accepted
+handler nofriends: friendship offer from John Roe <22222222-...>: declined
+handler tp: accept tp #7 refused: unsit, held by Collar <...>
 ```
 
-The log has a line for every action a handler starts, for every command
-of an action that is refused, with the values that went into it, for
-every firing given up, and for a handler its rate limit disabled. It has
-none for an event that a filter or a pause turned away.
+The log has a line for every action a handler starts, for every request
+an action accepted or declined, when the answer has gone out (for a
+teleport offer, when the teleport has ended), for every command of an
+action that is refused, with the values that went into it, for every
+firing given up, and for a handler its rate limit disabled. It has none
+for an event that a filter or a pause turned away, nor for a request that
+no longer waited when the handler's turn came. A request a handler
+answered has no line of the bot's own: neither that it waits nor
+`control: accept` or `control: decline`.
 
 ### Autoreplies
 

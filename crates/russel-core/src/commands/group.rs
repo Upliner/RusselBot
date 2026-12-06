@@ -1082,6 +1082,13 @@ impl Commands {
     }
 
     /// A login succeeded: the page asks for the groups again.
+    /// Whether the avatar is in `group`, as the grid last listed its
+    /// groups. `None` until the grid has listed them since the login.
+    pub fn member(&self, group: Uuid) -> Option<bool> {
+        let groups = &self.group.groups;
+        groups.known().then(|| groups.get(group).is_some())
+    }
+
     pub fn groups_session_began(&mut self) {
         self.group.session_changed = true;
     }

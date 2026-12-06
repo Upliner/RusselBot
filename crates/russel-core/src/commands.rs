@@ -1124,6 +1124,7 @@ impl Commands {
             | Request::Rlv(_)
             | Request::Autoreply(_)
             | Request::Handler(_)
+            | Request::List(_)
             | Request::Xmpp(_)
             | Request::Quit
             | Request::Pay { .. }
@@ -3018,7 +3019,10 @@ impl Commands {
                 Ok(Done::Parked)
             }
             Ok(false) => {
-                self.tell(format!("control: decline {kind}: {}: declined", request.describe()));
+                // A handler says in its own words what it declined.
+                if !self.origin.quiet() {
+                    self.tell(format!("control: decline {kind}: {}: declined", request.describe()));
+                }
                 Ok(Done::Answer(Some(format!("declined the {}", request.describe()))))
             }
         }
@@ -8826,6 +8830,72 @@ mod tests {
         assert!(rig.grid.jobs.is_empty(), "a decline names no folder");
         assert!(!rig.grid.friends.is_friend(ann()));
         assert_eq!(rig.waiting(), [] as [&str; 0]);
+    }
+
+    #[test]
+    fn a_handlers_decline_writes_no_line_of_the_bots() {
+        let mut rig = Rig::new();
+        let decline = |rig: &mut Rig, origin: Origin, kind: &str, who: Option<&str>| {
+            let (reply, answer) = mpsc::channel();
+            let request = Request::Decline {
+                kind: kind.to_string(),
+                who: who.map(str::to_string),
+            };
+            rig.commands.handle_from(origin, request, reply, Some(&mut rig.grid), rig.now);
+            answer
+        };
+        let handler = Origin::Handler(Standing::Held);
+        // A request of every sort that `decline` answers at once begins
+        // to wait, twice: one for the handler and one for the operator.
+        type Arrives = Box<dyn Fn(&mut Rig)>;
+        let mut arrive: Vec<(&str, Arrives)> = vec![
+            ("tp", Box::new(|rig| rig.offer(jane(), "Jane Doe", lure(1)))),
+            ("tprequest", Box::new(|rig| rig.asks_to_come(ann(), "Ann Poe"))),
+            ("friend", Box::new(|rig| rig.befriends(ann(), "Ann Poe", 0x41))),
+            ("anim", Box::new(|rig| rig.janes_asks(ball(), ANIM))),
+            (
+                "experience",
+                Box::new(|rig| {
+                    rig.invites_into(ball(), 0x1034, realms());
+                    rig.owned(ball(), jane(), Uuid::nil());
+                    rig.named(realms(), Some("Linden Realms"));
+                }),
+            ),
+        ];
+        for (kind, arrives) in arrive.drain(..) {
+            arrives(&mut rig);
+            rig.told();
+            let answer = decline(&mut rig, handler, kind, None);
+            assert!(ok(&answer).unwrap().starts_with("declined the "), "{kind}");
+            assert_eq!(rig.told(), [] as [String; 0], "{kind}");
+            assert_eq!(rig.waiting(), [] as [&str; 0], "{kind}");
+            // The operator's has its line still.
+            arrives(&mut rig);
+            rig.told();
+            ok(&decline(&mut rig, Origin::Operator, kind, None));
+            let told = rig.told();
+            assert!(
+                told.len() == 1 && told[0].starts_with(&format!("control: decline {kind}: ")) && told[0].ends_with(": declined"),
+                "{kind}: {told:?}"
+            );
+        }
+        // An inventory offer is answered once the Trash is found: no
+        // line then either.
+        rig.gives(john(), "John Roe", false, false, 1);
+        rig.told();
+        let answer = decline(&mut rig, handler, "inventory", None);
+        rig.finds(inventory::FOLDER_TRASH, trash());
+        assert!(ok(&answer).unwrap().starts_with("declined notecard Rules"));
+        assert_eq!(rig.told(), [] as [String; 0]);
+        rig.gives(john(), "John Roe", false, false, 2);
+        rig.told();
+        let answer = decline(&mut rig, Origin::Operator, "inventory", None);
+        rig.finds(inventory::FOLDER_TRASH, trash());
+        ok(&answer);
+        let told = rig.told();
+        assert!(told.iter().any(|line| line.starts_with("control: decline inventory:")), "{told:?}");
+        // Nothing of it was refused.
+        assert_eq!(take_refusals(), [] as [String; 0]);
     }
 
     #[test]

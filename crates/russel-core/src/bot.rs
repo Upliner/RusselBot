@@ -901,6 +901,7 @@ impl Bot {
                 | Request::Perms(_)
                 | Request::Autoreply(_)
                 | Request::Handler(_)
+                | Request::List(_)
                 | Request::Xmpp(_)
                 | Request::Friends
                 | Request::Profile(_)
@@ -1009,6 +1010,26 @@ impl Bot {
                     Err(reason) => {
                         if !own {
                             info!("control: handler refused: {reason}");
+                        }
+                        Response::Error(reason)
+                    }
+                });
+            }
+            // The lists are the handlers' too.
+            request @ Request::List(_) => {
+                let changes = matches!(&request, Request::List(request) if request.changes());
+                let _ = reply.send(match self.handler_command(&request, own, false, now) {
+                    Ok(answer) => {
+                        // What changed a list is in the log, whoever
+                        // gave the command.
+                        if changes {
+                            self.commands.tell(format!("control: {}", answer.replace('\n', "; ")));
+                        }
+                        Response::Ok(Some(answer))
+                    }
+                    Err(reason) => {
+                        if !own {
+                            commands::log_refusal("control", "list", &reason);
                         }
                         Response::Error(reason)
                     }
@@ -2328,6 +2349,28 @@ impl handler::View for Bot {
 
     fn follows(&self) -> bool {
         self.rlv.follows()
+    }
+
+    fn friend(&self, avatar: Uuid) -> Option<bool> {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(grid) = &self.grid {
+            return (!grid.offline).then(|| grid.friends.is_friend(avatar));
+        }
+        let session = self.session.as_ref()?;
+        Some(session.friends().is_friend(avatar))
+    }
+
+    fn member(&self, group: Uuid) -> Option<bool> {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(grid) = &self.grid {
+            return self.commands.member(group).filter(|_| !grid.offline);
+        }
+        self.session.as_ref()?;
+        self.commands.member(group)
+    }
+
+    fn waits(&self, request: u64) -> bool {
+        self.commands.request_waits(request)
     }
 }
 
@@ -5444,6 +5487,89 @@ mod tests {
                 .is_some_and(|line| line.ends_with("waits; `rslbot ctl accept inventory` accepts it")),
             "{told:?}"
         );
+    }
+
+    // -------------------------------------- what a handler can ask the bot
+
+    #[test]
+    fn a_handler_is_told_whether_an_avatar_is_a_friend() {
+        // Scenario "A friend" of "What a handler can ask the bot".
+        let (mut bot, got) = recorded_by(full(), &REQUESTS);
+        let john = Uuid::from_bytes([3; 16]);
+        bot.grid_mut().friends = russel_protocol::friends::Friends::new(&[(jane2(), 1)]);
+        got.ask(&[jane2(), john], &[], &[]);
+        hear(&mut bot, janes_offer(1));
+        assert_eq!(requests(&got).len(), 1);
+        assert_eq!(got.seen().friends, [Some(true), Some(false)]);
+        // A friendship that ended is none the next time it is asked.
+        bot.grid_mut().friends.ended(jane2());
+        bot.service_handlers(Instant::now());
+        assert_eq!(got.seen().friends, [Some(false), Some(false)]);
+    }
+
+    #[test]
+    fn a_handler_is_not_told_of_groups_the_grid_has_not_listed() {
+        // Scenario "Groups not known" of "What a handler can ask the bot".
+        let (mut bot, got) = recorded_by(full(), &REQUESTS);
+        let builders = crate::groups::testing::builders();
+        let dancers = Uuid::from_bytes([0xD1; 16]);
+        got.ask(&[], &[builders, dancers], &[]);
+        bot.service_handlers(Instant::now());
+        assert_eq!(got.seen().members, [None, None]);
+        // The grid lists the groups: yes for one of them, no for another.
+        assert_eq!(in_builders(&mut bot), builders);
+        bot.service_handlers(Instant::now());
+        assert_eq!(got.seen().members, [Some(true), Some(false)]);
+    }
+
+    #[test]
+    fn a_handler_is_told_whether_a_request_still_waits() {
+        // Scenario "A request that was answered" of "What a handler can
+        // ask the bot".
+        let (mut bot, got) = recorded_by(full(), &REQUESTS);
+        got.ask(&[], &[], &[1, 2]);
+        hear(&mut bot, janes_offer(1));
+        assert_eq!(got.seen().waits, [true, false]);
+        ok(&mut bot, "decline	tp	#1");
+        bot.service_handlers(Instant::now());
+        assert_eq!(got.seen().waits, [false, false]);
+        // One that was accepted does not wait either.
+        hear(&mut bot, notecard_from_jane(4));
+        assert_eq!(got.seen().waits, [false, true]);
+        let _answer = send(&mut bot, "accept	inventory	#2");
+        bot.service_handlers(Instant::now());
+        assert_eq!(got.seen().waits, [false, false]);
+    }
+
+    #[test]
+    fn a_handler_is_told_neither_list_without_a_session() {
+        // A bot that has not logged in knows neither.
+        let (handler, got) = recording("recorder", &[]);
+        let mut bot = bot_with(full(), vec![handler]);
+        let builders = crate::groups::testing::builders();
+        got.ask(&[jane2()], &[builders], &[1]);
+        bot.service_handlers(Instant::now());
+        let seen = got.seen();
+        assert_eq!((seen.friends, seen.members, seen.waits), (vec![None], vec![None], vec![false]));
+        // In a session it knows both.
+        let (mut bot, got) = recorded_by(full(), &[]);
+        got.ask(&[jane2()], &[builders], &[]);
+        bot.grid_mut().friends = russel_protocol::friends::Friends::new(&[(jane2(), 1)]);
+        in_builders(&mut bot);
+        bot.service_handlers(Instant::now());
+        let seen = got.seen();
+        assert_eq!((seen.friends, seen.members), (vec![Some(true)], vec![Some(true)]));
+        // The session is lost: both are unknown, and the groups stay so
+        // after the next login until the grid has listed them.
+        hear(&mut bot, SessionEvent::Lost("kicked".to_string()));
+        bot.grid_mut().offline = true;
+        bot.service_handlers(Instant::now());
+        let seen = got.seen();
+        assert_eq!((seen.friends, seen.members), (vec![None], vec![None]));
+        bot.grid_mut().offline = false;
+        bot.service_handlers(Instant::now());
+        let seen = got.seen();
+        assert_eq!((seen.friends, seen.members), (vec![Some(true)], vec![None]));
     }
 
     #[test]

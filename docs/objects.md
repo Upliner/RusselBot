@@ -11,14 +11,21 @@ in `openspec/specs/bot-events` and `openspec/specs/event-handlers`. The
 change `add-pluggable-handlers` has built what the `state` event carries,
 for handlers written in Rust (`openspec/specs/bot-handlers`), and the
 change `add-placement-handler` what the `moved` and `placement` events
-carry, for the same handlers. Everything else here is design, for later
-changes.
+carry, for the same handlers. The change `add-scripted-requests` has made the
+types of a request types a filter knows, and has built the lists.
+Everything else here is design, for later changes.
 
 Built:
 
-- The scalars `string`, `int`, `bool`, `uuid`, `duration`, `time` and
-  `any`, with their written forms.
-- The enums `EntityKind` and `SentBy`.
+- The scalars `string`, `int`, `bool`, `uuid`, `duration`, `time`,
+  `amount` and `any`, with their written forms. An `amount` is compared
+  with an `amount` only, never with an `int`.
+- The enums `EntityKind`, `SentBy`, `RequestKind` and `ItemType`. The
+  names of the last two are read off `perms::Kind` and
+  `inventory::type_name`.
+- `list<T>` as the type of a field: `kinds`, `permissions` and `granted`
+  of a `request` event are lists of `RequestKind`. A filter reads one on
+  the left of `in` and `not in` only.
 - "Optional fields", "Unions and subtypes" and "Equality" as they stand,
   for the types below.
 - Of "Literals and `$` values": `$ev` and `$params`, a value put in as
@@ -37,17 +44,21 @@ Built:
   typed values for a handler written in Rust, which no filter can read.
 - `Request` with every field of its table, `granted` among them, the enum
   `RequestKind`, `Item` and `Experience`, as the `request` events carry
-  them: likewise as typed values for a handler written in Rust
+  them: as typed values for a handler written in Rust
   (`events::Request`, `events::Asked`, `events::RequestKind`,
-  `events::Item`, `events::Experience`), which no filter can read.
+  `events::Item`, `events::Experience`), and as types a filter knows.
+  `Request` is what `$ev` is in a handler for a `request` event, and the
+  value `accept` and `decline` of an action take; no test and no pause
+  key takes one as a whole. An `Item` is not compared as a whole either:
+  its fields are. An `Experience` is written and compared by its UUID.
+- "Lists" and "Lists the bot keeps" as they stand.
 
-Not built: `float`, `amount`, `channel` and `list<T>`; the other enums;
-"Order and text"; casts; `$me` and `$nearby`; "Lists", the lists the bot
-keeps among them; `state` and `online` of an `Avatar`; `AvatarState`,
+Not built: `float` and `channel`; a `list<T>` as a handler parameter or
+as an argument of a command; the other enums; "Order and text"; casts;
+`$me` and `$nearby`; `state` and `online` of an `Avatar`; `AvatarState`,
 `Vector` and `Sitting` as types a filter knows; `placement` and
 `distance` of an `Object`; `Location`, the held placement and
-`PlacementMode` as types a filter knows; `Item`, `Experience`, `Request`
-and `RequestKind` as types a filter knows; `Dialog` and `Transaction`.
+`PlacementMode` as types a filter knows; `Dialog` and `Transaction`.
 
 The types follow what the bot already keeps, not the handler examples of
 the sketch. Where the bot's own types disagree with each other (three
@@ -259,8 +270,25 @@ Also decided:
 - **Open to change at any time.** Each `list` command is one step, so a
   handler never sees a list half changed.
 
-`remove`, a way to show a list and a way to delete it are to be expected and
-are not designed here.
+Built, with the rest of this section, by `add-scripted-requests`
+(`openspec/specs/value-lists`; in the code `scripted/lists.rs` of
+`russel-handlers`, which the scripted handlers keep):
+
+- **`list NAME remove VALUE...`** reads each value as `add` does and
+  removes the elements written the same: a name removes the element of
+  that name and never the one of its UUID. A value the list does not hold
+  is no error.
+- **`list NAME show`** prints the list's name, type and number of
+  elements, and then the elements, one on a line, in the order they were
+  added.
+- **`list NAME delete`** removes the list. It is refused, as is a `type`
+  that would change the type, while an enabled handler has a test on the
+  list.
+- **`list`** alone prints a line for each list, in the order they were
+  made.
+- **A name** is 1 to 32 letters, digits, `_` and `-`.
+- **Two elements are the same when they were written the same.** An
+  avatar by name and the same avatar by UUID are two elements.
 
 ### Lists the bot keeps
 

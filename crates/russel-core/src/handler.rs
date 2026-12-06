@@ -103,6 +103,15 @@ pub trait View {
     fn region_of(&self, object: Uuid) -> Option<String>;
     /// Whether a forced RLV movement is to be followed.
     fn follows(&self) -> bool;
+    /// Whether `avatar` is a friend of the bot's avatar. `None` while the
+    /// bot does not know: there is no session.
+    fn friend(&self, avatar: Uuid) -> Option<bool>;
+    /// Whether `group` is one the bot's avatar is in. `None` while the
+    /// bot does not know: there is no session, or the grid has not
+    /// listed the groups since the login.
+    fn member(&self, group: Uuid) -> Option<bool>;
+    /// Whether the request of this number still waits.
+    fn waits(&self, request: u64) -> bool;
 }
 
 /// A handler of the bot.
@@ -254,6 +263,11 @@ pub mod testing {
         pub verdicts: Vec<Verdict>,
         /// The region of each object the test has it ask about.
         pub regions: Vec<Option<String>>,
+        /// Whether each avatar the test has it ask about is a friend,
+        /// each group one of the avatar's, and each request waits.
+        pub friends: Vec<Option<bool>>,
+        pub members: Vec<Option<bool>>,
+        pub waits: Vec<bool>,
     }
 
     #[derive(Default)]
@@ -277,6 +291,10 @@ pub mod testing {
         /// called.
         steps: Vec<(Step, Standing)>,
         objects: Vec<Uuid>,
+        /// The avatars, the groups and the requests it asks about.
+        avatars: Vec<Uuid>,
+        groups: Vec<Uuid>,
+        requests: Vec<u64>,
         seen: Option<Seen>,
         /// How often it was asked for its next step.
         nexts: usize,
@@ -289,6 +307,9 @@ pub mod testing {
                 follows: view.follows(),
                 verdicts: self.steps.iter().map(|(step, standing)| view.step(step, *standing)).collect(),
                 regions: self.objects.iter().map(|object| view.region_of(*object)).collect(),
+                friends: self.avatars.iter().map(|avatar| view.friend(*avatar)).collect(),
+                members: self.groups.iter().map(|group| view.member(*group)).collect(),
+                waits: self.requests.iter().map(|request| view.waits(*request)).collect(),
             });
         }
     }
@@ -342,6 +363,16 @@ pub mod testing {
             let mut tape = self.0.borrow_mut();
             tape.steps = steps.to_vec();
             tape.objects = objects.to_vec();
+        }
+
+        /// Whenever the bot calls the handler from now on, it asks
+        /// whether these avatars are friends, whether these groups are
+        /// the avatar's, and whether these requests wait.
+        pub fn ask(&self, avatars: &[Uuid], groups: &[Uuid], requests: &[u64]) {
+            let mut tape = self.0.borrow_mut();
+            tape.avatars = avatars.to_vec();
+            tape.groups = groups.to_vec();
+            tape.requests = requests.to_vec();
         }
 
         /// What the bot told the handler the last time it called it.
@@ -459,6 +490,12 @@ pub mod testing {
         pub stand: Option<Verdict>,
         /// The objects learned in the current region.
         pub learned: Vec<Uuid>,
+        /// The avatar's friends and its groups; `None` for a list the
+        /// bot does not know.
+        pub friends: Option<Vec<Uuid>>,
+        pub groups: Option<Vec<Uuid>>,
+        /// The numbers of the requests that wait.
+        pub waiting: Vec<u64>,
         /// The steps the handler asked about, with their standing.
         pub asked: RefCell<Vec<(Step, Standing)>>,
     }
@@ -490,6 +527,18 @@ pub mod testing {
 
         fn follows(&self) -> bool {
             self.follows
+        }
+
+        fn friend(&self, avatar: Uuid) -> Option<bool> {
+            self.friends.as_ref().map(|friends| friends.contains(&avatar))
+        }
+
+        fn member(&self, group: Uuid) -> Option<bool> {
+            self.groups.as_ref().map(|groups| groups.contains(&group))
+        }
+
+        fn waits(&self, request: u64) -> bool {
+            self.waiting.contains(&request)
         }
     }
 }
@@ -692,5 +741,47 @@ mod tests {
         got.own("handler", Ok("mine"));
         set.command(&list(), Origin::Operator, &sight, now);
         assert!(got.seen().follows);
+    }
+
+    #[test]
+    fn a_handler_asks_about_friends_groups_and_requests_whenever_it_is_called() {
+        let (handler, got) = recording("only", &["im:avatar"]);
+        let mut set = Set::new(vec![handler]);
+        let now = Instant::now();
+        let (jane, john) = (Uuid::from_bytes([0x1a; 16]), Uuid::from_bytes([0x2b; 16]));
+        let (builders, dancers) = (Uuid::from_bytes([0xB1; 16]), Uuid::from_bytes([0xD1; 16]));
+        got.ask(&[jane, john], &[builders, dancers], &[7, 8]);
+        let sight = Sight {
+            friends: Some(vec![jane]),
+            groups: Some(vec![dancers]),
+            waiting: vec![8],
+            ..Sight::default()
+        };
+        set.fire(&janes("hi"), &sight, now);
+        let seen = got.seen();
+        assert_eq!(seen.friends, [Some(true), Some(false)]);
+        assert_eq!(seen.members, [Some(false), Some(true)]);
+        assert_eq!(seen.waits, [false, true]);
+        // A list the bot does not know says neither yes nor no, when the
+        // handler is asked for its next step as when it is handed an event.
+        set.next(&blind(), now);
+        let seen = got.seen();
+        assert_eq!(seen.friends, [None, None]);
+        assert_eq!(seen.members, [None, None]);
+        assert_eq!(seen.waits, [false, false]);
+        // And when it is given a command.
+        got.own("handler", Ok("mine"));
+        let known = Sight {
+            friends: Some(Vec::new()),
+            groups: None,
+            waiting: vec![7],
+            ..Sight::default()
+        };
+        set.command(&list(), Origin::Operator, &known, now);
+        let seen = got.seen();
+        assert_eq!(
+            (seen.friends, seen.members, seen.waits),
+            (vec![Some(false); 2], vec![None; 2], vec![true, false])
+        );
     }
 }

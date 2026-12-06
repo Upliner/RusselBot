@@ -287,6 +287,21 @@ fn console_lines_are_split_as_the_control_contact_splits_them() {
     assert!(rig
         .unread("/api/console", "handler greet start")
         .starts_with("error\t`handler` takes `list`"));
+    // So is a list: `list trusted show` is answered with the handlers'
+    // answer, the list's type and its elements.
+    assert_eq!(
+        rig.console("list trusted type Avatar"),
+        "ok\tlist trusted: made, of the type Avatar\n"
+    );
+    assert_eq!(
+        rig.console("list trusted add \"Jane Doe\""),
+        "ok\tlist trusted: added 1 value; it holds 1 value\n"
+    );
+    let shown = rig.console("list trusted show");
+    assert_eq!(shown, "ok\ttrusted\\tAvatar\\t1\\njane doe\n", "{shown}");
+    assert!(rig
+        .unread("/api/console", "list trusted append x")
+        .starts_with("error\t`list` takes no arguments, or a list's name"));
     // Help, with no `[xmpp]` table in the config.
     assert_eq!(rig.bot.module_count(), 1);
     let help = rig.unread("/api/console", "help");

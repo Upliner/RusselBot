@@ -3,15 +3,19 @@
 //! filter, a pause, a rate limit and an action; this module keeps them,
 //! checks them when they are enabled, reads the filters when an event
 //! arrives, and says which command of an action is to be carried out
-//! next. The `autoreply` command is a short form for one of them. To the
-//! bot they are one handler (`russel_core::handler::Handler`). Nothing
-//! here talks to the grid: the bot carries the commands out and answers
-//! them.
+//! next. The `autoreply` command is a short form for one of them. They
+//! keep the lists the filters test against, too, and answer the `list`
+//! command. To the bot they are one handler
+//! (`russel_core::handler::Handler`). Nothing here talks to the grid: the
+//! bot carries the commands out and answers them.
 
+mod lists;
+
+use lists::Lists;
 use russel_core::autoreply::{self, format_duration, parse_duration};
 use russel_core::commands::Origin;
 use russel_core::config::Config;
-use russel_core::control::{AutoreplyRequest, HandlerForm, HandlerRequest, ImType, Request, Response};
+use russel_core::control::{AutoreplyRequest, FilterOp, HandlerForm, HandlerRequest, ImType, ListRequest, Request, Response};
 use russel_core::events::{self, Event, EventDef, Key, Record, Type, Value};
 use russel_core::handler::{Act, Job, Standing, View};
 use russel_core::startup;
@@ -31,7 +35,11 @@ const AUTOREPLY: &str = "autoreply";
 const MAX_NAME: usize = 32;
 
 /// The commands an action may use, as an error lists them.
-const ACTION_COMMANDS: &str = "an action may use `im`, and `handler NAME pause start` and `handler NAME pause reset` on its own family";
+const ACTION_COMMANDS: &str = "an action may use `im`, `accept $ev` and `decline $ev` in a handler for a request, \
+     and `handler NAME pause start` and `handler NAME pause reset` on its own family";
+
+/// What stands on the right of `in` and `not in`, as an error says it.
+const LIST_SIDE: &str = "the right of `in` and `not in` is a list's name, `$friends` or `$groups`";
 
 /// An argument of a command as it is written: a word, or a value.
 #[derive(Debug, Clone, PartialEq)]
@@ -48,7 +56,11 @@ impl Word {
     /// Reads an argument. One that starts with `$` and a letter is a
     /// value, and has to be one of the forms.
     fn read(text: &str) -> Result<Word, String> {
-        let no_value = || format!("`{text}` is no value: a value is `$ev`, `$ev.FIELD` or `$params.PARAM`");
+        let no_value = || match Listed::kept(text) {
+            // A list is no value: no command takes one.
+            Some(_) => format!("`{text}` is a list the bot keeps and no value: it stands on the right of `in` and `not in` only"),
+            None => format!("`{text}` is no value: a value is `$ev`, `$ev.FIELD` or `$params.PARAM`"),
+        };
         let named = |step: &str| !step.is_empty() && step.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if text == "$ev" {
             return Ok(Word::Ev(Vec::new()));
@@ -142,28 +154,91 @@ struct Param {
     value: Option<Value>,
 }
 
+/// The list a membership test names.
+#[derive(Debug, Clone, PartialEq)]
+enum Listed {
+    /// A list the operator made, by its name.
+    Named(String),
+    /// `$friends`: the avatar's friends.
+    Friends,
+    /// `$groups`: the groups the avatar is in.
+    Groups,
+}
+
+impl Listed {
+    /// The list of the bot's that is written so.
+    fn kept(text: &str) -> Option<Listed> {
+        match text {
+            "$friends" => Some(Listed::Friends),
+            "$groups" => Some(Listed::Groups),
+            _ => None,
+        }
+    }
+
+    /// Reads the right side of a membership test.
+    fn read(text: &str) -> Result<Listed, String> {
+        match Listed::kept(text) {
+            Some(kept) => Ok(kept),
+            None if lists::is_name(text) => Ok(Listed::Named(text.to_string())),
+            None => Err(format!("`{text}` is no list: {LIST_SIDE}")),
+        }
+    }
+}
+
+impl fmt::Display for Listed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Listed::Named(name) => f.write_str(name),
+            Listed::Friends => f.write_str("$friends"),
+            Listed::Groups => f.write_str("$groups"),
+        }
+    }
+}
+
+/// The right side of a test as it was added.
+#[derive(Debug, Clone, PartialEq)]
+enum Right {
+    /// Of `==` and `!=`: a word or a value.
+    Word(Word),
+    /// Of `in` and `not in`.
+    List(Listed),
+}
+
 /// A test of the filter as it was added.
 #[derive(Debug, Clone, PartialEq)]
 struct Test {
     left: Word,
-    equal: bool,
-    right: Word,
+    op: FilterOp,
+    right: Right,
 }
 
 impl fmt::Display for Test {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let op = if self.equal { "==" } else { "!=" };
-        write!(f, "{} {op} {}", self.left, self.right)
+        write!(f, "{} {} ", self.left, self.op.name())?;
+        match &self.right {
+            Right::Word(word) => write!(f, "{word}"),
+            Right::List(list) => write!(f, "{list}"),
+        }
     }
 }
 
-/// A test as an enabled handler reads it: a written right side has been
-/// read as the left side's type.
+/// What an enabled handler compares the left side of a test with.
+#[derive(Debug, Clone, PartialEq)]
+enum Against {
+    /// A written right side, read as the left side's type.
+    Written(Value),
+    /// A value of the event or a parameter.
+    Value(Word),
+    /// A list, read when the event arrives.
+    List(Listed),
+}
+
+/// A test as an enabled handler reads it.
 #[derive(Debug, Clone, PartialEq)]
 struct Check {
     left: Word,
-    equal: bool,
-    right: Result<Value, Word>,
+    op: FilterOp,
+    right: Against,
 }
 
 /// A command of an action.
@@ -175,6 +250,10 @@ enum Command {
     PauseStart { handler: String, keys: Vec<Word> },
     /// `handler NAME pause reset`
     PauseReset { handler: String },
+    /// `accept REQUEST`
+    Accept(Word),
+    /// `decline REQUEST`
+    Decline(Word),
 }
 
 /// One command of an action, with whether its refusal ends the action.
@@ -202,6 +281,8 @@ impl fmt::Display for Step {
             Command::PauseStart { handler, keys } if keys.is_empty() => write!(f, "handler {handler} pause start"),
             Command::PauseStart { handler, keys } => write!(f, "handler {handler} pause start {}", words(keys)),
             Command::PauseReset { handler } => write!(f, "handler {handler} pause reset"),
+            Command::Accept(request) => write!(f, "accept {request}"),
+            Command::Decline(request) => write!(f, "decline {request}"),
         }
     }
 }
@@ -212,13 +293,28 @@ struct Flight {
     /// The command with the values put into it, for the log.
     described: String,
     attempt: bool,
+    /// What the log says when the command has succeeded: the request an
+    /// `accept` or a `decline` answered, and which of the two it was.
+    answered: Option<String>,
 }
 
-/// An event that fired, as the handlers keep it: its full name, and the
-/// record their filters, pause keys and actions read.
+/// What answers the request of a `request` event: its number, the words
+/// that name it in an `accept` or a `decline` command, and the request
+/// as the operator log names it.
+struct Answer {
+    number: u64,
+    kind: String,
+    who: String,
+    described: String,
+}
+
+/// An event that fired, as the handlers keep it: its full name, the
+/// record their filters, pause keys and actions read, and for a
+/// `request` event what answers the request.
 struct Fired {
     name: &'static str,
     record: Record,
+    request: Option<Answer>,
 }
 
 /// The firing a handler is carrying out.
@@ -333,11 +429,7 @@ impl Handler {
 
 /// `a string`, `an Avatar`: a type with its article and in backticks.
 fn a_type(ty: Type) -> String {
-    let article = match ty {
-        Type::Int | Type::Avatar | Type::Object | Type::EntityKind | Type::Event | Type::Owner => "an",
-        _ => "a",
-    };
-    format!("{article} `{ty}`")
+    format!("{} `{ty}`", events::article(ty))
 }
 
 /// The handler a name's family is named after: the one it depends on, or
@@ -374,10 +466,13 @@ pub struct State {
     pub paused: usize,
 }
 
-/// The handlers, in the order they were made.
+/// The handlers, in the order they were made, and the lists their
+/// filters test against.
 #[derive(Default)]
 pub struct Handlers {
     list: Vec<Handler>,
+    /// The lists the operator made.
+    lists: Lists,
     /// Lines for the operator log, until the bot takes them.
     log: Vec<String>,
 }
@@ -465,7 +560,7 @@ impl Handlers {
                     HandlerForm::Action(words) => self.set_action(index, &words),
                     HandlerForm::ParamAdd { param, ty } => self.param_add(index, &param, ty.as_deref()),
                     HandlerForm::ParamSet { param, value } => self.param_set(index, &param, &value),
-                    HandlerForm::FilterAdd { left, equal, right } => self.filter_add(index, &left, equal, &right),
+                    HandlerForm::FilterAdd { left, op, right } => self.filter_add(index, &left, op, &right),
                     HandlerForm::FilterRemove(number) => self.filter_remove(index, &number),
                     HandlerForm::FilterClear => self.filter_clear(index),
                     HandlerForm::PausePeriod(period) => self.pause_period(index, &period),
@@ -482,6 +577,19 @@ impl Handlers {
                 }
             }
         }
+    }
+
+    /// Carries out a `list` command; returns its answer. A list an
+    /// enabled handler's test names is neither deleted nor given
+    /// another type.
+    pub fn list_command(&mut self, request: ListRequest) -> Result<String, String> {
+        let handlers = &self.list;
+        let user = |name: &str| {
+            let names = |test: &Test| matches!(&test.right, Right::List(Listed::Named(named)) if named == name);
+            let user = handlers.iter().find(|handler| handler.enabled && handler.tests.iter().any(names));
+            user.map(|handler| handler.name.clone())
+        };
+        self.lists.command(request, &user)
     }
 
     fn event_named(event: &str) -> Result<&'static EventDef, String> {
@@ -581,6 +689,23 @@ impl Handlers {
                     }
                 }
             }
+            [answer @ ("accept" | "decline"), ref rest @ ..] => {
+                // The request itself, and nothing else: no kind, no
+                // written word, no `--pay`.
+                let request = match rest {
+                    [request] => Word::read(request).ok().filter(|word| !matches!(word, Word::Literal(_))),
+                    _ => None,
+                };
+                let Some(request) = request else {
+                    return Err(format!(
+                        "`{answer}` in an action takes the request, `$ev`, and nothing else: `{answer} $ev`"
+                    ));
+                };
+                match answer {
+                    "accept" => Command::Accept(request),
+                    _ => Command::Decline(request),
+                }
+            }
             [other, ..] => return Err(format!("`{other}` is no command for an action; {ACTION_COMMANDS}")),
         };
         Ok(Step { attempt, command })
@@ -638,14 +763,18 @@ impl Handlers {
         Ok(format!("handler {name}: {param} = {value}"))
     }
 
-    /// `handler NAME filter add LEFT ==|!= RIGHT`
-    fn filter_add(&mut self, index: usize, left: &str, equal: bool, right: &str) -> Result<String, String> {
+    /// `handler NAME filter add LEFT ==|!= RIGHT`, or `LEFT in|not in
+    /// LIST`
+    fn filter_add(&mut self, index: usize, left: &str, op: FilterOp, right: &str) -> Result<String, String> {
         let handler = &mut self.list[index];
         handler.open("its filter")?;
         let test = Test {
             left: Word::value(left, "the left side of a test")?,
-            equal,
-            right: Word::read(right)?,
+            op,
+            right: match op.membership() {
+                true => Right::List(Listed::read(right)?),
+                false => Right::Word(Word::read(right)?),
+            },
         };
         handler.tests.push(test);
         let number = handler.tests.len();
@@ -831,33 +960,47 @@ impl Handlers {
         for (place, test) in handler.tests.iter().enumerate() {
             let fail = |reason: String| format!("test {} of `{name}`: {reason}", place + 1);
             let left = ty(&test.left).map_err(fail)?;
-            if left == Type::Sender {
-                return Err(fail(format!(
-                    "`{0}` is a `Sender`, which is compared through `{0}.Avatar` or `{0}.person`",
-                    test.left
-                )));
-            }
-            if !left.comparable() {
-                return Err(fail(format!("`{}` is {}, which no test compares", test.left, a_type(left))));
-            }
             let right = match &test.right {
-                Word::Literal(word) => Ok(events::read(left, word).map_err(fail)?),
-                value => {
-                    let right = ty(value).map_err(fail)?;
-                    if right != left {
+                Right::List(list) => {
+                    self.check_member(&test.left, left, list).map_err(fail)?;
+                    Against::List(list.clone())
+                }
+                Right::Word(right) => {
+                    if left == Type::Sender {
                         return Err(fail(format!(
-                            "`{}` is {} and `{value}` {}; the two sides of a test have one type",
-                            test.left,
-                            a_type(left),
-                            a_type(right)
+                            "`{0}` is a `Sender`, which is compared through `{0}.Avatar` or `{0}.person`",
+                            test.left
                         )));
                     }
-                    Err(value.clone())
+                    if left.element().is_some() {
+                        return Err(fail(format!(
+                            "`{0}` is a list of values, which only `in` and `not in` test: `{0} in LIST`",
+                            test.left
+                        )));
+                    }
+                    if !left.comparable() {
+                        return Err(fail(format!("`{}` is {}, which no test compares", test.left, a_type(left))));
+                    }
+                    match right {
+                        Word::Literal(word) => Against::Written(events::read(left, word).map_err(fail)?),
+                        value => {
+                            let right = ty(value).map_err(fail)?;
+                            if right != left {
+                                return Err(fail(format!(
+                                    "`{}` is {} and `{value}` {}; the two sides of a test have one type",
+                                    test.left,
+                                    a_type(left),
+                                    a_type(right)
+                                )));
+                            }
+                            Against::Value(value.clone())
+                        }
+                    }
                 }
             };
             checks.push(Check {
                 left: test.left.clone(),
-                equal: test.equal,
+                op: test.op,
                 right,
             });
         }
@@ -883,9 +1026,39 @@ impl Handlers {
                 Command::PauseStart { handler: target, .. } | Command::PauseReset { handler: target } => {
                     self.find(target).map_err(fail)?;
                 }
+                Command::Accept(request) | Command::Decline(request) => {
+                    Handlers::fits(request, ty(request).map_err(fail)?, Type::Request).map_err(fail)?;
+                }
             }
         }
         Ok(checks)
+    }
+
+    /// Checks a membership test: the list exists and has a type other
+    /// than `any`, and the left side is a value of that type, of a union
+    /// that has it as a member, or a list of such values.
+    fn check_member(&self, word: &Word, left: Type, list: &Listed) -> Result<(), String> {
+        let holds = match list {
+            Listed::Friends => Type::Avatar,
+            Listed::Groups => Type::Group,
+            Listed::Named(name) => match self.lists.get(name).map(lists::List::ty) {
+                None => return Err(Lists::none(name)),
+                Some(Type::Any) => {
+                    return Err(format!(
+                        "the list `{name}` needs a type for a test to read it: `list {name} clear` and then \
+                         `list {name} type TYPE` give it one"
+                    ))
+                }
+                Some(ty) => ty,
+            },
+        };
+        match holds.fits(left) || left.element() == Some(holds) {
+            true => Ok(()),
+            false => Err(format!(
+                "`{word}` is {}, and the list `{list}` holds values of the type `{holds}`",
+                a_type(left)
+            )),
+        }
     }
 
     /// Whether the value `word`, of the type `ty`, can go where a
@@ -1062,7 +1235,9 @@ impl Handlers {
 
     /// An event fired: the handlers it is for read their filters, in the
     /// order they were made, and a firing waits for each one it passed.
-    pub fn fire(&mut self, event: &Event) {
+    /// A list is read as it is now, and one the bot keeps is asked of
+    /// `view`.
+    pub fn fire(&mut self, event: &Event, view: &dyn View) {
         // An event without a record is none a handler can be made for.
         let Some(record) = event.record() else {
             return;
@@ -1072,23 +1247,86 @@ impl Handlers {
             if !self.active(index) {
                 continue;
             }
-            let handler = &mut self.list[index];
+            let handler = &self.list[index];
             if !events::covers(handler.event.name, name) {
                 continue;
             }
             let holds = |check: &Check| {
                 let left = check.left.get(&record, &handler.params);
                 let right = match &check.right {
-                    Ok(value) => value.clone(),
-                    Err(word) => word.get(&record, &handler.params),
+                    Against::Written(value) => value.clone(),
+                    Against::Value(word) => word.get(&record, &handler.params),
+                    Against::List(list) => return self.is_member(&left, list, check.op == FilterOp::In, view),
                 };
                 // An absent value holds under no operator.
-                events::equal(&left, &right) == Some(check.equal)
+                events::equal(&left, &right) == Some(check.op == FilterOp::Eq)
             };
             if handler.checks.iter().all(holds) {
+                let request = match event {
+                    Event::Request(request) => request.command_words().map(|(kind, who)| Answer {
+                        number: request.number,
+                        kind,
+                        who,
+                        described: request.describe(),
+                    }),
+                    _ => None,
+                };
                 let record = record.clone();
-                handler.waiting.push_back(Fired { name, record });
+                self.list[index].waiting.push_back(Fired { name, record, request });
             }
+        }
+    }
+
+    /// Whether `value` is in `list`: yes, no, or not decided. It is not
+    /// decided for an absent value, for a list the bot does not know, and
+    /// when the value equals no element while one comparison could not
+    /// be made: an avatar by name against one whose name the bot does
+    /// not know.
+    fn member(&self, value: &Value, list: &Listed, view: &dyn View) -> Option<bool> {
+        // The UUID of a record of this type; of another, none.
+        let uuid_of = |ty: Type| match value {
+            Value::Record(record) if record.ty == ty => match events::key(value) {
+                Some(Key::Uuid(uuid)) => Some(uuid),
+                _ => None,
+            },
+            _ => None,
+        };
+        if value.is_absent() {
+            return None;
+        }
+        match list {
+            // What is no avatar is no friend, if the bot knows its friends.
+            Listed::Friends => match uuid_of(Type::Avatar) {
+                Some(avatar) => view.friend(avatar),
+                None => view.friend(uuid::Uuid::nil()).map(|_| false),
+            },
+            Listed::Groups => match uuid_of(Type::Group) {
+                Some(group) => view.member(group),
+                None => view.member(uuid::Uuid::nil()).map(|_| false),
+            },
+            Listed::Named(name) => {
+                let list = self.lists.get(name)?;
+                let mut decided = true;
+                for element in list.values() {
+                    match events::equal(value, element) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => decided = false,
+                    }
+                }
+                decided.then_some(false)
+            }
+        }
+    }
+
+    /// Whether a membership test holds: `in` when the left side is in
+    /// the list, `not in` when it is not, and neither when that is not
+    /// decided. Of a list of values on the left, `in` asks that every
+    /// one is in the list and `not in` that none is.
+    fn is_member(&self, left: &Value, list: &Listed, within: bool, view: &dyn View) -> bool {
+        match left {
+            Value::List(values) => values.iter().all(|value| self.member(value, list, view) == Some(within)),
+            value => self.member(value, list, view) == Some(within),
         }
     }
 
@@ -1097,8 +1335,8 @@ impl Handlers {
     /// limit, and carries out what needs no grid. Returns the next
     /// command the bot is to carry out and answer; `None` when nothing
     /// more can start before an answer or an event comes.
-    pub fn next(&mut self, now: Instant) -> Option<Job> {
-        (0..self.list.len()).find_map(|index| self.advance(index, now))
+    pub fn next(&mut self, view: &dyn View, now: Instant) -> Option<Job> {
+        (0..self.list.len()).find_map(|index| self.advance(index, view, now))
     }
 
     /// Whether a command of an action waits for its answer.
@@ -1109,12 +1347,12 @@ impl Handlers {
 
     /// Goes on with the handler at `index` as far as it gets without the
     /// bot.
-    fn advance(&mut self, index: usize, now: Instant) -> Option<Job> {
+    fn advance(&mut self, index: usize, view: &dyn View, now: Instant) -> Option<Job> {
         loop {
             let handler = &mut self.list[index];
             let Some(running) = handler.running.as_mut() else {
                 let event = handler.waiting.pop_front()?;
-                self.begin(index, event, now);
+                self.begin(index, event, view, now);
                 continue;
             };
             let Some(flight) = running.flight.as_ref() else {
@@ -1130,14 +1368,23 @@ impl Handlers {
                 Err(TryRecvError::Disconnected) => Err("the command got no answer".to_string()),
             };
             let flight = running.flight.take().expect("the command in flight");
+            if let (Ok(()), Some(answered)) = (&outcome, &flight.answered) {
+                let line = format!("handler {}: {answered}", self.list[index].name);
+                self.log.push(line);
+            }
             self.settle(index, &flight.described, flight.attempt, outcome);
         }
     }
 
     /// The turn of a firing has come: the pause, then the rate limit,
-    /// and then the action starts.
-    fn begin(&mut self, index: usize, event: Fired, now: Instant) {
+    /// and then the action starts. A firing whose request no longer
+    /// waits is dropped before any of that, and without a line: another
+    /// handler, the rules or the operator answered the request first.
+    fn begin(&mut self, index: usize, event: Fired, view: &dyn View, now: Instant) {
         if !self.active(index) {
+            return;
+        }
+        if event.request.as_ref().is_some_and(|request| !view.waits(request.number)) {
             return;
         }
         let handler = &mut self.list[index];
@@ -1227,6 +1474,7 @@ impl Handlers {
                     answer,
                     described: format!("im {option}{shown} {text}"),
                     attempt: step.attempt,
+                    answered: None,
                 });
                 Some(Job {
                     handler: handler.name.clone(),
@@ -1250,6 +1498,44 @@ impl Handlers {
                 });
                 self.settle(index, &step.to_string(), step.attempt, outcome);
                 None
+            }
+            Command::Accept(word) | Command::Decline(word) => {
+                // The request is the event itself: what answers it was
+                // kept beside the record when the event fired.
+                let accept = matches!(step.command, Command::Accept(_));
+                let named = match (word, &running.event.request) {
+                    (Word::Ev(path), Some(request)) if path.is_empty() => {
+                        Some((request.kind.clone(), request.who.clone(), request.described.clone()))
+                    }
+                    _ => None,
+                };
+                let Some((kind, who, described)) = named else {
+                    return self.give_up(index, &absent(word));
+                };
+                let (verb, done) = match accept {
+                    true => ("accept", "accepted"),
+                    false => ("decline", "declined"),
+                };
+                let (reply, answer) = mpsc::channel();
+                running.flight = Some(Flight {
+                    answer,
+                    described: format!("{verb} {kind} {who}"),
+                    attempt: step.attempt,
+                    answered: Some(format!("{described}: {done}")),
+                });
+                // As the operator's command of that name, never paying:
+                // an action has no `--pay`.
+                let who = Some(who);
+                let request = match accept {
+                    true => Request::Accept { kind, who, pay: None },
+                    false => Request::Decline { kind, who },
+                };
+                Some(Job {
+                    handler: handler.name.clone(),
+                    request,
+                    reply,
+                    standing: Standing::Held,
+                })
             }
         }
     }
@@ -1332,7 +1618,7 @@ impl Handlers {
             },
             HandlerForm::FilterAdd {
                 left: "$ev.offline".to_string(),
-                equal: true,
+                op: FilterOp::Eq,
                 right: "false".to_string(),
             },
             HandlerForm::PausePeriod(format_duration(autoreply::DEFAULT_PAUSE)),
@@ -1432,7 +1718,7 @@ impl Handlers {
 
 /// The scripted handlers as the bot has them: one handler, which wants
 /// what any of the operator's handlers that act is made for, and answers
-/// the `handler` and `autoreply` commands.
+/// the `handler`, `autoreply` and `list` commands.
 impl russel_core::handler::Handler for Handlers {
     fn name(&self) -> &'static str {
         "scripted"
@@ -1442,18 +1728,19 @@ impl russel_core::handler::Handler for Handlers {
         (0..self.list.len()).any(|index| self.active(index) && events::covers(self.list[index].event.name, event))
     }
 
-    fn fire(&mut self, event: &Event, _view: &dyn View, _now: Instant) {
-        Handlers::fire(self, event);
+    fn fire(&mut self, event: &Event, view: &dyn View, _now: Instant) {
+        Handlers::fire(self, event, view);
     }
 
-    fn next(&mut self, _view: &dyn View, now: Instant) -> Option<Act> {
-        Handlers::next(self, now).map(Act::Command)
+    fn next(&mut self, view: &dyn View, now: Instant) -> Option<Act> {
+        Handlers::next(self, view, now).map(Act::Command)
     }
 
     fn command(&mut self, request: &Request, _origin: Origin, _view: &dyn View, now: Instant) -> Option<Result<String, String>> {
         match request {
             Request::Handler(request) => Some(Handlers::command(self, request.clone(), now)),
             Request::Autoreply(request) => Some(self.autoreply(request.clone(), now)),
+            Request::List(request) => Some(self.list_command(request.clone())),
             _ => None,
         }
     }
