@@ -432,7 +432,7 @@ For an event a handler is handed, the bot SHALL read the filter when the event a
 - **THEN** both act on it, in the order the handlers were made
 
 ### Requirement: What an action causes
-An event that a command of an action causes SHALL be handed to no handler of this capability, `sent` events, the `money` event of an action's payment and the `dialog_closed` event of an action's answer excepted. A `sent` event of an action's command SHALL carry `by` as `handler`. The `moved` and `state` events that a command of an action causes SHALL fire as `bot-events` says, a `moved` event with `by` as `handler` and the handler's name. The `money` event of a payment that a `pay` of an action sent SHALL fire as `bot-events` says, with `by` as `handler`. The `dialog_closed` event of a dialog that a command of an action answered or ignored SHALL fire as `bot-events` says, with `by` as `handler`.
+An event that a command of an action causes SHALL be handed to no handler of this capability, `sent` events, the `money` event of an action's payment and the `dialog_closed` event of an action's answer excepted. A `sent` event of an action's command SHALL carry `by` as `handler`. The `moved` and `state` events that a command of an action causes SHALL fire as `bot-events` says, a `moved` event with `by` as `handler` and the handler's name; so SHALL the `session`, `region`, `teleport`, `sit`, `attachment` and `friend` events and `alert` (see `bot-events`, "The avatar's own events fire whatever caused them"). The `money` event of a payment that a `pay` of an action sent SHALL fire as `bot-events` says, with `by` as `handler`. The `dialog_closed` event of a dialog that a command of an action answered or ignored SHALL fire as `bot-events` says, with `by` as `handler`.
 
 #### Scenario: A handler's own message
 - **WHEN** `greet` answers Jane Doe with an instant message and `greet:pause` is for `sent:im`
@@ -449,6 +449,10 @@ An event that a command of an action causes SHALL be handed to no handler of thi
 #### Scenario: A handler's own answer
 - **WHEN** `seat` answers dialog 6 with `dialog answer $ev Yes`, and `told` is for `dialog_closed:answered` with the action `im "Rig Owner" $ev.answer`
 - **THEN** `told` is handed the `dialog_closed:answered` event of that answer, whose `by` is `handler`, and Rig Owner receives `Yes`
+
+#### Scenario: An arrival a handler caused
+- **WHEN** the handler `tp` accepts Jane Doe's teleport offer with `accept $ev`, the avatar arrives in `Home`, and `arrived` is for `region:entered` with the action `im "Rig Owner" $ev.region`
+- **THEN** `arrived` is handed the `region:entered` event, and Rig Owner receives `Home`
 
 ### Requirement: Showing handlers
 `handler list` SHALL answer with one line for each handler, in the order they were made: its name, its event, and whether it is enabled, disabled, or disabled by its rate limit. `handler NAME show` SHALL answer with all of the handler: its state, event, parameters with their types and values, numbered tests, pause period, pause key and how many pauses are running, rate limit, and action. Neither SHALL change anything.
