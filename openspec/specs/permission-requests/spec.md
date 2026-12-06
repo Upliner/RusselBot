@@ -330,7 +330,7 @@ Every request the bot reads SHALL begin to wait, but one that RLV has the bot dr
 - **THEN** the page never lists that request
 
 ### Requirement: Perms autoaccept and revoke commands
-The control socket SHALL take `perms autoaccept <kind> <who>...` and `perms revoke <kind> <who>...`, where `<kind>` is one of the kinds and each `<who>` is one argument holding an entry, a UUID or an avatar's name, or the single argument `all`. They SHALL be a short form: each SHALL make the handlers and lists the kind's rule needs when there are none, enable the kind's handlers, and change the rule by what `handler` and `list` commands would do to them, as "Auto-accept rules" keeps a rule. A command that a handler or a list of that name no longer fits SHALL be answered with that handler's or list's own error. They SHALL be carried out whether or not the avatar is connected, and SHALL change the rules as follows:
+The control socket SHALL take `perms autoaccept <kind> <who>...` and `perms revoke <kind> <who>...`, where `<kind>` is one of the kinds and each `<who>` is one argument holding an entry, a UUID or an avatar's name, or the single argument `all`. They SHALL be a short form: each SHALL make the handlers and lists the kind's rule needs when there are none, enable the kind's handlers, and change the rule by what `handler` and `list` commands would do to them, as "Auto-accept rules" keeps a rule. A command that a list of that name no longer fits, being of another type, SHALL be answered with an error naming the list, its type and the type the rule keeps in it; one that a handler of that name no longer fits SHALL be answered with the error `handler NAME enable` gives for it. Either SHALL change nothing. They SHALL be carried out whether or not the avatar is connected, and SHALL change the rules as follows:
 
 | Command | Effect | Warning when |
 |---|---|---|
@@ -387,7 +387,7 @@ A command that is carried out SHALL be answered with success and one line for ea
 
 #### Scenario: A name that is taken
 - **WHEN** the operator has made the list `accept-tp` with the type `string`, and `rslbot ctl perms autoaccept tp "Jane Doe"` is run
-- **THEN** the command exits with status 1 with the error `list accept-tp add` gives for that value, and no handler `accept-tp` is made
+- **THEN** the command exits with status 1 with an error that names the list `accept-tp` and the types `string` and `Avatar`, the list is as it was, and no handler `accept-tp` is made
 
 #### Scenario: From everyone to a list
 - **WHEN** the rule for `tp` is `all` and `rslbot ctl perms revoke tp all` and then `rslbot ctl perms autoaccept tp "Jane Doe"` are run

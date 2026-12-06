@@ -441,7 +441,10 @@ fn a_name_that_is_taken_makes_nothing() {
     rig.list_ok("accept-tp type string");
     rig.list_ok("accept-tp add hello");
     let error = rig.perms_err("autoaccept tp \"Jane Doe\"");
-    assert!(error.contains("the list `accept-tp`") && error.contains("`string`"), "{error}");
+    assert!(
+        error.contains("the list `accept-tp`") && error.contains("`string`") && error.contains("`Avatar`"),
+        "{error}"
+    );
     assert_eq!(rig.ok("list"), "there are no handlers");
     assert_eq!(rig.list_ok(""), "accept-tp\tstring\t1");
     // A handler of the operator's for another event: its own error, and

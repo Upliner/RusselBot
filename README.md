@@ -2541,9 +2541,10 @@ change a list by hand; `perms status` reads the rules back off them. The
 short form adds and removes only the tests that name the kind's own
 lists, enables the kind's handlers, and makes a handler or list again
 that you deleted. The names that start with `accept-` and `except-` are
-taken: a list or handler of yours of such a name that a rule cannot use
-makes the `perms` command fail with that list's or handler's error, and
-change nothing.
+taken: a list of yours of such a name and another type makes the `perms`
+command fail with an error naming the list and both types, a handler of
+yours that cannot take the rule's tests makes it fail with the error
+`handler NAME enable` gives, and either changes nothing.
 
 Every request first takes its place among the
 [requests that wait](#requests-that-wait), with a number; the handlers
