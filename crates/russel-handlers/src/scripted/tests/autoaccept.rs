@@ -11,6 +11,17 @@ use russel_core::perms::{Kind, Rule, Rules};
 
 const OBJECT: &str = "01234567-9abc-defe-dcba-987654321000";
 
+/// The entries of `accept-script` on the lists of entries of each script
+/// permission.
+const SCRIPT_ANIM: &str = "$ev.permissions not contains anim or $ev.sender.person in accept-anim or \
+                           $ev.sender in accept-anim-objects";
+const SCRIPT_ATTACH: &str = "$ev.permissions not contains attach or $ev.granted contains attach or \
+                             $ev.sender.person in accept-attach or $ev.sender in accept-attach-objects";
+const SCRIPT_CONTROLS: &str = "$ev.permissions not contains controls or $ev.granted contains controls or \
+                               $ev.sender.person in accept-controls or $ev.sender in accept-controls-objects";
+const SCRIPT_CAMERA: &str = "$ev.permissions not contains camera or $ev.sender.person in accept-camera or \
+                             $ev.sender in accept-camera-objects";
+
 impl Rig {
     /// Carries out `perms LINE`, split as the startup script splits it.
     fn perms(&mut self, line: &str) -> Result<String, String> {
@@ -179,25 +190,26 @@ fn a_uuid_in_every_list() {
         assert_eq!(rig.list_type(list), ty);
         assert_eq!(rig.elements(list), [OBJECT], "{list}");
     }
+    // One handler, with the expression that names the three lists.
+    assert_eq!(rig.ok("list"), "accept-experience\trequest:experience\tenabled");
     assert_eq!(
-        rig.ok("list"),
-        "accept-experience\trequest:experience\tenabled\n\
-         accept-experience:object\trequest:experience\tenabled\n\
-         accept-experience:experience\trequest:experience\tenabled"
-    );
-    assert_eq!(
-        rig.tests_of("accept-experience:object"),
-        ["$ev.sender in accept-experience-objects"]
-    );
-    assert_eq!(
-        rig.tests_of("accept-experience:experience"),
-        ["$ev.experience in accept-experience-ids"]
+        rig.tests_of("accept-experience"),
+        [
+            "$ev.sender.person in accept-experience or $ev.sender in accept-experience-objects or \
+          $ev.experience in accept-experience-ids"
+        ]
     );
     // A name goes into the list of avatars alone, and the UUID is one
     // entry however many lists hold it.
     rig.perms_ok("autoaccept experience \"Jane Doe\"");
     assert_eq!(rig.elements("accept-experience-objects"), [OBJECT]);
     assert_eq!(rig.rule(Kind::Experience), format!("experience: {OBJECT}, Jane Doe"));
+    // The object, the experience and the owner each match.
+    let realms_ball = |owner| asked(object(ball(), owner), super::measure::experience(ball(), None));
+    let object_id = Uuid::parse_str(OBJECT).unwrap();
+    assert!(rig.accepts(asked(object(object_id, johns()), super::measure::experience(object_id, None))));
+    assert!(rig.accepts(realms_ball(janes())));
+    assert!(!rig.accepts(realms_ball(johns())));
 }
 
 #[test]
@@ -208,28 +220,70 @@ fn the_handlers_of_every_kind_have_their_events_and_fixed_tests() {
     let listed = rig.ok("list");
     assert_eq!(
         listed,
-        "accept-anim\trequest:script\tenabled\n\
-         accept-anim:object\trequest:script\tenabled\n\
-         accept-group\trequest:group\tenabled\n\
-         accept-group:group\trequest:group\tenabled"
+        "accept-script\trequest:script\tenabled\n\
+         accept-group\trequest:group\tenabled"
     );
+    assert_eq!(rig.tests_of("accept-script")[0], SCRIPT_ANIM);
     assert_eq!(
-        rig.tests_of("accept-anim"),
-        ["$ev.kind == anim", "$ev.sender.person in accept-anim"]
-    );
-    assert_eq!(
-        rig.tests_of("accept-anim:object"),
-        ["$ev.kind == anim", "$ev.sender in accept-anim-objects"]
-    );
-    assert_eq!(rig.tests_of("accept-group"), ["$ev.fee == 0", "$ev.sender.person in accept-group"]);
-    assert_eq!(
-        rig.tests_of("accept-group:group"),
-        ["$ev.fee == 0", "$ev.group in accept-group-groups"]
+        rig.tests_of("accept-group"),
+        [
+            "$ev.fee == 0",
+            "$ev.sender.person in accept-group or $ev.group in accept-group-groups"
+        ]
     );
     assert_eq!(rig.list_type("accept-anim-objects"), "Object");
     assert_eq!(rig.list_type("accept-group-groups"), "Group");
     // A name is in the list of avatars alone.
     assert_eq!(rig.elements("accept-anim-objects"), [] as [String; 0]);
+}
+
+#[test]
+fn the_sender_or_the_group() {
+    // Scenario "The sender or the group" of "Auto-accept rules".
+    let mut rig = Rig::new();
+    rig.perms_ok("autoaccept group \"Jane Doe\"");
+    assert_eq!(
+        rig.tests_of("accept-group"),
+        [
+            "$ev.fee == 0",
+            "$ev.sender.person in accept-group or $ev.group in accept-group-groups"
+        ]
+    );
+    assert!(!rig.ok("list").contains("accept-group:group"));
+    // Jane Doe's invitation, and one into a listed group from John Roe.
+    assert!(rig.accepts(invitation("Jane Doe", Some(jane()), Some("Builders"), 0)));
+    assert!(!rig.accepts(invitation("John Roe", Some(john()), Some("Builders"), 0)));
+    rig.perms_ok(&format!("autoaccept group {}", super::measure::builders()));
+    assert!(rig.accepts(invitation("John Roe", Some(john()), Some("Builders"), 0)));
+    assert!(!rig.accepts(invitation("Jane Doe", Some(jane()), Some("Builders"), 250)));
+}
+
+#[test]
+fn no_dependent_handler_after_a_rule_of_every_sort() {
+    let mut rig = Rig::new();
+    for kind in Kind::ALL {
+        rig.perms_ok(&format!("autoaccept {kind} \"Jane Doe\" {OBJECT}"));
+        rig.perms_ok(&format!("revoke {kind} {OBJECT}"));
+        rig.perms_ok(&format!("autoaccept {kind} all"));
+        rig.perms_ok(&format!("revoke {kind} \"John Roe\" {OBJECT}"));
+        rig.perms_ok(&format!("revoke {kind} all"));
+    }
+    let listed = rig.ok("list");
+    let names: Vec<&str> = listed.lines().map(|line| line.split('\t').next().unwrap()).collect();
+    assert!(!names.iter().any(|name| name.contains(':')), "{listed}");
+    assert_eq!(
+        names,
+        [
+            "accept-tp",
+            "accept-inventory",
+            "accept-script",
+            "accept-group",
+            "accept-tprequest",
+            "accept-friend",
+            "accept-experience"
+        ]
+    );
+    assert!(!rig.list_names().contains(&"accept-script-kinds".to_string()));
 }
 
 #[test]
@@ -247,45 +301,191 @@ fn no_rule_no_handler() {
 // ------------------------------- script requests for several permissions
 
 #[test]
-fn script_permissions_from_everyone_are_one_list_and_one_handler() {
+fn the_script_permissions_share_one_handler() {
     let mut rig = Rig::new();
     rig.perms_ok("autoaccept anim all");
     assert_eq!(rig.ok("list"), "accept-script\trequest:script\tenabled");
-    assert_eq!(rig.tests_of("accept-script"), ["$ev.permissions in accept-script-kinds"]);
-    assert_eq!(rig.list_type("accept-script-kinds"), "RequestKind");
-    assert_eq!(rig.elements("accept-script-kinds"), ["anim"]);
+    // An entry for each of the other three, and the eight lists of
+    // entries, empty.
+    assert_eq!(rig.tests_of("accept-script"), [SCRIPT_ATTACH, SCRIPT_CONTROLS, SCRIPT_CAMERA]);
+    for kind in ["anim", "attach", "controls", "camera"] {
+        assert_eq!(rig.elements(&format!("accept-{kind}")), [] as [String; 0]);
+        assert_eq!(rig.list_type(&format!("accept-{kind}-objects")), "Object");
+    }
+    assert!(!rig.list_names().contains(&"accept-script-kinds".to_string()));
     rig.perms_ok("autoaccept controls all");
-    assert_eq!(rig.elements("accept-script-kinds"), ["anim", "controls"]);
-    // Both from everyone, then one alone.
+    assert_eq!(rig.tests_of("accept-script"), [SCRIPT_ATTACH, SCRIPT_CAMERA]);
+    // Both from everyone, then one alone; not with another.
     assert!(rig.accepts(asked(object(ball(), janes()), script(ball(), ANIM | CONTROLS))));
     assert!(rig.accepts(asked(object(ball(), janes()), script(ball(), ANIM))));
     assert!(!rig.accepts(asked(object(ball(), janes()), script(ball(), ANIM | ATTACH))));
-    // Back to a list: `anim` leaves, `controls` stays.
+    // Back to a list: `anim` has its entry again, `controls` has none.
     assert_eq!(rig.perms_ok("revoke anim all"), "anim: nothing is auto-accepted any more");
-    assert_eq!(rig.elements("accept-script-kinds"), ["controls"]);
+    assert_eq!(rig.tests_of("accept-script"), [SCRIPT_ATTACH, SCRIPT_CAMERA, SCRIPT_ANIM]);
     assert_eq!(rig.rule(Kind::Anim), "anim: none");
     assert_eq!(rig.rule(Kind::Controls), "controls: all");
     // The last one leaves, and the handler stays.
     rig.perms_ok("revoke controls all");
-    assert_eq!(rig.elements("accept-script-kinds"), [] as [String; 0]);
+    assert_eq!(rig.tests_of("accept-script").len(), 4);
     assert_eq!(rig.ok("list"), "accept-script\trequest:script\tenabled");
     assert!(!rig.accepts(asked(object(ball(), janes()), script(ball(), CONTROLS))));
 }
 
 #[test]
-fn one_of_several_permissions_from_a_list_waits() {
+fn the_names_that_are_no_longer_made() {
+    // "Upgrading": a line that names one of them fails as for any
+    // handler or list that does not exist.
+    let mut rig = Rig::new();
+    for kind in Kind::ALL {
+        rig.perms_ok(&format!("autoaccept {kind} all"));
+        rig.perms_ok(&format!("revoke {kind} {OBJECT}"));
+    }
+    for name in [
+        "accept-anim",
+        "accept-attach",
+        "accept-controls",
+        "accept-camera",
+        "accept-anim:object",
+        "accept-group:group",
+        "accept-experience:experience",
+    ] {
+        let reason = rig.err(&format!("{name} rate limit 200"));
+        assert_eq!(
+            reason,
+            format!("there is no handler `{name}`; `handler {name} event EVENT` makes one")
+        );
+    }
+    assert!(!rig.list_names().contains(&"accept-script-kinds".to_string()));
+    // The list is made as any list is, and no rule reads it.
+    let mut rig = Rig::new();
+    rig.list_ok("accept-script-kinds add anim");
+    assert_eq!(rig.rule(Kind::Anim), "anim: none");
+    assert_eq!(rig.ok("list"), "there are no handlers");
+}
+
+#[test]
+fn back_to_a_list() {
+    // Scenario "Back to a list" of "Script requests for several
+    // permissions".
     let mut rig = Rig::new();
     rig.perms_ok("autoaccept anim all");
-    rig.perms_ok("autoaccept controls \"Jane Doe\"");
-    assert!(!rig.accepts(asked(object(ball(), janes()), script(ball(), ANIM | CONTROLS))));
+    assert!(!rig.tests_of("accept-script").contains(&SCRIPT_ANIM.to_string()));
+    rig.perms_ok("revoke anim all");
+    assert!(rig.tests_of("accept-script").contains(&SCRIPT_ANIM.to_string()));
+    assert_eq!(rig.rule(Kind::Anim), "anim: none");
+}
+
+#[test]
+fn the_handler_as_it_is_shown() {
+    // Scenario "The handler as it is shown" of "Script requests for
+    // several permissions".
+    let mut rig = configured(Rules::default());
+    assert_eq!(rig.perms_ok("autoaccept anim \"Jane Doe\""), "anim: Jane Doe is auto-accepted");
+    let listed = rig.ok("list");
+    assert_eq!(listed, "accept-script\trequest:script\tenabled");
     assert_eq!(
-        rig.decide(asked(object(ball(), janes()), script(ball(), CONTROLS)), &[]),
-        [pair("accept-controls", "accept controls #2")]
+        rig.tests_of("accept-script"),
+        [SCRIPT_ANIM, SCRIPT_ATTACH, SCRIPT_CONTROLS, SCRIPT_CAMERA]
     );
+    assert_eq!(rig.elements("accept-anim"), ["jane doe"]);
+    // As the README shows it.
+    assert_eq!(
+        rig.ok("accept-script show"),
+        format!(
+            "handler accept-script: enabled\nevent: request:script\nparameters: none\nfilter:\n  1. {SCRIPT_ANIM}\n  \
+             2. {SCRIPT_ATTACH}\n  3. {SCRIPT_CONTROLS}\n  4. {SCRIPT_CAMERA}\npause: 0, key: none, running: 0\n\
+             rate limit: 50 in 1m\naction:\n  accept $ev"
+        )
+    );
+}
+
+#[test]
+fn each_script_rule_is_read_back_whatever_the_others_are() {
+    let ball_text = ball().to_string();
+    // The shapes a script permission's rule can have, by commands.
+    let shapes: [(&str, &[&str], String); 4] = [
+        ("none", &[], "none".to_string()),
+        ("all", &["autoaccept KIND all"], "all".to_string()),
+        ("a list", &["autoaccept KIND \"Jane Doe\" BALL"], format!("Jane Doe, {ball_text}")),
+        (
+            "all with exceptions",
+            &["autoaccept KIND all", "revoke KIND \"John Roe\" BALL"],
+            format!("all except John Roe, {ball_text}"),
+        ),
+    ];
+    let permissions = [Kind::Anim, Kind::Attach, Kind::Controls, Kind::Camera];
+    // Every permission in every shape, the others in every other shape
+    // in turn.
+    for (index, kind) in permissions.into_iter().enumerate() {
+        for (name, lines, shown) in &shapes {
+            for (other_name, other_lines, other_shown) in &shapes {
+                let mut rig = Rig::new();
+                let others: Vec<Kind> = permissions.into_iter().filter(|other| *other != kind).collect();
+                // The others before and after this one.
+                let (before, after) = others.split_at(index.min(others.len()));
+                let set = |rig: &mut Rig, kind: Kind, lines: &[&str]| {
+                    for line in lines {
+                        let line = line.replace("KIND", kind.name()).replace("BALL", &ball_text);
+                        rig.perms_ok(&line);
+                    }
+                };
+                for other in before {
+                    set(&mut rig, *other, other_lines);
+                }
+                set(&mut rig, kind, lines);
+                for other in after {
+                    set(&mut rig, *other, other_lines);
+                }
+                assert_eq!(rig.rule(kind), format!("{kind}: {shown}"), "{kind} {name}, the others {other_name}");
+                for other in &others {
+                    assert_eq!(
+                        rig.rule(*other),
+                        format!("{other}: {other_shown}"),
+                        "{other} {other_name}, {kind} {name}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn several_permissions_each_by_its_rule() {
+    // Scenarios "Both from everyone", "One of them from a list", "Both
+    // from lists" and "On one list and not on the other" of "Script
+    // requests for several permissions".
+    let both = |owner| asked(object(ball(), owner), script(ball(), ANIM | CONTROLS));
+    let mut rig = Rig::new();
+    rig.perms_ok("autoaccept anim all");
+    rig.perms_ok("autoaccept controls all");
+    assert_eq!(rig.tests_of("accept-script"), [SCRIPT_ATTACH, SCRIPT_CAMERA]);
+    assert!(rig.accepts(both(janes())));
+    // One of them from a list.
+    rig.perms_ok("revoke controls all");
+    rig.perms_ok("autoaccept controls \"Jane Doe\"");
+    assert_eq!(rig.decide(both(janes()), &[]), [pair("accept-script", "accept anim #2")]);
+    assert!(!rig.accepts(both(johns())));
     // Both from lists.
     rig.perms_ok("revoke anim all");
     rig.perms_ok("autoaccept anim \"Jane Doe\"");
-    assert!(!rig.accepts(asked(object(ball(), janes()), script(ball(), ANIM | CONTROLS))));
+    assert!(rig.accepts(both(janes())));
+    // On one list and not on the other.
+    rig.perms_ok("revoke controls \"Jane Doe\"");
+    rig.perms_ok("autoaccept controls \"John Roe\"");
+    assert!(!rig.accepts(both(janes())));
+    assert!(rig.accepts(asked(object(ball(), janes()), script(ball(), ANIM))));
+}
+
+#[test]
+fn a_permission_rlv_grants() {
+    // Scenario "A permission RLV grants" of "Script requests for several
+    // permissions".
+    let mut rig = Rig::new();
+    rig.perms_ok("autoaccept anim all");
+    rig.perms_ok("revoke attach all");
+    let request = || asked(object(ball(), janes()), script(ball(), ANIM | ATTACH));
+    assert!(!rig.decide(request(), &[Kind::Attach]).is_empty());
+    assert!(rig.decide(request(), &[]).is_empty(), "without RLV it waits");
 }
 
 // ------------------------------------------------ exceptions of a rule
@@ -299,9 +499,13 @@ fn revoked_under_all_and_auto_accepted_again() {
         "inventory: John Roe is not auto-accepted any more (an exception to `all`)"
     );
     assert_eq!(rig.elements("except-inventory"), ["john roe"]);
-    assert_eq!(rig.tests_of("accept-inventory"), ["$ev.sender.person not in except-inventory"]);
+    assert_eq!(
+        rig.tests_of("accept-inventory"),
+        ["$ev.sender.owner.kind == group or $ev.sender.person not in except-inventory"]
+    );
     assert!(!rig.accepts(asked(avatar(john(), "John Roe"), notecard())));
     assert!(rig.accepts(asked(avatar(jane(), "Jane Doe"), notecard())));
+    assert!(rig.accepts(asked(super::measure::vendor(group_owned()), notecard())));
     assert_eq!(
         rig.perms_ok("autoaccept inventory \"John Roe\""),
         "inventory: John Roe is auto-accepted"
@@ -309,6 +513,46 @@ fn revoked_under_all_and_auto_accepted_again() {
     assert_eq!(rig.elements("except-inventory"), [] as [String; 0]);
     assert_eq!(rig.tests_of("accept-inventory"), [] as [String; 0]);
     assert_eq!(rig.rule(Kind::Inventory), "inventory: all");
+}
+
+#[test]
+fn an_avatar_that_offers_a_teleport() {
+    // Scenario "An avatar that offers a teleport" of "Exceptions of a
+    // rule": no object offers one.
+    let mut rig = Rig::new();
+    rig.perms_ok("autoaccept tp all");
+    rig.perms_ok("revoke tp \"John Roe\"");
+    assert_eq!(rig.tests_of("accept-tp"), ["$ev.sender.person not in except-tp"]);
+    let handler = rig.handlers.list.iter().find(|handler| handler.name == "accept-tp").unwrap();
+    assert!(matches!(handler.filter[..], [super::super::Entry::Test(_)]));
+    // Nor an invitation, or a friendship.
+    rig.perms_ok("autoaccept group all");
+    rig.perms_ok("revoke group \"John Roe\"");
+    assert_eq!(
+        rig.tests_of("accept-group"),
+        ["$ev.fee == 0", "$ev.sender.person not in except-group"]
+    );
+}
+
+#[test]
+fn exceptions_of_an_experience() {
+    let mut rig = Rig::new();
+    rig.perms_ok("autoaccept experience all");
+    rig.perms_ok(&format!("revoke experience \"John Roe\" {OBJECT}"));
+    assert_eq!(
+        rig.tests_of("accept-experience"),
+        [
+            "$ev.sender.owner.kind == group or $ev.sender.person not in except-experience",
+            "$ev.sender not in except-experience-objects",
+            "$ev.experience not in except-experience-ids"
+        ]
+    );
+    // A list that holds nothing has no entry.
+    rig.perms_ok(&format!("autoaccept experience {OBJECT}"));
+    assert_eq!(
+        rig.tests_of("accept-experience"),
+        ["$ev.sender.owner.kind == group or $ev.sender.person not in except-experience"]
+    );
 }
 
 #[test]
@@ -321,15 +565,17 @@ fn one_object_of_a_listed_owner() {
     rig.perms_ok("revoke anim all");
     rig.perms_ok("autoaccept anim \"Jane Doe\"");
     assert_eq!(rig.rule(Kind::Anim), format!("anim: Jane Doe except {ball_text}"));
-    for handler in ["accept-anim", "accept-anim:object"] {
-        let tests = rig.tests_of(handler);
-        assert!(
-            tests.contains(&"$ev.sender not in except-anim-objects".to_string()),
-            "{handler}: {tests:?}"
-        );
-    }
+    let tests = rig.tests_of("accept-script");
+    assert!(
+        tests.contains(&"$ev.permissions not contains anim or $ev.sender not in except-anim-objects".to_string()),
+        "{tests:?}"
+    );
     assert!(!rig.accepts(asked(object(ball(), janes()), script(ball(), ANIM))));
     assert!(rig.accepts(asked(object(other_ball(), janes()), script(other_ball(), ANIM))));
+    // A request that does not ask for animations is no business of the
+    // exception: the ball's request for the camera follows that rule.
+    rig.perms_ok("autoaccept camera all");
+    assert!(rig.accepts(asked(object(ball(), janes()), script(ball(), 0x800))));
 }
 
 #[test]
@@ -337,17 +583,92 @@ fn an_exception_under_a_script_permission_from_everyone() {
     let mut rig = Rig::new();
     rig.perms_ok("autoaccept anim all");
     rig.perms_ok("revoke anim \"John Roe\"");
-    assert_eq!(
-        rig.tests_of("accept-script"),
-        ["$ev.permissions in accept-script-kinds", "$ev.sender.person not in except-anim"]
-    );
+    let exception = "$ev.permissions not contains anim or $ev.sender.owner.kind == group or \
+                     $ev.sender.person not in except-anim";
+    let tests = rig.tests_of("accept-script");
+    assert!(tests.contains(&exception.to_string()), "{tests:?}");
+    assert!(!tests.iter().any(|test| test.contains("accept-anim")), "{tests:?}");
     assert!(!rig.accepts(asked(object(ball(), johns()), script(ball(), ANIM))));
     assert!(rig.accepts(asked(object(ball(), janes()), script(ball(), ANIM))));
-    // The kind leaves `accept-script-kinds`, and its tests leave
-    // `accept-script`; its exceptions stay.
+    // A group's object is no avatar's.
+    assert!(rig.accepts(asked(object(ball(), group_owned()), script(ball(), ANIM))));
+    // The rule goes back to a list: the entry on its lists comes back, and
+    // the exceptions stay.
     rig.perms_ok("revoke anim all");
-    assert_eq!(rig.tests_of("accept-script"), ["$ev.permissions in accept-script-kinds"]);
+    let tests = rig.tests_of("accept-script");
+    assert!(
+        tests.contains(&SCRIPT_ANIM.to_string()) && tests.contains(&exception.to_string()),
+        "{tests:?}"
+    );
     assert_eq!(rig.rule(Kind::Anim), "anim: none except John Roe");
+}
+
+#[test]
+fn excepted_for_another_permission() {
+    // Scenario "Excepted for another permission" of "Where a rule's
+    // handlers accept less".
+    let mut rig = Rig::new();
+    rig.perms_ok("autoaccept anim all");
+    rig.perms_ok("autoaccept controls all");
+    rig.perms_ok("revoke controls \"John Roe\"");
+    assert!(rig.accepts(asked(object(ball(), johns()), script(ball(), ANIM))));
+    assert!(!rig.accepts(asked(object(ball(), johns()), script(ball(), CONTROLS))));
+    // Scenario "An exception RLV overrides" of "Exceptions of a rule".
+    let both = asked(object(ball(), johns()), script(ball(), ANIM | CONTROLS));
+    assert!(!rig.decide(both.clone(), &[Kind::Controls]).is_empty());
+    assert!(rig.decide(both, &[]).is_empty());
+}
+
+#[test]
+fn an_owner_that_is_not_confirmed() {
+    // Scenario "An owner that is not confirmed" of "Where a rule's
+    // handlers accept less".
+    let unconfirmed = || {
+        asked(
+            object(ball(), russel_core::perms::Owner::Unconfirmed("Jane Doe".to_string())),
+            script(ball(), ANIM),
+        )
+    };
+    let mut rig = Rig::new();
+    rig.perms_ok("autoaccept anim all");
+    assert!(rig.accepts(unconfirmed()));
+    rig.perms_ok("revoke anim \"John Roe\"");
+    assert!(!rig.accepts(unconfirmed()));
+}
+
+#[test]
+fn an_expression_of_the_operators() {
+    // Scenario "An expression of the operator's" of "A rule's handler
+    // that the operator changes".
+    let mut rig = Rig::new();
+    rig.perms_ok("autoaccept tp all");
+    rig.set(&[
+        "accept-tp disable",
+        "accept-tp filter expression $ev.sender in $friends or $ev.text contains please",
+    ]);
+    rig.perms_ok("revoke tp \"John Roe\"");
+    assert_eq!(
+        rig.tests_of("accept-tp"),
+        [
+            "$ev.sender in $friends or $ev.text contains please",
+            "$ev.sender.person not in except-tp"
+        ]
+    );
+    assert_eq!(rig.state("accept-tp"), "enabled");
+    // Taken away again, it stays.
+    rig.perms_ok("autoaccept tp \"John Roe\"");
+    assert_eq!(rig.tests_of("accept-tp"), ["$ev.sender in $friends or $ev.text contains please"]);
+    assert_eq!(rig.rule(Kind::Tp), "tp: all");
+    // An expression of the operator's that names a list of the kind is
+    // taken for the short form's: the README says to keep one's own lists
+    // for one's own entries.
+    rig.set(&[
+        "accept-tp disable",
+        "accept-tp filter expression $ev.sender in accept-tp or $ev.text contains please",
+    ]);
+    assert_eq!(rig.rule(Kind::Tp), "tp: none");
+    rig.perms_ok("autoaccept tp all");
+    assert_eq!(rig.tests_of("accept-tp"), ["$ev.sender in $friends or $ev.text contains please"]);
 }
 
 // ------------------------------- perms autoaccept and revoke commands
@@ -607,19 +928,34 @@ fn a_handler_switched_off() {
     rig.ok("accept-tp disable");
     assert_eq!(rig.rule(Kind::Tp), "tp: Jane Doe (off: accept-tp)");
     assert!(!rig.accepts(asked(avatar(jane(), "Jane Doe"), tp())));
-    // A dependent handler that is needed and off.
+    // The script permissions need `accept-script`, from a list and from
+    // everyone; one with nothing to accept needs nothing.
     rig.perms_ok(&format!("autoaccept anim {OBJECT}"));
-    rig.ok("accept-anim:object disable");
-    assert_eq!(rig.rule(Kind::Anim), format!("anim: {OBJECT} (off: accept-anim:object)"));
-    rig.ok("accept-anim disable");
-    assert_eq!(
-        rig.rule(Kind::Anim),
-        format!("anim: {OBJECT} (off: accept-anim, accept-anim:object)")
-    );
-    // Everyone from a script permission needs `accept-script` alone.
     rig.perms_ok("autoaccept camera all");
     rig.ok("accept-script disable");
+    assert_eq!(rig.rule(Kind::Anim), format!("anim: {OBJECT} (off: accept-script)"));
     assert_eq!(rig.rule(Kind::Camera), "camera: all (off: accept-script)");
+    assert_eq!(rig.rule(Kind::Attach), "attach: none");
+}
+
+#[test]
+fn the_rate_limit_is_shared_by_the_script_permissions() {
+    // Scenarios of "The rate limit of a rule's handlers" that name
+    // `accept-script`: one limit for all four permissions.
+    let mut rig = Rig::new();
+    rig.perms_ok("autoaccept anim all");
+    rig.perms_ok("autoaccept camera all");
+    rig.ok("accept-script rate limit 2");
+    assert!(rig.accepts(asked(object(ball(), janes()), script(ball(), ANIM))));
+    assert!(rig.accepts(asked(object(ball(), janes()), script(ball(), 0x800))));
+    // The third, of either, finds the handler disabled by its limit.
+    assert!(!rig.accepts(asked(object(ball(), janes()), script(ball(), ANIM))));
+    assert!(rig.rule(Kind::Anim).ends_with("(off: accept-script)"));
+    assert!(rig.rule(Kind::Camera).ends_with("(off: accept-script)"));
+    assert_eq!(
+        rig.ok("accept-script rate limit 200"),
+        "handler accept-script: rate limit 200 in 1m"
+    );
 }
 
 #[test]
@@ -712,68 +1048,28 @@ fn the_handlers_accept_nothing_the_rules_refused_and_less_only_where_a_requireme
 }
 
 #[test]
-fn the_handlers_of_upgrading_accept_what_waits_now() {
+fn what_waited_before_is_accepted_by_the_short_form() {
     let janes_both = || asked(object(ball(), janes()), script(ball(), ANIM | CONTROLS));
     // Several permissions, one of them from a list.
     let mut rig = Rig::new();
     rig.perms_ok("autoaccept anim all");
     rig.perms_ok("autoaccept controls \"Jane Doe\"");
-    assert!(!rig.accepts(janes_both()));
-    rig.list_ok("dance type RequestKind");
-    rig.list_ok("dance add anim controls");
-    rig.set(&[
-        "janes-dances event request:script",
-        "janes-dances filter add $ev.permissions in dance",
-        "janes-dances filter add $ev.sender.person in accept-controls",
-        "janes-dances action accept $ev",
-        "janes-dances enable",
-    ]);
-    assert_eq!(rig.decide(janes_both(), &[]), [pair("janes-dances", "accept anim #2")]);
+    assert_eq!(rig.decide(janes_both(), &[]), [pair("accept-script", "accept anim #1")]);
     // Another permission beside those RLV grants.
     let mut rig = Rig::new();
     rig.perms_ok("autoaccept anim all");
-    assert!(rig.decide(janes_both(), &[Kind::Controls]).is_empty());
-    rig.list_ok("worn type RequestKind");
-    rig.list_ok("worn add anim attach controls");
-    rig.set(&[
-        "rlv-anim event request:script",
-        "rlv-anim filter add $ev.permissions in worn",
-        "rlv-anim filter add $ev.granted contains controls",
-        "rlv-anim action accept $ev",
-        "rlv-anim enable",
-    ]);
-    assert_eq!(rig.decide(janes_both(), &[Kind::Controls]), [pair("rlv-anim", "accept anim #2")]);
+    assert_eq!(
+        rig.decide(janes_both(), &[Kind::Controls]),
+        [pair("accept-script", "accept anim #1")]
+    );
     assert!(rig.decide(janes_both(), &[]).is_empty(), "without RLV it waits");
-    // Excepted for another permission.
-    let mut rig = Rig::new();
-    rig.perms_ok("autoaccept anim all");
-    rig.perms_ok("autoaccept controls all");
-    rig.perms_ok("revoke controls \"John Roe\"");
-    let johns_anim = || asked(object(ball(), johns()), script(ball(), ANIM));
-    assert!(!rig.accepts(johns_anim()));
-    rig.set(&[
-        "anim-only event request:script",
-        "anim-only filter add $ev.kind == anim",
-        "anim-only action accept $ev",
-        "anim-only enable",
-    ]);
-    assert_eq!(rig.decide(johns_anim(), &[]), [pair("anim-only", "accept anim #2")]);
     // A group's object once an avatar is excepted.
     let mut rig = Rig::new();
     rig.perms_ok("autoaccept anim all");
     rig.perms_ok("revoke anim \"John Roe\"");
-    let deeded = || asked(object(ball(), group_owned()), script(ball(), ANIM));
-    assert!(!rig.accepts(deeded()));
-    rig.list_ok("deeded type Object");
-    rig.list_ok(&format!("deeded add {}", ball()));
-    rig.set(&[
-        "deeded event request:script",
-        "deeded filter add $ev.sender in deeded",
-        "deeded action accept $ev",
-        "deeded enable",
-    ]);
-    assert_eq!(rig.decide(deeded(), &[]), [pair("deeded", "accept anim #2")]);
-    // An inviter the grid did not find.
+    assert!(rig.accepts(asked(object(ball(), group_owned()), script(ball(), ANIM))));
+    // An inviter the grid did not find still waits, and a handler of the
+    // operator's accepts it as "Upgrading" says.
     let mut rig = Rig::new();
     rig.perms_ok("autoaccept group \"Jane Doe\"");
     let unfound = || invitation("Jane Doe", None, Some("Builders"), 0);
@@ -788,11 +1084,4 @@ fn the_handlers_of_upgrading_accept_what_waits_now() {
     let answers = rig.decide(unfound(), &[]);
     assert_eq!(answers.len(), 1, "{answers:?}");
     assert_eq!(answers[0].0, "clubs");
-    // The rate limit raised.
-    let mut rig = Rig::new();
-    rig.perms_ok("autoaccept anim all");
-    assert_eq!(
-        rig.ok("accept-script rate limit 200"),
-        "handler accept-script: rate limit 200 in 1m"
-    );
 }

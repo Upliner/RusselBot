@@ -265,9 +265,7 @@ pub(super) struct Case {
     pub(super) less: Option<&'static str>,
 }
 
-const SEVERAL: &str = "Script requests for several permissions";
 const LESS: &str = "Where a rule's handlers accept less";
-const RLV: &str = "RLV restrictions come before the rules";
 const WHOM: &str = "Whom an entry stands for";
 
 fn case(name: &'static str, rules: Rules, request: perms::Request, accepted: bool) -> Case {
@@ -464,30 +462,39 @@ pub(super) fn table() -> Vec<Case> {
             janes_both(),
             false,
         ),
-        less(
-            granting(
-                case(
-                    "the animations decide under acceptpermission",
-                    rules(&[], &[Kind::Anim], &[]),
-                    janes_both(),
-                    true,
-                ),
-                &[Kind::Controls],
+        granting(
+            case(
+                "the animations decide under acceptpermission",
+                rules(&[], &[Kind::Anim], &[]),
+                janes_both(),
+                true,
             ),
-            RLV,
+            &[Kind::Controls],
         ),
         granting(case("what is left is still asked", none(), janes_both(), false), &[Kind::Controls]),
-        less(
-            granting(
-                case(
-                    "another permission beside those RLV grants",
-                    rules(&[], &[Kind::Anim], &[]),
-                    asked(object(ball(), janes()), script(ball(), ANIM | ATTACH)),
-                    true,
-                ),
-                &[Kind::Attach],
+        granting(
+            case(
+                "another permission beside those RLV grants",
+                rules(&[], &[Kind::Anim], &[]),
+                asked(object(ball(), janes()), script(ball(), ANIM | ATTACH)),
+                true,
             ),
-            RLV,
+            &[Kind::Attach],
+        ),
+        case(
+            "another permission beside those RLV grants, without RLV",
+            rules(&[], &[Kind::Anim], &[]),
+            asked(object(ball(), janes()), script(ball(), ANIM | ATTACH)),
+            false,
+        ),
+        granting(
+            case(
+                "an exception RLV overrides",
+                rules(&[], &[Kind::Anim, Kind::Controls], &[(Kind::Controls, &["John Roe"])]),
+                asked(object(ball(), johns()), script(ball(), ANIM | CONTROLS)),
+                true,
+            ),
+            &[Kind::Controls],
         ),
         granting(
             case(
@@ -506,14 +513,17 @@ pub(super) fn table() -> Vec<Case> {
             true,
         ),
         case("one permission from everyone", rules(&[], &[Kind::Anim], &[]), janes_anim(), true),
-        less(
-            case(
-                "one of them from a list",
-                rules(&[(Kind::Controls, &["Jane Doe"])], &[Kind::Anim], &[]),
-                janes_both(),
-                true,
-            ),
-            SEVERAL,
+        case(
+            "one of them from a list",
+            rules(&[(Kind::Controls, &["Jane Doe"])], &[Kind::Anim], &[]),
+            janes_both(),
+            true,
+        ),
+        case(
+            "one of them from a list, another owner",
+            rules(&[(Kind::Controls, &["Jane Doe"])], &[Kind::Anim], &[]),
+            asked(object(ball(), johns()), script(ball(), ANIM | CONTROLS)),
+            false,
         ),
         case(
             "one of them from a list, that one alone",
@@ -521,14 +531,42 @@ pub(super) fn table() -> Vec<Case> {
             asked(object(ball(), janes()), script(ball(), CONTROLS)),
             true,
         ),
-        less(
-            case(
-                "both from lists",
-                rules(&[(Kind::Anim, &["Jane Doe"]), (Kind::Controls, &["Jane Doe"])], &[], &[]),
-                janes_both(),
-                true,
-            ),
-            SEVERAL,
+        case(
+            "both from lists",
+            rules(&[(Kind::Anim, &["Jane Doe"]), (Kind::Controls, &["Jane Doe"])], &[], &[]),
+            janes_both(),
+            true,
+        ),
+        case(
+            "on one list and not on the other",
+            rules(&[(Kind::Anim, &["Jane Doe"]), (Kind::Controls, &["John Roe"])], &[], &[]),
+            janes_both(),
+            false,
+        ),
+        case(
+            "on one list and not on the other, that one alone",
+            rules(&[(Kind::Anim, &["Jane Doe"]), (Kind::Controls, &["John Roe"])], &[], &[]),
+            janes_anim(),
+            true,
+        ),
+        // Exceptions of a rule.
+        case(
+            "an exception under a script permission from everyone",
+            rules(&[], &[Kind::Anim], &[(Kind::Anim, &["John Roe"])]),
+            asked(object(ball(), johns()), script(ball(), ANIM)),
+            false,
+        ),
+        case(
+            "an exception that is an avatar, an object of the inventory rule",
+            rules(&[], &[Kind::Inventory], &[(Kind::Inventory, &["John Roe"])]),
+            asked(vendor(johns()), notecard()),
+            false,
+        ),
+        case(
+            "an exception that is an avatar, a group's object of the inventory rule",
+            rules(&[], &[Kind::Inventory], &[(Kind::Inventory, &["John Roe"])]),
+            asked(vendor(group_owned()), notecard()),
+            true,
         ),
         // Where a rule's handlers accept less.
         case(
@@ -537,20 +575,50 @@ pub(super) fn table() -> Vec<Case> {
             asked(object(ball(), group_owned()), script(ball(), ANIM)),
             true,
         ),
+        case(
+            "a group's object once an avatar is excepted",
+            rules(&[], &[Kind::Anim], &[(Kind::Anim, &["John Roe"])]),
+            asked(object(ball(), group_owned()), script(ball(), ANIM)),
+            true,
+        ),
+        case(
+            "excepted for another permission",
+            rules(&[], &[Kind::Anim, Kind::Controls], &[(Kind::Controls, &["John Roe"])]),
+            asked(object(ball(), johns()), script(ball(), ANIM)),
+            true,
+        ),
+        case(
+            "excepted for another permission, that one",
+            rules(&[], &[Kind::Anim, Kind::Controls], &[(Kind::Controls, &["John Roe"])]),
+            asked(object(ball(), johns()), script(ball(), CONTROLS)),
+            false,
+        ),
         less(
             case(
-                "a group's object once an avatar is excepted",
+                "an owner that is not confirmed",
                 rules(&[], &[Kind::Anim], &[(Kind::Anim, &["John Roe"])]),
-                asked(object(ball(), group_owned()), script(ball(), ANIM)),
+                asked(
+                    object(ball(), perms::Owner::Unconfirmed("Jane Doe".to_string())),
+                    script(ball(), ANIM),
+                ),
                 true,
             ),
             LESS,
         ),
+        case(
+            "an owner that is not confirmed, and no exception",
+            rules(&[], &[Kind::Anim], &[]),
+            asked(
+                object(ball(), perms::Owner::Unconfirmed("Jane Doe".to_string())),
+                script(ball(), ANIM),
+            ),
+            true,
+        ),
         less(
             case(
-                "excepted for another permission",
-                rules(&[], &[Kind::Anim, Kind::Controls], &[(Kind::Controls, &["John Roe"])]),
-                asked(object(ball(), johns()), script(ball(), ANIM)),
+                "an inviter the bot has not learned, once group has an exception that is an avatar",
+                rules(&[], &[Kind::Group], &[(Kind::Group, &["John Roe"])]),
+                invitation("Jane Doe", None, Some("Builders"), 0),
                 true,
             ),
             LESS,

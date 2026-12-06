@@ -243,6 +243,38 @@ struct Test {
     right: Right,
 }
 
+impl Test {
+    /// Reads a test as `filter add` and an expression take it: a value on
+    /// the left, a list on the right of `in` and `not in`, a word or a
+    /// value on the right of every other operator.
+    fn read(left: &str, op: FilterOp, right: &str) -> Result<Test, String> {
+        // Every text contains the empty one: such a test would say
+        // nothing, and its `not` form would never hold.
+        if op.kind() == OpKind::Text && right.is_empty() {
+            return Err(format!(
+                "the right side of `{}` is empty, and every text contains the empty text: the test would say nothing",
+                op.name()
+            ));
+        }
+        Ok(Test {
+            left: Word::value(left, "the left side of a test")?,
+            op,
+            right: match op.membership() {
+                true => Right::List(Listed::read(right)?),
+                false => Right::Word(Word::read(right)?),
+            },
+        })
+    }
+
+    /// The list the test names, if it names one the operator made.
+    fn named_list(&self) -> Option<&str> {
+        match &self.right {
+            Right::List(Listed::Named(name)) => Some(name),
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for Test {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {} ", self.left, self.op.name())?;
@@ -250,6 +282,204 @@ impl fmt::Display for Test {
             Right::Word(word) => write!(f, "{word}"),
             Right::List(list) => write!(f, "{list}"),
         }
+    }
+}
+
+/// An expression of tests as it was added: tests joined with `and` and
+/// `or`, and the brackets where they were written.
+#[derive(Debug, Clone, PartialEq)]
+enum Expr {
+    Test(Test),
+    /// Two parts or more, each of which has to hold.
+    And(Vec<Expr>),
+    /// Two parts or more, one of which has to hold.
+    Or(Vec<Expr>),
+    /// `( ... )`
+    Bracket(Box<Expr>),
+}
+
+impl Expr {
+    /// The tests of the expression, in the order they were written.
+    fn tests(&self) -> Vec<&Test> {
+        match self {
+            Expr::Test(test) => vec![test],
+            Expr::And(parts) | Expr::Or(parts) => parts.iter().flat_map(Expr::tests).collect(),
+            Expr::Bracket(inner) => inner.tests(),
+        }
+    }
+}
+
+impl fmt::Display for Expr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let joined = |parts: &[Expr], word: &str| parts.iter().map(Expr::to_string).collect::<Vec<_>>().join(word);
+        match self {
+            Expr::Test(test) => write!(f, "{test}"),
+            Expr::And(parts) => f.write_str(&joined(parts, " and ")),
+            Expr::Or(parts) => f.write_str(&joined(parts, " or ")),
+            Expr::Bracket(inner) => write!(f, "( {inner} )"),
+        }
+    }
+}
+
+/// What the operator writes where an expression is to have `not`.
+const NO_NOT: &str = "an expression has no `not`: every operator has a form of its own for it, `!=` for `==`, \
+     `not in` for `in`, `not contains` for `contains`, and `>=` for `<`; and `not` over a test on an absent value \
+     would let through what the test keeps out";
+
+/// Reads the words of `filter expression`: an expression is terms joined
+/// by `or` or `||`, a term factors joined by `and` or `&&`, and a factor
+/// `( EXPRESSION )` or a test, three words or four with `not`.
+struct Reader<'a> {
+    words: &'a [String],
+    at: usize,
+}
+
+impl Reader<'_> {
+    fn read(words: &[String]) -> Result<Expr, String> {
+        let mut reader = Reader { words, at: 0 };
+        let expr = reader.any()?;
+        match reader.peek() {
+            None => Ok(expr),
+            Some(")") => Err("`)` closes no `(`: a bracket stands in pairs".to_string()),
+            Some(word) => Err(format!("`{word}`: `and` or `or` is expected between two tests")),
+        }
+    }
+
+    fn peek(&self) -> Option<&str> {
+        self.words.get(self.at).map(String::as_str)
+    }
+
+    fn joins(word: Option<&str>, words: [&str; 2]) -> bool {
+        word.is_some_and(|word| words.contains(&word))
+    }
+
+    /// Terms joined by `or`.
+    fn any(&mut self) -> Result<Expr, String> {
+        let mut parts = vec![self.all()?];
+        while Reader::joins(self.peek(), ["or", "||"]) {
+            self.at += 1;
+            parts.push(self.all()?);
+        }
+        Ok(match parts.len() {
+            1 => parts.remove(0),
+            _ => Expr::Or(parts),
+        })
+    }
+
+    /// Factors joined by `and`.
+    fn all(&mut self) -> Result<Expr, String> {
+        let mut parts = vec![self.factor()?];
+        while Reader::joins(self.peek(), ["and", "&&"]) {
+            self.at += 1;
+            parts.push(self.factor()?);
+        }
+        Ok(match parts.len() {
+            1 => parts.remove(0),
+            _ => Expr::And(parts),
+        })
+    }
+
+    fn factor(&mut self) -> Result<Expr, String> {
+        match self.peek() {
+            None if self.words.is_empty() => {
+                Err("a test is expected: `handler NAME filter expression LEFT OP RIGHT [and|or ...]`".to_string())
+            }
+            None => Err("a test is expected at the end of the expression".to_string()),
+            Some("(") => {
+                self.at += 1;
+                let inner = self.any()?;
+                match self.peek() {
+                    Some(")") => {
+                        self.at += 1;
+                        Ok(Expr::Bracket(Box::new(inner)))
+                    }
+                    None => Err("a `)` is missing: a `(` is not closed".to_string()),
+                    Some(word) => Err(format!("`{word}`: `and`, `or` or `)` is expected after a test")),
+                }
+            }
+            Some(")") => Err("a test is expected where `)` stands".to_string()),
+            Some("not") => Err(format!("`not`: {NO_NOT}")),
+            Some(word @ ("and" | "&&" | "or" | "||")) => Err(format!("a test is expected where `{word}` stands")),
+            Some(_) => self.test().map(Expr::Test),
+        }
+    }
+
+    /// A word of a test: a bracket at its edge is refused, since a
+    /// bracket is a word of its own.
+    fn word(&mut self, test: &[&str]) -> Result<String, String> {
+        let Some(word) = self.words.get(self.at) else {
+            return Err(format!("the test `{}` ends too soon: a test is `LEFT OP RIGHT`", test.join(" ")));
+        };
+        let edged = word.len() > 1 && (word.starts_with(['(', ')']) || word.ends_with(['(', ')']));
+        if edged {
+            return Err(format!(
+                "`{word}`: a bracket is a word of its own, with a space on each side; a text with a bracket at its \
+                 edge is compared with `filter add`"
+            ));
+        }
+        self.at += 1;
+        Ok(word.clone())
+    }
+
+    fn test(&mut self) -> Result<Test, String> {
+        let left = self.word(&[])?;
+        let first = self.word(&[&left])?;
+        let op = match first.as_str() {
+            "not" => {
+                let second = self.word(&[&left, &first])?;
+                FilterOp::written(&["not", &second])
+                    .ok_or_else(|| format!("`not {second}` is no operator; the operators are {}", FilterOp::NAMES))?
+            }
+            word => FilterOp::written(&[word]).ok_or_else(|| format!("`{word}` is no operator; the operators are {}", FilterOp::NAMES))?,
+        };
+        let right = self.word(&[&left, op.name()])?;
+        Test::read(&left, op, &right)
+    }
+}
+
+/// An entry of a filter: a test, or an expression of tests.
+#[derive(Debug, Clone, PartialEq)]
+enum Entry {
+    Test(Test),
+    Expression(Expr),
+}
+
+impl Entry {
+    /// Its tests, in the order they were written.
+    fn tests(&self) -> Vec<&Test> {
+        match self {
+            Entry::Test(test) => vec![test],
+            Entry::Expression(expr) => expr.tests(),
+        }
+    }
+
+    /// `test` or `expression`, as an answer names it.
+    fn what(&self) -> &'static str {
+        match self {
+            Entry::Test(_) => "test",
+            Entry::Expression(_) => "expression",
+        }
+    }
+}
+
+impl fmt::Display for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Entry::Test(test) => write!(f, "{test}"),
+            Entry::Expression(expr) => write!(f, "{expr}"),
+        }
+    }
+}
+
+/// The entries of a filter, counted in words: `2 tests`, `1 test and 1
+/// expression`.
+fn entries_words(filter: &[Entry]) -> String {
+    let expressions = filter.iter().filter(|entry| matches!(entry, Entry::Expression(_))).count();
+    let tests = counted(filter.len() - expressions, "test", "tests");
+    match (filter.len() - expressions, expressions) {
+        (_, 0) => tests,
+        (0, _) => counted(expressions, "expression", "expressions"),
+        _ => format!("{tests} and {}", counted(expressions, "expression", "expressions")),
     }
 }
 
@@ -270,6 +500,15 @@ struct Check {
     left: Word,
     op: FilterOp,
     right: Against,
+}
+
+/// An entry of the filter as an enabled handler reads it: a test, or
+/// parts of which every one or one has to hold.
+#[derive(Debug, Clone, PartialEq)]
+enum Reading {
+    Test(Check),
+    All(Vec<Reading>),
+    Any(Vec<Reading>),
 }
 
 /// A command of an action.
@@ -467,9 +706,10 @@ struct Handler {
     /// Its rate limit disabled it.
     limited: bool,
     params: Vec<Param>,
-    tests: Vec<Test>,
-    /// The tests as they are read, from when the handler was enabled.
-    checks: Vec<Check>,
+    /// The tests and expressions, each of which has to hold.
+    filter: Vec<Entry>,
+    /// The filter as it is read, from when the handler was enabled.
+    checks: Vec<Reading>,
     pause: Duration,
     key: Vec<Word>,
     /// When the pause of each key started.
@@ -493,7 +733,7 @@ impl Handler {
             enabled: false,
             limited: false,
             params: Vec::new(),
-            tests: Vec::new(),
+            filter: Vec::new(),
             checks: Vec::new(),
             pause: Duration::ZERO,
             key: Vec::new(),
@@ -757,6 +997,7 @@ impl Handlers {
                     HandlerForm::ParamAdd { param, ty } => self.param_add(index, &param, ty.as_deref()),
                     HandlerForm::ParamSet { param, value } => self.param_set(index, &param, &value),
                     HandlerForm::FilterAdd { left, op, right } => self.filter_add(index, &left, op, &right),
+                    HandlerForm::FilterExpression(words) => self.filter_expression(index, &words),
                     HandlerForm::FilterRemove(number) => self.filter_remove(index, &number),
                     HandlerForm::FilterClear => self.filter_clear(index),
                     HandlerForm::PausePeriod(period) => self.pause_period(index, &period),
@@ -781,8 +1022,8 @@ impl Handlers {
     pub fn list_command(&mut self, request: ListRequest) -> Result<String, String> {
         let handlers = &self.list;
         let user = |name: &str| {
-            let names = |test: &Test| matches!(&test.right, Right::List(Listed::Named(named)) if named == name);
-            let user = handlers.iter().find(|handler| handler.enabled && handler.tests.iter().any(names));
+            let names = |entry: &Entry| entry.tests().iter().any(|test| test.named_list() == Some(name));
+            let user = handlers.iter().find(|handler| handler.enabled && handler.filter.iter().any(names));
             user.map(|handler| handler.name.clone())
         };
         self.lists.command(request, &user)
@@ -1203,50 +1444,48 @@ impl Handlers {
     fn filter_add(&mut self, index: usize, left: &str, op: FilterOp, right: &str) -> Result<String, String> {
         let handler = &mut self.list[index];
         handler.open("its filter")?;
-        // Every text contains the empty one: such a test would say
-        // nothing, and its `not` form would never hold.
-        if op.kind() == OpKind::Text && right.is_empty() {
-            return Err(format!(
-                "the right side of `{}` is empty, and every text contains the empty text: the test would say nothing",
-                op.name()
-            ));
-        }
-        let test = Test {
-            left: Word::value(left, "the left side of a test")?,
-            op,
-            right: match op.membership() {
-                true => Right::List(Listed::read(right)?),
-                false => Right::Word(Word::read(right)?),
-            },
-        };
-        handler.tests.push(test);
-        let number = handler.tests.len();
-        Ok(format!("handler {}: test {number}: {}", handler.name, handler.tests[number - 1]))
+        let test = Test::read(left, op, right)?;
+        Handlers::add_entry(handler, Entry::Test(test))
+    }
+
+    /// `handler NAME filter expression EXPRESSION...`
+    fn filter_expression(&mut self, index: usize, words: &[String]) -> Result<String, String> {
+        let handler = &mut self.list[index];
+        handler.open("its filter")?;
+        let expr = Reader::read(words)?;
+        Handlers::add_entry(handler, Entry::Expression(expr))
+    }
+
+    fn add_entry(handler: &mut Handler, entry: Entry) -> Result<String, String> {
+        handler.filter.push(entry);
+        let number = handler.filter.len();
+        let entry = &handler.filter[number - 1];
+        Ok(format!("handler {}: {} {number}: {entry}", handler.name, entry.what()))
     }
 
     /// `handler NAME filter remove N`
     fn filter_remove(&mut self, index: usize, number: &str) -> Result<String, String> {
         let handler = &mut self.list[index];
         handler.open("its filter")?;
-        let tests = handler.tests.len();
-        let place = number.parse::<usize>().ok().filter(|place| (1..=tests).contains(place));
+        let entries = handler.filter.len();
+        let place = number.parse::<usize>().ok().filter(|place| (1..=entries).contains(place));
         let Some(place) = place else {
             return Err(format!(
-                "`{number}` is not the number of a test: the handler `{}` has {}, numbered from 1",
+                "`{number}` is not the number of a test or an expression: the handler `{}` has {}, numbered from 1",
                 handler.name,
-                counted(tests, "test", "tests")
+                entries_words(&handler.filter)
             ));
         };
-        let removed = handler.tests.remove(place - 1);
-        Ok(format!("handler {}: removed test {place}: {removed}", handler.name))
+        let removed = handler.filter.remove(place - 1);
+        Ok(format!("handler {}: removed {} {place}: {removed}", handler.name, removed.what()))
     }
 
     /// `handler NAME filter clear`
     fn filter_clear(&mut self, index: usize) -> Result<String, String> {
         let handler = &mut self.list[index];
         handler.open("its filter")?;
-        let removed = std::mem::take(&mut handler.tests).len();
-        Ok(format!("handler {}: removed {}", handler.name, counted(removed, "test", "tests")))
+        let removed = std::mem::take(&mut handler.filter);
+        Ok(format!("handler {}: removed {}", handler.name, entries_words(&removed)))
     }
 
     /// `handler NAME pause period DURATION`
@@ -1383,8 +1622,8 @@ impl Handlers {
 
     /// Checks everything of a handler that `enable` asks for but its
     /// family: an action, values, fields that exist, types that fit.
-    /// Returns its tests as they are read from now on.
-    fn check(&self, index: usize) -> Result<Vec<Check>, String> {
+    /// Returns its filter as it is read from now on.
+    fn check(&self, index: usize) -> Result<Vec<Reading>, String> {
         let handler = &self.list[index];
         let name = &handler.name;
         if handler.action.is_empty() {
@@ -1400,27 +1639,18 @@ impl Handlers {
         }
         let ty = |word: &Word| word.ty(handler.event, &handler.params);
         let mut checks = Vec::new();
-        for (place, test) in handler.tests.iter().enumerate() {
-            let fail = |reason: String| format!("test {} of `{name}`: {reason}", place + 1);
-            let left = ty(&test.left).map_err(fail)?;
-            let right = match &test.right {
-                Right::List(list) => {
-                    self.check_member(&test.left, left, list).map_err(fail)?;
-                    Against::List(list.clone())
+        for (place, entry) in handler.filter.iter().enumerate() {
+            let checked = match entry {
+                Entry::Test(test) => {
+                    let fail = |reason: String| format!("test {} of `{name}`: {reason}", place + 1);
+                    Reading::Test(self.check_test(handler, test).map_err(fail)?)
                 }
-                Right::Word(right) => {
-                    let right_ty = match right {
-                        Word::Literal(_) => None,
-                        value => Some(ty(value).map_err(fail)?),
-                    };
-                    Handlers::check_sides(test, left, right_ty).map_err(fail)?
+                Entry::Expression(expr) => {
+                    let fail = |reason: String| format!("expression {} of `{name}`: {reason}", place + 1);
+                    self.check_expr(handler, expr).map_err(fail)?
                 }
             };
-            checks.push(Check {
-                left: test.left.clone(),
-                op: test.op,
-                right,
-            });
+            checks.push(checked);
         }
         handler
             .key_types()
@@ -1529,6 +1759,50 @@ impl Handlers {
             }
         }
         Ok(checks)
+    }
+
+    /// Checks a test of the handler's filter; returns it as it is read.
+    fn check_test(&self, handler: &Handler, test: &Test) -> Result<Check, String> {
+        let ty = |word: &Word| word.ty(handler.event, &handler.params);
+        let left = ty(&test.left)?;
+        let right = match &test.right {
+            Right::List(list) => {
+                self.check_member(&test.left, left, list)?;
+                Against::List(list.clone())
+            }
+            Right::Word(right) => {
+                let right_ty = match right {
+                    Word::Literal(_) => None,
+                    value => Some(ty(value)?),
+                };
+                Handlers::check_sides(test, left, right_ty)?
+            }
+        };
+        Ok(Check {
+            left: test.left.clone(),
+            op: test.op,
+            right,
+        })
+    }
+
+    /// Checks every test of an expression, as a test of the filter is
+    /// checked; the error names the test.
+    fn check_expr(&self, handler: &Handler, expr: &Expr) -> Result<Reading, String> {
+        let parts = |parts: &[Expr]| {
+            parts
+                .iter()
+                .map(|part| self.check_expr(handler, part))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        match expr {
+            Expr::Test(test) => self
+                .check_test(handler, test)
+                .map(Reading::Test)
+                .map_err(|reason| format!("`{test}`: {reason}")),
+            Expr::And(all) => parts(all).map(Reading::All),
+            Expr::Or(any) => parts(any).map(Reading::Any),
+            Expr::Bracket(inner) => self.check_expr(handler, inner),
+        }
     }
 
     /// Checks a test of an operator other than `in` and `not in`, whose
@@ -1814,12 +2088,12 @@ impl Handlers {
                 None => format!("  {} ({}): no value", param.name, param.ty),
             });
         }
-        match handler.tests.is_empty() {
+        match handler.filter.is_empty() {
             true => lines.push("filter: none".to_string()),
             false => lines.push("filter:".to_string()),
         }
-        for (place, test) in handler.tests.iter().enumerate() {
-            lines.push(format!("  {}. {test}", place + 1));
+        for (place, entry) in handler.filter.iter().enumerate() {
+            lines.push(format!("  {}. {entry}", place + 1));
         }
         let key = match handler.key.is_empty() {
             true => "none".to_string(),
@@ -1865,15 +2139,7 @@ impl Handlers {
             if !events::covers(handler.event.name, name) {
                 continue;
             }
-            let holds = |check: &Check| {
-                let left = check.left.get(&record, &me, &handler.params);
-                let right = match &check.right {
-                    Against::Written(value) => value.clone(),
-                    Against::Value(word) => word.get(&record, &me, &handler.params),
-                    Against::List(list) => return self.is_member(&left, list, check.op == FilterOp::In, view),
-                };
-                decided(check.op, &left, &right)
-            };
+            let holds = |reading: &Reading| self.entry_holds(handler, reading, &record, &me, view);
             if handler.checks.iter().all(holds) {
                 let request = match event {
                     Event::Request(request) => request.command_words().map(|(kind, who)| Answer {
@@ -1898,6 +2164,26 @@ impl Handlers {
                 };
                 self.list[index].waiting.push_back(fired);
             }
+        }
+    }
+
+    /// Whether an entry of the handler's filter holds for this event. A
+    /// test that is not decided does not hold, and with no `not` above
+    /// it, `and` and `or` can only leave the outcome to their other parts:
+    /// an expression holds only where it holds without that test.
+    fn entry_holds(&self, handler: &Handler, reading: &Reading, record: &Record, me: &Value, view: &dyn View) -> bool {
+        match reading {
+            Reading::Test(check) => {
+                let left = check.left.get(record, me, &handler.params);
+                let right = match &check.right {
+                    Against::Written(value) => value.clone(),
+                    Against::Value(word) => word.get(record, me, &handler.params),
+                    Against::List(list) => return self.is_member(&left, list, check.op == FilterOp::In, view),
+                };
+                decided(check.op, &left, &right)
+            }
+            Reading::All(parts) => parts.iter().all(|part| self.entry_holds(handler, part, record, me, view)),
+            Reading::Any(parts) => parts.iter().any(|part| self.entry_holds(handler, part, record, me, view)),
         }
     }
 

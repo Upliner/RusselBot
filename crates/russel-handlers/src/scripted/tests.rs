@@ -289,6 +289,7 @@ mod autoaccept;
 mod chat;
 mod comparisons;
 mod dialogs;
+mod expressions;
 mod group_chat;
 mod lists;
 mod measure;

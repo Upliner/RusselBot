@@ -936,7 +936,7 @@ impl FilterOp {
     }
 
     /// The operator these words write: one word, or `not` and one more.
-    fn written(words: &[&str]) -> Option<FilterOp> {
+    pub fn written(words: &[&str]) -> Option<FilterOp> {
         FilterOp::ALL.into_iter().find(|op| op.name().split(' ').eq(words.iter().copied()))
     }
 }
@@ -967,6 +967,9 @@ pub enum HandlerForm {
         op: FilterOp,
         right: String,
     },
+    /// `filter expression EXPRESSION...`: the words of the expression,
+    /// still to be read.
+    FilterExpression(Vec<String>),
     /// `filter remove N`, still to be read.
     FilterRemove(String),
     FilterClear,
@@ -994,8 +997,8 @@ pub enum HandlerForm {
 
 /// The forms of `handler`, as an error lists them.
 pub const HANDLER_FORMS: &str = "`handler` takes `list`, or a handler's name and one of `event EVENT`, `action COMMAND...`, \
-     `param add PARAM [TYPE]`, `param set PARAM VALUE...`, `filter add LEFT ==|!=|in|not in|<|<=|>|>=|[not] contains|[not] starts|[not] ends RIGHT`, `filter remove N`, \
-     `filter clear`, `pause period DURATION`, `pause key VALUE...`, `pause start [KEY...]`, `pause reset`, \
+     `param add PARAM [TYPE]`, `param set PARAM VALUE...`, `filter add LEFT ==|!=|in|not in|<|<=|>|>=|[not] contains|[not] starts|[not] ends RIGHT`, \
+     `filter expression EXPRESSION...`, `filter remove N`, `filter clear`, `pause period DURATION`, `pause key VALUE...`, `pause start [KEY...]`, `pause reset`, \
      `pause on EVENT [KEY...]`, `rate period DURATION`, `rate limit NUMBER`, `enable`, `disable`, `delete` or `show`";
 
 /// What `handler NAME filter add` takes, as an error says it.
@@ -1060,11 +1063,18 @@ fn handler_request(mut fields: Vec<String>) -> Result<HandlerRequest, String> {
             None => return takes("filter add", FILTER_ADD),
         },
         ["filter", "add", ..] => return takes("filter add", FILTER_ADD),
+        // The words are read by the handlers, which say where they stop.
+        ["filter", "expression", ref words @ ..] => HandlerForm::FilterExpression(texts(words)),
         ["filter", "remove", number] => HandlerForm::FilterRemove(text(number)),
-        ["filter", "remove", ..] => return takes("filter remove", "1 argument, the number of a test as `show` gives it"),
+        ["filter", "remove", ..] => {
+            return takes(
+                "filter remove",
+                "1 argument, the number of a test or an expression as `show` gives it",
+            )
+        }
         ["filter", "clear"] => HandlerForm::FilterClear,
         ["filter", "clear", ..] => return takes("filter clear", "no arguments"),
-        ["filter", ..] => return takes("filter", "`add LEFT OP RIGHT`, `remove N` or `clear`"),
+        ["filter", ..] => return takes("filter", "`add LEFT OP RIGHT`, `expression EXPRESSION...`, `remove N` or `clear`"),
         ["pause", "period", period] => HandlerForm::PausePeriod(text(period)),
         ["pause", "period", ..] => return takes("pause period", "1 argument, a duration such as `30m` or `2h`"),
         ["pause", "key", ref values @ ..] if !values.is_empty() => HandlerForm::PauseKey(texts(values)),
@@ -3276,6 +3286,25 @@ mod tests {
                     right: "$friends".into(),
                 },
             ),
+            (
+                "filter expression ( $ev.sender in balls || $ev.sender.person in trusted ) && $ev.text != \"\"",
+                HandlerForm::FilterExpression(strings(&[
+                    "(",
+                    "$ev.sender",
+                    "in",
+                    "balls",
+                    "||",
+                    "$ev.sender.person",
+                    "in",
+                    "trusted",
+                    ")",
+                    "&&",
+                    "$ev.text",
+                    "!=",
+                    "",
+                ])),
+            ),
+            ("filter expression", HandlerForm::FilterExpression(vec![])),
             ("filter remove 2", HandlerForm::FilterRemove("2".into())),
             ("filter clear", HandlerForm::FilterClear),
             ("pause period 2h", HandlerForm::PausePeriod("2h".into())),
@@ -3337,7 +3366,10 @@ mod tests {
             ("handler greet param add", "`handler NAME param add PARAM [TYPE]`"),
             ("handler greet param add a string more", "`handler NAME param add PARAM [TYPE]`"),
             ("handler greet param set message", "`handler NAME param set PARAM VALUE...`"),
-            ("handler greet filter", "`add LEFT OP RIGHT`, `remove N` or `clear`"),
+            (
+                "handler greet filter",
+                "`add LEFT OP RIGHT`, `expression EXPRESSION...`, `remove N` or `clear`",
+            ),
             (
                 "handler greet filter add $ev.text matches \"h.*\"",
                 "`handler NAME filter add LEFT OP RIGHT`",

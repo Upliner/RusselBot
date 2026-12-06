@@ -1,22 +1,25 @@
 //! The auto-accept rules as handlers and lists: `perms autoaccept`,
 //! `perms revoke` and the rule lines of `perms status` are a short form
 //! over them, as `autoreply` is over the handler `autoreply`. A kind's
-//! rule and exceptions are read off its handlers and lists, changed as
-//! `perms::Rules` changes them, and written back as a shape: the handlers
-//! a rule needs, made when there are none, the tests that name the kind's
-//! own lists, and what those lists hold. A test that names another list,
-//! and every other part of a handler, is the operator's and is left as
-//! it is.
+//! rule and exceptions are read off its handler and lists, changed as
+//! `perms::Rules` changes them, and written back as a shape: the handler
+//! a rule needs, made when there is none, the entries of its filter that
+//! name the kind's own lists, and what those lists hold. An entry that
+//! names no list of the kind, and every other part of a handler, is the
+//! operator's and is left as it is.
+//!
+//! A kind has one handler. The four script permissions share
+//! `accept-script`, which has an entry for each permission whose rule is
+//! not `all`: the request does not ask for it, RLV grants it, or the
+//! sender is in its lists.
 
-use super::{Handlers, Listed, Right, Test, Word};
+use super::{Entry as Part, Expr, Handlers, Listed, Right, Test, Word};
 use russel_core::control::{FilterOp, PermsRequest};
 use russel_core::events::{self, Type, Value};
 use russel_core::perms::{self, Entry, Kind, Rule, Rules};
 
-/// The handler that accepts a script request whose every permission is
-/// auto-accepted from everyone, and the list of those permissions.
+/// The handler of the script permissions.
 const SCRIPT: &str = "accept-script";
-const SCRIPT_KINDS: &str = "accept-script-kinds";
 
 /// The prefixes of the lists of entries and of exceptions.
 const ACCEPT: &str = "accept";
@@ -25,8 +28,8 @@ const EXCEPT: &str = "except";
 /// The script permissions, which share the event `request:script`.
 const SCRIPT_PERMISSIONS: [Kind; 4] = [Kind::Anim, Kind::Attach, Kind::Controls, Kind::Camera];
 
-/// What a test of a rule's handler reads of a request: each has a handler
-/// and a list of entries of its own, and a list of exceptions.
+/// What an entry of a rule's handler reads of a request: each has a list
+/// of entries and a list of exceptions of its own.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Reads {
     /// `$ev.sender.person`: the avatar that sent it, or owns what did.
@@ -67,19 +70,9 @@ impl Reads {
             Reads::Experience => "-ids",
         }
     }
-
-    fn handler_suffix(self) -> &'static str {
-        match self {
-            Reads::Person => "",
-            Reads::Sender => ":object",
-            Reads::Group => ":group",
-            Reads::Experience => ":experience",
-        }
-    }
 }
 
-/// What the handlers of a kind read, the first being its own handler,
-/// on which the others depend.
+/// What the entries of a kind read, each with lists of its own.
 fn reads(kind: Kind) -> &'static [Reads] {
     match kind {
         Kind::Tp | Kind::TpRequest | Kind::Friend | Kind::Inventory => &[Reads::Person],
@@ -93,17 +86,32 @@ fn is_script(kind: Kind) -> bool {
     SCRIPT_PERMISSIONS.contains(&kind)
 }
 
+/// Whether an object can send a request of the kind: one a group owns
+/// has no person, and an exception that is an avatar is none of its.
+fn from_objects(kind: Kind) -> bool {
+    is_script(kind) || matches!(kind, Kind::Inventory | Kind::Experience)
+}
+
+/// Whether RLV can grant the permission (see `rlv-restrictions`,
+/// "Acceptances that RLV switches on").
+fn rlv_grants(kind: Kind) -> bool {
+    matches!(kind, Kind::Attach | Kind::Controls)
+}
+
 /// `accept-anim-objects`, `except-tp`.
 fn list_name(prefix: &str, kind: Kind, reads: Reads) -> String {
     format!("{prefix}-{kind}{}", reads.list_suffix())
 }
 
-/// `accept-anim:object`, `accept-tp`.
-fn handler_name(kind: Kind, reads: Reads) -> String {
-    format!("accept-{kind}{}", reads.handler_suffix())
+/// The handler of a kind: `accept-tp`, `accept-script`.
+fn handler_name(kind: Kind) -> String {
+    match is_script(kind) {
+        true => SCRIPT.to_string(),
+        false => format!("accept-{kind}"),
+    }
 }
 
-/// The event of a kind's handlers.
+/// The event of a kind's handler.
 fn event_of(kind: Kind) -> String {
     match is_script(kind) {
         true => "request:script".to_string(),
@@ -124,21 +132,79 @@ fn member(left: &str, op: FilterOp, list: &str) -> Test {
     test(left, op, Right::List(Listed::Named(list.to_string())))
 }
 
-/// The tests a kind's handlers are made with and that the short form
-/// never removes: a script permission alone, an invitation that costs
-/// nothing.
-fn fixed(kind: Kind) -> Vec<Test> {
-    let written = |text: &str| Right::Word(Word::Literal(text.to_string()));
+fn written(left: &str, op: FilterOp, word: &str) -> Test {
+    test(left, op, Right::Word(Word::Literal(word.to_string())))
+}
+
+/// An entry of tests of which one has to hold: a test alone, or an
+/// expression.
+fn any_of(mut tests: Vec<Test>) -> Part {
+    match tests.len() {
+        1 => Part::Test(tests.remove(0)),
+        _ => Part::Expression(Expr::Or(tests.into_iter().map(Expr::Test).collect())),
+    }
+}
+
+/// The tests an entry of a script permission begins with: the request
+/// does not ask for it, or RLV grants it.
+fn script_front(kind: Kind) -> Vec<Test> {
+    let mut front = Vec::new();
+    if is_script(kind) {
+        front.push(written("$ev.permissions", FilterOp::NotContains, kind.name()));
+        if rlv_grants(kind) {
+            front.push(written("$ev.granted", FilterOp::Contains, kind.name()));
+        }
+    }
+    front
+}
+
+/// The entries a kind's handler is made with and that the short form
+/// never removes: an invitation that costs nothing.
+fn fixed(kind: Kind) -> Vec<Part> {
     match kind {
-        kind if is_script(kind) => vec![test("$ev.kind", FilterOp::Eq, written(kind.name()))],
-        Kind::Group => vec![test("$ev.fee", FilterOp::Eq, written("0"))],
+        Kind::Group => vec![Part::Test(written("$ev.fee", FilterOp::Eq, "0"))],
         _ => Vec::new(),
     }
 }
 
-/// The value a kind is kept as in `accept-script-kinds`.
-fn kind_value(kind: Kind) -> Value {
-    events::read(Type::RequestKind, kind.name()).expect("a kind is a request's kind")
+/// The entry on the kind's lists of entries: one of them holds the
+/// request's sender, object, group or experience.
+fn entry_on_lists(kind: Kind) -> Part {
+    let mut tests = script_front(kind);
+    for reads in reads(kind) {
+        tests.push(member(reads.word(), FilterOp::In, &list_name(ACCEPT, kind, *reads)));
+    }
+    any_of(tests)
+}
+
+/// The entry on one list of exceptions: the request's value is not in it.
+fn entry_on_exceptions(kind: Kind, reads: Reads) -> Part {
+    let mut tests = script_front(kind);
+    if reads == Reads::Person && from_objects(kind) {
+        tests.push(written("$ev.sender.owner.kind", FilterOp::Eq, "group"));
+    }
+    tests.push(member(reads.word(), FilterOp::NotIn, &list_name(EXCEPT, kind, reads)));
+    any_of(tests)
+}
+
+/// Whether one of the tests of an entry names one of `lists`.
+fn names_any(part: &Part, lists: &[String]) -> bool {
+    let named = |test: &&Test| test.named_list().is_some_and(|name| lists.iter().any(|list| list == name));
+    part.tests().iter().any(named)
+}
+
+/// The kind's lists of entries.
+fn entry_lists(kind: Kind) -> Vec<String> {
+    reads(kind).iter().map(|reads| list_name(ACCEPT, kind, *reads)).collect()
+}
+
+/// The lists of the kind's own entries: its lists of entries and of
+/// exceptions.
+fn own_lists(kind: Kind) -> Vec<String> {
+    let lists = reads(kind)
+        .iter()
+        .flat_map(|reads| [list_name(ACCEPT, kind, *reads), list_name(EXCEPT, kind, *reads)]);
+    lists.collect()
 }
 
 /// The entries of a rule: none for `all`.
@@ -152,12 +218,17 @@ fn entries_of(rule: &Rule) -> &[Entry] {
 /// A rule and its exceptions.
 type Shape = (Rule, Vec<Entry>);
 
+/// The rule and exceptions of a kind nobody gave one.
+fn nothing() -> Shape {
+    (Rule::List(Vec::new()), Vec::new())
+}
+
 /// What a handler of a rule was before the short form changed it, for
 /// when the change fails.
 struct Kept {
     name: String,
-    tests: Vec<Test>,
-    checks: Vec<super::Check>,
+    filter: Vec<Part>,
+    checks: Vec<super::Reading>,
     enabled: bool,
     limited: bool,
     rate: Option<(std::time::Instant, u64)>,
@@ -179,7 +250,7 @@ impl Handlers {
     pub(super) fn set_up_rules(&mut self, rules: &Rules) {
         for kind in Kind::ALL {
             let new = (rules.rule(kind).clone(), rules.exceptions(kind).to_vec());
-            if new == (Rule::List(Vec::new()), Vec::new()) {
+            if new == nothing() {
                 continue;
             }
             let old = self.read_rule(kind);
@@ -226,7 +297,7 @@ impl Handlers {
     }
 
     /// The rule lines of `perms status`, read off the handlers and lists,
-    /// each with the handlers it needs that do not act.
+    /// each with the handler it needs when that does not act.
     fn perms_status(&self) -> String {
         let mut rules = Rules::default();
         for kind in Kind::ALL {
@@ -236,31 +307,24 @@ impl Handlers {
         }
         let status = rules.status();
         let line = |(kind, line): (Kind, &str)| match self.off(kind, rules.rule(kind)) {
-            off if off.is_empty() => line.to_string(),
-            off => format!("{line} (off: {})", off.join(", ")),
+            Some(off) => format!("{line} (off: {off})"),
+            None => line.to_string(),
         };
         Kind::ALL.into_iter().zip(status.lines()).map(line).collect::<Vec<_>>().join("\n")
     }
 
-    /// The handlers the rule of `kind` needs that are disabled or gone.
-    fn off(&self, kind: Kind, rule: &Rule) -> Vec<String> {
-        let needed: Vec<String> = match rule {
-            Rule::All if is_script(kind) => vec![SCRIPT.to_string()],
-            Rule::All => vec![handler_name(kind, Reads::Person)],
-            Rule::List(entries) if entries.is_empty() => Vec::new(),
-            Rule::List(_) => reads(kind)
-                .iter()
-                .filter(|reads| self.holds(&list_name(ACCEPT, kind, **reads)))
-                .map(|reads| handler_name(kind, *reads))
-                .collect(),
-        };
-        let acts = |name: &String| {
-            self.list
-                .iter()
-                .position(|handler| handler.name == *name)
-                .is_some_and(|index| self.active(index))
-        };
-        needed.into_iter().filter(|name| !acts(name)).collect()
+    /// The handler the rule of `kind` needs, when it is disabled or gone.
+    fn off(&self, kind: Kind, rule: &Rule) -> Option<String> {
+        if *rule == Rule::List(Vec::new()) {
+            return None;
+        }
+        let name = handler_name(kind);
+        let acts = self
+            .list
+            .iter()
+            .position(|handler| handler.name == name)
+            .is_some_and(|index| self.active(index));
+        (!acts).then_some(name)
     }
 
     /// Whether the list `name` exists and holds something.
@@ -295,30 +359,23 @@ impl Handlers {
         entries
     }
 
-    /// Whether a script permission is auto-accepted from everyone.
-    fn script_all(&self, kind: Kind) -> bool {
-        let list = self.lists.get(SCRIPT_KINDS);
-        list.is_some_and(|list| list.values().contains(&kind_value(kind)))
+    /// The handler of a kind, when it exists for the kind's event: one of
+    /// that name for another event accepts no request of the kind.
+    fn handler_of(&self, kind: Kind) -> Option<usize> {
+        let (name, event) = (handler_name(kind), event_of(kind));
+        self.list
+            .iter()
+            .position(|handler| handler.name == name && handler.event.name == event)
     }
 
-    /// The rule and the exceptions of a kind as its handlers and lists
-    /// hold them.
+    /// The rule and the exceptions of a kind as its handler and lists
+    /// hold them: `all` where the handler has no entry on the kind's
+    /// lists of entries.
     fn read_rule(&self, kind: Kind) -> Shape {
-        let all = match is_script(kind) {
-            true => self.script_all(kind),
-            false => {
-                let own = handler_name(kind, Reads::Person);
-                let entries = list_name(ACCEPT, kind, Reads::Person);
-                let on_entries = |test: &Test| test.op == FilterOp::In && test.right == Right::List(Listed::Named(entries.clone()));
-                // A handler of that name for another event accepts no
-                // request of the kind.
-                let handler = self
-                    .list
-                    .iter()
-                    .find(|handler| handler.name == own && handler.event.name == event_of(kind));
-                handler.is_some_and(|handler| !handler.tests.iter().any(on_entries))
-            }
-        };
+        let lists = entry_lists(kind);
+        let all = self
+            .handler_of(kind)
+            .is_some_and(|index| !self.list[index].filter.iter().any(|part| names_any(part, &lists)));
         let rule = match all {
             true => Rule::All,
             false => Rule::List(self.entries_in(ACCEPT, kind)),
@@ -326,9 +383,9 @@ impl Handlers {
         (rule, self.entries_in(EXCEPT, kind))
     }
 
-    /// Brings the handlers and lists of a kind from the rule `old` to the
-    /// rule `new`, and enables the kind's handlers. Returns what was
-    /// made. When one of them refuses, nothing changes.
+    /// Brings the handler and lists of a kind from the rule `old` to the
+    /// rule `new`, and enables the kind's handler. Returns what was made.
+    /// When one of them refuses, nothing changes.
     fn write_rule(&mut self, kind: Kind, old: &Shape, new: &Shape) -> Result<Vec<String>, String> {
         let lists = self.lists.clone();
         let kept: Vec<Kept> = self
@@ -336,7 +393,7 @@ impl Handlers {
             .iter()
             .map(|handler| Kept {
                 name: handler.name.clone(),
-                tests: handler.tests.clone(),
+                filter: handler.filter.clone(),
                 checks: handler.checks.clone(),
                 enabled: handler.enabled,
                 limited: handler.limited,
@@ -349,7 +406,7 @@ impl Handlers {
             self.lists = lists;
             self.list.retain(|handler| kept.iter().any(|kept| kept.name == handler.name));
             for (handler, kept) in self.list.iter_mut().zip(kept) {
-                handler.tests = kept.tests;
+                handler.filter = kept.filter;
                 handler.checks = kept.checks;
                 handler.enabled = kept.enabled;
                 handler.limited = kept.limited;
@@ -360,23 +417,33 @@ impl Handlers {
     }
 
     fn shape(&mut self, kind: Kind, old: &Shape, new: &Shape, made: &mut Vec<String>) -> Result<(), String> {
-        let (old_entries, new_entries) = (entries_of(&old.0), entries_of(&new.0));
-        // The kind's own handlers, with their lists of entries, while the
-        // rule accepts somebody by them; and kept up while they exist.
-        let own = !new_entries.is_empty() || (new.0 == Rule::All && !is_script(kind));
-        let exists = reads(kind).iter().any(|reads| self.exists(&handler_name(kind, *reads)));
-        if own || exists {
-            for reads in reads(kind) {
-                self.ensure_list(&list_name(ACCEPT, kind, *reads), reads.ty(), made)?;
+        let name = handler_name(kind);
+        // The handler, while the rule or the exceptions say something;
+        // and kept up while it exists.
+        if *new == nothing() && !self.exists(&name) {
+            // Nothing to keep up but the lists, which let go of what went.
+            self.change_entries(ACCEPT, kind, entries_of(&old.0), &[]);
+            self.change_entries(EXCEPT, kind, &old.1, &[]);
+            return Ok(());
+        }
+        // The lists of entries: the handler's filter names them all, for
+        // `accept-script` those of the four permissions.
+        let with = match is_script(kind) {
+            true => SCRIPT_PERMISSIONS.to_vec(),
+            false => vec![kind],
+        };
+        for of in &with {
+            for reads in reads(*of) {
+                self.ensure_list(&list_name(ACCEPT, *of, *reads), reads.ty(), made)?;
             }
         }
-        match new_entries.is_empty() {
-            true => {
+        match entries_of(&new.0) {
+            [] => {
                 for reads in reads(kind) {
                     self.lists.empty(&list_name(ACCEPT, kind, *reads));
                 }
             }
-            false => self.change_entries(ACCEPT, kind, old_entries, new_entries),
+            entries => self.change_entries(ACCEPT, kind, entries_of(&old.0), entries),
         }
         // The exceptions: their lists, once there is one.
         if !new.1.is_empty() {
@@ -385,85 +452,55 @@ impl Handlers {
             }
         }
         self.change_entries(EXCEPT, kind, &old.1, &new.1);
-        if own {
-            for reads in reads(kind) {
-                let mut tests = fixed(kind);
-                tests.push(self.entry_test(kind, *reads));
-                self.make(&handler_name(kind, *reads), &event_of(kind), tests, made)?;
+        // The handler, and the entries of its filter on the kind's lists.
+        // A new `accept-script` has the entries of every script
+        // permission, which has had no rule but an empty list until now.
+        let fresh = self.make(&name, &event_of(kind), fixed(kind), made)?;
+        let index = self.find(&name)?;
+        for of in with {
+            if of == kind || fresh {
+                let all = of == kind && new.0 == Rule::All;
+                self.sync_entries(index, of, all);
             }
         }
-        // A script permission from everyone.
-        if is_script(kind) {
-            match new.0 {
-                Rule::All => {
-                    self.ensure_list(SCRIPT_KINDS, Type::RequestKind, made)?;
-                    self.lists.insert(SCRIPT_KINDS, kind_value(kind), kind.name());
-                    let tests = vec![member("$ev.permissions", FilterOp::In, SCRIPT_KINDS)];
-                    self.make(SCRIPT, "request:script", tests, made)?;
-                }
-                Rule::List(_) => self.lists.remove_value(SCRIPT_KINDS, &kind_value(kind)),
-            }
-        }
-        // The tests on the kind's own lists, in every handler that has
-        // them.
-        let mut touched = Vec::new();
-        for reads in reads(kind) {
-            let name = handler_name(kind, *reads);
-            let Ok(index) = self.find(&name) else {
-                continue;
-            };
-            let mut desired = Vec::new();
-            if !(*reads == Reads::Person && !is_script(kind) && new.0 == Rule::All) {
-                desired.push(self.entry_test(kind, *reads));
-            }
-            desired.extend(self.exception_tests(kind));
-            self.sync_tests(index, &own_lists(kind), desired);
-            touched.push(index);
-        }
-        if is_script(kind) {
-            if let Ok(index) = self.find(SCRIPT) {
-                let mut desired = vec![member("$ev.permissions", FilterOp::In, SCRIPT_KINDS)];
-                for permission in SCRIPT_PERMISSIONS {
-                    if self.script_all(permission) {
-                        desired.extend(self.exception_tests(permission));
-                    }
-                }
-                let mut own: Vec<String> = vec![SCRIPT_KINDS.to_string()];
-                for permission in SCRIPT_PERMISSIONS {
-                    own.extend(reads(permission).iter().map(|reads| list_name(EXCEPT, permission, *reads)));
-                }
-                self.sync_tests(index, &own, desired);
-                touched.push(index);
-            }
-        }
-        // Read again from now on; and the kind's handlers act.
-        for index in &touched {
-            if self.list[*index].enabled {
-                self.list[*index].checks = self.check(*index)?;
-            }
-        }
-        for index in touched {
-            let name = &self.list[index].name;
-            let of_kind = *name != SCRIPT || self.script_all(kind);
-            if of_kind && !self.list[index].enabled {
-                self.enable(index)?;
-            }
+        // Read again from now on; and the handler acts.
+        match self.list[index].enabled {
+            true => self.list[index].checks = self.check(index)?,
+            false => drop(self.enable(index)?),
         }
         Ok(())
     }
 
-    /// The test of a kind's handler on its list of entries.
-    fn entry_test(&self, kind: Kind, reads: Reads) -> Test {
-        member(reads.word(), FilterOp::In, &list_name(ACCEPT, kind, reads))
-    }
-
-    /// The tests on the lists of exceptions of a kind that hold
-    /// something.
-    fn exception_tests(&self, kind: Kind) -> Vec<Test> {
-        let holding = reads(kind).iter().filter(|reads| self.holds(&list_name(EXCEPT, kind, **reads)));
-        holding
-            .map(|reads| member(reads.word(), FilterOp::NotIn, &list_name(EXCEPT, kind, *reads)))
-            .collect()
+    /// Gives the handler at `index` the entries of `kind` that its rule,
+    /// `all` or a list, and its lists of exceptions as they hold now ask
+    /// for: they keep their places, the others of the kind go, and those
+    /// it had not are added at the end. The entries of other kinds and
+    /// the operator's stay.
+    fn sync_entries(&mut self, index: usize, kind: Kind, all: bool) {
+        let mut desired = Vec::new();
+        if !all {
+            desired.push(entry_on_lists(kind));
+        }
+        for reads in reads(kind) {
+            if self.holds(&list_name(EXCEPT, kind, *reads)) {
+                desired.push(entry_on_exceptions(kind, *reads));
+            }
+        }
+        let own = own_lists(kind);
+        let handler = &mut self.list[index];
+        let mut kept: Vec<Part> = Vec::new();
+        for part in &handler.filter {
+            let wanted = desired.contains(part) && !kept.contains(part);
+            if !names_any(part, &own) || wanted {
+                kept.push(part.clone());
+            }
+        }
+        for part in desired {
+            if !kept.contains(&part) {
+                kept.push(part);
+            }
+        }
+        handler.filter = kept;
     }
 
     /// The list `name` of the type `ty`, made when there is none.
@@ -499,47 +536,18 @@ impl Handlers {
         }
     }
 
-    /// Makes the handler `name` for `event` with `tests` and the action
-    /// `accept $ev`, disabled, when there is none.
-    fn make(&mut self, name: &str, event: &str, tests: Vec<Test>, made: &mut Vec<String>) -> Result<(), String> {
+    /// Makes the handler `name` for `event` with `filter` and the action
+    /// `accept $ev`, disabled, when there is none. Whether it was made.
+    fn make(&mut self, name: &str, event: &str, filter: Vec<Part>, made: &mut Vec<String>) -> Result<bool, String> {
         if self.exists(name) {
-            return Ok(());
+            return Ok(false);
         }
         self.can_make(name)?;
         let mut handler = super::Handler::new(name, Handlers::event_named(event)?);
-        handler.tests = tests;
+        handler.filter = filter;
         handler.action = Handlers::read_action(name, &["accept".to_string(), "$ev".to_string()])?;
         self.list.push(handler);
         made.push(format!("the handler {name}"));
-        Ok(())
+        Ok(true)
     }
-
-    /// Keeps the tests of the handler at `index` that name none of `own`
-    /// and those of `desired`, in their places, and adds the rest of
-    /// `desired` after them.
-    fn sync_tests(&mut self, index: usize, own: &[String], desired: Vec<Test>) {
-        let handler = &mut self.list[index];
-        let is_own = |test: &Test| matches!(&test.right, Right::List(Listed::Named(name)) if own.contains(name));
-        let mut kept: Vec<Test> = Vec::new();
-        for test in &handler.tests {
-            if !is_own(test) || (desired.contains(test) && !kept.contains(test)) {
-                kept.push(test.clone());
-            }
-        }
-        for test in desired {
-            if !kept.contains(&test) {
-                kept.push(test);
-            }
-        }
-        handler.tests = kept;
-    }
-}
-
-/// The lists of a kind's own handlers' tests: its lists of entries and
-/// of exceptions.
-fn own_lists(kind: Kind) -> Vec<String> {
-    let lists = reads(kind)
-        .iter()
-        .flat_map(|reads| [list_name(ACCEPT, kind, *reads), list_name(EXCEPT, kind, *reads)]);
-    lists.collect()
 }

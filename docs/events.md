@@ -39,7 +39,10 @@ opened `teleport` to the `handler` command. The change
 `add-scripted-movement` has built `tp`, `sit`, `stand` and `home` in an
 action, with the events of an action's movement held back from the
 scripted handlers, and a command a handler gives that another handler
-answers. Everything else here is design, for later changes.
+answers. The change `add-filter-expressions` has built expressions in a
+filter, tests joined with `and` and `or`, and rebuilt the short form of
+`perms` on them with one handler for a kind. Everything else here is
+design, for later changes.
 
 Built:
 
@@ -164,8 +167,8 @@ Built:
   refused when it is written and holding under no operator when a `$`
   value gives it; `contains` and `not contains` with a list of values on
   the left, which ask whether one of its values equals the right side;
-  `filter add`,
-  `filter remove N` and `filter clear`; a written right side read as the
+  `filter add`, `filter expression` with `and`, `or`, `&&`, `||` and
+  brackets, `filter remove N` and `filter clear`; a written right side read as the
   left side's type; a test on an absent field, or on a list the bot does
   not know, that never holds; the filter before the pause; the pause
   looked at when the firing's turn comes; the checks of `enable`, those
@@ -929,14 +932,16 @@ A filter says which events of its name a handler acts on. Without one,
 
 ### Decided
 
-- A filter is a set of tests, and a handler fires only when every one of
-  them holds. A handler with no test fires for every event of its name.
-- `handler NAME filter add TEST` adds a test, and
+- A filter is a set of entries, each a test or an expression of tests,
+  and a handler fires only when every one of them holds. A handler with no
+  entry fires for every event of its name.
+- `handler NAME filter add TEST` adds a test,
+  `handler NAME filter expression EXPRESSION...` an expression,
+  `handler NAME filter remove N` the entry `show` numbers `N`, and
   `handler NAME filter clear` removes them all. These are the words `list`
   uses (see `docs/objects.md`, "Lists").
-- A test is one comparison. There is no `or` and there are no parentheses.
-  What would be an alternative is a list on the right of `in`, or a second
-  handler.
+- A test is one comparison. An alternative is a list on the right of `in`,
+  or an expression.
 - `in` is plain membership: the value on the left equals one of the list's
   elements, by the equality of `docs/objects.md`. Nothing stands for
   anything else. With a list of avatars, `$ev.sender in LIST` holds only
@@ -947,8 +952,12 @@ A filter says which events of its name a handler acts on. Without one,
   friends, `$friends`, and the groups the avatar is in, `$groups` (see
   `docs/objects.md`, "Lists the bot keeps").
 - Numbers can be compared, and text can be tested for what it contains.
-- An expression with `||`, `&&` and parentheses
-  (`handler NAME filter expression ...`) is left to a later change.
+- An expression is tests joined with `and` and `or`, with `(` and `)`
+  around a part, each a word of its own; `&&` is read as `and` and `||`
+  as `or`, and `and` binds before `or`. A test in it is written, checked
+  at `enable` and read as one `filter add` takes, and the lists it names
+  are the handler's. `show` gives it with the words `and` and `or` and
+  the brackets as they were written. See "Expressions" below.
 
 ```
 list trusted type Avatar
@@ -977,6 +986,10 @@ handler help filter add $ev.sender in $friends
 handler seat event dialog:buttons
 handler seat filter add $ev.object.owner in trusted       # the owner of the object
 handler seat filter add $ev.buttons contains Yes          # one of the buttons
+
+handler balls event request:script                        # this object or its owner
+handler balls filter add $ev.permissions in harmless
+handler balls filter expression $ev.sender in balls or $ev.sender.person in trusted
 ```
 
 ### Operators
@@ -1047,8 +1060,15 @@ the action hands it on it stays a `string` that no command reads again
   frequent. This was stricter than the rules in Rust were: under `perms
   autoaccept KIND all` with exceptions they accepted an object with no
   confirmed avatar owner, which `$ev.sender.person not in LIST` does not
-  let through. Since `add-autoaccept-short-form` the rules are such tests,
-  and such a request waits.
+  let through. Since `add-autoaccept-short-form` the rules are such tests.
+  Since `add-filter-expressions` a group's object gets through by
+  `$ev.sender.owner.kind == group or $ev.sender.person not in LIST`. What
+  is left is an object whose owner the grid has not confirmed: it has no
+  `owner` at all, both tests read an absent value, and the request waits
+  once its kind has an exception that is an avatar. Only a test of
+  absence can say "no owner is known" and let it through; that is the
+  safe side of the gap, since the owner nobody confirmed may be the
+  avatar the exception names.
 - **The filter comes before the pause.** An event the filter turns away
   neither uses a pause nor starts one, and does not count towards the
   rate limit (see "Rate limit").
@@ -1076,8 +1096,8 @@ the action hands it on it stays a `string` that no command reads again
   everyone between a `filter clear` and the `filter add` that follows it.
   Its values (`param set`, `pause period`, `rate`) and the lists stay open
   to change at any time, since each such command is one step.
-- **`handler NAME filter remove N`**, with the tests numbered where the
-  handler is shown.
+- **`handler NAME filter remove N`**, with the tests and expressions
+  numbered together where the handler is shown.
 - **The words of the text tests** are `contains`, `starts` and `ends`.
 - **Text is compared letter for letter**, as `==` compares it.
 - **A `time` is compared with another `$` value only.** It has no literal.
@@ -1093,6 +1113,46 @@ the action hands it on it stays a `string` that no command reads again
   or without.
 - **A `not` form fails closed too.** `not contains` on an absent text
   does not hold, as `!=` and `not in` do not.
+
+### Expressions
+
+Built with `add-filter-expressions`.
+
+```
+handler balls filter expression $ev.sender in balls or $ev.sender.person in trusted
+handler club filter expression $ev.fee == 0 and ( $ev.sender in trusted || $ev.group in clubs )
+```
+
+- **The words.** `and` and `or` join tests, and `&&` and `||` are read as
+  them; `and` binds before `or`. `(` and `)` put a part together. Each is
+  a word of its own, so a word such as `($ev.sender` is refused rather
+  than split: `(hi)` may be a text someone compares with, and that is
+  done with `filter add`.
+- **Read as words come.** A test is three words, or four when the second
+  is `not`, so the reader knows where it ends: the word after an operator
+  is the right side, `or` included. Two tests with nothing between are
+  refused, naming the word where `and` or `or` was expected, as is a
+  bracket that is not closed and an expression with no test.
+- **Stored with one spelling.** `show` gives `and` and `or` and the
+  brackets where they were written, and what it gives is read back to the
+  same expression.
+- **No `not` over an expression.** Every operator has its negative form,
+  so nothing is lost; and `not ( $ev.sender.person in banned )` would hold
+  for a request with no avatar behind it, which `$ev.sender.person not in
+  banned` keeps out on purpose. `not` where a test is expected is refused
+  by name.
+- **Absent fails closed in an expression too.** A test that does not hold
+  because its value is absent, or because the list is one the bot does not
+  know, does not hold in the expression either. With no `not` above it,
+  `and` and `or` can only leave the outcome to their other parts, so an
+  expression holds only where it holds without that test, and there is no
+  third value to carry.
+- **Checked as tests are.** `enable` checks every test of an expression as
+  a test of the filter, and its error names the entry's number and the
+  test; the lists an expression names are the handler's, which `list NAME
+  delete` and `list NAME type` respect.
+- **In a filter only.** A pause key and a command of an action take
+  values, and an expression is none.
 
 ## Dependent handlers
 
@@ -1269,14 +1329,14 @@ the measure the short form's handlers are held to.
 
 | The rules in Rust | Needs from the event system | In the short form |
 |---|---|---|
-| A rule per kind: nobody, a list, or everyone | No handler; a handler with `filter add $ev.sender.person in LIST`; a handler with no test. Built: a handler is made for an event, not for a kind, so `request:script` takes a test on `$ev.permissions` or `$ev.kind` beside it | Built: no handler; `accept-KIND` with `$ev.sender.person in accept-KIND`; `accept-KIND` with no test on its list, or for a script permission the kind in `accept-script-kinds` |
-| Exceptions to "everyone" | `filter add $ev.sender.person not in LIST`. Built, and stricter: an object with no confirmed avatar owner has no `person`, so the test does not hold and the request waits, where the rule accepted it | Built: the lists `except-...` and a `not in` test in every handler of the kind while one holds something; stricter as the second column says |
+| A rule per kind: nobody, a list, or everyone | No handler; a handler with `filter add $ev.sender.person in LIST`; a handler with no test. Built: a handler is made for an event, not for a kind, so `request:script` takes a test on `$ev.permissions` beside it | Built: no handler; `accept-KIND` with its entry on the kind's lists; `accept-KIND` without it. The script permissions share `accept-script`, which has an entry for each permission whose rule is not `all` |
+| Exceptions to "everyone" | `filter add $ev.sender.person not in LIST`, and for an object `filter expression $ev.sender.owner.kind == group or $ev.sender.person not in LIST`. Built, and stricter for one case: an object whose owner the grid has not confirmed has no `owner`, so neither test holds and the request waits, where the rule accepted it | Built: the lists `except-...` and an entry that the request is `not in` one, while it holds something; in `accept-script` it begins with `$ev.permissions not contains KIND`, so it keeps its sender out of the requests for that permission only. Stricter as the second column says |
 | An avatar stands for its objects | `$ev.sender.person`. `$ev.sender in LIST` is the avatar itself and no object of it. Built | Built: the test on `accept-KIND` reads `$ev.sender.person` |
-| A UUID stands for an object, an experience or the group of an invitation too | `$ev.sender in LIST`, `$ev.experience in LIST`, `$ev.group in LIST`, each in a handler of its own until `filter expression` exists. Built: the lists have the types `Object`, `Experience` and `Group`, so one list cannot hold all three as a rule did | Built: a dependent handler for each, `accept-KIND:object`, `accept-group:group`, `accept-experience:experience`, and a UUID in every list of the kind |
+| A UUID stands for an object, an experience or the group of an invitation too | `$ev.sender in LIST`, `$ev.experience in LIST`, `$ev.group in LIST`, joined with `or` in one expression. Built: the lists have the types `Object`, `Experience` and `Group`, so one list cannot hold all three as a rule did | Built: one expression on `accept-KIND` that names every list of the kind, and a UUID in every list of the kind |
 | An unconfirmed owner matches nothing | Rule 2 above; `claimed_owner` is a `string` apart from `owner`; an absent `sender.person` fails closed. Built | Built: no test reads `claimed_owner` |
-| A script that asks for several kinds is accepted only when every kind is | `filter add $ev.permissions in LIST`: every one of them is in the list. Built, with one difference: the test reads all of `permissions`, those in `granted` too | Built for `all` only: `accept-script` with `$ev.permissions in accept-script-kinds`; a request for several permissions of which one has a list as its rule waits, and under `acceptpermission` `attach` and `controls` need `all` too |
-| An invitation with a fee is never accepted by itself and waits for `accept group --pay` | `fee`, and either the same rule for a handler's `accept` or a handler's own right to pay (see below). Built as the same rule: `accept $ev` never pays, and `filter add $ev.fee == 0` keeps a handler from trying | Built: `accept-group` and `accept-group:group` have `$ev.fee == 0` |
-| An invitation whose inviter's UUID was not found can still match a rule by the inviter's name | `inviter_name`; `docs/objects.md` leaves `sender` absent then. Built: `$ev.inviter_name` is a `string`, compared letter for letter with `==` or against a list of the type `string`, and not as an avatar's name is | Built, and stricter: the test reads `$ev.sender.person`, which is absent then, so the invitation waits |
+| A script that asks for several kinds is accepted only when every kind is | For each permission, `$ev.permissions not contains KIND or ...` with the permission's own tests; `$ev.granted contains KIND` for what RLV grants. Built | Built: `accept-script` with an entry for each script permission whose rule is not `all`, and `$ev.granted contains KIND` in those of `attach` and `controls` |
+| An invitation with a fee is never accepted by itself and waits for `accept group --pay` | `fee`, and either the same rule for a handler's `accept` or a handler's own right to pay (see below). Built as the same rule: `accept $ev` never pays, and `filter add $ev.fee == 0` keeps a handler from trying | Built: `accept-group` has `$ev.fee == 0` |
+| An invitation whose inviter's UUID was not found can still match a rule by the inviter's name | `inviter_name`; `docs/objects.md` leaves `sender` absent then. Built: `$ev.inviter_name` is a `string`, compared letter for letter with `==` or against a list of the type `string`, and not as an avatar's name is | Built, and stricter: the entry reads `$ev.sender.person`, which is absent then, so the invitation waits; and so it does once `group` has an exception that is an avatar |
 | What is not accepted waits for the operator | The event fires for a waiting request, and a handler that does not act leaves it waiting. Built | Built: `accept $ev`, and nothing else |
 
 A test runs `stands_for` and the `accept KIND WHO` of the commands
@@ -1286,12 +1346,14 @@ rules through `covers` and through the handlers the short form makes, so
 that the handlers accept nothing the rules refused, and leave waiting
 only what a requirement names.
 
-A matrix of kinds takes more handlers than `perms` takes rules. "`anim` from
-everyone, `attach` from everyone but one avatar" is two handlers: one for
-the requests whose permissions are all in a list that holds `anim`, and one
-for those in a list that holds `anim` and `attach`, with the avatar in a
-`not in` test. The short form makes one, `accept-script`, and an exception
-of one script permission from everyone holds for all of them.
+A matrix of kinds is one handler with an expression for each kind:
+"`anim` from everyone, `attach` from everyone but one avatar" is
+`accept-script` with no entry for `anim` and `$ev.permissions not
+contains attach or $ev.granted contains attach or $ev.sender.owner.kind
+== group or $ev.sender.person not in except-attach`. Without expressions
+it took a handler for every combination, and the short form of
+`add-autoaccept-short-form` made one, so that an exception of one script
+permission held for all of them.
 
 The lists the bot keeps add what `perms` cannot say today: "accept
 teleports from friends" is `filter add $ev.sender in $friends`.
@@ -1476,10 +1538,29 @@ the config set up after the `[autoreply]` table; and the handler written
 in Rust that held the rules removed. With it no feature this document set
 out to replace is left.
 
+After that, `add-filter-expressions`, which is built: `handler NAME
+filter expression`, with tests joined by `and` and `or`, `&&` and `||`
+read as them, and brackets as words of their own; a filter of numbered
+tests and expressions, checked at `enable` test by test; `show` giving
+an expression back with `and`, `or` and its brackets; no `not`. The
+short form of `perms` on them: one handler for a kind, `accept-group`
+and `accept-experience` with one expression each, `accept-script` with
+an entry for each script permission whose rule is not `all`, and
+exceptions that let a group's object through; `accept-anim` and the
+other per-permission handlers, the dependent handlers and the list
+`accept-script-kinds` are no longer made. A script request for several
+permissions, `attach` and `controls` under `acceptpermission` beside
+another permission, an exception of a permission the request does not
+ask for and a group's object beside an avatar exception are accepted
+again as the rules say.
+
 Decided to wait for later changes:
 
-- `filter expression`, which would let one handler say "this object or
-  its owner" and close the gaps the short form leaves;
+- a test that a value is present or absent, which closes the last gap
+  of the short form: an object whose owner the grid has not confirmed,
+  once its kind has an exception that is an avatar;
+- `not` over an expression, and an expression in a pause key or an
+  action;
 - further events for the `handler` command: `state`, with a rate limit
   of its own, `moved` and `placement` (see "The avatar and its
   session"), and with them `float` and `Location`;
@@ -1512,7 +1593,6 @@ Decided to wait for later changes:
   a value, such as `$ev.buttons.0`; and an event for a dialog that was
   replaced or dropped;
 - `$me.state` and `$me.online`, and `$nearby` (`docs/objects.md`);
-- `handler NAME filter expression ...`;
 - a test that a field is present or absent. Since a test on an absent
   field never holds, no operator of "Filters" can say it;
 - text compared without regard to case, and patterns;

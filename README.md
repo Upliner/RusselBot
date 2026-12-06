@@ -768,70 +768,62 @@ Configs written for earlier versions still load, but these things changed:
   The handlers can say less than the rules did, and where they cannot say
   it the request waits. A handler of your own accepts each case again:
 
-  * A script's request for several permissions, one of which has a list
-    as its rule, waits, also when the sender is on every list. For Jane
-    Doe's dance balls, with `anim` from everyone and `controls` from her:
-
-    ```
-    list dance type RequestKind
-    list dance add anim controls
-    handler janes-dances event request:script
-    handler janes-dances filter add $ev.permissions in dance
-    handler janes-dances filter add $ev.sender.person in accept-controls
-    handler janes-dances action accept $ev
-    handler janes-dances enable
-    ```
-
-  * Under `acceptpermission`, a request for `attach` or `controls`
-    together with another permission is no longer accepted because the
-    other one is auto-accepted; every permission it asks for needs the
-    rule `all`. With `anim` from everyone, a handler that reads what RLV
-    grants:
-
-    ```
-    list worn type RequestKind
-    list worn add anim attach controls
-    handler rlv-anim event request:script
-    handler rlv-anim filter add $ev.permissions in worn
-    handler rlv-anim filter add $ev.granted contains controls
-    handler rlv-anim action accept $ev
-    handler rlv-anim enable
-    ```
-
-    and one more of the same with `attach` in place of `controls`.
-
-  * An exception of one script permission whose rule is `all` keeps its
-    sender out of every request that `accept-script` accepts. With `anim`
-    and `controls` from everyone and John Roe excepted from `controls`,
-    his request for `anim` alone waits; this accepts it:
-
-    ```
-    handler anim-only event request:script
-    handler anim-only filter add $ev.kind == anim
-    handler anim-only action accept $ev
-    handler anim-only enable
-    ```
-
-  * Once a kind has an exception that is an avatar, a request with no
-    avatar behind it waits: a script in an object a group owns, or one
-    whose owner the simulator did not confirm. List such objects in a
-    list of your own and accept them by it, as `handler deeded filter add
-    $ev.sender in deeded`.
+  * Once a kind has an exception that is an avatar, a request from an
+    object whose owner the simulator did not confirm waits: the owner
+    nobody confirmed may be the avatar the exception names. List such
+    objects in a list of your own and accept them by it, as `handler
+    known filter add $ev.sender in known`.
 
   * A name no longer matches an invitation whose inviter the grid did not
-    find. `handler clubs filter add $ev.inviter_name == "Jane Doe"`, with
-    `$ev.fee == 0`, accepts it by the name as the invitation gives it.
+    find, and once `group` has an exception that is an avatar, such an
+    invitation waits. `handler clubs filter add $ev.inviter_name == "Jane
+    Doe"`, with `$ev.fee == 0`, accepts it by the name as the invitation
+    gives it.
 
   * Each of the handlers has the rate limit of 50 firings in a minute and
     is switched off when it reaches it; the requests after that wait.
     `perms status` shows it as `(off: accept-...)`, and `perms
-    autoaccept` for the kind switches it on again. `handler accept-script
-    rate limit 200` raises it.
+    autoaccept` for the kind switches it on again. The four script
+    permissions share the limit of `accept-script`. `handler
+    accept-script rate limit 200` raises it.
 
   * The arrival of a teleport offer the rules accept is held back from
     the other handlers, as that of any `accept $ev` is. Put what is to
     follow it into the action of `accept-tp`, after `accept $ev` (see
     [Requests](#requests)).
+
+* The short form has one handler for a kind, on
+  [filter expressions](#expressions), and these are no longer made:
+  `accept-anim`, `accept-attach`, `accept-controls` and `accept-camera`,
+  which `accept-script` takes the place of; every `accept-KIND:object`,
+  `accept-group:group` and `accept-experience:experience`, which are
+  expressions of `accept-KIND` now; and the list `accept-script-kinds`.
+  The lists of entries and of exceptions keep their names. A line of a
+  startup script that names one of the handlers fails with the error for
+  a handler that does not exist, and the script stops there; `list
+  accept-script-kinds add anim` makes a list of that name as for any new
+  name, which no rule reads, so `anim` is not auto-accepted by it:
+
+  | Before | Now |
+  |---|---|
+  | `handler accept-anim rate limit 200`, and the like for the other script permissions | `handler accept-script rate limit 200` |
+  | `handler accept-anim:object ...`, `accept-group:group ...`, `accept-experience:experience ...` | the same for `accept-KIND` |
+  | `list accept-script-kinds add anim` | `perms autoaccept anim all` |
+
+  These requests, which waited since the short form came, are accepted
+  again as the rules say:
+
+  * a script's request for several permissions when the sender is
+    accepted for each of them, by a list or by `all`;
+  * under `acceptpermission`, a request for `attach` or `controls`
+    together with another permission that is auto-accepted;
+  * the request of a sender who is an exception of a script permission
+    the request does not ask for;
+  * a group's object, for a kind that has an avatar as an exception.
+
+  Handlers you wrote for them, as this section said before
+  (`janes-dances`, `rlv-anim`, `anim-only`, `deeded`), may go: a request
+  that two handlers accept is accepted once.
 
 * A handler written in Rust that gives `pay` pays now only when
   `payments.perms` lists `"handler"`, whichever interface set it up; it
@@ -2490,32 +2482,72 @@ permission alone is accepted by the list.
 #### The handlers and lists of the rules
 
 `perms autoaccept` and `perms revoke` are a short form, as `autoreply` is:
-they keep a kind's rule as [event handlers](#event-handlers) and
+they keep a kind's rule as an [event handler](#event-handlers) and
 [lists](#lists), which they make the first time a rule needs them, and
-change with what `handler` and `list` commands would do. Each handler has
-the action `accept $ev`:
+change with what `handler` and `list` commands would do. A kind has one
+handler, with the action `accept $ev`, and the four script permissions
+share one:
 
-| Kind | Handler | Event | Its own tests | The test on its list |
+| Kind | Handler | Event | Its own entry | The entry on the kind's lists |
 |---|---|---|---|---|
 | `tp`, `tprequest`, `friend`, `inventory` | `accept-KIND` | `request:KIND` | | `$ev.sender.person in accept-KIND` |
-| `anim`, `attach`, `controls`, `camera` | `accept-KIND` | `request:script` | `$ev.kind == KIND` | `$ev.sender.person in accept-KIND` |
-| | `accept-KIND:object` | `request:script` | `$ev.kind == KIND` | `$ev.sender in accept-KIND-objects` |
-| `group` | `accept-group` | `request:group` | `$ev.fee == 0` | `$ev.sender.person in accept-group` |
-| | `accept-group:group` | `request:group` | `$ev.fee == 0` | `$ev.group in accept-group-groups` |
-| `experience` | `accept-experience` | `request:experience` | | `$ev.sender.person in accept-experience` |
-| | `accept-experience:object` | `request:experience` | | `$ev.sender in accept-experience-objects` |
-| | `accept-experience:experience` | `request:experience` | | `$ev.experience in accept-experience-ids` |
+| `group` | `accept-group` | `request:group` | `$ev.fee == 0` | `$ev.sender.person in accept-group or $ev.group in accept-group-groups` |
+| `experience` | `accept-experience` | `request:experience` | | `$ev.sender.person in accept-experience or $ev.sender in accept-experience-objects or $ev.experience in accept-experience-ids` |
+| `anim`, `attach`, `controls`, `camera` | `accept-script` | `request:script` | | one for each of the four, see below |
 
 A name goes into the list `accept-KIND`, of the type `Avatar`; a UUID into
-that list and every other list of the kind, since the bot does not look an
-entry up to learn what it is. `all` is the handler `accept-KIND` without
-its test on the list. For the four script permissions it is the kind's
-name in the list `accept-script-kinds` instead, which the one handler
-`accept-script` reads with `$ev.permissions in accept-script-kinds`: that
-is how a request for several permissions is accepted only when each of
-them is `all`. The exceptions are the same lists named `except-...`, and
-while one holds something every handler of the kind has the test that
-the request is `not in` it.
+that list and every other list of the kind (`accept-KIND-objects`,
+`accept-group-groups`, `accept-experience-ids`), since the bot does not
+look an entry up to learn what it is. `all` is the handler without its
+entry on the kind's lists. The exceptions are the same lists named
+`except-...`; while one holds something, the handler has an entry that
+the request is `not in` it, and none for a list that holds nothing. For
+the kinds an object can ask for, that entry on `except-KIND` lets a
+group's object through, since it is no avatar's:
+`$ev.sender.owner.kind == group or $ev.sender.person not in
+except-inventory`.
+
+`accept-script` reads a request permission by permission. For each of
+the four whose rule is not `all` it has an
+[expression](#expressions), and every one of them has to hold:
+
+```
+$ rslbot ctl perms autoaccept anim "Jane Doe"
+anim: Jane Doe is auto-accepted
+$ rslbot ctl handler accept-script show
+handler accept-script: enabled
+event: request:script
+parameters: none
+filter:
+  1. $ev.permissions not contains anim or $ev.sender.person in accept-anim or $ev.sender in accept-anim-objects
+  2. $ev.permissions not contains attach or $ev.granted contains attach or $ev.sender.person in accept-attach or $ev.sender in accept-attach-objects
+  3. $ev.permissions not contains controls or $ev.granted contains controls or $ev.sender.person in accept-controls or $ev.sender in accept-controls-objects
+  4. $ev.permissions not contains camera or $ev.sender.person in accept-camera or $ev.sender in accept-camera-objects
+pause: 0, key: none, running: 0
+rate limit: 50 in 1m
+action:
+  accept $ev
+```
+
+Each expression has three parts, any of which lets the request through
+for that permission:
+
+* `$ev.permissions not contains anim`: the request does not ask for it.
+  So a permission nobody gave a rule, whose lists are empty, keeps out
+  only the requests that ask for it.
+* `$ev.granted contains attach`, for `attach` and `controls` alone: RLV
+  grants it, while a collar holds `acceptpermission` (see
+  [What the bot does by itself](#what-the-bot-does-by-itself)).
+* `$ev.sender.person in accept-anim or $ev.sender in accept-anim-objects`:
+  the object's owner, or the object itself, is one of the rule's entries.
+
+`perms autoaccept anim all` takes entry 1 away, and `perms revoke anim
+all` puts it back. With `anim` from everyone and `controls` from Jane
+Doe, her ball's request for both is accepted, and John Roe's waits. An
+exception of a script permission begins the same way, so it keeps its
+sender out of the requests for that permission only:
+`$ev.permissions not contains anim or $ev.sender.owner.kind == group or
+$ev.sender.person not in except-anim`.
 
 ```
 $ rslbot ctl perms autoaccept tp "Jane Doe"
@@ -2536,11 +2568,14 @@ jane doe
 ```
 
 They are handlers like any other: `handler list` and `list` show them,
-and you can add a test or a command, give one a pause, disable it, or
-change a list by hand; `perms status` reads the rules back off them. The
-short form adds and removes only the tests that name the kind's own
-lists, enables the kind's handlers, and makes a handler or list again
-that you deleted. The names that start with `accept-` and `except-` are
+and you can add a test, an expression or a command, give one a pause,
+disable it, or change a list by hand; `perms status` reads the rules back
+off them. The short form adds and removes only the tests and expressions
+that name the kind's own lists (for `accept-script`, those of the
+permission it changes), enables the kind's handler, and makes a handler
+or list again that you deleted. Keep your own lists for your own tests:
+an expression of yours that names `accept-tp` is taken for the short
+form's own, and replaced. The names that start with `accept-` and `except-` are
 taken: a list of yours of such a name and another type makes the `perms`
 command fail with an error naming the list and both types, a handler of
 yours that cannot take the rule's tests makes it fail with the error
@@ -2572,7 +2607,10 @@ teleport offer from Jane Doe <uuid>: waits; `rslbot ctl accept tp` accepts it
 Each of them has the [rate limit](#rate-limit) of any handler, 50 firings
 in a minute: a flood of requests switches it off, the requests after that
 wait, and `perms status` shows the rule as off until `perms autoaccept`
-for the kind, or `handler NAME enable`, switches it on again.
+for the kind, or `handler NAME enable`, switches it on again. **The four
+script permissions share the limit of `accept-script`**: 50 requests in a
+minute for all of them together, and `perms status` shows every script
+permission with a rule as `(off: accept-script)` when it is reached.
 `handler accept-script rate limit 200` raises it.
 
 A request RLV has the bot accept is not the handlers': the bot answers it
@@ -2898,7 +2936,8 @@ instant message, once in two hours for each avatar.
 | `handler NAME filter add LEFT in LIST`, `handler NAME filter add LEFT not in LIST` | Adds a test against a [list](#lists); see [Membership tests](#membership-tests) |
 | `handler NAME filter add LEFT < RIGHT`, and likewise with `<=`, `>` and `>=` | Adds a test that compares two numbers; see [Comparisons](#comparisons) |
 | `handler NAME filter add LEFT contains RIGHT`, and likewise with `starts` and `ends`, each alone or after `not` | Adds a test on a text; see [Tests on text](#tests-on-text). With a list of values on the left, `contains` and `not contains` test its values; see [One of a list's values](#one-of-a-lists-values) |
-| `handler NAME filter remove N`, `handler NAME filter clear` | Removes the test `show` gives the number `N`, or all of them |
+| `handler NAME filter expression EXPRESSION...` | Adds tests joined with `and` and `or`, of which the filter takes the whole as one entry; see [Expressions](#expressions) |
+| `handler NAME filter remove N`, `handler NAME filter clear` | Removes the test or expression `show` gives the number `N`, or all of them |
 | `handler NAME pause period DURATION` | How long the handler does not act again after it has acted; `0`, which a new handler has, for no pause |
 | `handler NAME pause key VALUE...` | The values that have a pause each; see [Pauses](#pauses) |
 | `handler NAME pause start [KEY...]`, `handler NAME pause reset` | Starts a pause by hand, or forgets every pause and says how many were running |
@@ -3132,7 +3171,8 @@ handler greet:pause filter add $ev.by == operator
   test of `$ev.sender.person` or `$ev.to` against a name does not hold,
   whatever its operator. A UUID on the right always works.
 
-`show` numbers the tests, and `filter remove N` takes the number.
+`show` numbers the tests, and the expressions among them (see
+[Expressions](#expressions)), and `filter remove N` takes the number.
 
 #### Comparisons
 
@@ -3350,6 +3390,66 @@ handler scripts filter add $ev.permissions contains attach
 Beside `in` on a list of values: `$ev.permissions in harmless` asks that
 every permission asked for is in the list `harmless`, and
 `$ev.permissions contains attach` that one of them is `attach`.
+
+#### Expressions
+
+The tests of a filter all have to hold. Where one of several will do,
+`filter expression` adds them as one entry, joined with `and` and `or`:
+
+```
+handler scripts event request:script
+handler scripts filter add $ev.kind == anim
+handler scripts filter expression $ev.sender in balls or $ev.sender.person in trusted
+handler scripts action accept $ev
+handler scripts enable
+```
+
+`scripts` accepts a request for animations from an object in the list
+`balls`, whoever owns it, and from every object of an avatar in
+`trusted`. `show` gives the filter as
+
+```
+filter:
+  1. $ev.kind == anim
+  2. $ev.sender in balls or $ev.sender.person in trusted
+```
+
+and `filter remove 2` takes the expression away as a whole.
+
+* A test in an expression is written as `filter add` takes it, `LEFT OP
+  RIGHT`, and `enable` checks it as it checks one: a field the event does
+  not have, a list that does not exist or a type that does not fit is
+  refused, with the number of the entry and the test. A list an
+  expression names cannot be deleted while the handler is enabled.
+* `and` binds before `or`: `$ev.fee == 0 and $ev.sender in trusted or
+  $ev.group in clubs` holds for every invitation into a group in `clubs`,
+  whatever it costs. `( ` and ` )` put a part together: `$ev.fee == 0 and
+  ( $ev.sender in trusted or $ev.group in clubs )` holds only for one that
+  costs nothing.
+* **A bracket is a word of its own**, with a space on each side:
+  `($ev.sender` is refused. A text with a bracket at its edge is compared
+  with `filter add`.
+* `&&` may be written for `and` and `||` for `or`. `show` gives the words
+  `and` and `or` either way, and the brackets where they were written; a
+  line `show` gives can be added again as it is.
+* The word after an operator is always the right side of its test:
+  `$ev.text == or or $ev.text == and` holds for the messages `or` and
+  `and`.
+* **A test on an absent value does not hold in an expression either.** It
+  leaves the outcome to the other parts: `$ev.sender in balls or
+  $ev.sender.person in trusted` holds for an object in `balls` that a
+  group owns, which has no person, and `$ev.sender.person in trusted or
+  $ev.sender.person not in banned` holds for no such object. A list the
+  bot does not know, such as `$friends` before the grid has said who they
+  are, is the same: `$ev.sender in $friends or $ev.sender in trusted`
+  holds for Jane Doe in `trusted`.
+* **There is no `not`** in front of a test or a bracket. Every operator
+  has a form of its own for it, `!=`, `not in`, `not contains`, `>=` for
+  `<`; and `not ( $ev.sender.person in banned )` would hold for an object
+  a group owns, which `$ev.sender.person not in banned` keeps out on
+  purpose.
+* An expression stands in a filter only: a pause key and a command of an
+  action take values, and `and`, `or` and a bracket are none.
 
 #### Lists
 

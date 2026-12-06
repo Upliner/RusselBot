@@ -611,9 +611,9 @@ fn a_permission_request_is_decided_once_the_owner_is_known() {
     assert_eq!(
         rig.told(),
         [
-            "handler accept-anim: acting on request:script".to_string(),
+            "handler accept-script: acting on request:script".to_string(),
             format!(
-                "handler accept-anim: permission request (anim) from Dance Ball <{}> of Jane Doe <{}>: accepted",
+                "handler accept-script: permission request (anim) from Dance Ball <{}> of Jane Doe <{}>: accepted",
                 ball(),
                 jane()
             )
@@ -686,8 +686,8 @@ fn without_the_simulators_word_only_the_object_itself_matches() {
     let told = rig.told();
     assert!(
         told.len() == 3
-            && told[0] == "handler accept-anim:object: acting on request:script"
-            && told[1].starts_with("handler accept-anim:object: accept anim #")
+            && told[0] == "handler accept-script: acting on request:script"
+            && told[1].starts_with("handler accept-script: accept anim #")
             && told[1].contains(" refused: "),
         "{told:?}"
     );
@@ -1487,23 +1487,27 @@ fn acceptpermission_grants_attach_and_controls_whatever_the_rules() {
     rig.janes_asks(other_ball(), CONTROLS | ANIM);
     assert_eq!(rig.calls(), []);
     assert_eq!(rig.waiting().len(), 1);
-    // Other kinds from everyone: the handlers read every permission the
-    // request asks for, the controls among them, so it waits...
+    // Other kinds from everyone: the handler of the rules reads the
+    // controls as granted, and the animations decide.
     rig.allow("anim", &["all"]);
     rig.janes_asks(other_ball(), CONTROLS | ANIM);
-    assert_eq!(rig.calls(), []);
-    assert_eq!(rig.waiting().len(), 1, "the script's later request in the place of the first");
-    // ...until the rule for the controls is `all` too.
-    rig.allow("controls", &["all"]);
-    rig.janes_asks(other_ball(), CONTROLS | ANIM);
     assert_eq!(rig.calls(), [Call::Grant(other_ball(), script_of(other_ball()), CONTROLS | ANIM)]);
-    answered(&rig.perms("revoke", "controls", &["all"]));
+    assert_eq!(
+        rig.waiting(),
+        [] as [&str; 0],
+        "the script's earlier request went with the later one"
+    );
     // The rules themselves are what they were.
     assert!(
         rig.perms_status().iter().any(|line| line.starts_with("controls: none")),
         "{:?}",
         rig.perms_status()
     );
+    // With the rule for the animations an empty list it waits again.
+    answered(&rig.perms("revoke", "anim", &["all"]));
+    rig.janes_asks(ball(), CONTROLS | ANIM);
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.waiting().len(), 1);
 }
 
 #[test]
@@ -1671,8 +1675,8 @@ fn an_experience_request_is_decided_by_the_experience_and_without_its_name() {
     let told = rig.told();
     assert!(
         told.len() == 2
-            && told[0] == "handler accept-experience:experience: acting on request:experience"
-            && told[1].starts_with("handler accept-experience:experience: ")
+            && told[0] == "handler accept-experience: acting on request:experience"
+            && told[1].starts_with("handler accept-experience: ")
             && told[1].contains(&format!("the experience {}", realms()))
             && told[1].ends_with(": accepted"),
         "{told:?}"
@@ -1919,42 +1923,111 @@ impl Rig {
     fn ctl(&mut self, text: &str) -> String {
         ok(&mut self.bot, &super::requests::line(text))
     }
+
+    /// A script in an object of John Roe's asks, and the simulator
+    /// confirms the owner.
+    fn johns_asks(&mut self, object: Uuid, permissions: i32) {
+        self.hear(SessionEvent::PermissionRequest {
+            object,
+            item: script_of(object),
+            object_name: "Dance Ball".to_string(),
+            owner_name: "John Roe".to_string(),
+            permissions,
+            experience: None,
+        });
+        self.owned(object, john(), Uuid::nil());
+        self.grid().calls.retain(|call| !matches!(call, Call::OwnerOf(_)));
+    }
 }
 
 #[test]
 fn script_requests_for_several_permissions() {
-    // One of them from a list: the request for both waits, and one for
-    // the listed permission alone is accepted by its own handler.
+    // One of them from a list: the request for both is accepted by
+    // `accept-script`, and the same request of John Roe's object waits.
     let mut rig = Rig::new();
     rig.allow("anim", &["all"]);
     rig.allow("controls", &["Jane Doe"]);
     rig.janes_asks(ball(), ANIM | CONTROLS);
+    assert_eq!(rig.calls(), [Call::Grant(ball(), script_of(ball()), ANIM | CONTROLS)]);
+    assert_eq!(rig.told()[0], "handler accept-script: acting on request:script");
+    rig.johns_asks(other_ball(), ANIM | CONTROLS);
     assert_eq!(rig.calls(), []);
     assert_eq!(rig.waiting().len(), 1);
-    rig.told();
-    rig.janes_asks(other_ball(), CONTROLS);
-    assert_eq!(rig.calls(), [Call::Grant(other_ball(), script_of(other_ball()), CONTROLS)]);
-    assert_eq!(rig.told()[0], "handler accept-controls: acting on request:script");
+    // One permission from everyone.
+    rig.janes_asks(ball(), ANIM);
+    assert_eq!(rig.calls(), [Call::Grant(ball(), script_of(ball()), ANIM)]);
     // Back to a list.
     answered(&rig.perms("revoke", "anim", &["all"]));
-    assert!(!rig.ctl("list accept-script-kinds show").contains("anim"));
+    let entry = "$ev.permissions not contains anim or $ev.sender.person in accept-anim or $ev.sender in accept-anim-objects";
+    assert!(rig.ctl("handler accept-script show").contains(entry));
     assert!(rig.perms_status().contains(&"anim: none".to_string()));
     // Both from lists.
     let mut rig = Rig::new();
     rig.allow("anim", &["Jane Doe"]);
     rig.allow("controls", &["Jane Doe"]);
     rig.janes_asks(ball(), ANIM | CONTROLS);
+    assert_eq!(rig.calls(), [Call::Grant(ball(), script_of(ball()), ANIM | CONTROLS)]);
+    // On one list and not on the other: both wait, one alone does not.
+    answered(&rig.perms("revoke", "controls", &["Jane Doe"]));
+    rig.allow("controls", &["John Roe"]);
+    rig.janes_asks(other_ball(), ANIM | CONTROLS);
     assert_eq!(rig.calls(), []);
     assert_eq!(rig.waiting().len(), 1);
+    rig.janes_asks(ball(), ANIM);
+    assert_eq!(rig.calls(), [Call::Grant(ball(), script_of(ball()), ANIM)]);
     // Both from everyone.
+    let mut rig = Rig::new();
     rig.allow("anim", &["all"]);
     rig.allow("controls", &["all"]);
-    assert_eq!(
-        rig.ctl("list accept-script-kinds show"),
-        "accept-script-kinds\tRequestKind\t2\nanim\ncontrols"
+    let shown = rig.ctl("handler accept-script show");
+    assert!(
+        shown.contains("not contains attach") && shown.contains("not contains camera"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("not contains anim") && !shown.contains("not contains controls"),
+        "{shown}"
     );
     rig.janes_asks(other_ball(), ANIM | CONTROLS);
     assert_eq!(rig.calls(), [Call::Grant(other_ball(), script_of(other_ball()), ANIM | CONTROLS)]);
+    assert!(rig.ctl("list").lines().all(|line| !line.starts_with("accept-script-kinds")));
+}
+
+#[test]
+fn a_request_two_handlers_accept_is_accepted_once() {
+    // "Upgrading": a handler written for what waited before may stay.
+    let mut rig = Rig::new();
+    rig.allow("anim", &["all"]);
+    rig.allow("controls", &["Jane Doe"]);
+    rig.ctl("handler janes-dances event request:script");
+    rig.ctl("handler janes-dances filter add $ev.sender.person in accept-controls");
+    rig.ctl("handler janes-dances action accept $ev");
+    rig.ctl("handler janes-dances enable");
+    rig.janes_asks(ball(), ANIM | CONTROLS);
+    assert_eq!(rig.calls(), [Call::Grant(ball(), script_of(ball()), ANIM | CONTROLS)]);
+    assert_eq!(rig.waiting(), [] as [&str; 0]);
+    let told = rig.told();
+    assert!(
+        told.iter()
+            .any(|line| line.starts_with("handler accept-script: permission request")),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn the_handler_as_it_is_shown() {
+    // Scenario "The handler as it is shown" of "Script requests for
+    // several permissions".
+    let mut rig = Rig::new();
+    rig.allow("anim", &["Jane Doe"]);
+    assert_eq!(rig.ctl("handler list"), "accept-script\trequest:script\tenabled");
+    let shown = rig.ctl("handler accept-script show");
+    let entries: Vec<&str> = shown.lines().filter(|line| line.starts_with("  ") && line.contains(". ")).collect();
+    assert_eq!(entries.len(), 4, "{shown}");
+    for (entry, kind) in entries.iter().zip(["anim", "attach", "controls", "camera"]) {
+        assert!(entry.contains(&format!("$ev.permissions not contains {kind} or ")), "{entry}");
+    }
+    assert_eq!(rig.ctl("list accept-anim show"), "accept-anim\tAvatar\t1\njane doe");
 }
 
 #[test]
@@ -1965,24 +2038,71 @@ fn where_a_rules_handlers_accept_less() {
     rig.asks(ball(), ANIM);
     rig.owned(ball(), Uuid::nil(), group());
     assert!(rig.calls().contains(&Call::Grant(ball(), script_of(ball()), ANIM)));
-    // A group's object once an avatar is excepted.
+    // A group's object once an avatar is excepted: no avatar's.
     answered(&rig.perms("revoke", "anim", &["John Roe"]));
     rig.asks(other_ball(), ANIM);
     rig.owned(other_ball(), Uuid::nil(), group());
-    assert_eq!(rig.calls(), [Call::OwnerOf(other_ball())]);
+    assert!(rig.calls().contains(&Call::Grant(other_ball(), script_of(other_ball()), ANIM)));
+    // An owner that is not confirmed waits once an avatar is excepted.
+    rig.asks(ball(), ANIM);
+    rig.calls();
+    rig.now += LOOKUP_LIMIT;
+    rig.decide_late();
+    assert_eq!(rig.calls(), []);
     assert_eq!(rig.waiting().len(), 1);
-    // Excepted for another permission.
+    // And without the exception it is accepted.
+    answered(&rig.perms("autoaccept", "anim", &["John Roe"]));
+    rig.asks(other_ball(), ANIM);
+    rig.calls();
+    rig.now += LOOKUP_LIMIT;
+    rig.decide_late();
+    assert_eq!(rig.calls(), [Call::Grant(other_ball(), script_of(other_ball()), ANIM)]);
+    // Excepted for another permission: the animations are accepted, the
+    // controls wait.
     let mut rig = Rig::new();
     rig.allow("anim", &["all"]);
     rig.allow("controls", &["all"]);
-    answered(&rig.perms("revoke", "controls", &[&john().to_string()]));
-    rig.asks(ball(), ANIM);
-    rig.owned(ball(), john(), Uuid::nil());
-    assert_eq!(rig.calls(), [Call::OwnerOf(ball())]);
+    answered(&rig.perms("revoke", "controls", &["John Roe"]));
+    rig.johns_asks(ball(), ANIM);
+    assert_eq!(rig.calls(), [Call::Grant(ball(), script_of(ball()), ANIM)]);
+    rig.johns_asks(other_ball(), CONTROLS);
+    assert_eq!(rig.calls(), []);
     assert_eq!(rig.waiting().len(), 1);
     // Anybody else's is accepted.
+    rig.janes_asks(other_ball(), CONTROLS);
+    assert_eq!(rig.calls(), [Call::Grant(other_ball(), script_of(other_ball()), CONTROLS)]);
+}
+
+#[test]
+fn exceptions_of_a_script_rule() {
+    // Scenario "One object of a listed owner" of "Exceptions of a rule".
+    let mut rig = Rig::new();
+    rig.allow("anim", &["Jane Doe"]);
+    answered(&rig.perms("autoaccept", "anim", &["all"]));
+    answered(&rig.perms("revoke", "anim", &[&ball().to_string()]));
+    answered(&rig.perms("revoke", "anim", &["all"]));
+    answered(&rig.perms("autoaccept", "anim", &["Jane Doe"]));
+    let shown = rig.ctl("handler accept-script show");
+    assert!(
+        shown.contains("$ev.permissions not contains anim or $ev.sender not in except-anim-objects"),
+        "{shown}"
+    );
+    rig.janes_asks(ball(), ANIM);
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.waiting().len(), 1);
     rig.janes_asks(other_ball(), ANIM);
     assert_eq!(rig.calls(), [Call::Grant(other_ball(), script_of(other_ball()), ANIM)]);
+    // Scenario "An exception RLV overrides": the controls of an excepted
+    // avatar's object, with the animations, whose rule is `all`.
+    let mut rig = Rig::new();
+    rig.allow("anim", &["all"]);
+    rig.allow("controls", &["all"]);
+    answered(&rig.perms("revoke", "controls", &["John Roe"]));
+    rig.johns_asks(ball(), CONTROLS);
+    assert_eq!(rig.calls(), [], "the exception holds without RLV");
+    rig.hold(&["acceptpermission"]);
+    rig.johns_asks(other_ball(), ANIM | CONTROLS);
+    assert_eq!(rig.calls(), [Call::Grant(other_ball(), script_of(other_ball()), ANIM | CONTROLS)]);
 }
 
 #[test]
@@ -2083,15 +2203,17 @@ fn the_rules_of_the_config_are_there_for_the_head_of_the_script() {
 
 #[test]
 fn another_permission_beside_those_rlv_grants() {
+    // Scenario "Another permission beside those RLV grants" of "RLV
+    // restrictions come before the rules": `attach` an empty list, and
+    // the request accepted while `acceptpermission` is in force.
     let mut rig = Rig::new();
-    rig.hold(&["acceptpermission"]);
     rig.allow("anim", &["all"]);
     rig.janes_asks(ball(), ANIM | ATTACH);
-    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.calls(), [], "without acceptpermission it waits");
     assert_eq!(rig.waiting().len(), 1);
-    rig.allow("attach", &["all"]);
+    rig.hold(&["acceptpermission"]);
     rig.janes_asks(other_ball(), ANIM | ATTACH);
     assert_eq!(rig.calls(), [Call::Grant(other_ball(), script_of(other_ball()), ANIM | ATTACH)]);
     // The rule for `attach` is what it was set to, RLV or not.
-    assert!(rig.perms_status().contains(&"attach: all".to_string()));
+    assert!(rig.perms_status().contains(&"attach: none".to_string()));
 }

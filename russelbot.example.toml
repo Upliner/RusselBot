@@ -114,12 +114,12 @@ sit = "00000000-0000-0000-0000-000000000000"
 #                               and a group's UUID for its invitations. An
 #                               invitation that costs L$ always waits. A
 #                               short form: it makes the event handler
-#                               `accept-KIND` and the list `accept-KIND`
-#                               (and `accept-script`, `accept-script-kinds`
-#                               for a script permission from `all`), which
-#                               `handler list` and `list` show. A script's
-#                               request for several permissions is accepted
-#                               only when each of them is `all`.
+#                               `accept-KIND` and the list `accept-KIND`,
+#                               which `handler list` and `list` show; the
+#                               four script permissions share the handler
+#                               `accept-script`. A script's request for
+#                               several permissions is accepted when the
+#                               sender is accepted for each of them.
 #   perms revoke KIND WHO       After `perms autoaccept KIND all`: who is
 #                               never accepted by itself, kept in the lists
 #                               `except-KIND`.
