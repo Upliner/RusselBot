@@ -14,6 +14,7 @@ use russel_protocol::session::{self, SessionEvent};
 use std::time::Instant;
 use uuid::Uuid;
 
+pub(crate) mod autoaccept;
 mod chat;
 mod comparisons;
 mod dialogs;

@@ -7,7 +7,7 @@
 
 use super::requests::{line, readme_block};
 use super::{answers, im_from, jane_id, janes, johns, scripted};
-use crate::autoaccept::bot_tests::{ball, fishers, other_ball, script_of, usual, Rig};
+use crate::bot_tests::autoaccept::{ball, fishers, other_ball, script_of, usual, Rig};
 use russel_core::bot::testing::{hear, ok, refused, script_is_over};
 use russel_core::commands::testing::{Call, FakeGrid};
 use russel_core::config::testing::{full, script};
@@ -162,7 +162,7 @@ fn the_owner_of_an_object_is_compared_with_the_bots_avatar() {
     // An object a group owns: a group is no avatar, were its UUID the
     // bot's own.
     let own = rig.grid().own;
-    for (place, group) in [crate::autoaccept::bot_tests::group(), own].into_iter().enumerate() {
+    for (place, group) in [crate::bot_tests::autoaccept::group(), own].into_iter().enumerate() {
         let deeded = Uuid::from_bytes([0xBC + place as u8; 16]);
         rig.asks(deeded, 0x10);
         rig.owned(deeded, group, group);

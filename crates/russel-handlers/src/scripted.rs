@@ -10,6 +10,7 @@
 //! bot carries the commands out and answers them.
 
 mod lists;
+mod rules;
 
 use lists::Lists;
 use russel_core::autoreply::{self, format_duration, parse_duration};
@@ -672,7 +673,9 @@ fn seated(view: &dyn View) -> bool {
 impl Handlers {
     /// The handlers of a bot with this config: none, but for what the
     /// deprecated `[autoreply]` table makes, which is the `autoreply`
-    /// command run twice, in front of the head of the startup script.
+    /// command run twice, and after it the handlers and lists of the
+    /// auto-accept rules of the `perms` table, in front of the head of the
+    /// startup script.
     pub fn from_config(config: &Config) -> Handlers {
         let mut handlers = Handlers::default();
         if let Some(auto) = &config.autoreply {
@@ -683,6 +686,7 @@ impl Handlers {
                 }
             }
         }
+        handlers.set_up_rules(&config.perms);
         handlers
     }
 
@@ -2698,7 +2702,8 @@ impl Handlers {
 
 /// The scripted handlers as the bot has them: one handler, which wants
 /// what any of the operator's handlers that act is made for, and answers
-/// the `handler`, `autoreply` and `list` commands.
+/// the `handler`, `autoreply`, `list` and `perms` commands but `perms
+/// waiting`.
 impl russel_core::handler::Handler for Handlers {
     fn name(&self) -> &'static str {
         "scripted"
@@ -2721,6 +2726,7 @@ impl russel_core::handler::Handler for Handlers {
             Request::Handler(request) => Some(Handlers::command(self, request.clone(), now)),
             Request::Autoreply(request) => Some(self.autoreply(request.clone(), now)),
             Request::List(request) => Some(self.list_command(request.clone())),
+            Request::Perms(request) => self.perms(request),
             _ => None,
         }
     }

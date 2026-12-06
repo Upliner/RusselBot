@@ -4,7 +4,7 @@
 //! `accept $ev` and `decline $ev`, and how that stands to the auto-accept
 //! rules, to RLV, to the placement and to the startup script.
 
-use crate::autoaccept::bot_tests::{calling_cards, collar, fishers, invitation, jane, john, lure, transaction, Rig};
+use crate::bot_tests::autoaccept::{calling_cards, collar, fishers, invitation, jane, john, lure, transaction, Rig};
 use russel_core::bot::testing::{bot, bot_with, hear, ok, refused, serve};
 use russel_core::commands::testing::Call;
 use russel_core::commands::{self};
@@ -421,7 +421,7 @@ fn does_not_pay_the_fee(config: Config) {
         "handler clubs action accept $ev",
         "handler clubs enable",
     ]);
-    rig.list(crate::autoaccept::bot_tests::usual());
+    rig.list(crate::bot_tests::autoaccept::usual());
     rig.told();
     rig.invited_into_fishers(1, 250, true);
     // The avatar does not join, and nothing is paid.
@@ -458,7 +458,7 @@ fn a_handler_for_free_invitations_leaves_one_with_a_fee_alone() {
         "handler clubs action accept $ev",
         "handler clubs enable",
     ]);
-    rig.list(crate::autoaccept::bot_tests::usual());
+    rig.list(crate::bot_tests::autoaccept::usual());
     rig.told();
     rig.invited_into_fishers(1, 250, true);
     let told = rig.told();
@@ -484,7 +484,13 @@ fn the_rules_come_before_the_scripted_handlers() {
     // The rules accept the offer; `note` sends nothing and writes none.
     assert_eq!(rig.calls(), [Call::AcceptTp(lure(1))]);
     rig.commands().arrived("Elsewhere");
-    assert_eq!(rig.told(), [format!("autoaccept: {}: accepted", janes_offer())]);
+    assert_eq!(
+        rig.told(),
+        [
+            "handler accept-tp: acting on request:tp".to_string(),
+            format!("handler accept-tp: {}: accepted", janes_offer())
+        ]
+    );
     // It did not count towards the rate limit either.
     assert!(ok(&mut rig.bot, &line("handler note show")).contains("running: 0"));
     // An offer the rules leave waiting is the handler's.
@@ -497,6 +503,29 @@ fn the_rules_come_before_the_scripted_handlers() {
     rig.offer(jane(), "Jane Doe", lure(1));
     assert_eq!(rig.calls(), [Call::AutoIm(jane(), "one moment".to_string())]);
     assert_eq!(rig.waiting().len(), 1);
+}
+
+#[test]
+fn a_handler_made_before_the_rule_has_its_turn_first() {
+    // Scenario "Made before the rule".
+    let mut rig = Rig::rslbot(full());
+    rig.set(&[
+        "handler note event request:tp",
+        "handler note action im $ev.sender \"one moment\"",
+        "handler note enable",
+        "perms autoaccept tp all",
+    ]);
+    rig.offer(jane(), "Jane Doe", lure(1));
+    assert_eq!(
+        rig.calls(),
+        [Call::AutoIm(jane(), "one moment".to_string()), Call::AcceptTp(lure(1))]
+    );
+    let told = rig.told();
+    assert_eq!(
+        told[..2],
+        ["handler note: acting on request:tp", "handler accept-tp: acting on request:tp"],
+        "{told:?}"
+    );
 }
 
 #[test]
@@ -537,7 +566,7 @@ fn a_request_answered_while_an_action_runs_is_refused_as_one_that_does_not_wait(
         "handler tp action \"\nim ann.poe on my way\naccept $ev\n\"",
         "handler tp enable",
     ]);
-    let ann = crate::autoaccept::bot_tests::ann();
+    let ann = crate::bot_tests::autoaccept::ann();
     rig.offer(jane(), "Jane Doe", lure(1));
     let calls = rig.calls();
     let query = calls.iter().find_map(|call| match call {
@@ -658,8 +687,8 @@ fn the_readmes_handlers_for_requests_do_what_the_readme_says() {
     // Harmless permissions for the objects of those on the list: the
     // dance ball of Jane Doe may animate the avatar and take its
     // controls, and a request that adds `attach` waits.
-    let ball = crate::autoaccept::bot_tests::ball();
-    let granted = |mask: i32| Call::Grant(ball, crate::autoaccept::bot_tests::script_of(ball), mask);
+    let ball = crate::bot_tests::autoaccept::ball();
+    let granted = |mask: i32| Call::Grant(ball, crate::bot_tests::autoaccept::script_of(ball), mask);
     rig.janes_asks(ball, 0x10 | 0x4);
     assert_eq!(rig.calls(), [granted(0x10 | 0x4)]);
     rig.janes_asks(ball, 0x10 | 0x20);

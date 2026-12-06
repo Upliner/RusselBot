@@ -61,6 +61,15 @@ A `not in` test on an exception list is in a handler only while the list holds s
 
 Nothing new: the scripted handlers write `handler accept-tp: request:tp` when the action starts and the line of the accepted or refused `accept`, as for any handler. The `Accepter`'s line for a request of which one kind was not auto-accepted has no successor, since a handler whose filter turns an event away writes nothing; the bot's line that the request waits still names every kind.
 
+### Settled while building
+
+- **A list of another type.** `perms autoaccept tp "Jane Doe"` against an operator's list `accept-tp` of the type `string` would succeed as a `list accept-tp add`, since a `string` list takes any word. The short form checks the type of every list it needs before it changes anything, and fails with an error naming the list and both types; nothing is made. A handler of the operator's that cannot take the rule's tests fails with the error `handler NAME enable` gives, and the command changes nothing either: the short form restores the lists and handlers it touched.
+- **How a name is shown.** A list keeps an avatar's name as `names::full_name` gives it, `jane doe`, and `list NAME show` keeps printing that. The list also remembers how each name was written when it was added, by the short form or by `list NAME add`, and `perms status` prints that form, so that the answer for rules the short form wrote is the text `perms::Rules::status` gives.
+- **A handler of the name for another event.** A handler `accept-tp` the operator made for another event is not read as the rule `all`: it accepts no teleport offer.
+- **What `all` of a script permission makes.** It makes `accept-script` and `accept-script-kinds` only; the kind's own handlers and lists of entries are made when the rule first has an entry, or an exception lists something while they exist.
+- **The config's rules in the log.** Setting up the config's rules writes one line for each kind that made something, `the config's rule for tp made the list accept-tp, the handler accept-tp`, so that the first start with the new build says what it made.
+- **The unchanged scenarios.** Every scenario of `permission-requests`, `rlv-restrictions`, `bot-config` and `friend-list` that speaks of a rule and that this change leaves as it is has a test that passes: the parsing of the `perms` tables in `russel-core`, the bot tests of the removed handler, now in `bot_tests/autoaccept.rs` with the log lines of the handlers that take its place, and the tests of the short form in `scripted/tests/autoaccept.rs`.
+
 ## Risks / Trade-offs
 
 - [Requests that were accepted wait: several permissions with a list among their rules, `attach` or `controls` under `acceptpermission` beside another permission, objects without an avatar once a kind has an avatar exception, an invitation whose inviter the grid does not find] → Each is a scenario, the README's "Upgrading" lists them with a handler the operator can write for each, and `perms waiting` shows what waits. Waiting is the safe side.

@@ -32,12 +32,16 @@ const TYPES: [Type; 16] = [
 ];
 
 /// A list of the operator's.
+#[derive(Clone)]
 pub(super) struct List {
     name: String,
     /// `any` until `list NAME type` sets one.
     ty: Type,
     /// The values, in the order they were added, none twice.
     values: Vec<Value>,
+    /// How each avatar added by name was written, by the name as it is
+    /// kept: what `perms status` prints of it.
+    written: Vec<(String, String)>,
 }
 
 impl List {
@@ -47,6 +51,37 @@ impl List {
 
     pub(super) fn values(&self) -> &[Value] {
         &self.values
+    }
+
+    /// How the avatar kept by the name `key` was written when it was
+    /// added; the name as it is kept when that is not known.
+    pub(super) fn written<'a>(&'a self, key: &'a str) -> &'a str {
+        let found = self.written.iter().find(|(kept, _)| kept == key);
+        found.map_or(key, |(_, written)| written.as_str())
+    }
+
+    /// Adds `value` unless the list holds it; `written` is how a name was
+    /// written. Whether it was added.
+    fn push(&mut self, value: Value, written: &str) -> bool {
+        if self.values.contains(&value) {
+            return false;
+        }
+        if let Value::Name(key) = &value {
+            self.written.retain(|(kept, _)| kept != key);
+            let written = written.split_whitespace().collect::<Vec<_>>().join(" ");
+            self.written.push((key.clone(), written));
+        }
+        self.values.push(value);
+        true
+    }
+
+    /// Removes the elements in `values`; how many.
+    fn take_out(&mut self, values: &[Value]) -> usize {
+        let before = self.values.len();
+        self.values.retain(|held| !values.contains(held));
+        let names = &self.values;
+        self.written.retain(|(key, _)| names.contains(&Value::Name(key.clone())));
+        before - self.values.len()
     }
 
     /// The line of `list`: the name, the type and how many values.
@@ -92,7 +127,7 @@ fn type_named(word: &str) -> Result<Type, String> {
 }
 
 /// The lists, in the order they were made.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Lists {
     lists: Vec<List>,
 }
@@ -121,8 +156,52 @@ impl Lists {
             name: name.to_string(),
             ty: Type::Any,
             values: Vec::new(),
+            written: Vec::new(),
         });
         (self.lists.len() - 1, true)
+    }
+
+    /// The list `name` of the type `ty`, made when there is none; an
+    /// error for a list of that name and another type, which is left as
+    /// it is.
+    pub(super) fn ensure(&mut self, name: &str, ty: Type) -> Result<(), String> {
+        match self.get(name) {
+            Some(list) if list.ty != ty => Err(format!(
+                "the list `{name}` holds values of the type `{}`, and a rule keeps values of the type `{ty}` in it: \
+                     `list {name} clear` and `list {name} type {ty}` make it one, or `list {name} delete` lets the rule \
+                     make it",
+                list.ty
+            )),
+            Some(_) => Ok(()),
+            None => {
+                let (index, _) = self.find_or_make(name);
+                self.lists[index].ty = ty;
+                Ok(())
+            }
+        }
+    }
+
+    /// Adds a value to the list `name`, which exists; `written` is how a
+    /// name was written.
+    pub(super) fn insert(&mut self, name: &str, value: Value, written: &str) {
+        if let Some(list) = self.lists.iter_mut().find(|list| list.name == name) {
+            list.push(value, written);
+        }
+    }
+
+    /// Removes a value from the list `name`, if there is one.
+    pub(super) fn remove_value(&mut self, name: &str, value: &Value) {
+        if let Some(list) = self.lists.iter_mut().find(|list| list.name == name) {
+            list.take_out(std::slice::from_ref(value));
+        }
+    }
+
+    /// Removes every value of the list `name`, if there is one.
+    pub(super) fn empty(&mut self, name: &str) {
+        if let Some(list) = self.lists.iter_mut().find(|list| list.name == name) {
+            list.values.clear();
+            list.written.clear();
+        }
     }
 
     /// Carries out a `list` command; returns its answer. `user` names an
@@ -175,9 +254,8 @@ impl Lists {
                 let (index, made) = self.find_or_make(&name);
                 let list = &mut self.lists[index];
                 let mut added = 0;
-                for value in values {
-                    if !list.values.contains(&value) {
-                        list.values.push(value);
+                for (value, word) in values.into_iter().zip(&words) {
+                    if list.push(value, word) {
                         added += 1;
                     }
                 }
@@ -192,11 +270,9 @@ impl Lists {
                 let index = self.find(&name)?;
                 let list = &mut self.lists[index];
                 let values = list.read(&words)?;
-                let before = list.values.len();
                 // The elements written the same: a name removes the
                 // element of that name, never the one of its UUID.
-                list.values.retain(|held| !values.contains(held));
-                let removed = match before - list.values.len() {
+                let removed = match list.take_out(&values) {
                     0 => "nothing removed".to_string(),
                     count => format!("removed {}", counted(count, "value", "values")),
                 };
@@ -206,6 +282,7 @@ impl Lists {
                 let index = self.find(&name)?;
                 let list = &mut self.lists[index];
                 let removed = std::mem::take(&mut list.values).len();
+                list.written.clear();
                 Ok(format!(
                     "list {name}: cleared of {}; its type is still {}",
                     counted(removed, "value", "values"),

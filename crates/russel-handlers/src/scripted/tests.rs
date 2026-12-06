@@ -285,11 +285,13 @@ impl Rig {
     }
 }
 
+mod autoaccept;
 mod chat;
 mod comparisons;
 mod dialogs;
 mod group_chat;
 mod lists;
+mod measure;
 mod money;
 mod movement;
 mod pay;

@@ -328,7 +328,7 @@ and test all of it. Its crates are in `crates/`:
 |---|---|
 | `russel-protocol` | A library that talks to a Second Life or OpenSimulator grid: login, the simulator circuit and its messages, capabilities, a session, and the workers that ask the grid for names, profiles and inventory. It needs nothing of the bot, reads no config and writes no file. |
 | `russel-core` | The bot itself: its main loop and the login, the control commands and their socket, the [permission requests](#permission-requests) it reads and keeps waiting, the events it fires and what a handler of them plugs into, payments, RLV and the logs. |
-| `russel-handlers` | The handlers: what the bot does by itself when an event fires. The placement is one: it [holds the avatar's place](#holding-a-place), answers `persist` and `home`, and brings the avatar back with commands it gives the bot. Auto-accept is another: it holds the rules of [permission requests](#permission-requests), answers `perms autoaccept`, `perms revoke` and the rule lines of `perms status`, and accepts a request the rules cover with an `accept` command it gives the bot. The [event handlers](#event-handlers) of the `handler` command and [autoreply](#autoreplies) are the others. |
+| `russel-handlers` | The handlers: what the bot does by itself when an event fires. The placement is one: it [holds the avatar's place](#holding-a-place), answers `persist` and `home`, and brings the avatar back with commands it gives the bot. The [event handlers](#event-handlers) of the `handler` command are the other: they keep the lists, [autoreply](#autoreplies), and the auto-accept rules of [permission requests](#permission-requests) as handlers and lists of theirs, answering `perms autoaccept`, `perms revoke` and the rule lines of `perms status`. |
 | `russel-xmpp` | The [XMPP gateway](#xmpp-gateway). |
 | `russel-web` | The [web interface](#web-interface). |
 | `russel-bot` | The `rslbot` program: the command line, the config file, and putting the bot together with its handlers and its modules. |
@@ -750,6 +750,88 @@ Configs written for earlier versions still load, but these things changed:
 
   The lines of a request that waits, of one RLV drops, and of your own
   `perms`, `accept` and `decline` commands keep their text.
+
+* The auto-accept rules are [handlers and lists](#the-handlers-and-lists-of-the-rules)
+  now, kept by `perms autoaccept` and `perms revoke` as a short form. A
+  config and a startup script load as they are, and `perms status`
+  answers as it did; on the first start the log says what the config's
+  rules made (`the config's rule for tp made the list accept-tp, the
+  handler accept-tp`), and `handler list` and `list` show handlers and
+  lists named `accept-...` and `except-...` that you did not make. Those
+  names are taken. The handler written in Rust that held the rules is
+  gone, and its lines in the log with it: `autoaccept: <request>:
+  accepted` is now `handler accept-tp: acting on request:tp` and
+  `handler accept-tp: <request>: accepted`, and a refused `accept` is
+  `handler accept-tp: accept tp #1 refused: <reason>`. A request of
+  several kinds that waits has no line of a handler before the bot's.
+
+  The handlers can say less than the rules did, and where they cannot say
+  it the request waits. A handler of your own accepts each case again:
+
+  * A script's request for several permissions, one of which has a list
+    as its rule, waits, also when the sender is on every list. For Jane
+    Doe's dance balls, with `anim` from everyone and `controls` from her:
+
+    ```
+    list dance type RequestKind
+    list dance add anim controls
+    handler janes-dances event request:script
+    handler janes-dances filter add $ev.permissions in dance
+    handler janes-dances filter add $ev.sender.person in accept-controls
+    handler janes-dances action accept $ev
+    handler janes-dances enable
+    ```
+
+  * Under `acceptpermission`, a request for `attach` or `controls`
+    together with another permission is no longer accepted because the
+    other one is auto-accepted; every permission it asks for needs the
+    rule `all`. With `anim` from everyone, a handler that reads what RLV
+    grants:
+
+    ```
+    list worn type RequestKind
+    list worn add anim attach controls
+    handler rlv-anim event request:script
+    handler rlv-anim filter add $ev.permissions in worn
+    handler rlv-anim filter add $ev.granted contains controls
+    handler rlv-anim action accept $ev
+    handler rlv-anim enable
+    ```
+
+    and one more of the same with `attach` in place of `controls`.
+
+  * An exception of one script permission whose rule is `all` keeps its
+    sender out of every request that `accept-script` accepts. With `anim`
+    and `controls` from everyone and John Roe excepted from `controls`,
+    his request for `anim` alone waits; this accepts it:
+
+    ```
+    handler anim-only event request:script
+    handler anim-only filter add $ev.kind == anim
+    handler anim-only action accept $ev
+    handler anim-only enable
+    ```
+
+  * Once a kind has an exception that is an avatar, a request with no
+    avatar behind it waits: a script in an object a group owns, or one
+    whose owner the simulator did not confirm. List such objects in a
+    list of your own and accept them by it, as `handler deeded filter add
+    $ev.sender in deeded`.
+
+  * A name no longer matches an invitation whose inviter the grid did not
+    find. `handler clubs filter add $ev.inviter_name == "Jane Doe"`, with
+    `$ev.fee == 0`, accepts it by the name as the invitation gives it.
+
+  * Each of the handlers has the rate limit of 50 firings in a minute and
+    is switched off when it reaches it; the requests after that wait.
+    `perms status` shows it as `(off: accept-...)`, and `perms
+    autoaccept` for the kind switches it on again. `handler accept-script
+    rate limit 200` raises it.
+
+  * The arrival of a teleport offer the rules accept is held back from
+    the other handlers, as that of any `accept $ev` is. Put what is to
+    follow it into the action of `accept-tp`, after `accept $ev` (see
+    [Requests](#requests)).
 
 * A handler written in Rust that gives `pay` pays now only when
   `payments.perms` lists `"handler"`, whichever interface set it up; it
@@ -2335,9 +2417,11 @@ commands only.
 
 With [RLV](#rlv) on, restrictions come before all of this: `tplure` drops
 teleport offers, `denypermission` drops a script's request to attach or to
-take controls, `accepttp` and `acceptpermission` have the bot accept what
-the rules below would leave waiting, and a seated avatar under `unsit`
-goes nowhere. The rules themselves are not changed by any of it. See
+take controls, `accepttp` has the bot accept every teleport offer and
+`acceptpermission` every script's request that asks for nothing but to
+attach and to take controls, and a seated avatar under `unsit` goes
+nowhere. A request that asks for another permission beside those is left
+to the rules, which read every permission it asks for. The rules themselves are not changed by any of it. See
 [Restrictions](#restrictions).
 
 Without `perms` commands the bot accepts nothing by itself, except a
@@ -2347,8 +2431,8 @@ the log and waits. `perms autoaccept` and `perms revoke`, in the
 accepted without you. What these rules cannot say, such as "accept the
 teleport offers of my friends" or "decline every friendship offer", an
 [event handler](#event-handlers) for the `request` events can: see
-[Requests](#requests). The rules are asked first, and a request they do
-not accept waits for those handlers as well as for you.
+[Requests](#requests). The rules are handlers too, and a request they do
+not accept waits for your handlers as well as for you.
 
 ```toml
 startup = '''
@@ -2396,33 +2480,102 @@ Two things follow from what the grid tells the bot:
   simulator does not answer within 10 seconds the same holds.
 
 A request with several kinds is accepted by itself only when every one of
-them is auto-accepted for its sender, and then whole. The bot never grants
-part of what a script asked for: a dance ball that asks to animate the
-avatar and to take its controls needs `anim` and `controls`.
+them is auto-accepted from everyone (`all`), and then whole. The bot never
+grants part of what a script asked for: a dance ball that asks to animate
+the avatar and to take its controls needs `perms autoaccept anim all` and
+`perms autoaccept controls all`. While one of them is a list, such a
+request waits, also when its sender is on every list; a request for one
+permission alone is accepted by the list.
 
-The rules are held by a [handler](#event-handlers) of the bot, named
-`autoaccept` in the log. Every request first takes its place among the
-[requests that wait](#requests-that-wait), with a number; the handler is
-then told of it, and accepts one the rules cover with the `accept` command
-you would give, held to the RLV restrictions as what the bot does by
-itself. Its lines in the log start with `autoaccept:`. One says that a
-request was accepted, when the answer has gone out (for a teleport offer,
-when the teleport has ended):
+#### The handlers and lists of the rules
+
+`perms autoaccept` and `perms revoke` are a short form, as `autoreply` is:
+they keep a kind's rule as [event handlers](#event-handlers) and
+[lists](#lists), which they make the first time a rule needs them, and
+change with what `handler` and `list` commands would do. Each handler has
+the action `accept $ev`:
+
+| Kind | Handler | Event | Its own tests | The test on its list |
+|---|---|---|---|---|
+| `tp`, `tprequest`, `friend`, `inventory` | `accept-KIND` | `request:KIND` | | `$ev.sender.person in accept-KIND` |
+| `anim`, `attach`, `controls`, `camera` | `accept-KIND` | `request:script` | `$ev.kind == KIND` | `$ev.sender.person in accept-KIND` |
+| | `accept-KIND:object` | `request:script` | `$ev.kind == KIND` | `$ev.sender in accept-KIND-objects` |
+| `group` | `accept-group` | `request:group` | `$ev.fee == 0` | `$ev.sender.person in accept-group` |
+| | `accept-group:group` | `request:group` | `$ev.fee == 0` | `$ev.group in accept-group-groups` |
+| `experience` | `accept-experience` | `request:experience` | | `$ev.sender.person in accept-experience` |
+| | `accept-experience:object` | `request:experience` | | `$ev.sender in accept-experience-objects` |
+| | `accept-experience:experience` | `request:experience` | | `$ev.experience in accept-experience-ids` |
+
+A name goes into the list `accept-KIND`, of the type `Avatar`; a UUID into
+that list and every other list of the kind, since the bot does not look an
+entry up to learn what it is. `all` is the handler `accept-KIND` without
+its test on the list. For the four script permissions it is the kind's
+name in the list `accept-script-kinds` instead, which the one handler
+`accept-script` reads with `$ev.permissions in accept-script-kinds`: that
+is how a request for several permissions is accepted only when each of
+them is `all`. The exceptions are the same lists named `except-...`, and
+while one holds something every handler of the kind has the test that
+the request is `not in` it.
 
 ```
-autoaccept: inventory offer from Jane Doe <uuid> (notecard Rules): accepted
+$ rslbot ctl perms autoaccept tp "Jane Doe"
+tp: Jane Doe is auto-accepted
+$ rslbot ctl handler accept-tp show
+handler accept-tp: enabled
+event: request:tp
+parameters: none
+filter:
+  1. $ev.sender.person in accept-tp
+pause: 0, key: none, running: 0
+rate limit: 50 in 1m
+action:
+  accept $ev
+$ rslbot ctl list accept-tp show
+accept-tp	Avatar	1
+jane doe
+```
+
+They are handlers like any other: `handler list` and `list` show them,
+and you can add a test or a command, give one a pause, disable it, or
+change a list by hand; `perms status` reads the rules back off them. The
+short form adds and removes only the tests that name the kind's own
+lists, enables the kind's handlers, and makes a handler or list again
+that you deleted. The names that start with `accept-` and `except-` are
+taken: a list or handler of yours of such a name that a rule cannot use
+makes the `perms` command fail with that list's or handler's error, and
+change nothing.
+
+Every request first takes its place among the
+[requests that wait](#requests-that-wait), with a number; the handlers
+are then handed it, in the order they were made, and one of the rules
+accepts it with the `accept` command you would give, held to the RLV
+restrictions as what the bot does by itself. Their lines in the log are
+those of any handler: one that it acts, and one that the request was
+accepted, when the answer has gone out (for a teleport offer, when the
+teleport has ended):
+
+```
+handler accept-inventory: acting on request:inventory
+handler accept-inventory: inventory offer from Jane Doe <uuid> (notecard Rules): accepted
 ```
 
 When the `accept` is refused, the handler says why, and the request waits
 like any other:
 
 ```
-autoaccept: teleport offer from Jane Doe <uuid>: cannot be accepted now: unsit, held by Chair <uuid>
+handler accept-tp: acting on request:tp
+handler accept-tp: accept tp #1 refused: unsit, held by Chair <uuid>
 teleport offer from Jane Doe <uuid>: waits; `rslbot ctl accept tp` accepts it
 ```
 
-A request RLV has the bot accept is not the handler's: the bot answers it
-itself, and says so without `autoaccept:`:
+Each of them has the [rate limit](#rate-limit) of any handler, 50 firings
+in a minute: a flood of requests switches it off, the requests after that
+wait, and `perms status` shows the rule as off until `perms autoaccept`
+for the kind, or `handler NAME enable`, switches it on again.
+`handler accept-script rate limit 200` raises it.
+
+A request RLV has the bot accept is not the handlers': the bot answers it
+itself, and says so in a line of its own:
 
 ```
 permission request (controls) from Collar <uuid> of Jane Doe <uuid>: accepted for RLV, which holds `acceptpermission`
@@ -2492,12 +2645,9 @@ the latest teleport offer, the latest request to be teleported and the
 latest friendship offer of each avatar, every inventory offer, and the
 latest request of each script, which is also forgotten when the script
 asks again or the avatar leaves the region. The log names the command
-that accepts it; for a request of several kinds of which the rules cover
-some, the `autoaccept` handler says before it which kind stood in the
-way:
+that accepts it:
 
 ```
-autoaccept: permission request (anim, controls) from Dance Ball <uuid> of Jane Doe <uuid>: controls is not auto-accepted for it
 permission request (anim, controls) from Dance Ball <uuid> of Jane Doe <uuid>: waits; `rslbot ctl accept anim` accepts it
 ```
 
@@ -2617,6 +2767,11 @@ friend: none
 experience: none
 waiting: tp from John Roe <uuid>
 ```
+
+A rule whose handler is disabled or gone ends with the handler's name, as
+`tp: Jane Doe (off: accept-tp)`: what `perms status` prints is the rule as
+the lists say it, and `handler NAME show` is where to look for what the
+handler does beside it.
 
 These commands work whether or not the avatar is connected. Like `rlv
 mode`, they are not saved: a restarted bot starts from its config and the
@@ -3374,8 +3529,9 @@ where it moves the avatar, see [Movement in an action](#movement-in-an-action).
 
 A `request` event fires when a [request](#permission-requests) has begun
 to wait: once for each request, after the bot has learned who is behind
-it, and after the rules of `perms autoaccept` have had their turn. A
-handler for one can answer it:
+it. The handlers are handed it in the order they were made, the
+[handlers of the `perms` rules](#the-handlers-and-lists-of-the-rules)
+among them. A handler for one can answer it:
 
 ```toml
 startup = '''
@@ -3472,14 +3628,34 @@ What to keep in mind:
   without `--pay`, and goes on waiting, even when `payments.perms` lists
   `handler`; the log names the handler and the fee.
   `handler clubs filter add $ev.fee == 0` keeps a handler from trying.
-* **The rules of `perms autoaccept` come first.** They are asked about a
-  request before any handler of yours, and a request they accept is gone
-  when your handler's turn comes: it does not act, counts nothing towards
-  its rate limit and writes no line. The same holds for the second of two
-  handlers when the first has answered the request, and for a request you
-  answered yourself meanwhile. A bot that is to be steered by handlers
+* **The handlers made first come first.** The handlers of the `perms`
+  rules are handlers like yours, and the rules of the config and the
+  `perms` commands at the head of the startup script make theirs before
+  any of yours. A request one of them accepts is gone when your handler's
+  turn comes: it does not act, counts nothing towards its rate limit and
+  writes no line. The same holds for the second of two handlers when the
+  first has answered the request, and for a request you answered yourself
+  meanwhile. A handler you made before a rule's first `perms autoaccept`
+  has its turn before the rule's. A bot that is to be steered by handlers
   alone has no `perms autoaccept` rules. Nothing but a `decline`, yours or
   a handler's, tells a sender that a request was turned down.
+* **A rule's handler can do more.** The arrival of a teleport offer that
+  `accept-tp` accepted is held back from the other handlers, as that of
+  any `accept $ev` is (see [Movement in an action](#movement-in-an-action)),
+  so what is to follow it goes into the action of `accept-tp`, after
+  `accept $ev`:
+
+  ```sh
+  rslbot ctl handler accept-tp disable
+  rslbot ctl handler accept-tp action '
+  accept $ev
+  im $ev.sender "I am here"
+  '
+  rslbot ctl handler accept-tp enable
+  ```
+
+  `perms autoaccept tp` and `perms revoke tp` change its test on the list
+  and leave the action as you wrote it.
 * **A name is the name the request carries.** `list trusted add "Jane
   Doe"` trusts whoever the grid names so, as a rule of `perms autoaccept`
   does. Use UUIDs where that matters.

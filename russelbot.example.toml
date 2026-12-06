@@ -112,9 +112,17 @@ sit = "00000000-0000-0000-0000-000000000000"
 #                               is `all`, or avatar names and UUIDs; an
 #                               avatar stands for every object it owns too,
 #                               and a group's UUID for its invitations. An
-#                               invitation that costs L$ always waits.
+#                               invitation that costs L$ always waits. A
+#                               short form: it makes the event handler
+#                               `accept-KIND` and the list `accept-KIND`
+#                               (and `accept-script`, `accept-script-kinds`
+#                               for a script permission from `all`), which
+#                               `handler list` and `list` show. A script's
+#                               request for several permissions is accepted
+#                               only when each of them is `all`.
 #   perms revoke KIND WHO       After `perms autoaccept KIND all`: who is
-#                               never accepted by itself.
+#                               never accepted by itself, kept in the lists
+#                               `except-KIND`.
 #   autoreply message TEXT      The bot answers an avatar that sends it an
 #                               instant message with TEXT, as a viewer's Do
 #                               Not Disturb autoresponse does,
@@ -184,6 +192,7 @@ sit = "00000000-0000-0000-0000-000000000000"
 #   rlv = true                                rlv mode on
 #   [perms.autoaccept]                        perms autoaccept KIND all | WHO...
 #   [perms.except]                            perms revoke KIND WHO...
+#     (both make the handlers and lists of the rules, as the commands do)
 #   [autoreply]                               autoreply message TEXT
 #                                             autoreply pause DURATION
 # The keys `log_chat` and `log_im` are the older spellings of `chat` and

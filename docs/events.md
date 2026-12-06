@@ -13,7 +13,9 @@ written in Rust, specified in `openspec/specs/bot-handlers`, and the first
 event that is for them only. The change `add-placement-handler` has made
 the placement such a handler, and has added the events it needs and the
 ones it raises. The change `add-autoaccept-handler` has made auto-accept
-such a handler too, and has added the `request` events it is handed. The
+such a handler too, and has added the `request` events it is handed; the
+change `add-autoaccept-short-form` has removed that handler again and made
+`perms autoaccept` a short form over scripted handlers and lists. The
 change `add-scripted-requests` has made those events ones a scripted
 handler can be made for, and has built the lists, `in` and `not in`, and
 `accept $ev` and `decline $ev`; `openspec/specs/value-lists` specifies
@@ -534,9 +536,11 @@ Decided, and built:
   `scripted::Answer`, which keeps beside the record what the `accept` or
   `decline` command names the request by (`events::Request::command_words`,
   which the handler that holds the rules uses too).
-- **The scripted handlers come after the rules.** The handler that holds
-  the `perms autoaccept` rules is in front of them, and its `accept`
-  takes the request out of the waiting ones. A firing whose request no
+- **The rules are scripted handlers.** Since `add-autoaccept-short-form`
+  the handlers of the `perms autoaccept` rules are scripted handlers and
+  take their turn in the order the handlers were made; the rules of the
+  config and the `perms` commands at the head of the startup script make
+  theirs first. An `accept` takes the request out of the waiting ones. A firing whose request no
   longer waits when its turn comes is dropped before its pause is looked
   at, without a line and without counting towards the rate limit
   (`handler::View::waits`). So are the firings of a second scripted
@@ -776,7 +780,8 @@ Decided, and built:
 
 Not built: an attachment as an `Item` with its name, the seat as an
 `Object`, a `friend:begun` for an offer the bot accepts (that is a
-`request:friend` event), and a short form of `perms autoaccept`.
+`request:friend` event). The short form of `perms autoaccept` is built
+(`add-autoaccept-short-form`).
 
 ### `state`: where the avatar is and how it sits
 
@@ -853,8 +858,8 @@ Decided:
   `moved:tp`, and a `teleport:failed` follows. A command that is refused
   fires none.
 - **Whose an auto-accepted offer is.** A teleport offer the rules accept
-  is accepted with an `accept tp` command of the handler that holds them,
-  so its `moved:tp` has `by` as `handler` and names `autoaccept`. One
+  is accepted by the `accept $ev` of the scripted handler `accept-tp`,
+  so its `moved:tp` has `by` as `handler` and names `accept-tp`. One
   accepted for `accepttp` is the bot's own doing and has `by` as `bot`.
   The placement handler goes to manual mode for either.
 - **Where the bot went to manual mode.** The events take the place of
@@ -1039,9 +1044,11 @@ the action hands it on it stays a `string` that no command reads again
 - **Absent fails closed.** A test that reads an absent field does not hold,
   whatever its operator, `not in` and `!=` included. The handler does not
   fire and nothing is written to the operator log, since such events can be
-  frequent. This is stricter than today: under `perms autoaccept KIND all`
-  with exceptions, an object with no confirmed avatar owner is accepted,
-  and `$ev.sender.person not in LIST` would not let it through.
+  frequent. This was stricter than the rules in Rust were: under `perms
+  autoaccept KIND all` with exceptions they accepted an object with no
+  confirmed avatar owner, which `$ev.sender.person not in LIST` does not
+  let through. Since `add-autoaccept-short-form` the rules are such tests,
+  and such a request waits.
 - **The filter comes before the pause.** An event the filter turns away
   neither uses a pause nor starts one, and does not count towards the
   rate limit (see "Rate limit").
@@ -1249,35 +1256,42 @@ feature does now. This is the list to check the design against.
 ### Auto-accept (`perms autoaccept`)
 
 The first change left auto-accept as it was (question 8). The change
-`add-autoaccept-handler` has made it a handler written in Rust,
-`autoaccept::Accepter` in `russel-handlers`, which decides from the
-fields of the `request` event alone. The third column says where each
-row is in that handler; every row is built there. The second column is
-what a scripted handler says in its place, and `add-scripted-requests`
-has built every row of it; where a scripted handler says something
-other than the rule does, the cell says so.
+`add-autoaccept-handler` made it a handler written in Rust,
+`autoaccept::Accepter`, and `add-autoaccept-short-form` has removed that
+handler: `perms autoaccept` and `perms revoke` are a short form over
+scripted handlers and lists now (README, "The handlers and lists of the
+rules"). The first column is what the rules did in Rust, the second what
+a scripted handler says in its place, which `add-scripted-requests` has
+built, and the third what the short form makes; where a scripted handler
+says something other than the rule did, the cell says so. `stands_for`
+and `covers`, the rules as code, are kept in the tests of `scripted` as
+the measure the short form's handlers are held to.
 
-| Today | Needs from the event system | In `autoaccept` |
+| The rules in Rust | Needs from the event system | In the short form |
 |---|---|---|
-| A rule per kind: nobody, a list, or everyone | No handler; a handler with `filter add $ev.sender.person in LIST`; a handler with no test. Built: a handler is made for an event, not for a kind, so `request:script` takes a test on `$ev.permissions` or `$ev.kind` beside it | Built: `perms::Rules`, which the handler holds, asked by `covers` for each kind |
-| Exceptions to "everyone" | `filter add $ev.sender.person not in LIST`. Built, and stricter: an object with no confirmed avatar owner has no `person`, so the test does not hold and the request waits, where the rule accepts it | Built: `covers` refuses a kind when an exception stands for the request |
-| An avatar stands for its objects | `$ev.sender.person`. `$ev.sender in LIST` is the avatar itself and no object of it. Built | Built: `stands_for` takes `sender` when it is an avatar, and the avatar that is the `owner` of an object |
-| A UUID stands for an object, an experience or the group of an invitation too | `$ev.sender.uuid in LIST`, `$ev.experience in LIST`, `$ev.group in LIST`, each in a handler of its own until `filter expression` exists. Built: the three lists have the types `uuid`, `Experience` and `Group`, so one list cannot hold all three as a rule does | Built: `stands_for` takes the object's `uuid`, `experience.uuid` and `group.uuid` |
-| An unconfirmed owner matches nothing | Rule 2 above; `claimed_owner` is a `string` apart from `owner`; an absent `sender.person` fails closed. Built | Built: `claimed_owner` is not looked at, nor a group that owns the object |
-| A script that asks for several kinds is accepted only when every kind is | `filter add $ev.permissions in LIST`: every one of them is in the list. Built, with one difference: the test reads all of `permissions`, those in `granted` too, so a list for a bot under `acceptpermission` holds `attach` and `controls` as well | Built: every kind of `kinds` but those in `granted` has to be covered |
-| An invitation with a fee is never accepted by itself and waits for `accept group --pay` | `fee`, and either the same rule for a handler's `accept` or a handler's own right to pay (see below). Built as the same rule: `accept $ev` never pays, and `filter add $ev.fee == 0` keeps a handler from trying | Built: the handler leaves a request whose `fee` is not 0, and `accept group` without `--pay` refuses it for every handler as for the operator |
-| An invitation whose inviter's UUID was not found can still match a rule by the inviter's name | `inviter_name`; `docs/objects.md` leaves `sender` absent then, which is stricter than today. Built: `$ev.inviter_name` is a `string`, compared letter for letter with `==` or against a list of the type `string`, and not as an avatar's name is | Built as today: a name entry is compared with `inviter_name`, whether `sender` is there or not |
-| What is not accepted waits for the operator | The event fires for a waiting request, and a handler that does not act leaves it waiting. Built | Built: the handler accepts with `accept KIND #NUMBER`, or `accept group UUID`, and otherwise does nothing |
+| A rule per kind: nobody, a list, or everyone | No handler; a handler with `filter add $ev.sender.person in LIST`; a handler with no test. Built: a handler is made for an event, not for a kind, so `request:script` takes a test on `$ev.permissions` or `$ev.kind` beside it | Built: no handler; `accept-KIND` with `$ev.sender.person in accept-KIND`; `accept-KIND` with no test on its list, or for a script permission the kind in `accept-script-kinds` |
+| Exceptions to "everyone" | `filter add $ev.sender.person not in LIST`. Built, and stricter: an object with no confirmed avatar owner has no `person`, so the test does not hold and the request waits, where the rule accepted it | Built: the lists `except-...` and a `not in` test in every handler of the kind while one holds something; stricter as the second column says |
+| An avatar stands for its objects | `$ev.sender.person`. `$ev.sender in LIST` is the avatar itself and no object of it. Built | Built: the test on `accept-KIND` reads `$ev.sender.person` |
+| A UUID stands for an object, an experience or the group of an invitation too | `$ev.sender in LIST`, `$ev.experience in LIST`, `$ev.group in LIST`, each in a handler of its own until `filter expression` exists. Built: the lists have the types `Object`, `Experience` and `Group`, so one list cannot hold all three as a rule did | Built: a dependent handler for each, `accept-KIND:object`, `accept-group:group`, `accept-experience:experience`, and a UUID in every list of the kind |
+| An unconfirmed owner matches nothing | Rule 2 above; `claimed_owner` is a `string` apart from `owner`; an absent `sender.person` fails closed. Built | Built: no test reads `claimed_owner` |
+| A script that asks for several kinds is accepted only when every kind is | `filter add $ev.permissions in LIST`: every one of them is in the list. Built, with one difference: the test reads all of `permissions`, those in `granted` too | Built for `all` only: `accept-script` with `$ev.permissions in accept-script-kinds`; a request for several permissions of which one has a list as its rule waits, and under `acceptpermission` `attach` and `controls` need `all` too |
+| An invitation with a fee is never accepted by itself and waits for `accept group --pay` | `fee`, and either the same rule for a handler's `accept` or a handler's own right to pay (see below). Built as the same rule: `accept $ev` never pays, and `filter add $ev.fee == 0` keeps a handler from trying | Built: `accept-group` and `accept-group:group` have `$ev.fee == 0` |
+| An invitation whose inviter's UUID was not found can still match a rule by the inviter's name | `inviter_name`; `docs/objects.md` leaves `sender` absent then. Built: `$ev.inviter_name` is a `string`, compared letter for letter with `==` or against a list of the type `string`, and not as an avatar's name is | Built, and stricter: the test reads `$ev.sender.person`, which is absent then, so the invitation waits |
+| What is not accepted waits for the operator | The event fires for a waiting request, and a handler that does not act leaves it waiting. Built | Built: `accept $ev`, and nothing else |
 
-A test runs the handler's `stands_for` and the `accept KIND WHO` of the
-commands (`perms::Request::matched_by`) over the same requests and
-entries, so that the two cannot drift apart.
+A test runs `stands_for` and the `accept KIND WHO` of the commands
+(`perms::Request::matched_by`) over the same requests and entries, so
+that the two cannot drift apart; another runs a table of requests and
+rules through `covers` and through the handlers the short form makes, so
+that the handlers accept nothing the rules refused, and leave waiting
+only what a requirement names.
 
 A matrix of kinds takes more handlers than `perms` takes rules. "`anim` from
 everyone, `attach` from everyone but one avatar" is two handlers: one for
 the requests whose permissions are all in a list that holds `anim`, and one
 for those in a list that holds `anim` and `attach`, with the avatar in a
-`not in` test. This bears on question 8.
+`not in` test. The short form makes one, `accept-script`, and an exception
+of one script permission from everyone holds for all of them.
 
 The lists the bot keeps add what `perms` cannot say today: "accept
 teleports from friends" is `filter add $ev.sender in $friends`.
@@ -1333,13 +1347,12 @@ none is left open. What waits for a later change is under "The changes".
    command has `try` before it. One firing of a handler runs at a time.
    An action has succeeded, and its pause starts, when it ran to its end.
    A command with `try` that was refused does not count against it.
-8. **The old commands.** The design is built in several changes, and the
-   first replaces only autoreply.
-   `perms autoaccept` stays as it is. The `request` events, `accept $ev`
-   and what else the auto-accept table above asks for are built beside
-   it, and whether the command becomes a short form over scripted
-   handlers waits for a later change. The `autoreply` command stays as a
-   short form (see "The `autoreply` short form").
+8. **The old commands.** Both stay, as short forms over scripted
+   handlers: `autoreply` (see "The `autoreply` short form"), and `perms
+   autoaccept` and `perms revoke`, which keep a kind's rule as handlers
+   named `accept-...` and lists named `accept-...` and `except-...`, and
+   which `perms status` reads back (`add-autoaccept-short-form`). Where an
+   ordinary test cannot say what a rule said, the request waits.
 9. **How far the language goes.** Event, filter, pause and a list of
    commands, and nothing with control flow. Whatever needs more is better
    served by handing the events to a program outside the bot, in the
@@ -1454,10 +1467,19 @@ from the scripted handlers (rule 5 of "What a handler sees"). The
 arrival of a teleport offer that `accept $ev` accepted is held back with
 them.
 
+After that, `add-autoaccept-short-form`, which is built: `perms
+autoaccept` and `perms revoke` as a short form over scripted handlers and
+lists, with the handlers `accept-KIND`, their dependent handlers and
+`accept-script` for script permissions from everyone; `perms status` read
+off them, with `(off: NAME)` for a handler that does not act; the rules of
+the config set up after the `[autoreply]` table; and the handler written
+in Rust that held the rules removed. With it no feature this document set
+out to replace is left.
+
 Decided to wait for later changes:
 
-- the replacement of the `perms autoaccept` command by scripted handlers
-  (question 8);
+- `filter expression`, which would let one handler say "this object or
+  its owner" and close the gaps the short form leaves;
 - further events for the `handler` command: `state`, with a rate limit
   of its own, `moved` and `placement` (see "The avatar and its
   session"), and with them `float` and `Location`;
