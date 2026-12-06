@@ -7,15 +7,14 @@
 
 use super::*;
 use russel_core::bot::testing::{
-    asked, bot_with, collar, command, hear, login_decision, looks, moved, ok, refused, run_script, says, script_is_over, script_waits,
-    send, serve, Around,
+    asked, bot_with, collar, command, hear, login_decision, looks, ok, refused, run_script, says, script_is_over, script_waits, send,
+    serve, Around,
 };
 use russel_core::bot::Bot;
 use russel_core::commands::testing::{Call, FakeGrid};
-use russel_core::config::testing::{bare, full, rlv_on, rules, script, OBJECT, PERSIST_CFG, PERSIST_CUR};
+use russel_core::config::testing::{bare, full, rlv_on, script, OBJECT, PERSIST_CFG, PERSIST_CUR};
 use russel_core::config::{RlvPersist, Sit};
 use russel_core::handler::testing::{recording, Recording};
-use russel_core::perms;
 use russel_core::reconciler::Decision;
 use russel_core::rlv::Issuer;
 use russel_protocol::login::Start;
@@ -1187,65 +1186,6 @@ fn a_teleport_offer_that_waits_leaves_the_bot_holding() {
     bot.set_grid(FakeGrid::default());
     ok(&mut bot, &format!("requesttp\t{}", jane()));
     assert!(bot.is_manual());
-}
-
-#[test]
-fn a_teleport_offer_accepted_by_rule_puts_a_holding_bot_in_manual_mode() {
-    let mut bot = holder(Config {
-        perms: rules(&[(perms::Kind::Tp, &["Jane Doe"])], &[], &[]),
-        ..full()
-    });
-    let held = bot.held().clone();
-    assert!(!bot.is_manual());
-    // On a simulator that takes everything, as when a session tells it.
-    let mut grid = FakeGrid::default();
-    let lure = Uuid::from_bytes([1; 16]);
-    bot.commands_mut()
-        .teleport_offer(jane(), "Jane Doe", lure, "", Some(&mut grid), Instant::now());
-    moved(&mut bot);
-    assert_eq!(grid.calls, [Call::AcceptTp(lure)]);
-    assert!(bot.is_manual());
-    // What was held is what `home` returns to.
-    assert_eq!(bot.held(), &held);
-    assert_eq!(ok(&mut bot, "home"), held.to_string());
-    assert!(!bot.is_manual());
-
-    // An avatar that is not listed changes nothing.
-    let mut grid = FakeGrid::default();
-    bot.commands_mut()
-        .teleport_offer(Uuid::from_bytes([3; 16]), "John Roe", lure, "", Some(&mut grid), Instant::now());
-    moved(&mut bot);
-    assert!(grid.calls.is_empty());
-    assert!(!bot.is_manual());
-}
-
-#[test]
-fn granting_a_script_or_accepting_inventory_leaves_the_bot_holding() {
-    let mut bot = holder(Config {
-        perms: rules(&[], &[perms::Kind::Anim, perms::Kind::Inventory], &[]),
-        ..full()
-    });
-    let mut grid = FakeGrid::default();
-    let (ball, script) = (Uuid::from_bytes([7; 16]), Uuid::from_bytes([8; 16]));
-    let now = Instant::now();
-    bot.commands_mut()
-        .permission_request(ball, script, "Dance Ball", "Jane Doe", 0x10, None, Some(&mut grid), now);
-    bot.commands_mut().object_owner(ball, jane(), Uuid::nil(), Some(&mut grid), now);
-    let offer = session::InventoryOffer {
-        from: jane(),
-        name: "Jane Doe".to_string(),
-        from_group: false,
-        from_object: false,
-        transaction: Uuid::from_bytes([9; 16]),
-        asset_type: russel_protocol::inventory::ASSET_NOTECARD,
-        text: "Rules".to_string(),
-        item: None,
-    };
-    bot.commands_mut().inventory_offer(offer, Some(&mut grid), now);
-    moved(&mut bot);
-    assert!(grid.calls.contains(&Call::Grant(ball, script, 0x10)));
-    assert_eq!(grid.jobs.len(), 1, "the folder for the notecard is being looked for");
-    assert!(!bot.is_manual());
 }
 
 // ------------------------------------------------------- placed

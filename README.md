@@ -297,8 +297,8 @@ and test all of it. Its crates are in `crates/`:
 | Crate | What it is |
 |---|---|
 | `russel-protocol` | A library that talks to a Second Life or OpenSimulator grid: login, the simulator circuit and its messages, capabilities, a session, and the workers that ask the grid for names, profiles and inventory. It needs nothing of the bot, reads no config and writes no file. |
-| `russel-core` | The bot itself: its main loop and the login, the control commands and their socket, permission requests, the events it fires and what a handler of them plugs into, payments, RLV and the logs. |
-| `russel-handlers` | The handlers: what the bot does by itself when an event fires. The placement is one: it [holds the avatar's place](#holding-a-place), answers `persist` and `home`, and brings the avatar back with commands it gives the bot. The [event handlers](#event-handlers) of the `handler` command and [autoreply](#autoreplies) are the others. |
+| `russel-core` | The bot itself: its main loop and the login, the control commands and their socket, the [permission requests](#permission-requests) it reads and keeps waiting, the events it fires and what a handler of them plugs into, payments, RLV and the logs. |
+| `russel-handlers` | The handlers: what the bot does by itself when an event fires. The placement is one: it [holds the avatar's place](#holding-a-place), answers `persist` and `home`, and brings the avatar back with commands it gives the bot. Auto-accept is another: it holds the rules of [permission requests](#permission-requests), answers `perms autoaccept`, `perms revoke` and the rule lines of `perms status`, and accepts a request the rules cover with an `accept` command it gives the bot. The [event handlers](#event-handlers) of the `handler` command and [autoreply](#autoreplies) are the others. |
 | `russel-xmpp` | The [XMPP gateway](#xmpp-gateway). |
 | `russel-web` | The [web interface](#web-interface). |
 | `russel-bot` | The `rslbot` program: the command line, the config file, and putting the bot together with its handlers and its modules. |
@@ -666,6 +666,38 @@ Configs written for earlier versions still load, but these things changed:
   the bot used to go to manual mode the moment the avatar was seated; it
   now waits for the seated position first, for at most 10 seconds, as it
   always did with `persist = "cur"`.
+
+* Auto-accept is a handler now too. It holds the `perms` rules, is handed
+  every request once the request waits, and accepts one the rules cover
+  with the `accept` command you would give. `perms autoaccept`, `perms
+  revoke`, `perms status`, `perms waiting`, `accept` and `decline` answer
+  as they did, and the same requests are accepted. These things differ:
+
+  * Every request the bot does not drop has a number, also one the rules
+    accept at once. Such a request used to have none, so the numbers of
+    the requests that wait now skip one for each request that was
+    auto-accepted in between: after requests 1 and 2 and an auto-accepted
+    offer, the next to wait is request 4. A request RLV has the bot
+    accept (`accepttp`, `accepttprequest`, `acceptpermission`) still has
+    no number.
+  * A request the rules accept takes its place among the waiting ones
+    first. So a teleport offer, a friendship offer or a request to be
+    teleported that is auto-accepted replaces an older one of the same
+    avatar that waited; it used to leave the older one waiting.
+  * A teleport offer the rules accept is a command of the handler: the
+    line that says it was accepted comes when the teleport has ended.
+  * The log differs in these lines:
+
+  | Before | Now |
+  |---|---|
+  | `<request>: accepted by itself` | `autoaccept: <request>: accepted` |
+  | `<request>: cannot be accepted now: <reason>; \`rslbot ctl accept tp\` accepts it`, for a request the rules accept | `autoaccept: <request>: cannot be accepted now: <reason>`, then `<request>: waits; \`rslbot ctl accept tp\` accepts it` |
+  | `<request>: waits, as controls is not auto-accepted for it; \`rslbot ctl accept anim\` accepts it` | `autoaccept: <request>: controls is not auto-accepted for it`, then `<request>: waits; \`rslbot ctl accept anim\` accepts it` |
+  | `<request>: accepted by itself`, for a script's request under `acceptpermission` | `<request>: accepted for RLV, which holds \`acceptpermission\`` |
+  | `bot: accepted by itself: invitation from ... into ...: confirmed` | `autoaccept: invitation from ... into ...: accepted` |
+
+  The lines of a request that waits, of one RLV drops, and of your own
+  `perms`, `accept` and `decline` commands keep their text.
 
 To keep the plain password out of the file:
 
@@ -2293,6 +2325,34 @@ them is auto-accepted for its sender, and then whole. The bot never grants
 part of what a script asked for: a dance ball that asks to animate the
 avatar and to take its controls needs `anim` and `controls`.
 
+The rules are held by a [handler](#event-handlers) of the bot, named
+`autoaccept` in the log. Every request first takes its place among the
+[requests that wait](#requests-that-wait), with a number; the handler is
+then told of it, and accepts one the rules cover with the `accept` command
+you would give, held to the RLV restrictions as what the bot does by
+itself. Its lines in the log start with `autoaccept:`. One says that a
+request was accepted, when the answer has gone out (for a teleport offer,
+when the teleport has ended):
+
+```
+autoaccept: inventory offer from Jane Doe <uuid> (notecard Rules): accepted
+```
+
+When the `accept` is refused, the handler says why, and the request waits
+like any other:
+
+```
+autoaccept: teleport offer from Jane Doe <uuid>: cannot be accepted now: unsit, held by Chair <uuid>
+teleport offer from Jane Doe <uuid>: waits; `rslbot ctl accept tp` accepts it
+```
+
+A request RLV has the bot accept is not the handler's: the bot answers it
+itself, and says so without `autoaccept:`:
+
+```
+permission request (controls) from Collar <uuid> of Jane Doe <uuid>: accepted for RLV, which holds `acceptpermission`
+```
+
 What accepting does:
 
 * A teleport offer: the bot goes, and is in manual mode from then on (see
@@ -2357,10 +2417,13 @@ the latest teleport offer, the latest request to be teleported and the
 latest friendship offer of each avatar, every inventory offer, and the
 latest request of each script, which is also forgotten when the script
 asks again or the avatar leaves the region. The log names the command
-that accepts it:
+that accepts it; for a request of several kinds of which the rules cover
+some, the `autoaccept` handler says before it which kind stood in the
+way:
 
 ```
-permission request (anim, controls) from Dance Ball <uuid> of Jane Doe <uuid>: waits, as controls is not auto-accepted for it; `rslbot ctl accept anim` accepts it
+autoaccept: permission request (anim, controls) from Dance Ball <uuid> of Jane Doe <uuid>: controls is not auto-accepted for it
+permission request (anim, controls) from Dance Ball <uuid> of Jane Doe <uuid>: waits; `rslbot ctl accept anim` accepts it
 ```
 
 ```sh
@@ -2376,7 +2439,10 @@ is found under each of its kinds, and accepting it grants everything it
 asked for; the answer says what that was.
 
 Every request that waits has a number, counted up from 1 for as long as
-the bot runs and never used twice. `perms waiting` lists what waits with
+the bot runs and never used twice. A request the rules accept has waited
+for a moment and has a number too, so the numbers of what waits are not
+consecutive: after requests 1 and 2 and an auto-accepted offer, the next
+to wait is request 4. `perms waiting` lists what waits with
 its numbers, and `#` and a number in place of `WHO` names that one
 request, which is how one of three items from the same giver is told
 apart. A shell takes an unquoted `#` for a comment, so quote it:
@@ -2481,7 +2547,13 @@ These commands work whether or not the avatar is connected. Like `rlv
 mode`, they are not saved: a restarted bot starts from its config and the
 `perms` commands in its startup script. A
 change of the rules does not accept what waits already, and it does not
-take back what a script was granted.
+take back what a script was granted. The log has a line for each change,
+and for a command that was refused:
+
+```
+control: perms: anim: nothing is auto-accepted any more
+control: perms refused: `money` is no kind of request; the kinds are ...
+```
 
 ### Script dialogs
 

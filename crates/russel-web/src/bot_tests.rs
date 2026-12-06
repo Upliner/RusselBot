@@ -495,6 +495,59 @@ fn event_id(rig: &mut Rig) -> String {
 }
 
 #[test]
+fn a_request_the_rules_accept_is_never_listed_for_a_page() {
+    // Not seen waiting: the rule for `anim` is `all`, and a page shows
+    // the waiting requests.
+    let mut rig = Rig::new(true);
+    assert_eq!(rig.page("perms\tautoaccept\tanim\tall"), "ok\tanim: everyone is auto-accepted\n");
+    let (mut page, _) = rig.open("/api/events");
+    rig.status();
+    // A dance ball's script asks for permission to trigger animations.
+    let (ball, script) = (Uuid::from_bytes([0xBA; 16]), Uuid::from_bytes([0xB5; 16]));
+    hear(
+        &mut rig.bot,
+        SessionEvent::PermissionRequest {
+            object: ball,
+            item: script,
+            object_name: "Dance Ball".into(),
+            owner_name: "Jane Doe".into(),
+            permissions: 0x10,
+            experience: None,
+        },
+    );
+    hear(
+        &mut rig.bot,
+        SessionEvent::ObjectOwner {
+            object: ball,
+            owner: jane(),
+            group: Uuid::nil(),
+            name: None,
+        },
+    );
+    assert!(rig.calls().contains(&Call::Grant(ball, script, 0x10)));
+    // The page is told of the requests once, when the request has been
+    // accepted, and what it then asks for lists nothing.
+    rig.status();
+    rig.heard(Channel::Chat, from_jane("say", "after"));
+    assert_eq!(page.event(), "event: requests\ndata: -\n");
+    assert_eq!(page.chat(), "after");
+    assert_eq!(rig.send("/api/command", "perms\twaiting", true), "ok\n");
+    // One the rules leave is listed when the page is told of it.
+    let offer = SessionEvent::TeleportOffer {
+        from: jane(),
+        name: "Jane Doe".into(),
+        lure: Uuid::from_bytes([1; 16]),
+        text: String::new(),
+    };
+    hear(&mut rig.bot, offer);
+    rig.status();
+    assert_eq!(page.event(), "event: requests\ndata: -\n");
+    // The request the rules accepted was request 1.
+    let listed = rig.send("/api/command", "perms\twaiting", true);
+    assert!(listed.starts_with("ok\t2\\t") && listed.contains("Jane Doe"), "{listed}");
+}
+
+#[test]
 fn pages_get_transactions_while_web_may_pay() {
     let mut rig = Rig::with(paying(&[Interface::Ctl, Interface::Web]), true);
     rig.bot.start_payments(&txlog::ReadBack::default(), wall_clock());

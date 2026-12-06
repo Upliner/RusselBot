@@ -35,14 +35,19 @@ Built:
   it, and the held placement with the enum `PlacementMode`, as the
   `placement` event carries them (see "The held placement"): likewise as
   typed values for a handler written in Rust, which no filter can read.
+- `Request` with every field of its table, `granted` among them, the enum
+  `RequestKind`, `Item` and `Experience`, as the `request` events carry
+  them: likewise as typed values for a handler written in Rust
+  (`events::Request`, `events::Asked`, `events::RequestKind`,
+  `events::Item`, `events::Experience`), which no filter can read.
 
 Not built: `float`, `amount`, `channel` and `list<T>`; the other enums;
 "Order and text"; casts; `$me` and `$nearby`; "Lists", the lists the bot
 keeps among them; `state` and `online` of an `Avatar`; `AvatarState`,
 `Vector` and `Sitting` as types a filter knows; `placement` and
 `distance` of an `Object`; `Location`, the held placement and
-`PlacementMode` as types a filter knows; `Item`, `Experience`, `Request`,
-`Dialog` and `Transaction`.
+`PlacementMode` as types a filter knows; `Item`, `Experience`, `Request`
+and `RequestKind` as types a filter knows; `Dialog` and `Transaction`.
 
 The types follow what the bot already keeps, not the handler examples of
 the sketch. Where the bot's own types disagree with each other (three
@@ -509,7 +514,8 @@ Something of the inventory, as far as an event tells of it.
 | `type` | `ItemType` | The asset type as `inventory` lists it: `notecard`, `object`, `folder`, ... (`inventory::type_name`) |
 
 In the code: `perms::Ask::Inventory` (`item`, `text`, `asset_type`),
-`session::InventoryOffer`, `inventory::Item`.
+`session::InventoryOffer`, `inventory::Item`. As a `request:inventory`
+event carries it: `events::Item`, whose `type` is the field `ty`.
 
 ### Experience
 
@@ -518,7 +524,8 @@ In the code: `perms::Ask::Inventory` (`item`, `text`, `asset_type`),
 | `uuid` | `uuid` | |
 | `name` | `string?` | Present once the grid has told it |
 
-In the code: `perms::Experience`.
+In the code: `perms::Experience`, and `events::Experience` as a
+`request:experience` event carries it.
 
 ## What waits for an answer
 
@@ -530,7 +537,7 @@ with a dialog. `request` events carry one, and it is the value `accept` and
 
 | Field | Type | Notes |
 |---|---|---|
-| `number` | `int` | The number `perms waiting` lists it by; `accept KIND #7` names it. Given when the request begins to wait |
+| `number` | `int` | The number `perms waiting` lists it by; `accept KIND #7` names it. Given when the request begins to wait, which every request does that RLV does not have the bot drop or accept: one the auto-accept rules accept has a number too |
 | `kind` | `RequestKind` | The kind as `perms` names it: `tp`, `tprequest`, `friend`, `inventory`, `group`, `anim`, `attach`, `controls`, `camera`, `experience`. `multiple` for a script that asks for several permissions at once |
 | `kinds` | `list<RequestKind>` | Every kind of the request: one, except for such a script. Never holds `multiple` |
 | `sender` | `Sender` | |
@@ -549,13 +556,17 @@ Fields of the subtypes:
 | | `fee` | `amount` | What joining costs, as the invitation says; `0` for none |
 | | `inviter_name` | `string` | The invitation names the inviter by name only |
 | `request:script` | `permissions` | `list<RequestKind>` | `anim`, `attach`, `controls`, `camera`: the same as `kinds`. `sender` is an `Object` |
+| | `granted` | `list<RequestKind>` | Those of `permissions` that RLV has the bot grant whatever a handler decides: `attach` and `controls` while `acceptpermission` is in force, and none otherwise |
 | `request:experience` | `experience` | `Experience` | `sender` is an `Object` |
 
 What the notes say of `sender` are narrowings in the sense of "Unions and
 subtypes": on `request:tp` it has the type `Avatar`.
 
 In the code: `perms::Request` (`sender`, `ask`, `seq`, `at`), `perms::Ask`,
-`perms::Kind`.
+`perms::Kind`. As an event carries it: `events::Request` (`time`,
+`number`, `kinds`, `sender`, `text`, `asked`), where `kind` and
+`permissions` are read off `kinds`, and `events::Asked` holds what a
+subtype adds.
 
 Three points of the code shape this type:
 

@@ -8,8 +8,10 @@
 
 use crate::autoreply::{format_duration, parse_duration};
 use crate::commands::{self, whom};
+use crate::perms;
 use crate::persist::SitState;
 use crate::rlv::Who;
+use russel_protocol::inventory;
 use russel_protocol::names::{full_name, Names};
 use russel_protocol::session::{Message, Source};
 use russel_protocol::surroundings::{Location, Sitting};
@@ -228,8 +230,8 @@ const PLACED: [Field; 2] = [has("type", Type::String), has("time", Type::Time)];
 
 /// Every name a handler can be made for with the `handler` command: the
 /// events, and the families that stand for the events below them. The
-/// `state`, `moved`, `teleport` and `placement` events are not among
-/// them: they are for handlers written in Rust.
+/// `state`, `moved`, `teleport`, `placement` and `request` events are not
+/// among them: they are for handlers written in Rust.
 static EVENTS: [EventDef; 7] = [
     EventDef { name: "im", fields: &IM },
     EventDef {
@@ -906,6 +908,174 @@ pub struct PlacementChange {
     pub sit: SitState,
 }
 
+/// Something of the inventory, as far as an event tells of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    /// The item or folder as it lies in the inventory, where the offer
+    /// says which: an avatar's does, an object's does not.
+    pub uuid: Option<Uuid>,
+    pub name: String,
+    /// The asset type as `inventory` names it: `notecard`, `object`,
+    /// `folder`. The documents call the field `type`.
+    pub ty: &'static str,
+}
+
+/// An experience a script asks the avatar to take part in.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Experience {
+    pub uuid: Uuid,
+    /// Its name, once the grid has told it.
+    pub name: Option<String>,
+}
+
+/// What a request asks for, as one value: its kind, or `multiple` for a
+/// script that asks for several permissions at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestKind {
+    One(perms::Kind),
+    Multiple,
+}
+
+impl RequestKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            RequestKind::One(kind) => kind.name(),
+            RequestKind::Multiple => "multiple",
+        }
+    }
+
+    /// The value of this bare name; none for a name outside the set.
+    pub fn parse(name: &str) -> Option<RequestKind> {
+        match name {
+            "multiple" => Some(RequestKind::Multiple),
+            name => perms::Kind::parse(name).map(RequestKind::One),
+        }
+    }
+}
+
+/// What a request asks for, with what its sort adds.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Asked {
+    /// A teleport offer.
+    Tp,
+    /// An avatar asks to be teleported to the bot's avatar.
+    TpRequest,
+    /// A friendship offer.
+    Friend,
+    /// An inventory offer of this item.
+    Inventory { item: Item },
+    /// An invitation into `group`. `fee` is what joining costs, 0 for
+    /// nothing; `inviter_name` the inviter as the invitation names it.
+    Group { group: Group, fee: u32, inviter_name: String },
+    /// A script asks for permissions. `granted` are those of them RLV
+    /// has the bot grant whatever a handler decides.
+    Script { granted: Vec<perms::Kind> },
+    /// A script asks the avatar to take part in an experience.
+    Experience { experience: Experience },
+}
+
+/// A request began to wait: `request:tp`, `request:tprequest`,
+/// `request:friend`, `request:inventory`, `request:group`,
+/// `request:script` or `request:experience`, by what it asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Request {
+    /// When it began to wait, in seconds since 1970.
+    pub time: u64,
+    /// The number it waits under, which `accept KIND #NUMBER` names.
+    pub number: u64,
+    /// Every kind of the request; one, but for a script that asks for
+    /// several.
+    pub kinds: Vec<perms::Kind>,
+    /// Who sent it: an avatar or an object. Absent only for an
+    /// invitation whose inviter the grid did not find.
+    pub sender: Option<Sender>,
+    /// What the offer or request says, where it says anything.
+    pub text: Option<String>,
+    pub asked: Asked,
+}
+
+impl Request {
+    /// The one kind of the request, or `multiple` when it has several.
+    pub fn kind(&self) -> RequestKind {
+        match self.kinds[..] {
+            [kind] => RequestKind::One(kind),
+            _ => RequestKind::Multiple,
+        }
+    }
+
+    /// The permissions a script asks for: the same as `kinds`.
+    pub fn permissions(&self) -> &[perms::Kind] {
+        &self.kinds
+    }
+
+    /// Who sent the request, as the operator log names them: an avatar
+    /// with its name and UUID, an object with its name, its UUID where
+    /// the request gives it, and its owner.
+    fn sender_words(&self) -> String {
+        let avatar = |avatar: &Avatar| whom(avatar.uuid, avatar.name.as_deref().unwrap_or_default());
+        // An invitation names its inviter, whether the grid found one.
+        if let Asked::Group { inviter_name, .. } = &self.asked {
+            return match &self.sender {
+                Some(Sender::Avatar(inviter)) => format!("{inviter_name} <{}>", inviter.uuid),
+                _ => inviter_name.clone(),
+            };
+        }
+        match &self.sender {
+            Some(Sender::Avatar(sender)) => avatar(sender),
+            Some(Sender::Object(object)) => {
+                let named = match object.uuid {
+                    Some(uuid) => format!("{} <{uuid}>", object.name),
+                    None => format!("the object \"{}\"", object.name),
+                };
+                let owner = match (&object.owner, &object.claimed_owner) {
+                    (Some(Owner::Avatar(owner)), _) if owner.name.is_some() => format!(" of {}", avatar(owner)),
+                    (Some(Owner::Avatar(owner)), _) => format!(" of the avatar {}", owner.uuid),
+                    (Some(Owner::Group(_)), _) => " of a group".to_string(),
+                    (None, Some(claimed)) => format!(", said to be of {claimed} (not confirmed)"),
+                    (None, None) => String::new(),
+                };
+                named + &owner
+            }
+            Some(Sender::System(system)) => system.name.clone(),
+            None => String::new(),
+        }
+    }
+
+    /// The request for the operator log: what it is, what it asks for
+    /// and who sent it.
+    pub fn describe(&self) -> String {
+        let sender = self.sender_words();
+        match &self.asked {
+            Asked::Tp => format!("teleport offer from {sender}"),
+            Asked::TpRequest => format!("request of {sender} to be teleported here"),
+            Asked::Friend => format!("friendship offer from {sender}"),
+            Asked::Inventory { item } => format!("inventory offer from {sender} ({} {})", item.ty, item.name),
+            Asked::Experience { experience } => {
+                let named = match &experience.name {
+                    Some(name) => format!("the experience \"{name}\" <{}>", experience.uuid),
+                    None => format!("the experience {}", experience.uuid),
+                };
+                format!("request from {sender} to take part in {named}")
+            }
+            Asked::Script { .. } => {
+                let kinds: Vec<&str> = self.kinds.iter().map(|kind| kind.name()).collect();
+                format!("permission request ({}) from {sender}", kinds.join(", "))
+            }
+            Asked::Group { group, fee, .. } => {
+                let into = match &group.name {
+                    Some(name) => format!("\"{name}\" <{}>", group.uuid),
+                    None => format!("the group {}", group.uuid),
+                };
+                let fee = match fee {
+                    0 => String::new(),
+                    fee => format!(", which costs L${fee} to join"),
+                };
+                format!("invitation from {sender} into {into}{fee}")
+            }
+        }
+    }
+}
+
 /// An event as it is handed to the handlers. One is made when it fires
 /// and handed on by reference, so the variants are not boxed to one size.
 #[allow(clippy::large_enum_variant)]
@@ -922,6 +1092,7 @@ pub enum Event {
     Placed {
         time: u64,
     },
+    Request(Request),
 }
 
 impl Event {
@@ -946,6 +1117,15 @@ impl Event {
             },
             Event::Placement(_) => "placement",
             Event::Placed { .. } => "placed",
+            Event::Request(request) => match request.asked {
+                Asked::Tp => "request:tp",
+                Asked::TpRequest => "request:tprequest",
+                Asked::Friend => "request:friend",
+                Asked::Inventory { .. } => "request:inventory",
+                Asked::Group { .. } => "request:group",
+                Asked::Script { .. } => "request:script",
+                Asked::Experience { .. } => "request:experience",
+            },
         }
     }
 
@@ -959,6 +1139,7 @@ impl Event {
             Event::Teleport(ended) => ended.time,
             Event::Placement(change) => change.time,
             Event::Placed { time } => *time,
+            Event::Request(request) => request.time,
         }
     }
 
@@ -987,7 +1168,7 @@ impl Event {
             ],
             Event::Placed { .. } => Vec::new(),
             // The table of the events has no types for what they carry.
-            Event::State(_) | Event::Moved(_) | Event::Teleport(_) | Event::Placement(_) => return None,
+            Event::State(_) | Event::Moved(_) | Event::Teleport(_) | Event::Placement(_) | Event::Request(_) => return None,
         };
         let mut all = vec![("type", Value::Text(self.name().to_string())), ("time", Value::Time(self.time()))];
         all.extend(fields);
@@ -1042,6 +1223,85 @@ pub fn sent_im(sent: &commands::SentIm, known: &dyn Fn(Uuid) -> Option<Names>, t
         auto: sent.auto,
         by: sent.by,
     })
+}
+
+/// What a `request` event carries of a request: its number and the time
+/// it began to wait, which are 0 until it does, and who sent it as far
+/// as the grid has confirmed. An owner the request only names is the
+/// object's `claimed_owner`, and an inviter the grid did not find leaves
+/// `sender` absent. `granted` are the kinds RLV has the bot grant.
+/// `known` gives the display name of an avatar the bot has looked up.
+pub fn request(request: &perms::Request, granted: &[perms::Kind], known: &dyn Fn(Uuid) -> Option<Names>) -> Request {
+    // The legacy name is the one the request or the grid gave for it.
+    let avatar = |uuid: Uuid, name: &str| Avatar {
+        uuid,
+        name: known_text(name),
+        display_name: known(uuid).and_then(|names| known_text(&names.display)),
+    };
+    let sender = match &request.sender {
+        perms::Sender::Avatar { id, name } => Some(Sender::Avatar(avatar(*id, name))),
+        perms::Sender::Inviter { name, id, .. } => id.map(|id| Sender::Avatar(avatar(id, name))),
+        perms::Sender::Object { id, name, owner } => {
+            let (owner, claimed_owner) = match owner {
+                perms::Owner::Avatar { id: Some(id), name } => {
+                    (Some(Owner::Avatar(avatar(*id, name.as_deref().unwrap_or_default()))), None)
+                }
+                // No avatar the grid has named by its UUID stands behind it.
+                perms::Owner::Avatar { id: None, name } => (None, name.as_deref().and_then(known_text)),
+                perms::Owner::Group(group) => (Some(Owner::Group(Group { uuid: *group, name: None })), None),
+                perms::Owner::Unconfirmed(name) => (None, known_text(name)),
+            };
+            Some(Sender::Object(Object {
+                uuid: *id,
+                name: name.clone(),
+                owner,
+                claimed_owner,
+            }))
+        }
+    };
+    let (text, asked) = match &request.ask {
+        perms::Ask::Tp { text, .. } => (known_text(text), Asked::Tp),
+        perms::Ask::TpRequest { text } => (known_text(text), Asked::TpRequest),
+        perms::Ask::Friend { text, .. } => (known_text(text), Asked::Friend),
+        perms::Ask::Inventory {
+            asset_type, text, item, ..
+        } => {
+            let item = Item {
+                uuid: *item,
+                name: text.clone(),
+                ty: inventory::type_name(*asset_type),
+            };
+            (None, Asked::Inventory { item })
+        }
+        perms::Ask::Script {
+            experience: Some(experience),
+            ..
+        } => {
+            let experience = Experience {
+                uuid: experience.id,
+                name: experience.name.clone(),
+            };
+            (None, Asked::Experience { experience })
+        }
+        perms::Ask::Script { .. } => (None, Asked::Script { granted: granted.to_vec() }),
+        perms::Ask::Group { group, fee, name, .. } => {
+            let group = Group {
+                uuid: *group,
+                name: name.clone(),
+            };
+            let inviter_name = request.inviter().map(|(name, _)| name.to_string()).unwrap_or_default();
+            let fee = u32::try_from(*fee).unwrap_or(0);
+            (None, Asked::Group { group, fee, inviter_name })
+        }
+    };
+    Request {
+        time: request.since(),
+        number: request.number(),
+        kinds: request.kinds(),
+        sender,
+        text,
+        asked,
+    }
 }
 
 /// What the tests of events, here and beside the handlers, make events
@@ -1156,7 +1416,7 @@ mod tests {
         for name in ["im", "im:avatar", "im:object", "im:system", "sent", "sent:im"] {
             assert!(event(name).is_some(), "{name}");
         }
-        for name in ["request:tp", "sent:chat", "chat", "im:", "", "IM"] {
+        for name in ["request", "request:tp", "request:script", "sent:chat", "chat", "im:", "", "IM"] {
             assert!(event(name).is_none(), "{name}");
         }
         let listed = event_names();
@@ -1740,5 +2000,427 @@ mod tests {
         assert_eq!(at(&placed, "type"), text("placed"));
         assert_eq!(at(&placed, "time"), Value::Time(1_700_000_000));
         assert_eq!(at(&placed, "sender"), Value::Absent);
+    }
+
+    // ------------------------------------------------------- requests
+
+    fn ball() -> Uuid {
+        Uuid::from_bytes([0xBA; 16])
+    }
+
+    fn builders() -> Uuid {
+        Uuid::from_bytes([0xB1; 16])
+    }
+
+    fn realms() -> Uuid {
+        Uuid::from_bytes([0xE1; 16])
+    }
+
+    fn janes_own() -> perms::Sender {
+        perms::Sender::Avatar {
+            id: jane(),
+            name: "Jane Doe".to_string(),
+        }
+    }
+
+    fn janes_owner() -> perms::Owner {
+        perms::Owner::Avatar {
+            id: Some(jane()),
+            name: Some("Jane Doe".to_string()),
+        }
+    }
+
+    fn ball_of(owner: perms::Owner) -> perms::Sender {
+        perms::Sender::Object {
+            id: Some(ball()),
+            name: "Dance Ball".to_string(),
+            owner,
+        }
+    }
+
+    fn tp(text: &str) -> perms::Ask {
+        perms::Ask::Tp {
+            lure: Uuid::nil(),
+            text: text.to_string(),
+        }
+    }
+
+    fn friend(text: &str) -> perms::Ask {
+        perms::Ask::Friend {
+            transaction: Uuid::nil(),
+            text: text.to_string(),
+        }
+    }
+
+    fn script(mask: i32, experience: Option<&str>) -> perms::Ask {
+        perms::Ask::Script {
+            object: ball(),
+            item: Uuid::nil(),
+            mask,
+            experience: experience.map(|name| perms::Experience {
+                id: realms(),
+                name: (!name.is_empty()).then(|| name.to_string()),
+            }),
+        }
+    }
+
+    fn notecard(item: Option<Uuid>, from_object: bool) -> perms::Ask {
+        perms::Ask::Inventory {
+            to: jane(),
+            from_object,
+            transaction: Uuid::nil(),
+            asset_type: inventory::ASSET_NOTECARD,
+            text: "Rules".to_string(),
+            item,
+        }
+    }
+
+    fn invitation(inviter: Option<Uuid>, group_name: Option<&str>, fee: i32) -> perms::Request {
+        let sender = perms::Sender::Inviter {
+            name: "Jane Doe".to_string(),
+            id: inviter,
+            group: builders(),
+        };
+        let ask = perms::Ask::Group {
+            group: builders(),
+            id: Uuid::nil(),
+            fee,
+            name: group_name.map(str::to_string),
+        };
+        perms::Request::new(sender, ask)
+    }
+
+    /// The request as its event carries it, RLV granting nothing.
+    fn carried(sender: perms::Sender, ask: perms::Ask) -> Request {
+        request(&perms::Request::new(sender, ask), &[], &nobody)
+    }
+
+    fn sent_by_object(carried: &Request) -> &Object {
+        match &carried.sender {
+            Some(Sender::Object(object)) => object,
+            other => panic!("no object: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_family_request_stands_for_the_seven_request_events() {
+        let asks = [
+            (tp(""), "request:tp"),
+            (perms::Ask::TpRequest { text: String::new() }, "request:tprequest"),
+            (friend(""), "request:friend"),
+            (notecard(None, false), "request:inventory"),
+            (script(0x10, None), "request:script"),
+            (script(0x1034, Some("")), "request:experience"),
+        ];
+        let mut names: Vec<&str> = Vec::new();
+        for (ask, name) in asks {
+            let event = Event::Request(carried(janes_own(), ask));
+            assert_eq!(event.name(), name);
+            names.push(name);
+        }
+        let event = Event::Request(request(&invitation(None, None, 0), &[], &nobody));
+        assert_eq!(event.name(), "request:group");
+        names.push("request:group");
+        for name in names {
+            assert!(covers("request", name) && covers(name, name), "{name}");
+            assert!(
+                !covers("request:t", name) && !covers("im", name) && !covers("moved", name),
+                "{name}"
+            );
+            // No handler can be made for it, and no filter can read it.
+            assert!(super::event(name).is_none(), "{name}");
+        }
+        assert!(!covers("request:tp", "request:tprequest") && !covers("request:tp", "request"));
+        assert!(super::event("request").is_none() && !event_names().contains("request"));
+        assert_eq!(event.record(), None);
+    }
+
+    #[test]
+    fn a_request_event_carries_its_number_and_the_time_it_began_to_wait() {
+        let mut waiting = perms::Waiting::default();
+        for avatar in 1..=7 {
+            let sender = perms::Sender::Avatar {
+                id: Uuid::from_bytes([avatar; 16]),
+                name: "Somebody".to_string(),
+            };
+            waiting.push(perms::Request::new(sender, tp("")));
+        }
+        let seventh = waiting.get(7).expect("request 7 waits");
+        let event = Event::Request(request(seventh, &[], &nobody));
+        let Event::Request(carried) = &event else { unreachable!() };
+        assert_eq!(carried.number, 7);
+        assert!(carried.time > 1_700_000_000 && event.time() == carried.time);
+        // One that has not begun to wait has neither.
+        let unnumbered = carried_tp("");
+        assert_eq!((unnumbered.number, unnumbered.time), (0, 0));
+    }
+
+    fn carried_tp(text: &str) -> Request {
+        carried(janes_own(), tp(text))
+    }
+
+    #[test]
+    fn a_request_event_carries_one_kind_or_several() {
+        // One kind.
+        let anim = carried(ball_of(janes_owner()), script(0x10, None));
+        assert_eq!(anim.kind(), RequestKind::One(perms::Kind::Anim));
+        assert_eq!(anim.kinds, [perms::Kind::Anim]);
+        assert_eq!(anim.permissions(), [perms::Kind::Anim]);
+        // Several kinds: `multiple`, which `kinds` never holds.
+        let both = carried(ball_of(janes_owner()), script(0x10 | 0x4, None));
+        assert_eq!(both.kind(), RequestKind::Multiple);
+        assert_eq!(both.kind().name(), "multiple");
+        assert_eq!(both.kinds, [perms::Kind::Anim, perms::Kind::Controls]);
+        assert_eq!(both.permissions(), both.kinds);
+        // The other sorts have their one kind.
+        assert_eq!(carried_tp("").kind(), RequestKind::One(perms::Kind::Tp));
+        assert_eq!(carried(janes_own(), friend("")).kind().name(), "friend");
+        let experience = carried(ball_of(janes_owner()), script(0x1034, Some("")));
+        assert_eq!(experience.kinds, [perms::Kind::Experience]);
+        assert_eq!(request(&invitation(None, None, 0), &[], &nobody).kinds, [perms::Kind::Group]);
+    }
+
+    #[test]
+    fn a_request_kind_is_a_kind_of_request_or_multiple() {
+        for kind in perms::Kind::ALL {
+            assert_eq!(RequestKind::parse(kind.name()), Some(RequestKind::One(kind)));
+            assert_eq!(RequestKind::One(kind).name(), kind.name());
+        }
+        assert_eq!(RequestKind::parse("multiple"), Some(RequestKind::Multiple));
+        // A name outside the set is no value of the type.
+        for name in ["money", "Tp", "script", ""] {
+            assert_eq!(RequestKind::parse(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_request_event_carries_what_the_request_says() {
+        let offered = carried(janes_own(), friend("hello there"));
+        assert_eq!(offered.text.as_deref(), Some("hello there"));
+        assert_eq!(carried_tp("Join me in Ahern").text.as_deref(), Some("Join me in Ahern"));
+        let asked = carried(
+            janes_own(),
+            perms::Ask::TpRequest {
+                text: "may I come over?".to_string(),
+            },
+        );
+        assert_eq!(asked.text.as_deref(), Some("may I come over?"));
+        // One that says nothing has no text.
+        assert_eq!(carried_tp("").text, None);
+        assert_eq!(carried(ball_of(janes_owner()), script(0x10, None)).text, None);
+    }
+
+    #[test]
+    fn an_inventory_offer_carries_its_item() {
+        // A notecard of an avatar, which says which item it is.
+        let item = Uuid::from_bytes([0x17; 16]);
+        let offered = carried(janes_own(), notecard(Some(item), false));
+        let Asked::Inventory { item: carried_item } = &offered.asked else {
+            panic!("{:?}", offered.asked)
+        };
+        assert_eq!((carried_item.name.as_str(), carried_item.ty), ("Rules", "notecard"));
+        assert_eq!(carried_item.uuid, Some(item));
+        assert!(matches!(&offered.sender, Some(Sender::Avatar(avatar)) if avatar.uuid == jane()));
+        // An object's offer does not say which, nor which object gives.
+        let vendor = perms::Sender::Object {
+            id: None,
+            name: "Vendor".to_string(),
+            owner: janes_owner(),
+        };
+        let offered = carried(vendor, notecard(None, true));
+        assert!(matches!(&offered.asked, Asked::Inventory { item } if item.uuid.is_none()));
+        let object = sent_by_object(&offered);
+        assert_eq!((object.uuid, object.name.as_str()), (None, "Vendor"));
+        assert!(matches!(&object.owner, Some(Owner::Avatar(owner)) if owner.uuid == jane()));
+        assert_eq!(object.claimed_owner, None);
+    }
+
+    #[test]
+    fn an_invitation_carries_its_group_its_fee_and_its_inviter() {
+        // An invitation with a fee, whose inviter the grid found.
+        let invited = request(&invitation(Some(jane()), Some("Builders"), 250), &[], &nobody);
+        let Asked::Group { group, fee, inviter_name } = &invited.asked else {
+            panic!("{:?}", invited.asked)
+        };
+        assert_eq!((group.uuid, group.name.as_deref()), (builders(), Some("Builders")));
+        assert_eq!((*fee, inviter_name.as_str()), (250, "Jane Doe"));
+        let Some(Sender::Avatar(inviter)) = &invited.sender else {
+            panic!("{:?}", invited.sender)
+        };
+        assert_eq!((inviter.uuid, inviter.name.as_deref()), (jane(), Some("Jane Doe")));
+        // The grid finds no avatar of that name: the name is all there is.
+        let invited = request(&invitation(None, None, 0), &[], &nobody);
+        assert_eq!(invited.sender, None);
+        let Asked::Group { group, fee, inviter_name } = &invited.asked else {
+            panic!("{:?}", invited.asked)
+        };
+        assert_eq!((group.name.as_deref(), *fee, inviter_name.as_str()), (None, 0, "Jane Doe"));
+    }
+
+    #[test]
+    fn an_experience_request_carries_the_experience() {
+        let named = carried(ball_of(janes_owner()), script(0x1034, Some("Linden Realms")));
+        let Asked::Experience { experience } = &named.asked else {
+            panic!("{:?}", named.asked)
+        };
+        assert_eq!((experience.uuid, experience.name.as_deref()), (realms(), Some("Linden Realms")));
+        // Until the grid has told the name there is none.
+        let unnamed = carried(ball_of(janes_owner()), script(0x1034, Some("")));
+        assert!(matches!(&unnamed.asked, Asked::Experience { experience } if experience.name.is_none()));
+    }
+
+    #[test]
+    fn an_objects_owner_is_there_only_when_the_grid_has_confirmed_it() {
+        // Owner confirmed.
+        let confirmed = carried(ball_of(janes_owner()), script(0x10, None));
+        let object = sent_by_object(&confirmed);
+        assert_eq!((object.uuid, object.name.as_str()), (Some(ball()), "Dance Ball"));
+        let Some(Owner::Avatar(owner)) = &object.owner else {
+            panic!("{:?}", object.owner)
+        };
+        assert_eq!((owner.uuid, owner.name.as_deref()), (jane(), Some("Jane Doe")));
+        assert_eq!(object.claimed_owner, None);
+        // Owner not confirmed: what the request names is claimed only.
+        let claimed = carried(ball_of(perms::Owner::Unconfirmed("Jane Doe".to_string())), script(0x10, None));
+        let object = sent_by_object(&claimed);
+        assert_eq!((&object.owner, object.claimed_owner.as_deref()), (&None, Some("Jane Doe")));
+        // A group that owns the object is its owner, and no avatar.
+        let deeded = carried(ball_of(perms::Owner::Group(builders())), script(0x10, None));
+        let object = sent_by_object(&deeded);
+        assert!(matches!(&object.owner, Some(Owner::Group(group)) if group.uuid == builders()));
+        assert_eq!(object.claimed_owner, None);
+        // An avatar is the sender of what an avatar sends.
+        for ask in [tp(""), friend(""), perms::Ask::TpRequest { text: String::new() }] {
+            let sent = carried(janes_own(), ask);
+            assert!(matches!(&sent.sender, Some(Sender::Avatar(avatar)) if avatar.uuid == jane()));
+        }
+    }
+
+    #[test]
+    fn a_requests_sender_has_a_display_name_when_the_bot_knows_it() {
+        let known = |id: Uuid| {
+            (id == jane()).then(|| Names {
+                legacy: "Somebody Else".to_string(),
+                display: "JD".to_string(),
+            })
+        };
+        let sent = request(&perms::Request::new(janes_own(), tp("")), &[], &known);
+        let Some(Sender::Avatar(avatar)) = &sent.sender else {
+            panic!("{:?}", sent.sender)
+        };
+        // The name is the one the request gave.
+        assert_eq!(
+            (avatar.name.as_deref(), avatar.display_name.as_deref()),
+            (Some("Jane Doe"), Some("JD"))
+        );
+    }
+
+    #[test]
+    fn a_script_request_says_which_permissions_rlv_grants() {
+        let both = perms::Request::new(ball_of(janes_owner()), script(0x10 | 0x4, None));
+        let carried = request(&both, &[perms::Kind::Controls], &nobody);
+        assert_eq!(carried.permissions(), [perms::Kind::Anim, perms::Kind::Controls]);
+        assert!(matches!(&carried.asked, Asked::Script { granted } if granted == &[perms::Kind::Controls]));
+        // Without RLV none is.
+        let carried = request(&both, &[], &nobody);
+        assert!(matches!(&carried.asked, Asked::Script { granted } if granted.is_empty()));
+    }
+
+    #[test]
+    fn a_request_reads_the_same_in_the_bots_lines_and_in_its_event() {
+        let (jane_id, ball_id) = (jane(), ball());
+        let vendor = |owner: perms::Owner| perms::Sender::Object {
+            id: None,
+            name: "Vendor".to_string(),
+            owner,
+        };
+        let nameless = perms::Sender::Avatar {
+            id: jane(),
+            name: String::new(),
+        };
+        let unnamed_owner = perms::Owner::Avatar {
+            id: Some(jane()),
+            name: None,
+        };
+        let cases: Vec<(perms::Request, String)> = vec![
+            // Every sort, of an avatar or of an object of an avatar.
+            (
+                perms::Request::new(janes_own(), tp("")),
+                format!("teleport offer from Jane Doe <{jane_id}>"),
+            ),
+            (
+                perms::Request::new(janes_own(), perms::Ask::TpRequest { text: String::new() }),
+                format!("request of Jane Doe <{jane_id}> to be teleported here"),
+            ),
+            (
+                perms::Request::new(janes_own(), friend("")),
+                format!("friendship offer from Jane Doe <{jane_id}>"),
+            ),
+            (
+                perms::Request::new(janes_own(), notecard(None, false)),
+                format!("inventory offer from Jane Doe <{jane_id}> (notecard Rules)"),
+            ),
+            (
+                perms::Request::new(ball_of(janes_owner()), script(0x10 | 0x4, None)),
+                format!("permission request (anim, controls) from Dance Ball <{ball_id}> of Jane Doe <{jane_id}>"),
+            ),
+            (
+                perms::Request::new(ball_of(janes_owner()), script(0x1034, Some("Linden Realms"))),
+                format!(
+                    "request from Dance Ball <{ball_id}> of Jane Doe <{jane_id}> to take part in the experience \"Linden Realms\" <{}>",
+                    realms()
+                ),
+            ),
+            (
+                perms::Request::new(ball_of(janes_owner()), script(0x1034, Some(""))),
+                format!(
+                    "request from Dance Ball <{ball_id}> of Jane Doe <{jane_id}> to take part in the experience {}",
+                    realms()
+                ),
+            ),
+            (
+                invitation(Some(jane()), Some("Builders"), 250),
+                format!(
+                    "invitation from Jane Doe <{jane_id}> into \"Builders\" <{}>, which costs L$250 to join",
+                    builders()
+                ),
+            ),
+            // Every form of sender.
+            (
+                invitation(None, None, 0),
+                format!("invitation from Jane Doe into the group {}", builders()),
+            ),
+            (perms::Request::new(nameless, tp("")), format!("teleport offer from {jane_id}")),
+            (
+                perms::Request::new(ball_of(unnamed_owner.clone()), script(0x10, None)),
+                format!("permission request (anim) from Dance Ball <{ball_id}> of the avatar {jane_id}"),
+            ),
+            (
+                perms::Request::new(ball_of(perms::Owner::Group(builders())), script(0x10, None)),
+                format!("permission request (anim) from Dance Ball <{ball_id}> of a group"),
+            ),
+            (
+                perms::Request::new(ball_of(perms::Owner::Unconfirmed("Jane Doe".to_string())), script(0x10, None)),
+                format!("permission request (anim) from Dance Ball <{ball_id}>, said to be of Jane Doe (not confirmed)"),
+            ),
+            (
+                perms::Request::new(vendor(unnamed_owner), notecard(None, true)),
+                format!("inventory offer from the object \"Vendor\" of the avatar {jane_id} (notecard Rules)"),
+            ),
+            (
+                perms::Request::new(vendor(janes_owner()), notecard(None, true)),
+                format!("inventory offer from the object \"Vendor\" of Jane Doe <{jane_id}> (notecard Rules)"),
+            ),
+            (
+                perms::Request::new(vendor(perms::Owner::Group(builders())), notecard(None, true)),
+                "inventory offer from the object \"Vendor\" of a group (notecard Rules)".to_string(),
+            ),
+        ];
+        for (asked, text) in cases {
+            assert_eq!(asked.describe(), text);
+            assert_eq!(request(&asked, &[], &nobody).describe(), text);
+            // The sender's own words are the ones the lists show.
+            assert!(text.contains(&asked.sender.to_string()), "{text}: {}", asked.sender);
+        }
     }
 }

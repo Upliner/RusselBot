@@ -7,10 +7,10 @@
 use crate::avatars::{self, Seen};
 use crate::config::DEFAULT_REQUESTTP_TIMEOUT;
 use crate::control::{ImType, PermsRequest, Request, Response};
-use crate::events::{MoveKind, SentBy};
+use crate::events::{self, MoveKind, SentBy};
 use crate::friends::Friends;
 use crate::handler::Standing;
-use crate::perms::{self, Ask, Kind, Owner, Rules};
+use crate::perms::{self, Ask, Kind, Owner};
 use crate::persist::Location;
 use crate::profile::Profile;
 use crate::reconciler::same_region;
@@ -221,6 +221,20 @@ pub struct Move {
     pub to: Option<Location>,
     /// What a `sit` command names; none for the ground.
     pub object: Option<Uuid>,
+}
+
+/// A request that began to wait: the bot hands its event to the
+/// handlers, and the operator log says that it waits once they have
+/// acted, if it still does.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Arrival {
+    /// The number the request waits under.
+    pub number: u64,
+    /// The `request` event of it.
+    pub event: events::Event,
+    /// What the operator log says became of it, if it stays: that it
+    /// waits, and why where there is a reason.
+    words: String,
 }
 
 /// How the operator log marks the operator's commands.
@@ -518,6 +532,8 @@ struct Filing {
     /// The `accept` or `decline` command that waits for it; nobody for a
     /// request the bot accepts by itself.
     reply: Option<Sender<Response>>,
+    /// Whose command that is.
+    origin: Origin,
     /// The request is being declined.
     decline: bool,
     deadline: Instant,
@@ -547,7 +563,7 @@ struct Befriending {
 /// What a friendship offer says when the command gives no message.
 const FRIEND_TEXT: &str = "Will you be my friend?";
 
-/// What a request still needs to be known before the rules can decide it.
+/// What a request still needs to be known before it begins to wait.
 #[derive(Debug, PartialEq)]
 enum Needs {
     /// Who owns this object.
@@ -775,12 +791,17 @@ pub struct Commands {
     /// The avatars the bot has exchanged instant messages with in this
     /// session: a message to one of them starts no conversation.
     talking: HashSet<Uuid>,
-    /// Which requests are accepted without the operator.
-    rules: Rules,
-    /// The requests that were not, and can still be accepted on command.
+    /// The requests that wait, and can be accepted on command.
     requests: perms::Waiting,
-    /// Requests the rules cannot decide before the grid has said who is
-    /// behind them.
+    /// The requests that began to wait since `take_arrivals` was last
+    /// asked, in their order.
+    arrivals: Vec<Arrival>,
+    /// The numbers of the requests that wait again since `take_put_back`
+    /// was last asked, as the `accept` of a handler could not be carried
+    /// out after all.
+    put_back: Vec<u64>,
+    /// Requests that do not begin to wait before the grid has said who
+    /// is behind them.
     undecided: Vec<Undecided>,
     /// Inventory offers being accepted, by the id of the inventory job
     /// that finds their folder.
@@ -869,10 +890,37 @@ pub fn take_refusals() -> Vec<String> {
     REFUSALS.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
 }
 
-fn refuse(tag: &str, what: &str, reply: &Sender<Response>, reason: String) {
+#[cfg(any(test, feature = "testing"))]
+thread_local! {
+    /// The lines written to the operator log by this thread's tests: the
+    /// bot's own doing and what its handlers wrote, in the order they
+    /// were written.
+    static LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The lines of the bot's own doing and of its handlers that were
+/// written to the operator log since this was last asked, on this
+/// thread, in the order they were written.
+#[cfg(any(test, feature = "testing"))]
+pub fn take_log() -> Vec<String> {
+    LOG.with(|lines| std::mem::take(&mut *lines.borrow_mut()))
+}
+
+/// Takes down a line that went to the operator log, for `take_log`.
+#[cfg(any(test, feature = "testing"))]
+pub(crate) fn logged(line: &str) {
+    LOG.with(|lines| lines.borrow_mut().push(line.to_string()));
+}
+
+/// Writes to the operator log that a command was refused, and why.
+pub(crate) fn log_refusal(tag: &str, what: &str, reason: &str) {
     crate::info!("{tag}: {what} refused: {reason}");
     #[cfg(any(test, feature = "testing"))]
     REFUSALS.with(|lines| lines.borrow_mut().push(format!("{tag}: {what} refused: {reason}")));
+}
+
+fn refuse(tag: &str, what: &str, reply: &Sender<Response>, reason: String) {
+    log_refusal(tag, what, &reason);
     // The client may have gone away; the command is settled either way.
     let _ = reply.send(Response::Error(reason));
 }
@@ -906,8 +954,9 @@ impl Commands {
             offer_timeout,
             asked: HashMap::new(),
             talking: HashSet::new(),
-            rules: Rules::default(),
             requests: perms::Waiting::default(),
+            arrivals: Vec::new(),
+            put_back: Vec::new(),
             undecided: Vec::new(),
             filing: HashMap::new(),
             befriending: HashMap::new(),
@@ -950,10 +999,13 @@ impl Commands {
     }
 
     /// Writes a line of the bot's own doing to the operator log.
-    fn tell(&mut self, line: String) {
+    pub(crate) fn tell(&mut self, line: String) {
         crate::info!("{line}");
         #[cfg(any(test, feature = "testing"))]
-        self.told.push(line);
+        {
+            logged(&line);
+            self.told.push(line);
+        }
     }
 
     /// The lines written to the operator log since this was last asked.
@@ -2843,12 +2895,7 @@ impl Commands {
         }
     }
 
-    // ------------------------------------------- requests and their rules
-
-    /// The auto-accept rules the bot starts with: the config's.
-    pub fn set_rules(&mut self, rules: Rules) {
-        self.rules = rules;
-    }
+    // --------------------------------------------- requests that wait
 
     /// A login succeeded: the page asks for the waiting requests again.
     pub fn requests_session_began(&mut self) {
@@ -2861,48 +2908,25 @@ impl Commands {
         self.requests.take_changed()
     }
 
-    /// `perms autoaccept`, `perms revoke`, `perms status` and `perms
-    /// waiting`. None of them needs the grid.
+    /// One line for every request that waits, oldest first, as `perms
+    /// status` prints them after the rules.
+    pub fn requests_status(&self) -> Vec<String> {
+        self.requests.status()
+    }
+
+    /// `perms waiting`, which needs no grid. The rules are a handler's:
+    /// `perms autoaccept`, `perms revoke` and `perms status` are answered
+    /// there, and never get here from the control socket.
     fn perms(&mut self, request: PermsRequest) -> Result<Done, String> {
-        let (kind, who, add) = match request {
-            PermsRequest::Status => {
-                let mut lines = vec![self.rules.status()];
-                lines.extend(self.requests.status());
-                return Ok(Done::Answer(Some(lines.join("\n"))));
-            }
+        match request {
             PermsRequest::Waiting => {
                 let listing = self.requests.listing();
-                return Ok(Done::Answer((!listing.is_empty()).then_some(listing)));
+                Ok(Done::Answer((!listing.is_empty()).then_some(listing)))
             }
-            PermsRequest::Autoaccept { kind, who } => (kind, who, true),
-            PermsRequest::Revoke { kind, who } => (kind, who, false),
-        };
-        let kind = parse_kind(&kind)?;
-        let is_all = |who: &String| who.trim().eq_ignore_ascii_case("all");
-        let changes = match &who[..] {
-            [] => return Err("say whom: `all`, or avatars' names and UUIDs".to_string()),
-            [all] if is_all(all) => vec![match add {
-                true => self.rules.autoaccept_all(kind),
-                false => self.rules.revoke_all(kind),
-            }],
-            who if who.iter().any(is_all) => {
-                return Err("`all` stands alone: it cannot be given together with a name or a UUID".to_string())
+            PermsRequest::Autoaccept { .. } | PermsRequest::Revoke { .. } | PermsRequest::Status => {
+                Err("not a command for the grid".to_string())
             }
-            who => {
-                // All of them are read before any of them changes a rule.
-                let entries = who.iter().map(|who| perms::Entry::parse(who)).collect::<Result<Vec<_>, _>>()?;
-                let change = |entry| match add {
-                    true => self.rules.autoaccept(kind, entry),
-                    false => self.rules.revoke(kind, entry),
-                };
-                entries.into_iter().map(change).collect()
-            }
-        };
-        let lines: Vec<String> = changes.into_iter().map(|change| change.line).collect();
-        for line in &lines {
-            self.tell(format!("control: perms: {line}"));
         }
-        Ok(Done::Answer(Some(lines.join("\n"))))
     }
 
     /// `accept KIND [WHO]`: accepts the request of that kind that came
@@ -2934,6 +2958,8 @@ impl Commands {
             }
             // Said when the answer has gone out.
             Ok(Done::Parked) if matches!(kind, Kind::Inventory | Kind::Friend) => {}
+            // A handler says in its own words what it accepted.
+            Ok(_) if self.origin.quiet() => {}
             Ok(_) => self.tell(format!("control: accept {kind}: {}: accepted", request.describe())),
         }
         done
@@ -2984,6 +3010,7 @@ impl Commands {
                 let filing = Filing {
                     request,
                     reply: Some(reply.clone()),
+                    origin: self.origin,
                     decline: true,
                     deadline: now + inventory::LIMIT,
                 };
@@ -3057,7 +3084,8 @@ impl Commands {
                 let granted = perms::permission_names(*mask);
                 Ok(Done::Answer(Some(format!("granted {}: {granted}", request.sender))))
             }
-            Ask::Group { .. } => self.accept_invitation_by_itself(request, grid, now),
+            // An invitation has its own command, which may pay its fee.
+            Ask::Group { .. } => Err("an invitation is accepted with `accept group`".to_string()),
             // An offer, as `sendtp` without a message makes it.
             Ask::TpRequest { .. } => {
                 let perms::Sender::Avatar { id, .. } = &request.sender else {
@@ -3089,6 +3117,7 @@ impl Commands {
         let filing = Filing {
             request: request.clone(),
             reply: reply.cloned(),
+            origin: self.origin,
             decline: false,
             deadline,
         };
@@ -3114,7 +3143,11 @@ impl Commands {
     fn filed(&mut self, filing: Filing, sent: Result<(), String>) {
         let command = filing.command();
         let Filing {
-            request, reply, decline, ..
+            request,
+            reply,
+            origin,
+            decline,
+            ..
         } = filing;
         let what = request.describe();
         let kind = request.kinds().first().map_or("", |kind| kind.name());
@@ -3126,7 +3159,10 @@ impl Commands {
                     (true, false) => "declined",
                     (false, _) => "accepted",
                 };
-                self.tell(format!("control: {command} {kind}: {what}: {done}"));
+                // A handler says in its own words what it accepted.
+                if !origin.quiet() {
+                    self.tell(format!("control: {command} {kind}: {what}: {done}"));
+                }
                 let answer = match (request.offered(), decline, moved) {
                     (Some(offered), false, _) => format!("accepted {offered} from {}", request.sender),
                     (Some(offered), true, true) => format!("declined {offered} from {}, and moved it to the Trash", request.sender),
@@ -3135,22 +3171,27 @@ impl Commands {
                 };
                 let _ = reply.send(Response::Ok(Some(answer)));
             }
-            (Ok(()), None) => self.tell(format!("{what}: accepted by itself")),
+            (Ok(()), None) => self.tell(format!("{what}: accepted")),
             (Err(reason), Some(reply)) => {
+                // What a handler's `accept` left waiting, the log says
+                // once the handler has said why.
+                if matches!(origin, Origin::Handler(_)) && !decline {
+                    self.put_back.push(request.number());
+                }
                 self.requests.push(request);
-                refuse(CONTROL, command, &reply, reason);
+                refuse_from(origin, command, &reply, reason);
             }
-            (Err(reason), None) => self.wait(request, &format!("cannot be accepted now: {reason}")),
+            (Err(reason), None) => self.wait(request, &format!("cannot be accepted now: {reason}"), &[]),
         }
     }
 
-    /// Accepts a request if the rules say so, and otherwise leaves it to
-    /// the operator.
+    /// A request has been read, and who is behind it is known as far as
+    /// it will be. RLV has its say first: a script's request it bars is
+    /// dropped, and one that asks only for what `acceptpermission` grants
+    /// is accepted here. Every other request begins to wait: for the
+    /// handlers, which are handed its event, and for the operator.
     fn decide<G: Grid>(&mut self, request: perms::Request, grid: Option<&mut G>, now: Instant) {
-        let mut kinds = request.kinds();
-        // RLV comes before the rules: it may drop the request, hold the
-        // avatar on its seat, or grant what the rules would not.
-        let (barred, granted) = match grid.as_deref() {
+        let (barred, grants) = match grid.as_deref() {
             Some(grid) => {
                 let limits = Origin::Bot.limits(grid.restrictions());
                 (Commands::barred(&request, limits, grid.sitting()), limits.grants_permissions())
@@ -3161,43 +3202,102 @@ impl Commands {
         if let Some(refusal) = barred.as_ref().filter(|_| script) {
             return self.tell(format!("{}: dropped: {}", request.describe(), refusal.short()));
         }
-        if granted && script {
-            kinds.retain(|kind| !matches!(kind, Kind::Attach | Kind::Controls));
+        // What RLV has the bot grant, nobody is asked about.
+        let kinds = request.kinds();
+        let mut granted = Vec::new();
+        if grants && script {
+            granted = kinds.clone();
+            granted.retain(|kind| matches!(kind, Kind::Attach | Kind::Controls));
         }
-        // An invitation that costs L$ is never accepted by itself.
-        if let Some(fee) = request.fee() {
-            return self.wait(request, &format!("waits, as joining costs L${fee}"));
-        }
-        if let Err(kind) = self.rules.decide(&kinds, &request) {
-            let why = match kinds.len() {
-                1 => "waits".to_string(),
-                _ => format!("waits, as {kind} is not auto-accepted for it"),
+        if !granted.is_empty() && granted.len() == kinds.len() {
+            let done = match grid {
+                Some(grid) => self.accept(&request, None, grid, now),
+                None => Err(NOT_CONNECTED.to_string()),
             };
-            return self.wait(request, &why);
+            return match done {
+                Ok(_) => self.tell(format!("{}: accepted for RLV, which holds `acceptpermission`", request.describe())),
+                Err(reason) => self.wait(request, &format!("cannot be accepted now: {reason}"), &granted),
+            };
         }
-        let done = match (grid, barred) {
-            (_, Some(refusal)) => Err(refusal.short()),
-            (Some(grid), None) => self.accept(&request, None, grid, now),
-            (None, None) => Err(NOT_CONNECTED.to_string()),
+        // An invitation that costs L$ waits for `accept group --pay`.
+        let why = match request.fee() {
+            Some(fee) => format!("waits, as joining costs L${fee}"),
+            None => "waits".to_string(),
         };
-        match done {
-            // Said when the answer has gone out.
-            Ok(Done::Parked) => {}
-            Ok(_) => self.tell(format!("{}: accepted by itself", request.describe())),
-            Err(reason) => self.wait(request, &format!("cannot be accepted now: {reason}")),
-        }
+        self.wait(request, &why, &granted);
     }
 
-    /// Keeps a request for `accept`, and says so.
-    fn wait(&mut self, request: perms::Request, why: &str) {
-        self.tell(format!("{}: {why}; `{}` accepts it", request.describe(), request.accept_command()));
-        if let Some(oldest) = self.requests.push(request) {
+    /// Keeps a request for `accept`. One that begins to wait with it is
+    /// an arrival: the bot hands its event to the handlers, and the line
+    /// that says it waits is written after them (see `tell_arrival`).
+    /// `granted` are the kinds of it that RLV has the bot grant.
+    fn wait(&mut self, request: perms::Request, why: &str, granted: &[Kind]) {
+        // One that waited before keeps its number, and is no arrival.
+        let again = request.number() != 0;
+        if again {
+            self.tell(format!("{}: {why}; `{}` accepts it", request.describe(), request.accept_command()));
+        }
+        let forgotten = self.requests.push(request);
+        let number = self.requests.last_number();
+        if let Some(stored) = self.requests.get(number).filter(|_| !again) {
+            let request = events::request(stored, granted, &|id| self.names_of(id));
+            self.arrivals.push(Arrival {
+                number,
+                event: events::Event::Request(request),
+                words: why.to_string(),
+            });
+        }
+        if let Some(oldest) = forgotten {
             self.tell(format!("{}: forgotten, too many requests wait", oldest.describe()));
         }
     }
 
+    /// The requests that began to wait since this was last asked, in
+    /// their order: each is an event for the handlers.
+    pub fn take_arrivals(&mut self) -> Vec<Arrival> {
+        std::mem::take(&mut self.arrivals)
+    }
+
+    /// The numbers of the requests that wait again since this was last
+    /// asked, as a handler's `accept` could not be carried out after
+    /// all: the handler says why, and then the log says that they wait.
+    pub fn take_put_back(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.put_back)
+    }
+
+    /// Writes to the operator log that the request with this number
+    /// waits, and the command that accepts it, if it does.
+    pub fn tell_waits(&mut self, number: u64) {
+        let Some(request) = self.requests.get(number) else {
+            return;
+        };
+        let line = format!("{}: waits; `{}` accepts it", request.describe(), request.accept_command());
+        self.tell(line);
+    }
+
+    /// Whether the request with this number waits.
+    pub fn request_waits(&self, number: u64) -> bool {
+        self.requests.get(number).is_some()
+    }
+
+    /// Writes the line of an arrival to the operator log, if its request
+    /// still waits: what it is, what became of it, and the command that
+    /// accepts it.
+    pub fn tell_arrival(&mut self, arrival: &Arrival) {
+        let Some(request) = self.requests.get(arrival.number) else {
+            return;
+        };
+        let line = format!(
+            "{}: {}; `{}` accepts it",
+            request.describe(),
+            arrival.words,
+            request.accept_command()
+        );
+        self.tell(line);
+    }
+
     /// An avatar offers the bot a teleport. One the bot asked for recently
-    /// is accepted; any other is for the rules to decide.
+    /// is accepted, and so is one RLV has the bot accept; any other waits.
     pub fn teleport_offer<G: Grid>(&mut self, from: Uuid, name: &str, lure: Uuid, text: &str, grid: Option<&mut G>, now: Instant) {
         let full_name = name.split_whitespace().collect::<Vec<_>>().join(" ");
         if !full_name.is_empty() {
@@ -3249,13 +3349,13 @@ impl Commands {
                 });
                 self.tell(format!("{}: accepted for RLV, which holds `accepttp`", request.describe()));
             }
-            (Err(reason), _) => self.wait(request, &format!("cannot be accepted now: {reason}")),
+            (Err(reason), _) => self.wait(request, &format!("cannot be accepted now: {reason}"), &[]),
         }
     }
 
     /// An avatar asks to be teleported to the bot's avatar. RLV may drop
     /// the request, or have the bot answer it with an offer; otherwise it
-    /// is for the rules to decide, and waits when they leave it.
+    /// waits.
     pub fn teleport_requested<G: Grid>(&mut self, from: Uuid, name: &str, text: &str, grid: Option<&mut G>, now: Instant) {
         let who = whom(from, name.trim());
         let full_name = name.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -3291,8 +3391,8 @@ impl Commands {
         }
     }
 
-    /// An avatar offers the bot's avatar friendship: for the rules to
-    /// decide. `transaction` is what the answer names.
+    /// An avatar offers the bot's avatar friendship, which waits.
+    /// `transaction` is what the answer names.
     pub fn friendship_offered<G: Grid>(
         &mut self,
         from: Uuid,
@@ -3322,7 +3422,7 @@ impl Commands {
             (true, true) => perms::Sender::Object {
                 id: None,
                 name,
-                owner: Owner::Group,
+                owner: Owner::Group(offer.from),
             },
             (true, false) => perms::Sender::Object {
                 id: None,
@@ -3359,7 +3459,7 @@ impl Commands {
 
     /// A script asks the avatar for permissions. The request names its
     /// owner as text only, which may as well be a group's name: before
-    /// the rules decide, the simulator is asked who owns the object, and,
+    /// it begins to wait, the simulator is asked who owns the object, and,
     /// for a request made for an experience, the grid what that is called.
     #[allow(clippy::too_many_arguments)]
     pub fn permission_request<G: Grid>(
@@ -3470,7 +3570,7 @@ impl Commands {
                 _ => None,
             };
             *slot = match owner.is_nil() || owner == group {
-                true => Owner::Group,
+                true => Owner::Group(group),
                 false => Owner::Avatar {
                     id: Some(owner),
                     name: claimed,
@@ -4473,10 +4573,6 @@ mod tests {
         Uuid::from_bytes([9; 16])
     }
 
-    fn group() -> Uuid {
-        Uuid::from_bytes([0x66; 16])
-    }
-
     /// The script in an object: one per object here.
     fn script_of(object: Uuid) -> Uuid {
         Uuid::from_u128(object.as_u128() ^ 0xFF)
@@ -4497,30 +4593,10 @@ mod tests {
     }
 
     impl Rig {
-        fn perms(&mut self, command: &str, kind: &str, who: &[&str]) -> Receiver<Response> {
-            let (kind, who) = (kind.to_string(), Rig::words(who));
-            self.command(Request::Perms(match command {
-                "autoaccept" => PermsRequest::Autoaccept { kind, who },
-                _ => PermsRequest::Revoke { kind, who },
-            }))
-        }
-
-        fn allow(&mut self, kind: &str, who: &[&str]) {
-            ok(&self.perms("autoaccept", kind, who));
-            self.told();
-        }
-
-        fn perms_status(&mut self) -> Vec<String> {
-            let status = ok(&self.command(Request::Perms(PermsRequest::Status))).unwrap();
-            status.lines().map(str::to_string).collect()
-        }
-
-        /// The requests that wait, as `perms status` shows them.
+        /// The requests that wait, as `perms status` shows them after
+        /// the rules.
         fn waiting(&mut self) -> Vec<String> {
-            self.perms_status()
-                .into_iter()
-                .filter(|line| line.starts_with("waiting:"))
-                .collect()
+            self.commands.requests_status()
         }
 
         /// A script in `object`, which says Jane Doe owns it, asks.
@@ -4593,41 +4669,6 @@ mod tests {
     }
 
     #[test]
-    fn a_teleport_offer_from_a_listed_avatar_is_accepted_by_itself() {
-        let mut rig = Rig::new();
-        rig.allow("tp", &["Jane Doe"]);
-        rig.offer(jane(), "Jane Doe", lure(1));
-        assert_eq!(rig.calls(), [Call::AcceptTp(lure(1))]);
-        assert!(rig.commands.take_manual(), "as a command that moves the avatar");
-        assert_eq!(
-            rig.told(),
-            [format!("teleport offer from Jane Doe <{}>: accepted by itself", jane())]
-        );
-        assert_eq!(rig.waiting(), [] as [&str; 0]);
-
-        // Anybody else's waits, and the bot stays as it is.
-        rig.offer(john(), "John Roe", lure(5));
-        assert_eq!(rig.calls(), []);
-        assert!(!rig.commands.take_manual());
-        assert_eq!(
-            rig.told(),
-            [format!(
-                "teleport offer from John Roe <{}>: waits; `rslbot ctl accept tp` accepts it",
-                john()
-            )]
-        );
-        assert_eq!(rig.waiting(), [format!("waiting: tp from John Roe <{}>", john())]);
-
-        // A rule made later does not accept what waits already.
-        rig.allow("tp", &["John Roe"]);
-        assert_eq!(rig.calls(), []);
-        assert!(!rig.commands.take_manual());
-        assert_eq!(rig.waiting().len(), 1);
-        rig.accept("tp", None);
-        assert_eq!(rig.calls(), [Call::AcceptTp(lure(5))]);
-    }
-
-    #[test]
     fn accept_tp_takes_the_latest_offer_or_the_named_avatars() {
         let mut rig = Rig::new();
         assert_eq!(error(&rig.accept("tp", None)), "no teleport offer waits");
@@ -4662,193 +4703,8 @@ mod tests {
     }
 
     #[test]
-    fn an_exception_does_not_stop_an_offer_the_bot_asked_for() {
-        let mut rig = Rig::new();
-        rig.allow("tp", &["all"]);
-        ok(&rig.perms("revoke", "tp", &["Jane Doe"]));
-        rig.command(Request::AskTp {
-            to: jane().to_string(),
-            message: String::new(),
-        });
-        rig.calls();
-        rig.told();
-        rig.offer(jane(), "Jane Doe", lure(1));
-        assert_eq!(rig.calls(), [Call::AcceptTp(lure(1))]);
-        assert_eq!(
-            rig.told(),
-            [format!("teleport offer from Jane Doe <{}>: accepted, as requested", jane())]
-        );
-        // Unasked, the exception holds, and everyone else is accepted.
-        rig.offer(jane(), "Jane Doe", lure(2));
-        assert_eq!(rig.calls(), []);
-        rig.offer(john(), "John Roe", lure(5));
-        assert_eq!(rig.calls(), [Call::AcceptTp(lure(5))]);
-    }
-
-    #[test]
-    fn an_offer_the_rules_accept_waits_when_it_cannot_be_accepted_now() {
-        let mut rig = Rig::new();
-        rig.allow("tp", &["all"]);
-        rig.grid.offline = true;
-        rig.offer(jane(), "Jane Doe", lure(1));
-        assert!(!rig.commands.take_manual());
-        let told = rig.told();
-        assert!(
-            told[0].contains("cannot be accepted now") && told[0].contains("`rslbot ctl accept tp`"),
-            "{told:?}"
-        );
-        rig.grid.offline = false;
-        rig.accept("tp", None);
-        assert_eq!(rig.calls(), [Call::AcceptTp(lure(1))]);
-    }
-
-    #[test]
-    fn a_permission_request_is_decided_once_the_owner_is_known() {
-        let mut rig = Rig::new();
-        rig.allow("anim", &["Jane Doe"]);
-        rig.asks(ball(), ANIM);
-        // First the simulator is asked who owns the object.
-        assert_eq!(rig.calls(), [Call::OwnerOf(ball())]);
-        assert_eq!(rig.commands.next_deadline(), Some(rig.now + LOOKUP_LIMIT));
-        assert_eq!(rig.told(), [] as [&str; 0]);
-        rig.owned(ball(), jane(), Uuid::nil());
-        assert_eq!(rig.calls(), [Call::Grant(ball(), script_of(ball()), ANIM)]);
-        assert_eq!(
-            rig.told(),
-            [format!(
-                "permission request (anim) from Dance Ball <{}> of Jane Doe <{}>: accepted by itself",
-                ball(),
-                jane()
-            )]
-        );
-        assert!(!rig.commands.take_manual(), "nothing moved the avatar");
-        assert_eq!(rig.commands.next_deadline(), None);
-
-        // The owner's UUID does as well as the name, for another kind.
-        rig.allow("attach", &[&jane().to_string()]);
-        rig.janes_asks(other_ball(), ATTACH);
-        assert_eq!(rig.calls(), [Call::Grant(other_ball(), script_of(other_ball()), ATTACH)]);
-        // And the object's own UUID, whoever owns it.
-        rig.allow("controls", &[&ball().to_string()]);
-        rig.asks(ball(), CONTROLS);
-        rig.owned(ball(), john(), Uuid::nil());
-        assert!(rig.calls().contains(&Call::Grant(ball(), script_of(ball()), CONTROLS)));
-    }
-
-    #[test]
-    fn a_group_with_an_avatars_name_is_not_the_avatar() {
-        let mut rig = Rig::new();
-        rig.allow("anim", &["Jane Doe", &jane().to_string()]);
-        // Deeded: no owner, or the group as the owner.
-        for owner in [Uuid::nil(), group()] {
-            rig.asks(ball(), ANIM);
-            rig.owned(ball(), owner, group());
-            assert_eq!(rig.calls(), [Call::OwnerOf(ball())], "nothing is granted");
-            let told = rig.told();
-            assert!(told[0].contains(&format!("Dance Ball <{}> of a group: waits", ball())), "{told:?}");
-        }
-        // Set to a group and owned by an avatar is the avatar's.
-        rig.asks(other_ball(), ANIM);
-        rig.owned(other_ball(), jane(), group());
-        assert!(rig.calls().contains(&Call::Grant(other_ball(), script_of(other_ball()), ANIM)));
-    }
-
-    #[test]
-    fn without_the_simulators_word_only_the_object_itself_matches() {
-        let mut rig = Rig::new();
-        rig.allow("anim", &["Jane Doe"]);
-        rig.asks(ball(), ANIM);
-        rig.calls();
-        rig.now += LOOKUP_LIMIT - Duration::from_millis(1);
-        rig.decide_late();
-        assert_eq!(rig.waiting(), [] as [&str; 0], "still undecided");
-        rig.now += Duration::from_millis(1);
-        rig.decide_late();
-        assert_eq!(rig.calls(), []);
-        let told = rig.told();
-        assert!(told[0].contains("said to be of Jane Doe (not confirmed): waits"), "{told:?}");
-        assert_eq!(rig.waiting().len(), 1);
-        // An answer that comes after all changes nothing.
-        rig.owned(ball(), jane(), Uuid::nil());
-        assert_eq!(rig.calls(), []);
-
-        // The object's UUID needs no owner.
-        rig.allow("anim", &[&other_ball().to_string()]);
-        rig.asks(other_ball(), ANIM);
-        rig.calls();
-        rig.now += LOOKUP_LIMIT;
-        rig.decide_late();
-        assert_eq!(rig.calls(), [Call::Grant(other_ball(), script_of(other_ball()), ANIM)]);
-
-        // A simulator that cannot be asked: decided at once, the same way.
-        rig.grid.offline = true;
-        rig.asks(other_ball(), ANIM);
-        assert_eq!(rig.commands.next_deadline(), None);
-        assert!(rig.told().last().unwrap().contains("cannot be accepted now"));
-    }
-
-    #[test]
-    fn a_request_with_two_kinds_is_accepted_whole_or_waits_whole() {
-        let mut rig = Rig::new();
-        rig.allow("anim", &["all"]);
-        rig.janes_asks(ball(), ANIM | CONTROLS);
-        assert_eq!(rig.calls(), [], "neither permission is granted");
-        let told = rig.told();
-        assert!(
-            told[0].contains("permission request (anim, controls)")
-                && told[0].contains("waits, as controls is not auto-accepted for it; `rslbot ctl accept anim` accepts it"),
-            "{told:?}"
-        );
-        assert_eq!(
-            rig.waiting(),
-            [format!(
-                "waiting: anim, controls from Dance Ball <{}> of Jane Doe <{}>",
-                ball(),
-                jane()
-            )]
-        );
-
-        // Found under either kind; accepting grants everything it asked.
-        let answer = rig.accept("controls", None);
-        assert_eq!(rig.calls(), [Call::Grant(ball(), script_of(ball()), ANIM | CONTROLS)]);
-        assert_eq!(
-            ok(&answer),
-            Some(format!(
-                "granted Dance Ball <{}> of Jane Doe <{}>: take controls, trigger animations",
-                ball(),
-                jane()
-            ))
-        );
-        assert!(!rig.commands.take_manual());
-        assert_eq!(error(&rig.accept("anim", None)), "no request of kind `anim` waits");
-
-        // With both kinds auto-accepted the request is.
-        rig.allow("controls", &["all"]);
-        rig.janes_asks(ball(), ANIM | CONTROLS);
-        assert_eq!(rig.calls(), [Call::Grant(ball(), script_of(ball()), ANIM | CONTROLS)]);
-    }
-
-    #[test]
-    fn an_exception_is_not_accepted_under_all_or_under_its_owner() {
-        let mut rig = Rig::new();
-        rig.allow("anim", &["all"]);
-        ok(&rig.perms("revoke", "anim", &[&ball().to_string()]));
-        rig.janes_asks(ball(), ANIM);
-        assert_eq!(rig.calls(), []);
-        rig.janes_asks(other_ball(), ANIM);
-        assert_eq!(rig.calls(), [Call::Grant(other_ball(), script_of(other_ball()), ANIM)]);
-        // Taken off the exceptions, it is accepted again.
-        rig.allow("anim", &[&ball().to_string()]);
-        rig.janes_asks(ball(), ANIM);
-        assert_eq!(rig.calls(), [Call::Grant(ball(), script_of(ball()), ANIM)]);
-    }
-
-    #[test]
     fn a_request_for_money_is_never_accepted() {
         let mut rig = Rig::new();
-        for kind in ["anim", "attach", "controls", "camera"] {
-            rig.allow(kind, &["all"]);
-        }
         rig.asks(ball(), 0x2 | ANIM);
         assert_eq!(rig.calls(), [], "not even the owner is asked for");
         let told = rig.told();
@@ -4883,9 +4739,9 @@ mod tests {
         // Another object's is another request.
         rig.janes_asks(other_ball(), ANIM);
         assert_eq!(rig.waiting().len(), 2);
-        // A newer request that is accepted closes the one that waited, and
-        // so does one that can never be.
-        rig.allow("attach", &["all"]);
+        // A newer request that RLV has the bot accept closes the one that
+        // waited, and so does one that can never be.
+        rig.hold(&["acceptpermission"]);
         rig.janes_asks(ball(), ATTACH);
         assert_eq!(rig.calls(), [Call::Grant(ball(), script_of(ball()), ATTACH)]);
         assert_eq!(rig.waiting().len(), 1);
@@ -4961,27 +4817,6 @@ mod tests {
     }
 
     #[test]
-    fn an_inventory_offer_is_accepted_into_the_folder_for_its_type() {
-        let mut rig = Rig::new();
-        rig.allow("inventory", &["all"]);
-        rig.gives(jane(), "Jane Doe", false, false, 1);
-        // Nothing is answered before the folder is known.
-        assert_eq!(rig.calls(), []);
-        assert_eq!(rig.told(), [] as [&str; 0]);
-        rig.files();
-        assert_eq!(rig.calls(), [Call::AcceptInventory(jane(), false, transaction(1), notecards())]);
-        assert_eq!(
-            rig.told(),
-            [format!(
-                "inventory offer from Jane Doe <{}> (notecard Rules): accepted by itself",
-                jane()
-            )]
-        );
-        assert!(!rig.commands.take_manual());
-        assert_eq!(rig.waiting(), [] as [&str; 0]);
-    }
-
-    #[test]
     fn an_inventory_offer_that_waits_asks_the_grid_nothing_until_it_is_accepted() {
         let mut rig = Rig::new();
         for byte in 1..=3 {
@@ -5020,18 +4855,12 @@ mod tests {
     #[test]
     fn an_offer_whose_folder_cannot_be_found_keeps_waiting() {
         let mut rig = Rig::new();
-        rig.allow("inventory", &["all"]);
-        // No inventory service: nothing is answered, and the log says why.
+        // No inventory service: the command is refused, and the offer
+        // waits on.
         rig.grid.no_inventory = true;
         rig.gives(jane(), "Jane Doe", false, false, 1);
-        assert_eq!(rig.calls(), []);
-        let told = rig.told();
-        assert!(
-            told[0].contains(&format!("cannot be accepted now: {}", inventory::NO_SERVICE))
-                && told[0].contains("`rslbot ctl accept inventory` accepts it"),
-            "{told:?}"
-        );
         assert_eq!(error(&rig.accept("inventory", None)), inventory::NO_SERVICE);
+        assert_eq!(rig.calls(), []);
         assert_eq!(rig.waiting().len(), 1);
 
         // The grid does not answer the command's question.
@@ -5042,11 +4871,12 @@ mod tests {
         assert!(error(&answer).contains("did not say within 50 s which folder"));
         assert_eq!(rig.calls(), []);
         assert_eq!(rig.waiting().len(), 1);
-
-        // Nor the bot's own, for an offer it was about to accept.
+        // Or says that it cannot.
         rig.gives(john(), "John Roe", false, false, 2);
+        let answer = rig.accept("inventory", None);
         let (id, _) = rig.job();
         rig.answer(id, Err(Failed::Reason("the inventory request failed".to_string())));
+        assert_eq!(error(&answer), "the inventory request failed");
         assert_eq!(rig.calls(), []);
         assert_eq!(rig.waiting().len(), 2);
         // A worker that never answers is given up on.
@@ -5057,86 +4887,15 @@ mod tests {
         assert_eq!(rig.waiting().len(), 2);
         // A change of simulator while the folder is looked for.
         rig.gives(john(), "John Roe", false, false, 3);
+        let answer = rig.accept("inventory", None);
         rig.commands.simulator_changed();
+        assert!(matches!(answer.try_recv(), Ok(Response::Error(_))));
         assert_eq!(rig.waiting().len(), 3);
         // And the end of the session, which also ends the waiting.
         let answer = rig.accept("inventory", None);
         rig.commands.session_lost();
         assert!(error(&answer).contains("session was lost"));
         assert_eq!(rig.waiting(), [] as [&str; 0]);
-    }
-
-    #[test]
-    fn an_objects_offer_is_matched_by_its_owner() {
-        let mut rig = Rig::new();
-        rig.allow("inventory", &["Jane Doe"]);
-        // The offer names the owner by UUID: the name is looked up first.
-        rig.gives(jane(), "Vendor", true, false, 1);
-        assert_eq!(rig.commands.take_name_lookups(), [jane()]);
-        assert_eq!(rig.commands.take_name_lookups(), Vec::<Uuid>::new(), "asked for once");
-        assert!(rig.grid.jobs.is_empty());
-        assert_eq!(rig.commands.next_deadline(), Some(rig.now + LOOKUP_LIMIT));
-        rig.janes_name();
-        rig.files();
-        assert_eq!(rig.calls(), [Call::AcceptInventory(jane(), true, transaction(1), notecards())]);
-        assert_eq!(
-            rig.told(),
-            [format!(
-                "inventory offer from the object \"Vendor\" of Jane Doe <{}> (notecard Rules): accepted by itself",
-                jane()
-            )]
-        );
-
-        // A name the grid does not give in time: the offer waits.
-        rig.gives(jane(), "Vendor", true, false, 2);
-        rig.now += LOOKUP_LIMIT;
-        rig.decide_late();
-        assert!(rig.grid.jobs.is_empty());
-        assert_eq!(
-            rig.waiting(),
-            [format!(
-                "waiting: inventory from the object \"Vendor\" of the avatar {}: notecard Rules",
-                jane()
-            )]
-        );
-        // Nor one the grid says it does not know, or cannot look up.
-        rig.gives(jane(), "Vendor", true, false, 3);
-        rig.commands.names_resolved(&[], &[jane()], Some(&mut rig.grid), rig.now);
-        rig.gives(jane(), "Vendor", true, false, 4);
-        rig.commands.names_failed(&[jane()], Some(&mut rig.grid), rig.now);
-        assert_eq!(rig.waiting().len(), 3);
-        assert!(rig.grid.jobs.is_empty());
-        // The operator can still name the owner by UUID.
-        rig.accept("inventory", Some(&jane().to_string()));
-        rig.files();
-        assert_eq!(rig.calls(), [Call::AcceptInventory(jane(), true, transaction(4), notecards())]);
-    }
-
-    #[test]
-    fn an_objects_offer_is_also_matched_by_its_owners_uuid() {
-        let mut rig = Rig::new();
-        rig.allow("inventory", &[&jane().to_string(), &ball().to_string()]);
-        // The name is asked for all the same; the UUID does without it.
-        rig.gives(jane(), "Vendor", true, false, 1);
-        assert_eq!(rig.commands.take_name_lookups(), [jane()]);
-        rig.commands.names_failed(&[jane()], Some(&mut rig.grid), rig.now);
-        rig.files();
-        assert_eq!(rig.calls(), [Call::AcceptInventory(jane(), true, transaction(1), notecards())]);
-        // The UUID of an object stands for nobody who gives inventory.
-        rig.gives(john(), "Dance Ball", true, false, 2);
-        rig.commands.take_name_lookups();
-        rig.commands.names_failed(&[john()], Some(&mut rig.grid), rig.now);
-        assert!(rig.grid.jobs.is_empty());
-        // A group's object has no avatar to look up, and is matched by
-        // nothing but `all`.
-        rig.gives(jane(), "Vendor", true, true, 3);
-        assert_eq!(rig.commands.take_name_lookups(), Vec::<Uuid>::new());
-        assert!(rig.grid.jobs.is_empty());
-        assert_eq!(rig.waiting().len(), 2);
-        rig.allow("inventory", &["all"]);
-        rig.gives(group(), "Vendor", true, true, 4);
-        rig.files();
-        assert_eq!(rig.calls(), [Call::AcceptInventory(group(), true, transaction(4), notecards())]);
     }
 
     #[test]
@@ -5177,148 +4936,6 @@ mod tests {
         assert_eq!(rig.commands.next_deadline(), None);
         rig.commands.session_lost();
         assert_eq!(rig.waiting(), [] as [&str; 0]);
-    }
-
-    #[test]
-    fn perms_commands_change_the_rules_and_warn_when_nothing_changes() {
-        let mut rig = Rig::new();
-        let object = "01234567-9abc-defe-dcba-987654321000";
-        let added = rig.perms("autoaccept", "inventory", &[object, "Avatar1"]);
-        assert_eq!(
-            ok(&added),
-            Some(format!("inventory: {object} is auto-accepted\ninventory: Avatar1 is auto-accepted"))
-        );
-        assert_eq!(
-            rig.told(),
-            [
-                format!("control: perms: inventory: {object} is auto-accepted"),
-                "control: perms: inventory: Avatar1 is auto-accepted".to_string()
-            ]
-        );
-        assert_eq!(rig.perms_status()[1], format!("inventory: {object}, Avatar1"));
-        // Already there: a warning, and still a success.
-        assert_eq!(
-            ok(&rig.perms("autoaccept", "inventory", &["Avatar1"])),
-            Some("warning: Avatar1 was auto-accepted for inventory already".to_string())
-        );
-        assert_eq!(rig.perms_status()[1], format!("inventory: {object}, Avatar1"));
-
-        // Revoking one, then one that is not there, then everything.
-        assert_eq!(
-            ok(&rig.perms("revoke", "inventory", &[object])),
-            Some(format!("inventory: {object} is not auto-accepted any more"))
-        );
-        assert_eq!(
-            ok(&rig.perms("revoke", "inventory", &[object])),
-            Some(format!("warning: {object} was not auto-accepted for inventory already"))
-        );
-        assert_eq!(
-            ok(&rig.perms("revoke", "inventory", &["all"])),
-            Some("inventory: nothing is auto-accepted any more".to_string())
-        );
-        assert_eq!(rig.perms_status()[1], "inventory: none");
-        rig.told();
-
-        // Everyone, and then an exception to it.
-        assert_eq!(
-            ok(&rig.perms("autoaccept", "anim", &["all"])),
-            Some("anim: everyone is auto-accepted".to_string())
-        );
-        ok(&rig.perms("revoke", "anim", &[object]));
-        assert_eq!(rig.perms_status()[2], format!("anim: all except {object}"));
-        ok(&rig.perms("autoaccept", "anim", &[object]));
-        assert_eq!(rig.perms_status()[2], "anim: all");
-        ok(&rig.perms("revoke", "anim", &["all"]));
-        assert_eq!(
-            rig.told().last().unwrap(),
-            "control: perms: anim: nothing is auto-accepted any more"
-        );
-    }
-
-    #[test]
-    fn malformed_perms_commands_change_nothing() {
-        let mut rig = Rig::new();
-        let unknown = error(&rig.perms("autoaccept", "money", &["all"]));
-        assert!(
-            unknown.contains("`money` is no kind of request") && unknown.contains("`tp`, `inventory`"),
-            "{unknown}"
-        );
-        assert!(error(&rig.perms("autoaccept", "anim", &["all", "Avatar1"])).contains("`all` stands alone"));
-        assert!(error(&rig.perms("revoke", "anim", &["Avatar1", "All"])).contains("`all` stands alone"));
-        // One bad name: the good one before it is not added either.
-        assert!(error(&rig.perms("autoaccept", "anim", &["Avatar1", "Jane van Doe"])).contains("neither a UUID nor"));
-        assert!(error(&rig.perms("autoaccept", "anim", &[])).contains("say whom"));
-        assert_eq!(
-            rig.perms_status(),
-            [
-                "tp: none",
-                "inventory: none",
-                "anim: none",
-                "attach: none",
-                "controls: none",
-                "camera: none",
-                "group: none",
-                "tprequest: none",
-                "friend: none",
-                "experience: none"
-            ]
-        );
-        assert!(!rig.commands.take_manual());
-    }
-
-    #[test]
-    fn perms_commands_need_no_session() {
-        let mut commands = Commands::default();
-        let now = Instant::now();
-        let run = |commands: &mut Commands, request| {
-            let (reply, answer) = mpsc::channel();
-            commands.handle(request, reply, None::<&mut FakeGrid>, now);
-            ok(&answer).unwrap()
-        };
-        let added = run(
-            &mut commands,
-            Request::Perms(PermsRequest::Autoaccept {
-                kind: "tp".to_string(),
-                who: vec!["Jane Doe".to_string()],
-            }),
-        );
-        assert_eq!(added, "tp: Jane Doe is auto-accepted");
-        let status = run(&mut commands, Request::Perms(PermsRequest::Status));
-        assert!(status.starts_with("tp: Jane Doe\ninventory: none\n"), "{status}");
-        assert_eq!(status.lines().count(), 10);
-        // The rules outlive a session.
-        commands.session_lost();
-        assert!(run(&mut commands, Request::Perms(PermsRequest::Status)).starts_with("tp: Jane Doe\n"));
-    }
-
-    #[test]
-    fn the_configs_rules_are_what_the_bot_starts_with() {
-        let mut rig = Rig::new();
-        let mut rules = Rules::default();
-        rules.set_rule(Kind::Tp, perms::Rule::List(vec![perms::Entry::parse("Jane Doe").unwrap()]));
-        rules.set_rule(Kind::Anim, perms::Rule::All);
-        rules.set_exceptions(
-            Kind::Anim,
-            vec![perms::Entry::parse("01234567-9abc-defe-dcba-987654321000").unwrap()],
-        );
-        rig.commands.set_rules(rules);
-        assert_eq!(
-            rig.perms_status(),
-            [
-                "tp: Jane Doe",
-                "inventory: none",
-                "anim: all except 01234567-9abc-defe-dcba-987654321000",
-                "attach: none",
-                "controls: none",
-                "camera: none",
-                "group: none",
-                "tprequest: none",
-                "friend: none",
-                "experience: none"
-            ]
-        );
-        rig.offer(jane(), "Jane Doe", lure(1));
-        assert_eq!(rig.calls(), [Call::AcceptTp(lure(1))]);
     }
 
     // --------------------------------------------------------------- touch
@@ -6167,7 +5784,13 @@ mod tests {
     // ---------------------------------------------- attaches that come late
 
     impl Rig {
+        /// The lines written to the operator log since the last call.
+        /// No handler acts here: a request that began to wait stays,
+        /// and its line is among them.
         fn told(&mut self) -> Vec<String> {
+            for arrival in self.commands.take_arrivals() {
+                self.commands.tell_arrival(&arrival);
+            }
             std::mem::take(&mut self.commands.told)
         }
 
@@ -7368,7 +6991,6 @@ mod tests {
     #[test]
     fn tplure_drops_the_offers_it_forbids() {
         let mut rig = Rig::new();
-        rig.commands.set_rules(Rules::default());
         rig.hold(&["tplure"]);
         rig.offer(jane(), "Jane Doe", lure(0x71));
         assert_eq!(rig.calls(), []);
@@ -7459,25 +7081,6 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_does_not_take_a_seated_avatar_off_a_seat_unsit_holds() {
-        let mut rig = Rig::new();
-        ok(&rig.command(Request::Perms(PermsRequest::Autoaccept {
-            kind: "tp".into(),
-            who: vec!["all".into()],
-        })));
-        rig.hold(&["unsit"]);
-        rig.grid.sitting = Sitting::Object;
-        rig.offer(jane(), "Jane Doe", lure(0x71));
-        assert_eq!(rig.calls(), []);
-        assert!(!rig.commands.take_manual());
-        assert_eq!(rig.waiting().len(), 1);
-        // And under `tplure` the rule accepts nothing: the offer is dropped.
-        rig.hold(&["tplure"]);
-        rig.offer(john(), "John Roe", lure(0x72));
-        assert_eq!(rig.waiting().len(), 1);
-    }
-
-    #[test]
     fn requests_to_be_teleported_here_are_answered_or_dropped_for_rlv() {
         let mut rig = Rig::new();
         // Without RLV's say they are for the rules, and wait when those
@@ -7520,25 +7123,35 @@ mod tests {
         rig.hold(&["acceptpermission"]);
         rig.janes_asks(ball(), ATTACH | CONTROLS);
         assert_eq!(rig.calls(), [Call::Grant(ball(), script_of(ball()), ATTACH | CONTROLS)]);
-        // The other kinds still follow their rules.
+        assert_eq!(
+            rig.told(),
+            [format!(
+                "permission request (attach, controls) from Dance Ball <{}> of Jane Doe <{}>: \
+                 accepted for RLV, which holds `acceptpermission`",
+                ball(),
+                jane()
+            )]
+        );
+        // The other kinds are not RLV's to grant: such a request waits
+        // whole.
         rig.janes_asks(other_ball(), CONTROLS | ANIM);
         assert_eq!(rig.calls(), []);
         assert_eq!(rig.waiting().len(), 1);
-        // The rules themselves are what they were.
+        // One that cannot be granted now waits after all.
+        rig.grid.offline = true;
+        rig.asks(ball(), CONTROLS);
+        let told = rig.told();
         assert!(
-            rig.perms_status().iter().any(|line| line.starts_with("controls: none")),
-            "{:?}",
-            rig.perms_status()
+            told.last()
+                .is_some_and(|line| line.contains("cannot be accepted now") && line.contains("`rslbot ctl accept controls`")),
+            "{told:?}"
         );
+        assert_eq!(rig.waiting().len(), 2);
     }
 
     #[test]
     fn denypermission_drops_requests_for_attach_and_controls() {
         let mut rig = Rig::new();
-        ok(&rig.command(Request::Perms(PermsRequest::Autoaccept {
-            kind: "attach".into(),
-            who: vec!["all".into()],
-        })));
         rig.hold(&["denypermission", "acceptpermission"]);
         rig.janes_asks(ball(), ATTACH);
         assert_eq!(rig.calls(), []);
@@ -8970,69 +8583,6 @@ mod tests {
     }
 
     #[test]
-    fn a_friendship_offer_is_accepted_by_rule_and_the_latest_of_an_avatar_is_kept() {
-        let mut rig = Rig::new();
-        // Nothing is accepted by itself before a `perms` command says so.
-        assert!(rig.perms_status().contains(&"friend: none".to_string()));
-        rig.allow("friend", &["Ann Poe"]);
-        rig.befriends(ann(), "Ann Poe", 0x41);
-        rig.finds(inventory::ASSET_CALLING_CARD, calling_cards());
-        assert_eq!(
-            rig.calls(),
-            [Call::AnswerFriendship(ann(), transaction(0x41), calling_cards(), true)]
-        );
-        assert_eq!(
-            rig.told(),
-            [format!("friendship offer from Ann Poe <{}>: accepted by itself", ann())]
-        );
-        assert!(rig.grid.friends.is_friend(ann()));
-        assert!(!rig.commands.take_manual());
-        // Whoever is not listed waits, with the later of two offers.
-        rig.befriends(john(), "John Roe", 0x42);
-        rig.befriends(john(), "John Roe", 0x43);
-        assert_eq!(rig.calls(), []);
-        assert_eq!(rig.waiting().len(), 1);
-        rig.accept("friend", None);
-        rig.finds(inventory::ASSET_CALLING_CARD, calling_cards());
-        assert_eq!(
-            rig.calls(),
-            [Call::AnswerFriendship(john(), transaction(0x43), calling_cards(), true)]
-        );
-    }
-
-    #[test]
-    fn a_friendship_offer_is_not_accepted_without_the_calling_cards_folder() {
-        let mut rig = Rig::new();
-        rig.allow("friend", &["all"]);
-        // No inventory service: the offer the rule accepts waits.
-        rig.grid.no_inventory = true;
-        rig.befriends(ann(), "Ann Poe", 0x41);
-        assert_eq!(rig.calls(), []);
-        let told = rig.told();
-        assert!(
-            told.len() == 1 && told[0].contains("cannot be accepted now") && told[0].contains(inventory::NO_SERVICE),
-            "{told:?}"
-        );
-        assert_eq!(rig.waiting().len(), 1);
-        // And the command is refused, and leaves it waiting.
-        assert!(error(&rig.accept("friend", None)).contains(inventory::NO_SERVICE));
-        assert_eq!((rig.calls(), rig.waiting().len()), (vec![], 1));
-        // A grid that has no such folder, or does not say in time.
-        rig.grid.no_inventory = false;
-        let answer = rig.accept("friend", None);
-        let (id, _) = rig.job();
-        rig.answer(id, Err(Failed::Reason("the inventory has no Calling Cards folder".into())));
-        assert!(error(&answer).contains("no Calling Cards folder"));
-        assert_eq!((rig.calls(), rig.waiting().len()), (vec![], 1));
-        let answer = rig.accept("friend", None);
-        rig.now += inventory::LIMIT + JOB_GRACE;
-        rig.commands.tick(rig.now);
-        assert!(error(&answer).contains("did not say within"));
-        assert_eq!(rig.waiting().len(), 1);
-        assert!(!rig.grid.friends.is_friend(ann()));
-    }
-
-    #[test]
     fn a_request_to_be_teleported_waits_and_accepting_it_offers_the_teleport() {
         let mut rig = Rig::new();
         rig.asks_to_come(jane(), "Jane Doe");
@@ -9047,18 +8597,7 @@ mod tests {
         assert_eq!(rig.waiting(), [] as [&str; 0]);
         assert!(!rig.commands.take_manual(), "the bot's avatar goes nowhere");
 
-        // By rule, for those it lists.
-        rig.allow("tprequest", &["Jane Doe"]);
-        rig.told();
-        rig.asks_to_come(jane(), "Jane Doe");
-        assert_eq!(rig.calls(), [Call::OfferTp(jane(), "Join me in Home".into())]);
-        assert_eq!(
-            rig.told(),
-            [format!(
-                "request of Jane Doe <{}> to be teleported here: accepted by itself",
-                jane()
-            )]
-        );
+        // Another avatar's waits as well.
         rig.asks_to_come(john(), "John Roe");
         assert_eq!(rig.calls(), []);
         assert_eq!(rig.waiting().len(), 1);
@@ -9087,8 +8626,7 @@ mod tests {
     #[test]
     fn rlv_comes_before_the_rules_of_requests_to_be_teleported() {
         let mut rig = Rig::new();
-        // Dropped under the restriction `tprequest`, whatever the rule.
-        rig.allow("tprequest", &["all"]);
+        // Dropped under the restriction `tprequest`.
         rig.hold(&["tprequest"]);
         rig.told();
         rig.asks_to_come(jane(), "Jane Doe");
@@ -9096,14 +8634,12 @@ mod tests {
         let told = rig.told();
         assert!(told.len() == 1 && told[0].contains("dropped: tprequest"), "{told:?}");
         assert_eq!(rig.waiting(), [] as [&str; 0]);
-        // Answered for `accepttprequest`, whatever the rule.
+        // Answered for `accepttprequest`.
         rig.lift_all();
-        ok(&rig.perms("revoke", "tprequest", &["all"]));
         rig.hold(&["accepttprequest"]);
         rig.asks_to_come(jane(), "Jane Doe");
         assert_eq!(rig.calls(), [Call::OfferTp(jane(), "Join me in Home".into())]);
         assert_eq!(rig.waiting(), [] as [&str; 0]);
-        assert!(rig.perms_status().contains(&"tprequest: none".to_string()));
         // A restriction set while a request waits neither drops it nor
         // keeps it from being accepted or declined.
         rig.lift_all();
@@ -9162,37 +8698,20 @@ mod tests {
     #[test]
     fn an_experience_request_is_decided_by_the_experience_and_without_its_name() {
         let mut rig = Rig::new();
-        rig.allow("experience", &[&realms().to_string()]);
         rig.invites_into(ball(), EXPERIENCE, realms());
         rig.calls();
-        // Neither the owner nor the name comes within the limit.
+        // Neither the owner nor the name comes within the limit: it
+        // begins to wait with what is known.
         rig.now += LOOKUP_LIMIT;
         rig.decide_late();
-        assert_eq!(rig.calls(), [Call::Grant(ball(), script_of(ball()), EXPERIENCE)]);
+        assert_eq!(rig.calls(), []);
         let told = rig.told();
         assert!(
-            told.len() == 1 && told[0].contains(&format!("the experience {}", realms())) && told[0].ends_with("accepted by itself"),
+            told.len() == 1 && told[0].contains(&format!("the experience {}", realms())) && told[0].contains(": waits; "),
             "{told:?}"
         );
-        // The name takes no part: an experience named as a listed avatar is not that avatar.
-        ok(&rig.perms("revoke", "experience", &["all"]));
-        rig.allow("experience", &["Linden Realms"]);
-        rig.invites_into(other_ball(), EXPERIENCE, realms());
-        rig.owned(other_ball(), jane(), Uuid::nil());
-        rig.named(realms(), Some("Linden Realms"));
-        assert!(!rig.calls().iter().any(|call| matches!(call, Call::Grant(..))));
-        assert_eq!(rig.waiting().len(), 1);
-        // The object's owner does, as for any script.
-        rig.allow("experience", &["Jane Doe"]);
-        rig.invites_into(other_ball(), EXPERIENCE, realms());
-        rig.owned(other_ball(), jane(), Uuid::nil());
-        rig.named(realms(), Some("Linden Realms"));
-        assert!(rig
-            .calls()
-            .contains(&Call::Grant(other_ball(), script_of(other_ball()), EXPERIENCE)));
-        assert_eq!(rig.waiting(), [] as [&str; 0]);
 
-        // A simulator without the service: decided once the owner is known,
+        // A simulator without the service: it waits once the owner is known,
         // and shown by the experience's UUID.
         let mut rig = Rig::new();
         rig.grid.no_experiences = true;
@@ -9449,17 +8968,178 @@ mod tests {
         assert_eq!(rig.calls(), [Call::AcceptInventory(john(), false, transaction(5), notecards())]);
         let left: Vec<String> = rig.waiting_lines().iter().map(|fields| fields[0].clone()).collect();
         assert_eq!(left, ["1", "3"]);
-        // A request the bot accepts by itself has no number: the next to wait has the next.
-        rig.allow("tp", &["Jane Doe"]);
+        // One RLV has the bot accept never waits and has no number: the next to wait has the next.
+        rig.hold(&[&format!("accepttp:{}", jane())]);
         rig.offer(jane(), "Jane Doe", lure(1));
         rig.offer(john(), "John Roe", lure(2));
         assert_eq!(rig.waiting_lines().last().unwrap()[0], "4");
+        rig.lift_all();
         // After the session's end the numbers go on, and the old ones name nothing.
         rig.commands.session_lost();
         assert_eq!(rig.waiting_lines(), [] as [Vec<String>; 0]);
         rig.offer(john(), "John Roe", lure(3));
         assert_eq!(rig.waiting_lines()[0][0], "5");
         assert!(error(&rig.accept("tp", Some("#4"))).contains("no request #4 of kind `tp` waits"));
+    }
+
+    // ----------------------------------------------- requests that arrive
+
+    impl Rig {
+        /// The requests that began to wait since the last call, as their
+        /// events carry them.
+        fn arrived(&mut self) -> Vec<events::Request> {
+            let arrivals = self.commands.take_arrivals();
+            arrivals
+                .into_iter()
+                .map(|arrival| match arrival.event {
+                    events::Event::Request(request) => {
+                        assert_eq!(request.number, arrival.number);
+                        request
+                    }
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn every_reader_of_a_request_leaves_one_arrival() {
+        let mut rig = Rig::new();
+        // A teleport offer.
+        rig.offer(jane(), "Jane Doe", lure(1));
+        let arrived = rig.arrived();
+        assert_eq!(arrived.len(), 1);
+        assert_eq!(events::Event::Request(arrived[0].clone()).name(), "request:tp");
+        assert_eq!((arrived[0].number, arrived[0].kinds.as_slice()), (1, [Kind::Tp].as_slice()));
+        assert!(rig.commands.request_waits(1));
+        // A request to be teleported here, and a friendship offer.
+        rig.asks_to_come(jane(), "Jane Doe");
+        rig.befriends(jane(), "Jane Doe", 1);
+        let arrived = rig.arrived();
+        let names: Vec<&str> = arrived
+            .iter()
+            .map(|request| events::Event::Request(request.clone()).name())
+            .collect();
+        assert_eq!(names, ["request:tprequest", "request:friend"]);
+        assert_eq!(arrived[0].text.as_deref(), Some("may I come over?"));
+        // An avatar's inventory offer at once; an object's when its
+        // owner's name has been looked up.
+        rig.gives(john(), "John Roe", false, false, 4);
+        assert_eq!(rig.arrived().len(), 1);
+        rig.gives(jane(), "Vendor", true, false, 5);
+        assert_eq!(rig.arrived(), []);
+        rig.janes_name();
+        let arrived = rig.arrived();
+        assert_eq!(arrived.len(), 1);
+        let Some(events::Sender::Object(vendor)) = &arrived[0].sender else {
+            panic!("{:?}", arrived[0].sender)
+        };
+        assert!(matches!(&vendor.owner, Some(events::Owner::Avatar(owner)) if owner.name.as_deref() == Some("Jane Doe")));
+        // A script's request when the simulator has said who owns the
+        // object, or has not in time.
+        rig.asks(ball(), ANIM);
+        assert_eq!(rig.arrived(), []);
+        rig.owned(ball(), jane(), Uuid::nil());
+        let arrived = rig.arrived();
+        assert_eq!(arrived.len(), 1);
+        assert_eq!(events::Event::Request(arrived[0].clone()).name(), "request:script");
+        rig.asks(other_ball(), ANIM);
+        rig.now += LOOKUP_LIMIT;
+        rig.decide_late();
+        let arrived = rig.arrived();
+        assert_eq!(arrived.len(), 1);
+        let Some(events::Sender::Object(claimed)) = &arrived[0].sender else {
+            panic!("{:?}", arrived[0].sender)
+        };
+        assert_eq!((&claimed.owner, claimed.claimed_owner.as_deref()), (&None, Some("Jane Doe")));
+        // An experience request, once the grid has named the experience.
+        rig.invites_into(ball(), EXPERIENCE, realms());
+        rig.owned(ball(), jane(), Uuid::nil());
+        assert_eq!(rig.arrived(), []);
+        rig.named(realms(), Some("Linden Realms"));
+        let arrived = rig.arrived();
+        assert_eq!(arrived.len(), 1);
+        assert_eq!(events::Event::Request(arrived[0].clone()).name(), "request:experience");
+        // Each has the number it waits under, in the order they began to.
+        assert_eq!(arrived[0].number, 8);
+        // What the bot never grants, and what asks for nothing, is none.
+        rig.asks(ball(), 0x2 | ANIM);
+        rig.asks(ball(), 0);
+        assert_eq!(rig.arrived(), []);
+    }
+
+    #[test]
+    fn the_line_of_an_arrival_is_written_afterwards_and_only_while_it_waits() {
+        let mut rig = Rig::new();
+        rig.offer(john(), "John Roe", lure(5));
+        rig.janes_asks(ball(), ANIM | CONTROLS);
+        // Nothing is said before the handlers have had the events.
+        assert_eq!(std::mem::take(&mut rig.commands.told), [] as [String; 0]);
+        let arrivals = rig.commands.take_arrivals();
+        assert_eq!(arrivals.len(), 2);
+        // The second is accepted meanwhile: only the first has its line.
+        ok(&rig.accept("anim", Some("#2")));
+        rig.commands.take_told();
+        for arrival in &arrivals {
+            rig.commands.tell_arrival(arrival);
+        }
+        assert!(!rig.commands.request_waits(2));
+        assert_eq!(
+            rig.commands.take_told(),
+            [format!(
+                "teleport offer from John Roe <{}>: waits; `rslbot ctl accept tp` accepts it",
+                john()
+            )]
+        );
+        // Told twice, it is written twice: the bot tells each once.
+        assert_eq!(rig.commands.take_arrivals(), []);
+    }
+
+    #[test]
+    fn a_request_put_back_by_a_failed_accept_is_no_arrival() {
+        let mut rig = Rig::new();
+        rig.offer(jane(), "Jane Doe", lure(1));
+        rig.gives(john(), "John Roe", false, false, 4);
+        assert_eq!(rig.arrived().len(), 2);
+        // The simulator cannot be reached: the offer waits on.
+        rig.grid.offline = true;
+        assert_eq!(error(&rig.accept("tp", None)), NOT_CONNECTED);
+        rig.grid.offline = false;
+        assert!(rig.commands.request_waits(1));
+        assert_eq!(rig.arrived(), []);
+        // The folder for the notecard cannot be found: so does this one,
+        // under the number it had.
+        let answer = rig.accept("inventory", None);
+        assert!(
+            !rig.commands.request_waits(2),
+            "out of the waiting ones while its folder is looked for"
+        );
+        let (id, _) = rig.job();
+        rig.answer(id, Err(Failed::Reason("no such folder".to_string())));
+        assert_eq!(error(&answer), "no such folder");
+        assert!(rig.commands.request_waits(2));
+        assert_eq!(rig.arrived(), []);
+        assert_eq!(
+            rig.waiting_lines().iter().map(|fields| fields[0].clone()).collect::<Vec<_>>(),
+            ["1", "2"]
+        );
+    }
+
+    #[test]
+    fn a_script_request_arrives_with_the_kinds_rlv_grants() {
+        let mut rig = Rig::new();
+        // Without RLV none is granted.
+        rig.janes_asks(ball(), ANIM | CONTROLS);
+        let arrived = rig.arrived();
+        assert!(matches!(&arrived[0].asked, events::Asked::Script { granted } if granted.is_empty()));
+        // Under `acceptpermission` the controls are, and the rules are
+        // asked about the animations alone.
+        rig.hold(&["acceptpermission"]);
+        rig.janes_asks(ball(), ANIM | CONTROLS);
+        let arrived = rig.arrived();
+        assert_eq!(arrived[0].kinds, [Kind::Anim, Kind::Controls]);
+        assert!(matches!(&arrived[0].asked, events::Asked::Script { granted } if granted == &[Kind::Controls]));
+        assert_eq!(rig.told(), [] as [String; 0], "the arrivals were taken, and nobody has told them");
     }
 
     #[test]
@@ -9497,8 +9177,8 @@ mod tests {
         rig.offer(jane(), "Jane Doe", lure(1));
         assert!(rig.commands.take_requests_changed());
         assert!(!rig.commands.take_requests_changed());
-        // One accepted by rule never waited.
-        rig.allow("tp", &["John Roe"]);
+        // One RLV has the bot accept never waited.
+        rig.hold(&[&format!("accepttp:{}", john())]);
         rig.offer(john(), "John Roe", lure(2));
         assert!(!rig.commands.take_requests_changed());
         ok(&rig.decline("tp", None));

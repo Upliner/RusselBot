@@ -5,7 +5,7 @@ use super::*;
 use crate::commands::testing::{Call, FakeGrid};
 use crate::groups::testing::{builders, dancers, member, profile};
 use crate::payments::{Ledger, PaymentsConfig};
-use crate::perms::{Entry, Rule};
+use crate::perms::Entry;
 use crate::rlv::Restrictions;
 use crate::txlog::Kind as TxKind;
 use russel_protocol::names::Names;
@@ -136,7 +136,13 @@ impl Rig {
         std::mem::take(&mut self.grid.calls)
     }
 
+    /// The lines written to the operator log since the last call. No
+    /// handler acts here: an invitation that began to wait stays, and
+    /// its line is among them.
     fn told(&mut self) -> Vec<String> {
+        for arrival in self.commands.take_arrivals() {
+            self.commands.tell_arrival(&arrival);
+        }
         self.commands.take_told()
     }
 
@@ -188,16 +194,6 @@ impl Rig {
             .money_command(Origin::Operator, Interface::Ctl, request, reply, Some(&mut self.grid), self.now);
         answer
     }
-
-    fn set_rule(&mut self, rule: Rule) {
-        let mut rules = crate::perms::Rules::default();
-        rules.set_rule(Kind::Group, rule);
-        self.commands.set_rules(rules);
-    }
-}
-
-fn entries(texts: &[&str]) -> Rule {
-    Rule::List(texts.iter().map(|text| Entry::parse(text).unwrap()).collect())
 }
 
 // ---------------------------------------------------- needing a region
@@ -1330,94 +1326,37 @@ fn recvim_hides_a_line_and_not_a_notice() {
 // ---------------------------------------------------------- invitations
 
 #[test]
-fn an_invitation_waits_for_the_group_and_the_inviter() {
+fn an_invitation_is_an_arrival_once_its_group_and_its_inviter_are_looked_up() {
     let mut rig = Rig::listed();
-    rig.set_rule(entries(&[&jane().to_string()]));
-    let other = Uuid::from_bytes([0xAB; 16]);
-    rig.invited(other, invitation(1), "Jane Doe", 0);
-    let calls = rig.calls();
-    let query = match &calls[..] {
-        [Call::Find(query, name), Call::GroupProfile(group)] if name == "jane doe" && *group == other => *query,
-        other => panic!("{other:?}"),
-    };
-    rig.profile(profile(other, "Fishers", 0, true));
-    assert_eq!(rig.calls(), []);
-    rig.commands
-        .avatars_found(query, &[(jane(), "Jane Doe".into())], Some(&mut rig.grid), rig.now);
-    assert_eq!(rig.calls(), [Call::Answer(other, invitation(1), true)]);
-    let told = rig.told();
-    assert!(told.iter().any(|line| line.contains("accepted by itself")), "{told:?}");
-    // The list confirms it.
-    let mut groups = usual();
-    groups.push(member(other, "Fishers", 0, true));
-    rig.list(groups);
-    let told = rig.told();
-    assert!(told.iter().any(|line| line.contains("confirmed")), "{told:?}");
-}
-
-#[test]
-fn an_inviter_the_grid_does_not_find_matches_by_name_only() {
-    let mut rig = Rig::listed();
-    rig.set_rule(entries(&[&jane().to_string()]));
-    let other = Uuid::from_bytes([0xAB; 16]);
-    rig.invited(other, invitation(1), "Jane Doe", 0);
-    rig.calls();
-    rig.profile(profile(other, "Fishers", 0, true));
-    rig.advance(10);
-    assert_eq!(rig.calls(), []);
-    let told = rig.told();
-    assert!(
-        told.iter()
-            .any(|line| line.contains("Fishers") && line.contains("Jane Doe") && line.contains("waits")),
-        "{told:?}"
-    );
-    // By name, it would have been accepted.
-    let mut rig = Rig::listed();
-    rig.set_rule(entries(&["Jane Doe"]));
-    rig.invited(other, invitation(2), "Jane Doe", 0);
-    rig.calls();
-    rig.advance(10);
-    assert_eq!(rig.calls(), [Call::Answer(other, invitation(2), true)]);
-}
-
-#[test]
-fn an_invitation_with_a_fee_is_never_accepted_by_itself() {
-    let mut rig = Rig::listed();
-    rig.set_rule(Rule::All);
     let other = Uuid::from_bytes([0xAB; 16]);
     rig.invited(other, invitation(1), "Jane Doe", 250);
     rig.calls();
+    assert_eq!(rig.commands.take_arrivals(), []);
     rig.profile(profile(other, "Fishers", 250, true));
+    // The grid finds no avatar of that name in time.
     rig.advance(10);
-    assert_eq!(rig.calls(), []);
-    let told = rig.told();
-    let line = told.iter().find(|line| line.contains("waits")).expect("a line");
-    assert!(
-        line.contains("L$250") && line.contains("Fishers") && line.contains(&other.to_string()),
-        "{line}"
+    let arrivals = rig.commands.take_arrivals();
+    assert_eq!(arrivals.len(), 1);
+    assert_eq!(arrivals[0].event.name(), "request:group");
+    let crate::events::Event::Request(request) = &arrivals[0].event else {
+        panic!("{:?}", arrivals[0].event)
+    };
+    assert_eq!((request.number, request.sender.as_ref()), (arrivals[0].number, None));
+    let crate::events::Asked::Group { group, fee, inviter_name } = &request.asked else {
+        panic!("{:?}", request.asked)
+    };
+    assert_eq!((group.uuid, group.name.as_deref()), (other, Some("Fishers")));
+    assert_eq!((*fee, inviter_name.as_str()), (250, "Jane Doe"));
+    // Its line is today's, written when the bot has it written.
+    assert_eq!(rig.commands.take_told(), [] as [String; 0]);
+    rig.commands.tell_arrival(&arrivals[0]);
+    assert_eq!(
+        rig.commands.take_told(),
+        [format!(
+            "invitation from Jane Doe into \"Fishers\" <{other}>, which costs L$250 to join: waits, as joining costs L$250; \
+             `rslbot ctl accept group {other} --pay 250` accepts it"
+        )]
     );
-    assert!(line.contains(&format!("rslbot ctl accept group {other} --pay 250")), "{line}");
-    let status = ok(&rig.run(Request::Perms(crate::control::PermsRequest::Status))).unwrap();
-    let waiting = status.lines().find(|line| line.starts_with("waiting:")).unwrap();
-    assert!(
-        waiting.contains("group") && waiting.contains("Fishers") && waiting.contains("L$250"),
-        "{waiting}"
-    );
-}
-
-#[test]
-fn rlv_does_not_apply_to_invitations() {
-    let mut rig = Rig::listed();
-    hold(&mut rig, "recvim,sendim,setgroup");
-    rig.grid.sitting = crate::rlv::Sitting::Object;
-    rig.set_rule(Rule::All);
-    let other = Uuid::from_bytes([0xAB; 16]);
-    rig.invited(other, invitation(3), "Jane Doe", 0);
-    rig.calls();
-    rig.profile(profile(other, "Fishers", 0, true));
-    rig.advance(10);
-    assert_eq!(rig.calls(), [Call::Answer(other, invitation(3), true)]);
-    assert!(!rig.commands.take_manual());
 }
 
 /// Three invitations wait: Jane Doe's into `Builders` with a fee of

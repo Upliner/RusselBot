@@ -7,7 +7,7 @@
 use crate::autoreply;
 use crate::commands::{self, Commands, Grid, SentIm};
 use crate::config::{Config, PersistOverride, Place, RlvPersist};
-use crate::control::{AutoreplyRequest, DialogRequest, GroupRequest, PayTo, Request, Response, RlvRequest, XmppRequest};
+use crate::control::{AutoreplyRequest, DialogRequest, GroupRequest, PayTo, PermsRequest, Request, Response, RlvRequest, XmppRequest};
 use crate::event::Event;
 use crate::handler::{self, Act, Handler, Job, Set, Standing};
 use crate::module::{Asked, Change, Module, View};
@@ -453,6 +453,36 @@ fn live<'a>(session: &'a mut Option<Session<RealNet>>, lookups: &'a Lookups, inv
     })
 }
 
+/// Calls the commands with the simulator they act on: the session, or,
+/// in a test, the stand-in the bot was put on.
+macro_rules! on_simulator {
+    ($bot:expr, |$commands:ident, $grid:ident| $body:expr) => {{
+        #[cfg(any(test, feature = "testing"))]
+        let stand_in = $bot.grid.is_some();
+        #[cfg(not(any(test, feature = "testing")))]
+        let stand_in = false;
+        if stand_in {
+            #[cfg(any(test, feature = "testing"))]
+            {
+                let done = $bot.with_grid(|$commands, grid| {
+                    let $grid = Some(grid);
+                    $body
+                });
+                done.expect("a bot on a stand-in for the simulator")
+            }
+            #[cfg(not(any(test, feature = "testing")))]
+            {
+                unreachable!("a stand-in for the simulator outside a test")
+            }
+        } else {
+            let mut live = live(&mut $bot.session, &$bot.lookups, &$bot.inventory, &$bot.rlv);
+            let $commands = &mut $bot.commands;
+            let $grid = live.as_mut();
+            $body
+        }
+    }};
+}
+
 /// What the main loop should do after handling something.
 pub enum Flow {
     Continue,
@@ -466,7 +496,6 @@ impl Bot {
     pub fn new(config: Config, logs: Logs, events: Sender<Event>, modules: Vec<Box<dyn Module>>, handlers: Vec<Box<dyn Handler>>) -> Bot {
         let mut commands = Commands::new(config.requesttp_timeout);
         commands.set_restore(config.restore_attachments);
-        commands.set_rules(config.perms.clone());
         // The limit as far as the transactions file says comes with
         // `start_payments`.
         let ledger = config.payments.as_ref().map_or(Ledger::new(None, None), Ledger::from_config);
@@ -712,9 +741,35 @@ impl Bot {
     /// Decides the requests that waited too long for the grid to say who
     /// is behind them (see `Commands::requests_due`).
     fn decide_requests(&mut self, now: Instant) {
-        let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
-        self.commands.requests_due(live.as_mut(), now);
+        on_simulator!(self, |commands, grid| commands.requests_due(grid, now));
         self.take_moves(now);
+        self.take_arrivals(now);
+    }
+
+    /// Hands the handlers every request that began to wait since this
+    /// was last called, in their order: its event fires, the handlers
+    /// act on it, and the line that says it waits is written if it still
+    /// does. A request that no longer waits when its turn comes, as a
+    /// newer one of the same avatar or script took its place or the
+    /// session ended, fires nothing. This is called wherever a request
+    /// can have begun to wait, and before the modules are told what
+    /// changed: they hear of a request only when the handlers have had
+    /// it.
+    fn take_arrivals(&mut self, now: Instant) {
+        for arrival in self.commands.take_arrivals() {
+            if !self.commands.request_waits(arrival.number) {
+                continue;
+            }
+            self.fire(&arrival.event, now);
+            self.service_handlers(now);
+            self.commands.tell_arrival(&arrival);
+        }
+        // What a handler's `accept` left waiting after all: the handler
+        // says why, and then the log says that the request waits.
+        for number in self.commands.take_put_back() {
+            self.service_handlers(now);
+            self.commands.tell_waits(number);
+        }
     }
 
     /// Looks at the `scan` commands that wait for the simulator (see
@@ -751,6 +806,7 @@ impl Bot {
             }
             self.take_moves(now);
             self.service_handlers(now);
+            self.take_arrivals(now);
             return;
         }
         let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
@@ -759,6 +815,7 @@ impl Bot {
         }
         self.take_moves(now);
         self.service_handlers(now);
+        self.take_arrivals(now);
     }
 
     /// Fires a `moved` event for every movement the commands have begun
@@ -901,6 +958,41 @@ impl Bot {
                     }
                     Err(reason) => {
                         info!("control: autoreply refused: {reason}");
+                        Response::Error(reason)
+                    }
+                });
+            }
+            // The auto-accept rules are a handler's: it answers, and the
+            // log says what the operator changed.
+            request @ Request::Perms(PermsRequest::Autoaccept { .. } | PermsRequest::Revoke { .. }) => {
+                let _ = reply.send(match self.handler_command(&request, own, false, now) {
+                    Ok(answer) => {
+                        for line in answer.lines() {
+                            self.commands.tell(format!("control: perms: {line}"));
+                        }
+                        Response::Ok(Some(answer))
+                    }
+                    Err(reason) => {
+                        if !own {
+                            commands::log_refusal("control", "perms", &reason);
+                        }
+                        Response::Error(reason)
+                    }
+                });
+            }
+            // The rules as the handler prints them, and after them the
+            // requests that wait, which the bot keeps.
+            request @ Request::Perms(PermsRequest::Status) => {
+                let _ = reply.send(match self.handler_command(&request, own, false, now) {
+                    Ok(rules) => {
+                        let mut lines = vec![rules];
+                        lines.extend(self.commands.requests_status());
+                        Response::Ok(Some(lines.join("\n")))
+                    }
+                    Err(reason) => {
+                        if !own {
+                            commands::log_refusal("control", "perms", &reason);
+                        }
                         Response::Error(reason)
                     }
                 });
@@ -1381,7 +1473,10 @@ impl Bot {
         for line in self.handlers.take_log() {
             info!("{line}");
             #[cfg(any(test, feature = "testing"))]
-            self.handler_lines.push(line);
+            {
+                commands::logged(&line);
+                self.handler_lines.push(line);
+            }
         }
     }
 
@@ -1527,11 +1622,12 @@ impl Bot {
         if let Some(grid) = self.grid.as_mut() {
             self.commands.names_resolved(&found, &missing, Some(grid), now);
             self.recorder.names_resolved(found, missing, now);
-            return;
+            return self.take_arrivals(now);
         }
         let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
         self.commands.names_resolved(&found, &missing, live.as_mut(), now);
         self.recorder.names_resolved(found, missing, now);
+        self.take_arrivals(now);
     }
 
     /// A name lookup came to nothing.
@@ -1540,11 +1636,12 @@ impl Bot {
         if let Some(grid) = self.grid.as_mut() {
             self.commands.names_failed(ids, Some(grid), now);
             self.recorder.lookup_failed(ids);
-            return;
+            return self.take_arrivals(now);
         }
         let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
         self.commands.names_failed(ids, live.as_mut(), now);
         self.recorder.lookup_failed(ids);
+        self.take_arrivals(now);
     }
 
     /// Writes every message still waiting for names; for use on the way out.
@@ -1705,15 +1802,13 @@ impl Bot {
                 self.teleport_ended(Some(reason), now);
             }
             SessionEvent::TeleportOffer { from, name, lure, text } => {
-                let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
-                self.commands.teleport_offer(from, &name, lure, &text, live.as_mut(), now);
-                // One accepted by rule moves the avatar as a command does.
+                on_simulator!(self, |commands, grid| commands.teleport_offer(from, &name, lure, &text, grid, now));
+                // One accepted for RLV moves the avatar as a command does.
                 self.take_moves(now);
                 self.service_handlers(now);
             }
             SessionEvent::InventoryOffer(offer) => {
-                let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
-                self.commands.inventory_offer(offer, live.as_mut(), now);
+                on_simulator!(self, |commands, grid| commands.inventory_offer(offer, grid, now));
             }
             SessionEvent::PermissionRequest {
                 object,
@@ -1723,9 +1818,9 @@ impl Bot {
                 permissions,
                 experience,
             } => {
-                let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
-                self.commands
-                    .permission_request(object, item, &object_name, &owner_name, permissions, experience, live.as_mut(), now);
+                on_simulator!(self, |commands, grid| {
+                    commands.permission_request(object, item, &object_name, &owner_name, permissions, experience, grid, now)
+                });
             }
             SessionEvent::FriendshipOffered {
                 from,
@@ -1733,9 +1828,14 @@ impl Bot {
                 transaction,
                 text,
             } => {
-                let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
-                self.commands
-                    .friendship_offered(from, &name, transaction, &text, live.as_mut(), now);
+                on_simulator!(self, |commands, grid| commands.friendship_offered(
+                    from,
+                    &name,
+                    transaction,
+                    &text,
+                    grid,
+                    now
+                ));
             }
             SessionEvent::Dialog(received) => self.commands.dialog_received(received),
             SessionEvent::ObjectOwner {
@@ -1744,9 +1844,11 @@ impl Bot {
                 group,
                 name,
             } => {
-                let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
-                self.commands.object_owner(object, owner, group, live.as_mut(), now);
-                self.commands.pay_owner(object, owner, group, name.as_deref(), live.as_mut(), now);
+                on_simulator!(self, |commands, grid| {
+                    let mut grid = grid;
+                    commands.object_owner(object, owner, group, grid.as_deref_mut(), now);
+                    commands.pay_owner(object, owner, group, name.as_deref(), grid, now);
+                });
             }
             SessionEvent::PayPrice { object, default, buttons } => {
                 let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
@@ -1765,8 +1867,7 @@ impl Bot {
                 self.take_transactions(now);
             }
             SessionEvent::TeleportRequested { from, name, text } => {
-                let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
-                self.commands.teleport_requested(from, &name, &text, live.as_mut(), now);
+                on_simulator!(self, |commands, grid| commands.teleport_requested(from, &name, &text, grid, now));
             }
             SessionEvent::Touched(object) => self.commands.touched(object),
             // What an object held ends with the object, in every mode.
@@ -1941,6 +2042,8 @@ impl Bot {
             }
             self.rlv_waiting(now);
         }
+        // The requests that began to wait with what the session told.
+        self.take_arrivals(now);
         self.look_at_state(now);
         Flow::Continue
     }
@@ -2087,8 +2190,8 @@ impl Bot {
             (Event::Net(NetEvent::Names { found, missing }), _) => self.names_resolved(found, missing, now),
             (Event::Net(NetEvent::NamesFailed(ids)), _) => self.names_failed(&ids, now),
             (Event::Net(NetEvent::ExperienceNamed { id, name }), _) => {
-                let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
-                self.commands.experience_named(id, name.as_deref(), live.as_mut(), now);
+                on_simulator!(self, |commands, grid| commands.experience_named(id, name.as_deref(), grid, now));
+                self.take_arrivals(now);
             }
             (Event::Net(NetEvent::Profile { result: Ok(profile), .. }), _) => self.commands.profile_received(profile),
             (Event::Net(NetEvent::Profile { id, result: Err(reason) }), _) => self.commands.profile_failed(id, &reason),
@@ -2096,8 +2199,8 @@ impl Bot {
             // no use: the commands that asked were told so.
             (Event::Net(NetEvent::Inventory { generation, .. }), Some(session)) if generation != session.generation() => {}
             (Event::Net(NetEvent::Inventory { id, result, .. }), _) => {
-                let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
-                self.commands.inventory_answer(id, result, live.as_mut(), now);
+                on_simulator!(self, |commands, grid| commands.inventory_answer(id, result, grid, now));
+                self.take_arrivals(now);
             }
             // Left over from a session that is already gone.
             (_, None) => {}
@@ -2483,8 +2586,53 @@ pub mod testing {
         }
     }
 
+    /// The session tells the bot this, and the pass in which it does is
+    /// over: the requests that began to wait with it have been handed to
+    /// the handlers.
     pub fn hear(bot: &mut Bot, event: SessionEvent) {
-        assert!(matches!(bot.apply(event, Instant::now()), Flow::Continue));
+        hear_at(bot, event, Instant::now());
+    }
+
+    /// The same at the moment `now`.
+    pub fn hear_at(bot: &mut Bot, event: SessionEvent, now: Instant) {
+        assert!(matches!(bot.apply(event, now), Flow::Continue));
+        bot.take_arrivals(now);
+    }
+
+    /// What the main loop does at `now` about the requests that waited
+    /// too long for the grid to say who is behind them, after the
+    /// commands have looked at what they wait for.
+    pub fn requests_due(bot: &mut Bot, now: Instant) {
+        bot.commands.tick(now);
+        bot.decide_requests(now);
+    }
+
+    /// What a pass of the main loop does at `now` with what came in
+    /// meanwhile and did not come through `hear`: the requests that
+    /// began to wait are handed to the handlers, and the handlers go on.
+    pub fn pass(bot: &mut Bot, now: Instant) {
+        bot.take_arrivals(now);
+        bot.service_handlers(now);
+    }
+
+    /// A name lookup came to nothing for these avatars.
+    pub fn names_failed(bot: &mut Bot, ids: &[Uuid], now: Instant) {
+        bot.names_failed(ids, now);
+    }
+
+    /// The inventory worker answers the job with this id.
+    pub fn inventory_answered(bot: &mut Bot, id: u64, result: Result<inventory::Outcome, inventory::Failed>) {
+        let answer = NetEvent::Inventory { id, generation: 0, result };
+        assert!(matches!(bot.handle(Event::Net(answer)), Flow::Continue));
+    }
+
+    /// The grid says what this experience is called, or that it cannot.
+    pub fn experience_named(bot: &mut Bot, id: Uuid, name: Option<&str>) {
+        let name = name.map(str::to_string);
+        assert!(matches!(
+            bot.handle(Event::Net(NetEvent::ExperienceNamed { id, name })),
+            Flow::Continue
+        ));
     }
 
     /// Hands the bot a command whose answer may come later.
@@ -2777,7 +2925,7 @@ mod tests {
 
     // ------------------------------------------------------- placement
 
-    use config::testing::{bare, full, rlv_on, rules, script, transactions_at, unlimited, OBJECT};
+    use config::testing::{bare, full, rlv_on, script, transactions_at, unlimited, OBJECT};
 
     fn object() -> Uuid {
         Uuid::parse_str(OBJECT).unwrap()
@@ -3101,7 +3249,9 @@ mod tests {
         ok(&mut bot, "rlv\tmode\toverride");
         // These never use it up: `status`, `perms` and every `rlv` command.
         ok(&mut bot, "status");
-        ok(&mut bot, "perms\tstatus");
+        assert_eq!(command(&mut bot, "perms\twaiting"), Response::Ok(None));
+        // Nor does one a handler this bot does not have would answer.
+        refused(&mut bot, "perms\tstatus");
         ok(&mut bot, "rlv\tpersist\tdrop");
         ok(&mut bot, "rlv\tcmd\t@sendim=n");
         refused(&mut bot, "rlv\tcmd\t@unsit=force");
@@ -3519,8 +3669,6 @@ mod tests {
     }
     // ------------------------------------------------- startup script
 
-    const JANE_OBJECT: &str = "01234567-9abc-defe-dcba-987654321000";
-
     /// A bot with `script` as its startup script and `more` after it in
     /// the config, the head of the script carried out.
     fn scripted(config: Config, text: &str) -> Bot {
@@ -3574,35 +3722,6 @@ mod tests {
     }
 
     #[test]
-    fn the_head_of_the_script_sets_what_the_deprecated_keys_set() {
-        let mut scripted = scripted(
-            full(),
-            &format!(
-                "# as the tables below\nrlv mode on\nrlv persist follow\nrlv persist override sit tp\n\
-                 perms autoaccept tp \"Jane Doe\"\nperms autoaccept anim all\nperms revoke anim {JANE_OBJECT}\n"
-            ),
-        );
-        let mut keyed = bot(Config {
-            rlv_persist: RlvPersist::Follow,
-            persist_override: PersistOverride { sit: true, tp: true },
-            perms: rules(
-                &[(perms::Kind::Tp, &["Jane Doe"])],
-                &[perms::Kind::Anim],
-                &[(perms::Kind::Anim, &[JANE_OBJECT])],
-            ),
-            ..rlv_on()
-        });
-        for status in ["rlv\tstatus", "perms\tstatus"] {
-            assert_eq!(ok(&mut scripted, status), ok(&mut keyed, status), "{status}");
-        }
-        assert!(ok(&mut scripted, "rlv\tstatus").starts_with("rlv: on\npersist: follow\npersist override: sit, tp"));
-        // None of it touched the placement, and nothing is left to run.
-        assert!(!scripted.is_manual());
-        assert_eq!(scripted.held(), keyed.held());
-        assert!(script_is_over(&scripted));
-    }
-
-    #[test]
     fn the_head_comes_after_the_deprecated_keys() {
         let mut bot = scripted(rlv_on(), "rlv mode off\n");
         assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: off"));
@@ -3635,13 +3754,10 @@ mod tests {
             });
             bot.startup_head(Instant::now()).unwrap_err()
         };
+        // The rules are a handler's, which this bot does not have.
         let error = head("rlv mode on\nperms autoaccept money all\nsay hello\n");
         assert_eq!(error.line, 2);
-        assert!(
-            error.reason.contains("`tp`") && error.reason.contains("`camera`"),
-            "{}",
-            error.reason
-        );
+        assert!(error.reason.contains("`perms`"), "{}", error.reason);
         let error = head("# one\n\nrlv mode override\n");
         assert_eq!(error.line, 3);
         assert!(error.reason.contains("off"), "{}", error.reason);
@@ -4960,8 +5076,9 @@ mod tests {
         bot.control_as(Request::Stand, reply, false, Interface::Xmpp, Instant::now());
         let fired = moves(&got);
         assert_eq!((fired.len(), fired[0].kind, fired[0].by), (1, MoveKind::Stand, SentBy::Operator));
-        // What the bot does by itself: an offer accepted by rule.
-        ok(&mut bot, "perms\tautoaccept\ttp\tJane Doe");
+        // What the bot does by itself: an offer accepted for RLV.
+        let collar_id = Who::Object(collar().id);
+        bot.grid_mut().kept.set(collar_id, "Collar", "accepttp", None);
         let moved = bot.with_grid(|commands, grid| {
             commands.teleport_offer(
                 Uuid::from_bytes([2; 16]),
@@ -5073,24 +5190,260 @@ mod tests {
         }
     }
 
+    // ------------------------------------------------- request events
+
+    const REQUESTS: [&str; 7] = [
+        "request:tp",
+        "request:tprequest",
+        "request:friend",
+        "request:inventory",
+        "request:group",
+        "request:script",
+        "request:experience",
+    ];
+
+    fn jane2() -> Uuid {
+        Uuid::from_bytes([2; 16])
+    }
+
+    fn ball() -> Uuid {
+        Uuid::from_bytes([0xBA; 16])
+    }
+
+    /// The script in the dance ball asks for these permissions, for this
+    /// experience if one is named.
+    fn ball_asks(permissions: i32, experience: Option<Uuid>) -> SessionEvent {
+        SessionEvent::PermissionRequest {
+            object: ball(),
+            item: Uuid::from_bytes([0xB5; 16]),
+            object_name: "Dance Ball".to_string(),
+            owner_name: "Jane Doe".to_string(),
+            permissions,
+            experience,
+        }
+    }
+
+    /// The simulator says Jane Doe owns the dance ball.
+    fn ball_is_janes() -> SessionEvent {
+        SessionEvent::ObjectOwner {
+            object: ball(),
+            owner: jane2(),
+            group: Uuid::nil(),
+            name: None,
+        }
+    }
+
+    fn notecard_from_jane(byte: u8) -> SessionEvent {
+        SessionEvent::InventoryOffer(session::InventoryOffer {
+            from: jane2(),
+            name: "Jane Doe".to_string(),
+            from_group: false,
+            from_object: false,
+            transaction: Uuid::from_bytes([byte; 16]),
+            asset_type: inventory::ASSET_NOTECARD,
+            text: "Rules".to_string(),
+            item: None,
+        })
+    }
+
+    /// The collar holds this restriction on the stand-in.
+    fn collar_holds(bot: &mut Bot, behaviour: &str) {
+        let collar = rlv::Who::Object(Uuid::from_bytes([0xC0; 16]));
+        bot.grid_mut().kept.set(collar, "Collar", behaviour, None);
+    }
+
+    /// The `request` events the handler was handed since the last look.
+    fn requests(got: &Recording) -> Vec<events::Request> {
+        let request = |event| match event {
+            events::Event::Request(request) => Some(request),
+            _ => None,
+        };
+        got.events().into_iter().filter_map(request).collect()
+    }
+
     #[test]
-    fn the_configs_perms_are_the_rules_the_bot_starts_with() {
-        let mut bot = holder(Config {
-            perms: rules(
-                &[(perms::Kind::Tp, &["Jane Doe"])],
-                &[perms::Kind::Anim],
-                &[(perms::Kind::Anim, &["01234567-9abc-defe-dcba-987654321000"])],
-            ),
-            ..full()
-        });
+    fn a_teleport_offer_fires_one_request_event_and_then_its_line_is_written() {
+        let (mut bot, got) = recorded_by(full(), &REQUESTS);
+        hear(&mut bot, janes_offer(1));
+        let handed = got.events();
+        assert_eq!(handed.iter().map(events::Event::name).collect::<Vec<_>>(), ["request:tp"]);
+        let events::Event::Request(request) = &handed[0] else {
+            panic!("{handed:?}")
+        };
+        assert_eq!((request.number, request.kinds.as_slice()), (1, [perms::Kind::Tp].as_slice()));
+        assert!(matches!(&request.sender, Some(events::Sender::Avatar(avatar)) if avatar.uuid == jane2()));
+        // No handler took it: it waits, and the log says so.
         assert_eq!(
-            ok(&mut bot, "perms\tstatus"),
-            "tp: Jane Doe\ninventory: none\nanim: all except 01234567-9abc-defe-dcba-987654321000\n\
-             attach: none\ncontrols: none\ncamera: none\ngroup: none\ntprequest: none\nfriend: none\nexperience: none"
+            bot.commands.take_told(),
+            [format!(
+                "teleport offer from Jane Doe <{}>: waits; `rslbot ctl accept tp` accepts it",
+                jane2()
+            )]
         );
-        // Without the table nothing is accepted by itself.
-        let mut bot = holder(full());
-        assert!(ok(&mut bot, "perms\tstatus").starts_with("tp: none\ninventory: none\n"));
+        assert_eq!(ok(&mut bot, "perms\twaiting").lines().count(), 1);
+        // Nothing fires for it again.
+        bot.take_arrivals(Instant::now());
+        assert_eq!(requests(&got), []);
+        // A handler that is not made for it is not handed it.
+        got.want(&["request:script"]);
+        hear(&mut bot, janes_offer(2));
+        assert_eq!(requests(&got), []);
+    }
+
+    #[test]
+    fn a_request_event_fires_after_the_lookups_and_not_when_the_request_arrived() {
+        let (mut bot, got) = recorded_by(full(), &REQUESTS);
+        let now = Instant::now();
+        hear_at(&mut bot, ball_asks(0x10, None), now);
+        assert_eq!(asked(&mut bot), [commands::testing::Call::OwnerOf(ball())]);
+        assert_eq!(requests(&got), []);
+        // The simulator says who owns the object two seconds later.
+        hear_at(&mut bot, ball_is_janes(), now + Duration::from_secs(2));
+        let fired = requests(&got);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!(events::Event::Request(fired[0].clone()).name(), "request:script");
+        let Some(events::Sender::Object(object)) = &fired[0].sender else {
+            panic!("{:?}", fired[0].sender)
+        };
+        assert!(matches!(&object.owner, Some(events::Owner::Avatar(owner)) if owner.uuid == jane2()));
+        assert_eq!(object.claimed_owner, None);
+        // One the simulator does not answer in time fires when the time
+        // is up, with the owner as the request claimed it.
+        let (mut bot, got) = recorded_by(full(), &REQUESTS);
+        hear_at(&mut bot, ball_asks(0x10, None), now);
+        testing::requests_due(&mut bot, now + commands::LOOKUP_LIMIT - Duration::from_millis(1));
+        assert_eq!(requests(&got), []);
+        testing::requests_due(&mut bot, now + commands::LOOKUP_LIMIT);
+        let fired = requests(&got);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        let Some(events::Sender::Object(object)) = &fired[0].sender else {
+            panic!("{:?}", fired[0].sender)
+        };
+        assert_eq!((&object.owner, object.claimed_owner.as_deref()), (&None, Some("Jane Doe")));
+    }
+
+    #[test]
+    fn an_experience_request_fires_its_own_event_and_no_script_event() {
+        let (mut bot, got) = recorded_by(full(), &REQUESTS);
+        let realms = Uuid::from_bytes([0xE1; 16]);
+        hear(&mut bot, ball_asks(0x1034, Some(realms)));
+        hear(&mut bot, ball_is_janes());
+        assert_eq!(requests(&got), [], "the grid has not named the experience");
+        testing::experience_named(&mut bot, realms, Some("Linden Realms"));
+        let handed = got.events();
+        assert_eq!(handed.iter().map(events::Event::name).collect::<Vec<_>>(), ["request:experience"]);
+        let events::Event::Request(request) = &handed[0] else {
+            panic!("{handed:?}")
+        };
+        assert!(
+            matches!(&request.asked, events::Asked::Experience { experience } if experience.uuid == realms && experience.name.as_deref() == Some("Linden Realms"))
+        );
+        assert_eq!(request.kinds, [perms::Kind::Experience]);
+    }
+
+    #[test]
+    fn a_request_rlv_has_the_bot_drop_or_accept_fires_no_event() {
+        // Dropped for RLV.
+        let (mut bot, got) = recorded_by(full(), &REQUESTS);
+        collar_holds(&mut bot, "tplure");
+        hear(&mut bot, janes_offer(1));
+        assert_eq!(requests(&got), []);
+        assert_eq!(command(&mut bot, "perms\twaiting"), Response::Ok(None));
+        // Accepted for RLV: the bot grants it.
+        let (mut bot, got) = recorded_by(full(), &REQUESTS);
+        collar_holds(&mut bot, "acceptpermission");
+        hear(&mut bot, ball_asks(0x4, None));
+        hear(&mut bot, ball_is_janes());
+        let granted = commands::testing::Call::Grant(ball(), Uuid::from_bytes([0xB5; 16]), 0x4);
+        assert!(asked(&mut bot).contains(&granted));
+        assert_eq!(requests(&got), []);
+        // So is a teleport offer under `accepttp`.
+        let (mut bot, got) = recorded_by(full(), &REQUESTS);
+        collar_holds(&mut bot, "accepttp");
+        hear(&mut bot, janes_offer(1));
+        assert_eq!(asked(&mut bot), [commands::testing::Call::AcceptTp(Uuid::from_bytes([1; 16]))]);
+        assert_eq!(requests(&got), []);
+        // A script that asks for what the bot never grants is no request.
+        let (mut bot, got) = recorded_by(full(), &REQUESTS);
+        hear(&mut bot, ball_asks(0x2 | 0x10, None));
+        assert_eq!(requests(&got), []);
+    }
+
+    #[test]
+    fn a_teleport_offer_the_bot_asked_for_fires_no_request_event() {
+        let (mut bot, got) = recorded_by(full(), &REQUESTS);
+        ok(&mut bot, &format!("requesttp\t{}", jane2()));
+        asked(&mut bot);
+        hear(&mut bot, janes_offer(1));
+        assert_eq!(asked(&mut bot), [commands::testing::Call::AcceptTp(Uuid::from_bytes([1; 16]))]);
+        assert_eq!(requests(&got), []);
+    }
+
+    #[test]
+    fn a_request_put_back_fires_no_second_event() {
+        let (mut bot, got) = recorded_by(full(), &REQUESTS);
+        hear(&mut bot, notecard_from_jane(4));
+        assert_eq!(requests(&got).len(), 1);
+        // `accept inventory`, and the folder for it cannot be found.
+        let answer = send(&mut bot, "accept\tinventory");
+        let (job, _, _) = bot.grid_mut().jobs.remove(0);
+        assert_eq!(command(&mut bot, "perms\twaiting"), Response::Ok(None));
+        testing::inventory_answered(&mut bot, job, Err(inventory::Failed::Reason("no such folder".to_string())));
+        assert_eq!(answer.try_recv(), Ok(Response::Error("no such folder".to_string())));
+        // The offer waits again, under its number.
+        bot.take_arrivals(Instant::now());
+        assert!(ok(&mut bot, "perms\twaiting").starts_with("1\t"));
+        assert_eq!(requests(&got), []);
+    }
+
+    #[test]
+    fn a_request_replaced_before_its_event_fires_none() {
+        let (mut bot, got) = recorded_by(full(), &REQUESTS);
+        // The simulator cannot be asked who owns the object: each
+        // request begins to wait as it comes, and the script asks twice
+        // before the bot has handed out the first.
+        bot.grid_mut().offline = true;
+        let now = Instant::now();
+        assert!(matches!(bot.apply(ball_asks(0x4, None), now), Flow::Continue));
+        assert!(matches!(bot.apply(ball_asks(0x10, None), now), Flow::Continue));
+        bot.take_arrivals(now);
+        let fired = requests(&got);
+        assert_eq!(fired.len(), 1, "{fired:?}");
+        assert_eq!((fired[0].number, fired[0].kinds.as_slice()), (2, [perms::Kind::Anim].as_slice()));
+        // One line, for the request that waits.
+        let told = bot.commands.take_told();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert!(told[0].starts_with("permission request (anim)"), "{told:?}");
+        // So does one the session's end took with it.
+        assert!(matches!(bot.apply(janes_offer(1), now), Flow::Continue));
+        bot.drop_session();
+        bot.take_arrivals(now);
+        assert_eq!(requests(&got), []);
+    }
+
+    #[test]
+    fn the_handlers_act_on_a_request_before_the_log_says_it_waits() {
+        let (mut bot, got) = recorded_by(full(), &REQUESTS);
+        // The handler accepts the offer it is handed.
+        got.give("accept\tinventory\t#1");
+        hear(&mut bot, notecard_from_jane(4));
+        assert_eq!(requests(&got).len(), 1);
+        assert_eq!(bot.grid_mut().jobs.len(), 1, "the folder for the notecard is being looked for");
+        // It does not wait any more: no line says it does, and no module
+        // is told of a request that waits.
+        let told = bot.commands.take_told();
+        assert!(told.iter().all(|line| !line.contains("waits")), "{told:?}");
+        assert_eq!(command(&mut bot, "perms\twaiting"), Response::Ok(None));
+        // A request no handler takes is written after the handlers were
+        // asked, and waits.
+        hear(&mut bot, notecard_from_jane(5));
+        assert!(got.nexts() > 0);
+        let told = bot.commands.take_told();
+        assert!(
+            told.last()
+                .is_some_and(|line| line.ends_with("waits; `rslbot ctl accept inventory` accepts it")),
+            "{told:?}"
+        );
     }
 
     #[test]

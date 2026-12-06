@@ -1188,34 +1188,6 @@ impl Commands {
         }
     }
 
-    /// Accepts an invitation the rules accept: only one without a fee.
-    pub(super) fn accept_invitation_by_itself<G: Grid>(
-        &mut self,
-        request: &perms::Request,
-        grid: &mut G,
-        now: Instant,
-    ) -> Result<Done, String> {
-        let Ask::Group { group, id, .. } = request.ask else {
-            return Err("not an invitation".to_string());
-        };
-        grid.answer_invitation(group, id, true, now)?;
-        self.group.joining.push(Joining {
-            group,
-            words: request.group_words().unwrap_or_default(),
-            reply: None,
-            origin: Origin::Bot,
-            via: Interface::Ctl,
-            command: "accepted by itself",
-            inviter: Some(request.sender.to_string()),
-            fee: None,
-            report: Report::Pending,
-            granted: false,
-            refused: false,
-            deadline: now + JOIN_LIMIT,
-        });
-        Ok(Done::Answer(None))
-    }
-
     /// The one waiting invitation `who` names, taken out.
     fn named_invitation(&mut self, who: Option<&str>) -> Result<perms::Request, String> {
         let named = self.requests.invitations(who);

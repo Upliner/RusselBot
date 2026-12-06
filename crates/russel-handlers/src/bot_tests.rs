@@ -424,6 +424,26 @@ fn state_is_not_for_the_handler_command() {
 }
 
 #[test]
+fn requests_are_not_for_the_handler_command() {
+    let mut bot = rslbot(full());
+    // Not an event yet.
+    let reason = refused(&mut bot, "handler\tx\tevent\tchat:say");
+    assert!(reason.starts_with("`chat:say` is no event; the events are "), "{reason}");
+    assert!(reason.contains("`im:avatar`") && reason.contains("`placed`"), "{reason}");
+    // Requests are not for the handler command: neither the family nor
+    // an event of it, and the list names none.
+    for name in ["request:tp", "request", "request:script", "request:experience"] {
+        let reason = refused(&mut bot, &format!("handler\tx\tevent\t{name}"));
+        assert!(reason.starts_with(&format!("`{name}` is no event; the events are ")), "{reason}");
+        assert_eq!(reason.matches("request").count(), 1, "{reason}");
+    }
+    assert_eq!(ok(&mut bot, "handler\tlist"), "there are no handlers");
+    // Neither is it one a pause can be started on.
+    ok(&mut bot, "handler\tx\tevent\tim");
+    assert!(refused(&mut bot, "handler\tx\tpause\ton\trequest:tp").contains("`request:tp` is no event"));
+}
+
+#[test]
 fn handler_commands_are_never_refused_by_rlv_and_leave_override_alone() {
     let mut bot = rslbot(rlv_on());
     ok(&mut bot, "rlv\tcmd\t@sendim=n,recvim=n,sendchat=n");

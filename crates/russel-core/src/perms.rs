@@ -1,8 +1,9 @@
 //! What avatars and scripted objects ask of the avatar and a viewer answers
 //! with a dialog: teleport offers, inventory offers and script permission
-//! requests. Here are the kinds of request, the rules that say which ones
-//! the bot accepts by itself, who a rule's entry stands for, and the
-//! requests that wait for the operator. Nothing here talks to the grid.
+//! requests. Here are the kinds of request, what the auto-accept rules are
+//! made of and whom a rule's entry stands for, and the requests that wait.
+//! The rules a bot runs with are held, and asked, by a handler. Nothing
+//! here talks to the grid.
 
 use russel_protocol::inventory;
 use russel_protocol::names::full_name;
@@ -251,7 +252,7 @@ impl Entry {
             Sender::Object { id, owner, .. } => {
                 let owner = match owner {
                     Owner::Avatar { id, name } => Some((*id, name.as_deref())),
-                    Owner::Group | Owner::Unconfirmed(_) => None,
+                    Owner::Group(_) | Owner::Unconfirmed(_) => None,
                 };
                 (owner, *id)
             }
@@ -270,11 +271,9 @@ impl Entry {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Owner {
     /// An avatar, as far as the request or the grid said who.
-    Avatar {
-        id: Option<Uuid>,
-        name: Option<String>,
-    },
-    Group,
+    Avatar { id: Option<Uuid>, name: Option<String> },
+    /// This group; nil where the grid did not say which.
+    Group(Uuid),
     /// The request named this owner and the simulator has not confirmed
     /// that it is an avatar: nothing matches it.
     Unconfirmed(String),
@@ -325,7 +324,7 @@ impl fmt::Display for Sender {
                         name: Some(name),
                     } => write!(f, " of {name}"),
                     Owner::Avatar { id: None, name: None } => Ok(()),
-                    Owner::Group => f.write_str(" of a group"),
+                    Owner::Group(_) => f.write_str(" of a group"),
                     Owner::Unconfirmed(name) => write!(f, ", said to be of {name} (not confirmed)"),
                 }
             }
@@ -397,25 +396,6 @@ impl Rules {
     /// Sets a kind's exceptions as the config gives them.
     pub fn set_exceptions(&mut self, kind: Kind, entries: Vec<Entry>) {
         self.exceptions[kind.index()] = entries;
-    }
-
-    /// Whether `kind` is auto-accepted for `request`.
-    fn covers(&self, kind: Kind, request: &Request) -> bool {
-        let wanted = match self.rule(kind) {
-            Rule::All => true,
-            Rule::List(entries) => entries.iter().any(|entry| request.matched_by(entry)),
-        };
-        wanted && !self.exceptions(kind).iter().any(|entry| request.matched_by(entry))
-    }
-
-    /// Whether `request`, taken to have these kinds, is accepted without
-    /// the operator: every kind must be auto-accepted for it. Otherwise the
-    /// first kind that is not.
-    pub fn decide(&self, kinds: &[Kind], request: &Request) -> Result<(), Kind> {
-        match kinds.iter().find(|kind| !self.covers(**kind, request)) {
-            Some(kind) => Err(*kind),
-            None => Ok(()),
-        }
     }
 
     /// `perms autoaccept KIND all`.
@@ -584,9 +564,13 @@ impl Request {
     }
 
     /// The number commands name it by while it waits; 0 until it does.
-    #[cfg(test)]
     pub fn number(&self) -> u64 {
         self.seq
+    }
+
+    /// When it began to wait, in seconds since 1970; 0 until it has.
+    pub fn since(&self) -> u64 {
+        self.at
     }
 
     pub fn kinds(&self) -> Vec<Kind> {
@@ -656,24 +640,10 @@ impl Request {
     }
 
     /// The request for the operator log: what it is, what it asks for and
-    /// who sent it.
+    /// who sent it. It reads as the event of the request does, which the
+    /// handlers name it by.
     pub fn describe(&self) -> String {
-        let sender = &self.sender;
-        match &self.ask {
-            Ask::Tp { .. } => format!("teleport offer from {sender}"),
-            Ask::TpRequest { .. } => format!("request of {sender} to be teleported here"),
-            Ask::Friend { .. } => format!("friendship offer from {sender}"),
-            Ask::Inventory { .. } => format!("inventory offer from {sender} ({})", self.offered().unwrap_or_default()),
-            Ask::Script {
-                experience: Some(experience),
-                ..
-            } => format!("request from {sender} to take part in {experience}"),
-            Ask::Script { .. } => format!("permission request ({}) from {sender}", self.kind_names()),
-            Ask::Group { .. } => {
-                let fee = self.fee().map(|fee| format!(", which costs L${fee} to join")).unwrap_or_default();
-                format!("invitation from {sender} into {}{fee}", self.group_words().unwrap_or_default())
-            }
-        }
+        crate::events::request(self, &[], &|_| None).describe()
     }
 
     fn kind_names(&self) -> String {
@@ -717,7 +687,7 @@ impl Request {
                         id.map_or_else(unknown, |id| id.to_string()),
                         name.clone().unwrap_or_else(unknown),
                     ],
-                    Owner::Group => ["group".to_string(), unknown(), unknown()],
+                    Owner::Group(_) => ["group".to_string(), unknown(), unknown()],
                     // Named by the request and not confirmed by the simulator.
                     Owner::Unconfirmed(name) if name.is_empty() => [unknown(), unknown(), unknown()],
                     Owner::Unconfirmed(name) => [unknown(), unknown(), name.clone()],
@@ -857,6 +827,17 @@ impl Waiting {
         let found = self.requests.iter().rposition(wanted)?;
         self.changed = true;
         Some(self.requests.remove(found))
+    }
+
+    /// The number given last: that of the request that began to wait
+    /// last.
+    pub fn last_number(&self) -> u64 {
+        self.last_seq
+    }
+
+    /// The waiting request with this number.
+    pub fn get(&self, number: u64) -> Option<&Request> {
+        self.requests.iter().find(|request| request.seq == number)
     }
 
     /// A login succeeded: the web interface asks anew what waits.
@@ -1008,15 +989,6 @@ pub(crate) mod tests {
 
     fn entry(text: &str) -> Entry {
         Entry::parse(text).unwrap()
-    }
-
-    /// A request of `sender`, for what the rules make of who sent one.
-    fn asked(sender: &Sender) -> Request {
-        let ask = Ask::Tp {
-            lure: Uuid::nil(),
-            text: String::new(),
-        };
-        Request::new(sender.clone(), ask)
     }
 
     fn rules(kind: Kind, rule: &[&str], exceptions: &[&str]) -> Rules {
@@ -1212,7 +1184,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_group_or_an_unconfirmed_owner_matches_by_the_object_only() {
-        for owner in [Owner::Group, Owner::Unconfirmed("Jane Doe".to_string())] {
+        for owner in [Owner::Group(builders()), Owner::Unconfirmed("Jane Doe".to_string())] {
             let sender = object_of(owner);
             assert!(!entry("Jane Doe").matches(&sender));
             assert!(!Entry::Id(jane()).matches(&sender));
@@ -1222,49 +1194,10 @@ pub(crate) mod tests {
         let giving = Sender::Object {
             id: None,
             name: "Vendor".to_string(),
-            owner: Owner::Group,
+            owner: Owner::Group(builders()),
         };
         assert!(!entry("Jane Doe").matches(&giving));
         assert!(!Entry::Id(jane()).matches(&giving));
-    }
-
-    #[test]
-    fn a_request_is_accepted_when_every_kind_is() {
-        let owned = object_of(janes(Some("Jane Doe")));
-        // Nothing by default.
-        assert_eq!(Rules::default().decide(&[Kind::Tp], &asked(&avatar("Jane Doe"))), Err(Kind::Tp));
-        // A listed avatar, and nobody else.
-        let listed = rules(Kind::Tp, &["Jane Doe"], &[]);
-        assert_eq!(listed.decide(&[Kind::Tp], &asked(&avatar("Jane Doe"))), Ok(()));
-        assert_eq!(listed.decide(&[Kind::Tp], &asked(&avatar("John Roe"))), Err(Kind::Tp));
-        assert_eq!(listed.decide(&[Kind::Inventory], &asked(&avatar("Jane Doe"))), Err(Kind::Inventory));
-        // Two kinds: both, or the request waits naming the one missing.
-        let mut both = rules(Kind::Anim, &["all"], &[]);
-        assert_eq!(both.decide(&[Kind::Anim, Kind::Controls], &asked(&owned)), Err(Kind::Controls));
-        both.set_rule(Kind::Controls, Rule::All);
-        assert_eq!(both.decide(&[Kind::Anim, Kind::Controls], &asked(&owned)), Ok(()));
-    }
-
-    #[test]
-    fn exceptions_win_over_the_rule() {
-        let other = Sender::Object {
-            id: Some(Uuid::from_bytes([0xBB; 16])),
-            name: "Other Ball".to_string(),
-            owner: janes(Some("Jane Doe")),
-        };
-        let owned = object_of(janes(Some("Jane Doe")));
-        // Everyone but one object.
-        let all = rules(Kind::Anim, &["all"], &[&ball().to_string()]);
-        assert_eq!(all.decide(&[Kind::Anim], &asked(&owned)), Err(Kind::Anim));
-        assert_eq!(all.decide(&[Kind::Anim], &asked(&other)), Ok(()));
-        // One object of a listed owner.
-        let listed = rules(Kind::Anim, &["Jane Doe"], &[&ball().to_string()]);
-        assert_eq!(listed.decide(&[Kind::Anim], &asked(&owned)), Err(Kind::Anim));
-        assert_eq!(listed.decide(&[Kind::Anim], &asked(&other)), Ok(()));
-        // An avatar excepted from everyone.
-        let all = rules(Kind::Tp, &["all"], &["Jane Doe"]);
-        assert_eq!(all.decide(&[Kind::Tp], &asked(&avatar("Jane Doe"))), Err(Kind::Tp));
-        assert_eq!(all.decide(&[Kind::Tp], &asked(&avatar("John Roe"))), Ok(()));
     }
 
     #[test]
@@ -1428,7 +1361,7 @@ pub(crate) mod tests {
     #[test]
     fn senders_are_shown_with_what_is_known_of_them() {
         let shown = |owner| object_of(owner).to_string();
-        assert_eq!(shown(Owner::Group), format!("Dance Ball <{}> of a group", ball()));
+        assert_eq!(shown(Owner::Group(builders())), format!("Dance Ball <{}> of a group", ball()));
         assert_eq!(
             shown(Owner::Unconfirmed("Jane Doe".to_string())),
             format!("Dance Ball <{}>, said to be of Jane Doe (not confirmed)", ball())
@@ -1681,21 +1614,11 @@ pub(crate) mod tests {
         assert!(!named_jane.matched_by(&entry("Jane Doe")));
         assert!(!owned.matched_by(&entry("Linden Realms")));
         // Of a group's object: the experience and the object only.
-        let groups = experience(0xB1, 1, Owner::Group, None);
+        let groups = experience(0xB1, 1, Owner::Group(builders()), None);
         assert!(groups.matched_by(&Entry::Id(realms())) && groups.matched_by(&Entry::Id(object)));
         assert!(!groups.matched_by(&Entry::Id(jane())) && !groups.matched_by(&entry("Jane Doe")));
         // The experience's UUID stands for no other request.
         assert!(!script(0xB1, 1, 0x10).matched_by(&Entry::Id(realms())));
-
-        // And so the rules decide them.
-        let listed = rules(Kind::Experience, &[&realms().to_string()], &[]);
-        assert_eq!(listed.decide(&[Kind::Experience], &owned), Ok(()));
-        assert_eq!(listed.decide(&[Kind::Experience], &groups), Ok(()));
-        let friends = rules(Kind::Friend, &["Ann Poe"], &[]);
-        assert_eq!(friends.decide(&[Kind::Friend], &befriending(7, "Ann Poe", "")), Ok(()));
-        assert_eq!(friends.decide(&[Kind::Friend], &befriending(8, "John Roe", "")), Err(Kind::Friend));
-        let excepted = rules(Kind::Experience, &["all"], &[&realms().to_string()]);
-        assert_eq!(excepted.decide(&[Kind::Experience], &owned), Err(Kind::Experience));
     }
 
     #[test]
@@ -1956,7 +1879,7 @@ pub(crate) mod tests {
         assert_eq!(sender_of(giving, true), ["object", "?", "Vendor", "avatar", jane_id.as_str(), "?"]);
         // An object of a group.
         assert_eq!(
-            sender_of(object_of(Owner::Group), false),
+            sender_of(object_of(Owner::Group(builders())), false),
             ["object", ball_id.as_str(), "Dance Ball", "group", "?", "?"]
         );
         // An owner the simulator has not confirmed is named as the request named it.
