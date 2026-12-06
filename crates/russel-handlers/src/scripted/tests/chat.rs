@@ -146,8 +146,8 @@ fn say_shout_and_whisper_take_a_message() {
     assert!(rig.err("greet action whisper").contains("`whisper` takes a message"));
     assert!(rig.err("greet action try say").contains("`say` takes a message"));
     // Scenario "Not for an action" of "Commands an action may use".
-    let reason = rig.err("greet action tp 128 128 25");
-    assert!(reason.contains("`tp` is no command for an action"), "{reason}");
+    let reason = rig.err("greet action quit");
+    assert!(reason.contains("`quit` is no command for an action"), "{reason}");
     assert!(reason.contains("`im`, `say`, `shout` and `whisper`"), "{reason}");
     assert!(reason.contains("`accept $ev`") && reason.contains("pause reset"), "{reason}");
     // The other commands that speak are none of an action's.

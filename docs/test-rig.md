@@ -2764,3 +2764,96 @@ rate limit; and a session lost while the avatar is seated. All of these
 are unit-tested, through a bot on a stand-in for the simulator where the
 bot takes part. The run rezzed nothing; the `Relay` is still worn.
 Nothing of this has been tried on Second Life.
+
+## Handlers that move the avatar
+
+Run on 2026-12-06 after `tp`, `sit`, `stand` and `home` became commands of
+an action (`add-scripted-movement`). An operator is to notice that a
+handler's teleport puts the bot in manual mode and its `home` back in
+holding mode; that the arrival, the seat and the stand-up a handler's own
+movement brings about fire no scripted handler, while the same events of
+the operator's commands do; that a teleport that fails fails the action;
+and that RLV and the filter hold a handler's movement back. The debug
+build, a fresh simulator started on a pipe, the bot holding the `Seat`
+in `Target` (`d26dc640-...`) and wearing the `Relay` of earlier runs on
+its chest; the `Relay box` of earlier runs is still rezzed in `Target`.
+`<home prim>` is `Home prim PH` (`ca01799e-...`) in `Home`. `ctl` is
+`rslbot ctl` on the run's own socket; `Rig Owner` and `Rig Alt` send
+their messages with `listen.py ... im=2 text=...` (and `as=alt`). The
+config is `login_url`, `user`, `password`, `region = "Target"`,
+`position = [128.0, 128.0, 25.0]`, `sit` the `Seat`, `persist = "cfg"`,
+`rlv = true`, `socket = true` and this startup script, with `stood`
+left disabled until item 681:
+
+```toml
+startup = '''
+list trusted type Avatar
+list trusted add "Rig Owner"
+handler go event im:avatar
+handler go filter add $ev.sender in trusted
+handler go filter add $ev.text == "go next"
+handler go action "
+  tp 128 128 25 Home
+  im $ev.sender arrived
+"
+handler go enable
+handler back event im:avatar
+handler back filter add $ev.sender in trusted
+handler back filter add $ev.text == "go home"
+handler back action home
+handler back enable
+handler nowhere event im:avatar
+handler nowhere filter add $ev.sender in trusted
+handler nowhere filter add $ev.text == "go nowhere"
+handler nowhere action tp 128 128 25 Nowhere
+handler nowhere enable
+handler up event im:avatar
+handler up filter add $ev.sender in trusted
+handler up filter add $ev.text == "stand up"
+handler up action stand
+handler up enable
+handler arrived event region:entered
+handler arrived action im "Rig Owner" entered $ev.region
+handler arrived enable
+handler sofa event region:entered
+handler sofa filter add $ev.region == Home
+handler sofa action sit <home prim>
+handler sofa enable
+handler seated event sit:seated
+handler seated action im "Rig Owner" seated
+handler seated enable
+handler stood event sit:stood
+handler stood action sit <home prim>
+'''
+```
+
+| # | Inject | Expected | Result (2026-12-06, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 677 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-scripted-movement --strict` | All pass, and the default build runs the tests of before and the new ones | Pass: 2398 tests pass in the default build and 1 is ignored (2359 before the change, and 39 new: 2 of a handler's command that a handler answers in `russel-core`; 1 of a handler's `home` in the placement, 22 of the scripted handlers and 14 through a bot, three of them the README's examples, in `russel-handlers`; four old tests that refused `tp` and `stand` in an action or heard the arrival of an accepted offer, changed); 108, 126 and 126 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy` |
+| 678 | Seated and holding: `Rig Owner` sends `go next`; `ctl status` | `go` teleports the avatar to `Home`, and `Rig Owner` gets `arrived` after the arrival; `arrived` and `sofa` act on nothing; `mode: manual` | Pass: `handler go: acting on im:avatar`, `handler: teleporting to "Home" at 128, 128, 25`, `placement: manual; ...`; 5 s later `unseated` and `connected, in region "Home"` in the same second, then `im [im_auto] Rig Owner (Rig Owner): arrived`, which `listen.py` printed; no `acting on` of `arrived`, `sofa` or `seated`; `region: Home`, `seat: none`, `mode: manual` |
+| 679 | `Rig Owner` sends `go home`; `ctl status` | `back` gives `home`: holding again, back in `Target` and seated; `arrived` speaks for that arrival | Pass in part: `handler back: acting on im:avatar`, `placement: holding Target/128/128/25 <seat>`, the teleport, `handler arrived: acting on region:entered`, the sit and `seated on <seat>`; `region: Target`, `seat: target`, `mode: holding`. `arrived`'s `im` was refused, `the avatar is not connected to a region`: on the arrival the handler that holds the placement teleported the avatar once more inside `Target`, and the message went out while that teleport was under way. The operator's `ctl home` (item 680) does the same, so it is no doing of this change |
+| 680 | `ctl tp 128 128 25 Home`; `ctl status`; then `ctl home` | `arrived` speaks: `entered Home`; `sofa` seats the avatar on `<home prim>`, and `seated` is silent for that sit | Pass: `handler arrived: acting on region:entered`, `handler sofa: acting on region:entered`, `handler: sitting on <home prim>`, `im ...: entered Home`, `seated on <home prim>, which is not the target`, and no `acting on` of `seated`; `seat name: Home prim PH`, `mode: manual`. `ctl home` then showed the second teleport of item 679: `connected, in region "Target"`, `handler: teleporting to "Target" at 128, 128, 25` again, and `arrived`'s `im` refused as not connected |
+| 681 | In `Target`, seated: `ctl handler stood action sit <seat>`, `ctl handler stood enable`; `ctl stand`; then `Rig Owner` sends `stand up` | After `ctl stand`, `stood` seats the avatar again; after `up`'s `stand`, `stood` is silent and the avatar stays standing | Pass: `control: standing up`, `handler stood: acting on sit:stood`, `handler: sitting on <seat>`, `seated on <seat>`, and no `acting on` of `seated` for `stood`'s sit; then `handler up: acting on im:avatar`, `handler: standing up`, `unseated`, nothing of `stood`, `seat: none`. `stood` was disabled again |
+| 682 | `Rig Owner` sends `go nowhere` | The action fails with the reason in the log, and nothing else is sent | Pass: `handler nowhere: acting on im:avatar`, `handler: teleporting to "Nowhere" at 128, 128, 25`, `handler nowhere: tp 128 128 25 Nowhere refused: region "Nowhere" not found`; still in `Target` |
+| 683 | `ctl home`; `ctl say /77 @tploc=n`; `Rig Owner` sends `go next`; `ctl status`; `ctl say /77 @tploc=y` | The `tp` refused naming `tploc` and the holder; `mode: holding` | Pass: the `Relay box` and the worn `Relay` both held `tploc`, and the log named the first, `handler go: tp 128 128 25 Home refused: tploc, held by Relay box <c9bac0b5-...>`; `seat: target`, `mode: holding` |
+| 684 | Item 683 in `Home`, where only the worn `Relay` hears: `ctl tp 128 128 25 Home` (`sofa` seats the avatar), `ctl persist`, `ctl say /77 @tploc=n`, `go next`, `ctl status`, `@tploc=y`, `ctl persist cfg cfg` | As 683, naming the worn `Relay` | Pass: `rlv status` listed `Relay <29ca00f7-...>: tploc` alone; `handler go: tp 128 128 25 Home refused: tploc, held by Relay <29ca00f7-...>`; `mode: holding`; then back on the `Seat` in `Target` |
+| 685 | `Rig Alt`, who is not in `trusted`, sends `go next`; `ctl status`; `ctl quit` | Nothing moves; `mode: holding` | Pass: only `im [im] Rig Alt (Rig Alt): go next` in the log, no `acting on`; `region: Target`, `seat: target`, `mode: holding`; the bot logged out |
+
+When this simulator reports the avatar as standing after a teleport out of
+a seat: in item 678 the `unseated` line, which comes with the `sit:stood`
+event, was written in the same second as the arrival in `Home` and before
+`connected, in region "Home"`, so it fell inside the wait of the action's
+`tp` and the owed `sit:stood` was spent there. After the operator's
+teleport of item 680, out of the same seat, no stand-up was reported at
+all before `sofa`'s sit seated the avatar again.
+
+Not covered on this rig: a sit the simulator refuses, which no object of
+the rig does (OpenSim seats an avatar on any prim in the region); a
+simulator that reports the stand-up only after the arrival, which this one
+did not do, and so the `sit:stood` owed after the wait; an `accept $ev` of
+a teleport offer that moves the avatar, run here in no item; a handler for
+`alert` during a teleport; and an override of the operator's while a
+handler moves. All of these are unit-tested, and the first three through
+a bot on a stand-in for the simulator. The run rezzed nothing; the `Relay`
+is still worn and the `Relay box` still stands in `Target`. Nothing of
+this has been tried on Second Life.

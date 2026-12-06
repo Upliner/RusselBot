@@ -21,6 +21,7 @@ use russel_core::control::{
 };
 use russel_core::events::{self, Event, EventDef, Key, Place, Record, Type, Value};
 use russel_core::handler::{Act, Job, Standing, View};
+use russel_core::perms;
 use russel_core::startup;
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
@@ -39,9 +40,10 @@ const AUTOREPLY: &str = "autoreply";
 const MAX_NAME: usize = 32;
 
 /// The commands an action may use, as an error lists them.
-const ACTION_COMMANDS: &str = "an action may use `im`, `say`, `shout` and `whisper`, `group chat`, `pay`, `accept $ev` \
-     and `decline $ev` in a handler for a request, `dialog answer $ev LABEL [INDEX]` and `dialog ignore $ev` in a handler \
-     for a dialog, and `handler NAME pause start` and `handler NAME pause reset` on its own family";
+const ACTION_COMMANDS: &str = "an action may use `im`, `say`, `shout` and `whisper`, `group chat`, `pay`, `tp`, `sit`, \
+     `stand` and `home`, `accept $ev` and `decline $ev` in a handler for a request, `dialog answer $ev LABEL [INDEX]` and \
+     `dialog ignore $ev` in a handler for a dialog, and `handler NAME pause start` and `handler NAME pause reset` on its \
+     own family";
 
 /// The forms of `dialog` in an action, as an error shows them.
 const DIALOG_FORMS: &str = "`dialog answer $ev LABEL [INDEX]` or `dialog ignore $ev`, with LABEL one word and INDEX a \
@@ -313,6 +315,25 @@ enum Command {
     DialogAnswer { dialog: Word, label: Word, index: Option<Word> },
     /// `dialog ignore DIALOG`
     DialogIgnore(Word),
+    /// `tp X Y [Z] [REGION...]`: the coordinates written out, X, Y and Z
+    /// when it was written, and the words of the region, each written
+    /// out or a value that is a `string`.
+    Tp { place: Vec<String>, region: Vec<Word> },
+    /// `sit OBJECT` or `sit ground`.
+    Sit(Seat),
+    /// `stand`
+    Stand,
+    /// `home`
+    Home,
+}
+
+/// What a `sit` of an action sits on.
+#[derive(Debug, Clone, PartialEq)]
+enum Seat {
+    /// A UUID written out, or a value that is an `Object`.
+    Object(Word),
+    /// `ground`, as it was written.
+    Ground(String),
 }
 
 /// Whom a `pay` of an action pays.
@@ -375,6 +396,12 @@ impl fmt::Display for Step {
                 }
             }
             Command::DialogIgnore(dialog) => write!(f, "dialog ignore {dialog}"),
+            Command::Tp { place, region } if region.is_empty() => write!(f, "tp {}", place.join(" ")),
+            Command::Tp { place, region } => write!(f, "tp {} {}", place.join(" "), words(region)),
+            Command::Sit(Seat::Object(object)) => write!(f, "sit {object}"),
+            Command::Sit(Seat::Ground(ground)) => write!(f, "sit {ground}"),
+            Command::Stand => f.write_str("stand"),
+            Command::Home => f.write_str("home"),
         }
     }
 }
@@ -388,6 +415,13 @@ struct Flight {
     /// What the log says when the command has succeeded: the request an
     /// `accept` or a `decline` answered, and which of the two it was.
     answered: Option<String>,
+    /// It moves the avatar and is answered when the avatar has arrived or
+    /// sits: a `tp`, a `sit` on an object or the `accept` of a teleport
+    /// offer. The events of that movement are held back until then.
+    moves: bool,
+    /// It may take the avatar off its seat: the `sit:stood` that follows
+    /// is owed to it while it is in flight.
+    unseats: bool,
 }
 
 /// What answers the request of a `request` event: its number, the words
@@ -625,6 +659,14 @@ pub struct Handlers {
     lists: Lists,
     /// Lines for the operator log, until the bot takes them.
     log: Vec<String>,
+    /// A command of an action took, or may take, the avatar off its seat:
+    /// the next `sit:stood` is its own and is handed to no handler.
+    stood_owed: bool,
+}
+
+/// Whether the avatar sits on an object, as the bot shows it.
+fn seated(view: &dyn View) -> bool {
+    view.state().is_some_and(|state| state.sitting == events::SitKind::Object)
 }
 
 impl Handlers {
@@ -878,6 +920,17 @@ impl Handlers {
                 }
             },
             ["dialog", form, ..] => return Err(format!("`dialog {form}` is no command for an action; {ACTION_COMMANDS}")),
+            ["tp", ref rest @ ..] => Handlers::read_tp(rest)?,
+            ["sit", ref rest @ ..] => Handlers::read_sit(rest)?,
+            [moving @ ("stand" | "home"), ref rest @ ..] => {
+                if !rest.is_empty() {
+                    return Err(format!("`{moving}` takes no argument: `{moving}`"));
+                }
+                match moving {
+                    "stand" => Command::Stand,
+                    _ => Command::Home,
+                }
+            }
             [other, ..] => return Err(format!("`{other}` is no command for an action; {ACTION_COMMANDS}")),
         };
         Ok(Step { attempt, command })
@@ -973,6 +1026,57 @@ impl Handlers {
             _ => return Err(PAY_FORMS.to_string()),
         };
         Ok(Command::Pay { amount, to, description })
+    }
+
+    /// Reads `tp X Y [Z] [REGION...]` of an action. The coordinates are
+    /// written out and read as the `tp` command reads them, so that a
+    /// mistake shows when the action is set; the first value ends them
+    /// and starts the region's name.
+    fn read_tp(rest: &[&str]) -> Result<Command, String> {
+        let words = rest.iter().map(|word| Word::read(word)).collect::<Result<Vec<Word>, String>>()?;
+        if let Some(value) = words.iter().take(2).find(|word| !matches!(word, Word::Literal(_))) {
+            return Err(format!(
+                "`{value}` cannot be a coordinate: a coordinate is written out, as in `tp 128 128 25 REGION...`, and a \
+                 value can be the region's name only"
+            ));
+        }
+        let written: Vec<String> = rest
+            .iter()
+            .zip(&words)
+            .take_while(|(_, word)| matches!(word, Word::Literal(_)))
+            .map(|(text, _)| text.to_string())
+            .collect();
+        let read = commands::parse_tp(&written)?;
+        let place = match read.z {
+            Some(_) => 3,
+            None => 2,
+        };
+        Ok(Command::Tp {
+            place: written[..place].to_vec(),
+            region: words[place..].to_vec(),
+        })
+    }
+
+    /// Reads `sit OBJECT` or `sit ground` of an action: a UUID or
+    /// `ground` written out, or a value.
+    fn read_sit(rest: &[&str]) -> Result<Command, String> {
+        let [seat] = rest else {
+            return Err("`sit` takes one seat: `sit OBJECT` or `sit ground`".to_string());
+        };
+        let seat = match Word::read(seat)? {
+            Word::Literal(text) => match commands::parse_sit(&text) {
+                Ok(commands::SitTarget::Ground) => Seat::Ground(text),
+                Ok(commands::SitTarget::Object(_)) => Seat::Object(Word::Literal(text)),
+                Err(_) => {
+                    return Err(format!(
+                        "a seat is a UUID or `ground`, or a value that is an `Object`, not \"{text}\"; `scan` lists the \
+                         objects around the avatar"
+                    ))
+                }
+            },
+            value => Seat::Object(value),
+        };
+        Ok(Command::Sit(seat))
     }
 
     /// Reads `say`, `shout` or `whisper` of an action with these words.
@@ -1409,6 +1513,15 @@ impl Handlers {
                         }
                     }
                 }
+                Command::Tp { region, .. } => {
+                    for word in region.iter().filter(|word| !matches!(word, Word::Literal(_))) {
+                        Handlers::fits(word, ty(word).map_err(fail)?, Type::String).map_err(fail)?;
+                    }
+                }
+                Command::Sit(Seat::Object(object)) if !matches!(object, Word::Literal(_)) => {
+                    Handlers::fits(object, ty(object).map_err(fail)?, Type::Object).map_err(fail)?;
+                }
+                Command::Sit(_) | Command::Stand | Command::Home => {}
             }
         }
         Ok(checks)
@@ -1734,6 +1847,9 @@ impl Handlers {
             return;
         };
         let name = event.name();
+        if self.holds_back(name) {
+            return;
+        }
         // The bot's own avatar as it is now: every test, pause key and
         // action of this event reads this one.
         let me = view.me().map_or(Value::Absent, |me| me.value());
@@ -1778,6 +1894,38 @@ impl Handlers {
                 };
                 self.list[index].waiting.push_back(fired);
             }
+        }
+    }
+
+    /// Whether an event of this full name is one of the movement of an
+    /// action, which no handler is handed, counted for or logged: while
+    /// a command that moves the avatar waits for its answer, every
+    /// `teleport`, `region` and `sit` event, and the `sit:stood` owed to
+    /// a command that took the avatar off its seat. What the avatar does
+    /// otherwise forgets that a `sit:stood` is owed.
+    fn holds_back(&mut self, name: &str) -> bool {
+        let family = name.split(':').next().unwrap_or(name);
+        let moving = |handler: &Handler| {
+            let flight = handler.running.as_ref().and_then(|running| running.flight.as_ref());
+            flight.is_some_and(|flight| flight.moves)
+        };
+        if matches!(family, "teleport" | "region" | "sit") && self.list.iter().any(moving) {
+            // A stand-up within the movement is the one that was owed.
+            if name == "sit:stood" {
+                self.stood_owed = false;
+            }
+            return true;
+        }
+        match name {
+            "sit:stood" if self.stood_owed => {
+                self.stood_owed = false;
+                true
+            }
+            "sit:seated" | "session:lost" => {
+                self.stood_owed = false;
+                false
+            }
+            _ => false,
         }
     }
 
@@ -1860,7 +2008,7 @@ impl Handlers {
                 continue;
             };
             let Some(flight) = running.flight.as_ref() else {
-                if let Some(job) = self.step(index, now) {
+                if let Some(job) = self.step(index, view, now) {
                     return Some(job);
                 }
                 continue;
@@ -1872,6 +2020,11 @@ impl Handlers {
                 Err(TryRecvError::Disconnected) => Err("the command got no answer".to_string()),
             };
             let flight = running.flight.take().expect("the command in flight");
+            // A command that was refused or failed took the avatar off
+            // no seat.
+            if outcome.is_err() && flight.unseats {
+                self.stood_owed = false;
+            }
             if let (Ok(()), Some(answered)) = (&outcome, &flight.answered) {
                 let line = format!("handler {}: {answered}", self.list[index].name);
                 self.log.push(line);
@@ -1941,7 +2094,7 @@ impl Handlers {
     /// The next command of the firing the handler at `index` is carrying
     /// out: handed to the bot, or carried out here. With no command left
     /// the action has succeeded and the pause starts.
-    fn step(&mut self, index: usize, now: Instant) -> Option<Job> {
+    fn step(&mut self, index: usize, view: &dyn View, now: Instant) -> Option<Job> {
         let handler = &mut self.list[index];
         let running = handler.running.as_mut()?;
         let Some(step) = handler.action.get(running.next).cloned() else {
@@ -1983,6 +2136,8 @@ impl Handlers {
                     described: format!("im {option}{shown} {text}"),
                     attempt: step.attempt,
                     answered: None,
+                    moves: false,
+                    unseats: false,
                 });
                 Some(Job {
                     handler: handler.name.clone(),
@@ -2019,6 +2174,8 @@ impl Handlers {
                     described: format!("{written} {text}"),
                     attempt: step.attempt,
                     answered: None,
+                    moves: false,
+                    unseats: false,
                 });
                 Some(Job {
                     handler: handler.name.clone(),
@@ -2062,6 +2219,8 @@ impl Handlers {
                     described: format!("group chat {shown} {text}"),
                     attempt: step.attempt,
                     answered: None,
+                    moves: false,
+                    unseats: false,
                 });
                 Some(Job {
                     handler: handler.name.clone(),
@@ -2103,25 +2262,27 @@ impl Handlers {
                     true => ("accept", "accepted"),
                     false => ("decline", "declined"),
                 };
-                let (reply, answer) = mpsc::channel();
-                running.flight = Some(Flight {
-                    answer,
-                    described: format!("{verb} {kind} {who}"),
-                    attempt: step.attempt,
-                    answered: Some(format!("{described}: {done}")),
-                });
+                // An accepted teleport offer moves the avatar as a `tp`
+                // does.
+                let teleports = accept && kind == perms::Kind::Tp.name();
+                let shown = format!("{verb} {kind} {who}");
                 // As the operator's command of that name, never paying:
                 // an action has no `--pay`.
-                let who = Some(who);
                 let request = match accept {
-                    true => Request::Accept { kind, who, pay: None },
-                    false => Request::Decline { kind, who },
+                    true => Request::Accept {
+                        kind,
+                        who: Some(who),
+                        pay: None,
+                    },
+                    false => Request::Decline { kind, who: Some(who) },
                 };
-                Some(Job {
-                    handler: handler.name.clone(),
-                    request,
-                    reply,
-                    standing: Standing::Held,
+                self.fly(index, request, view, |answer| Flight {
+                    answer,
+                    described: shown,
+                    attempt: step.attempt,
+                    answered: Some(format!("{described}: {done}")),
+                    moves: teleports,
+                    unseats: teleports,
                 })
             }
             Command::Pay { amount, to, description } => {
@@ -2182,6 +2343,8 @@ impl Handlers {
                     described,
                     attempt: step.attempt,
                     answered: None,
+                    moves: false,
+                    unseats: false,
                 });
                 Some(Job {
                     handler: handler.name.clone(),
@@ -2241,6 +2404,8 @@ impl Handlers {
                     described,
                     attempt: step.attempt,
                     answered: None,
+                    moves: false,
+                    unseats: false,
                 });
                 Some(Job {
                     handler: handler.name.clone(),
@@ -2249,7 +2414,110 @@ impl Handlers {
                     standing: Standing::Held,
                 })
             }
+            Command::Tp { place, region } => {
+                // The words of the region joined into one name, as the
+                // `tp` command joins them.
+                let mut parts = Vec::new();
+                for word in region {
+                    match word.get(&event, &me, &handler.params) {
+                        Value::Text(part) => parts.push(part),
+                        _ => return self.give_up(index, &absent(word)),
+                    }
+                }
+                let region = parts.join(" ");
+                let mut args = place.clone();
+                if !region.trim().is_empty() {
+                    // Without a written height, the one the avatar has, as
+                    // the command itself would take: a region whose name
+                    // reads like a number is never read as the height.
+                    // Without a state the command answers that the avatar
+                    // is not in a region.
+                    let height = view.state().and_then(|state| state.position).map(|position| position[2]);
+                    if let (2, Some(height)) = (place.len(), height) {
+                        args.push(height.to_string());
+                    }
+                    args.push(region);
+                }
+                let described = format!("tp {}", args.join(" "));
+                self.fly(index, Request::Tp(args), view, |answer| Flight {
+                    answer,
+                    described,
+                    attempt: step.attempt,
+                    answered: None,
+                    moves: true,
+                    unseats: true,
+                })
+            }
+            Command::Sit(Seat::Ground(_)) => self.fly(index, Request::Sit("ground".to_string()), view, |answer| Flight {
+                answer,
+                described: "sit ground".to_string(),
+                attempt: step.attempt,
+                answered: None,
+                moves: false,
+                unseats: false,
+            }),
+            Command::Sit(Seat::Object(object)) => {
+                // A UUID written out goes as it is, and a value as its
+                // object's UUID.
+                let (uuid, shown) = match object {
+                    Word::Literal(text) => (text.clone(), text.clone()),
+                    word => match word.get(&event, &me, &handler.params) {
+                        value @ Value::Record(_) => match value.at(&["uuid".to_string()]) {
+                            Value::Uuid(uuid) => (uuid.to_string(), value.show()),
+                            _ => {
+                                let why = format!("`{word}` does not say which object it is: it has no UUID");
+                                return self.give_up(index, &why);
+                            }
+                        },
+                        _ => return self.give_up(index, &absent(word)),
+                    },
+                };
+                self.fly(index, Request::Sit(uuid), view, |answer| Flight {
+                    answer,
+                    described: format!("sit {shown}"),
+                    attempt: step.attempt,
+                    answered: None,
+                    moves: true,
+                    unseats: true,
+                })
+            }
+            Command::Stand => self.fly(index, Request::Stand, view, |answer| Flight {
+                answer,
+                described: "stand".to_string(),
+                attempt: step.attempt,
+                answered: None,
+                moves: false,
+                unseats: true,
+            }),
+            Command::Home => self.fly(index, Request::Home, view, |answer| Flight {
+                answer,
+                described: "home".to_string(),
+                attempt: step.attempt,
+                answered: None,
+                moves: false,
+                unseats: false,
+            }),
         }
+    }
+
+    /// Hands a command of the firing the handler at `index` is carrying
+    /// out to the bot, as the handler's: the firing waits for its answer.
+    /// One that may take the avatar off the seat it sits on now is owed
+    /// the `sit:stood` that follows.
+    fn fly(&mut self, index: usize, request: Request, view: &dyn View, flight: impl FnOnce(Receiver<Response>) -> Flight) -> Option<Job> {
+        let (reply, answer) = mpsc::channel();
+        let flight = flight(answer);
+        if flight.unseats && seated(view) {
+            self.stood_owed = true;
+        }
+        let handler = &mut self.list[index];
+        handler.running.as_mut()?.flight = Some(flight);
+        Some(Job {
+            handler: handler.name.clone(),
+            request,
+            reply,
+            standing: Standing::Held,
+        })
     }
 
     /// `handler NAME pause start` of an action: the values of an event

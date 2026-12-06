@@ -966,6 +966,42 @@ fn home_returns_to_the_last_persist_or_else_to_the_config() {
 }
 
 #[test]
+fn a_handlers_home_holds_the_last_placement_and_is_never_exempt() {
+    let handler = Origin::Handler(Standing::Held);
+    let mut rig = Rig::new(full());
+    rig.command("persist\tBlue Lagoon/10/20/30\tunchanged").unwrap();
+    rig.operator(MoveKind::Stand, None, None);
+    assert!(rig.is_manual());
+    // From manual mode: holding again, with the answer `persist last
+    // last` gives.
+    let persisted = rig.command("persist\tlast\tlast");
+    rig.operator(MoveKind::Stand, None, None);
+    assert!(rig.is_manual());
+    assert_eq!(rig.command_as("home", handler), persisted);
+    assert!(!rig.is_manual());
+    assert!(!rig.keeper.exempt);
+    // Its steps are held back naming the restriction where the
+    // operator's are, and a handler's exempt standing does not make it
+    // the exempt command.
+    let held = format!("rlv: holding back the teleport to \"Target\": {CAGED}");
+    for origin in [handler, Origin::Handler(Standing::Exempt), Origin::Operator] {
+        let mut rig = Rig::logged_in(full(), "Home");
+        rig.sight.teleport = held_back(CAGED);
+        rig.command_as("home", origin).unwrap();
+        assert!(!rig.keeper.exempt, "{origin:?}");
+        assert_eq!(rig.acts(), [] as [String; 0], "{origin:?}");
+        assert_eq!(rig.lines(), std::slice::from_ref(&held), "{origin:?}");
+        let asked = rig.sight.asked.borrow().last().cloned();
+        assert_eq!(asked, Some((Step::Teleport(at("Target", 128.0, 128.0, 25.0)), Standing::Held)));
+    }
+    // The operator's exempt command goes where none of these did.
+    let mut rig = Rig::logged_in(full(), "Home");
+    rig.sight.teleport = held_back(CAGED);
+    rig.command_as("home", Origin::Exempt).unwrap();
+    assert_eq!(rig.acts(), ["tp 128 128 25 Target (exempt)"]);
+}
+
+#[test]
 fn last_cmd_is_what_the_operators_last_tp_and_sit_named() {
     let mut rig = Rig::logged_in(
         Config {

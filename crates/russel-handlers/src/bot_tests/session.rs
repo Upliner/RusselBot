@@ -2,8 +2,9 @@
 //! `russel_handlers::all` on a stand-in for the simulator: a handler for a
 //! lost session that cannot send, a word to a new friend, a welcome back
 //! that pauses for an hour, a restart told to the operator, an arrival a
-//! handler's acceptance caused, and the many friends of a login meeting
-//! a handler's rate limit. The README's examples are among the scripts.
+//! handler's acceptance caused, which they do not hear, and the many
+//! friends of a login meeting a handler's rate limit. The README's
+//! examples are among the scripts.
 
 use super::requests::readme_block;
 use super::{acted, answers, handling, jane_id, teleport_offer};
@@ -206,10 +207,10 @@ fn a_restart_is_told_to_the_operators_account() {
 // ------------------------------------------------- what an action causes
 
 #[test]
-fn an_arrival_a_handler_caused_fires_the_region_events() {
-    // Scenario "A handler's command" of "The avatar's own events fire
-    // whatever caused them", and "An arrival a handler caused" of
-    // `event-handlers`, "What an action causes".
+fn an_arrival_a_handler_caused_is_held_back_from_the_scripted_handlers() {
+    // Scenario "An arrival a handler caused" of `event-handlers`, "What
+    // an action causes": the arrival of a teleport offer a handler
+    // accepted is no scripted handler's; the operator's is.
     let mut bot = bot(&[
         "handler tp event request:tp",
         "handler tp action accept $ev",
@@ -227,6 +228,13 @@ fn an_arrival_a_handler_caused_fires_the_region_events() {
     hear(&mut bot, SessionEvent::RegionLeft { worn: Vec::new() });
     hear(&mut bot, SessionEvent::RegionEntered("Home".to_string()));
     finds_rig_owner(&mut bot);
-    assert_eq!(to_rig_owner(&mut bot), ["Home"]);
+    assert_eq!(to_rig_owner(&mut bot), [] as [String; 0]);
+    assert_eq!(acted(&mut bot), [] as [String; 0]);
+    // The operator's teleport is heard.
+    let _ = russel_core::bot::testing::send(&mut bot, "tp\t128\t128\t25\tTarget");
+    hear(&mut bot, SessionEvent::RegionLeft { worn: Vec::new() });
+    hear(&mut bot, SessionEvent::RegionEntered("Target".to_string()));
+    finds_rig_owner(&mut bot);
+    assert_eq!(to_rig_owner(&mut bot), ["Target"]);
     assert_eq!(acted(&mut bot), ["gone on region:left", "arrived on region:entered"]);
 }

@@ -33,8 +33,11 @@ the dialog as a value, `contains` with a list on its left, and `dialog
 answer $ev` and `dialog ignore $ev` in an action. The change
 `add-session-events` has built the events of the avatar and its session,
 `session`, `region`, `sit`, `attachment`, `friend` and `alert`, and has
-opened `teleport` to the `handler` command. Everything else here is
-design, for later changes.
+opened `teleport` to the `handler` command. The change
+`add-scripted-movement` has built `tp`, `sit`, `stand` and `home` in an
+action, with the events of an action's movement held back from the
+scripted handlers, and a command a handler gives that another handler
+answers. Everything else here is design, for later changes.
 
 Built:
 
@@ -121,7 +124,21 @@ Built:
   handler's payment fires, with `by` as `handler`, that the
   `dialog_closed` event of a handler's answer or ignore fires, with `by`
   as `handler`, and that the events of the avatar and its session fire
-  whatever caused them, as `state` does.
+  whatever caused them, as `state` does, but for the `teleport`,
+  `region` and `sit` events of an action's movement, which are held back
+  from the scripted handlers (rule 5).
+- `tp X Y [Z] [REGION...]`, `sit OBJECT`, `sit ground`, `stand` and
+  `home` in an action: carried out and answered as the operator's
+  commands of those names, `tp` when the avatar has arrived or the
+  teleport has failed and `sit` on an object when the simulator has
+  seated the avatar or refused; held to RLV as what the bot does by
+  itself. The coordinates are written out, and the region is words
+  written out or `string` values; a region without a written Z goes at
+  the avatar's height. A seat is a UUID written out, `ground`, or an
+  `Object` value. A `tp`, a `sit`, a `stand` and an `accept $ev` of a
+  teleport offer of an action put the bot in manual mode; `home` puts it
+  in holding mode, and is answered by the handler that holds the
+  placement, which is told that the command is a handler's.
 - `pay` in an action, for the interface `handler` of `payments.perms`,
   refused by `enable` in a handler for a `money` event other than
   `money:received`; a handler's `pay` waits its turn while a payment is
@@ -188,9 +205,9 @@ the type `float`, which no built event carries, and so its comparisons;
 the volume of a `sent:chat`; a notice's attachment as an `Item`;
 `$me.state` and `$me.online`; any command but `im`, `say`, `shout`,
 `whisper`, `group chat`, `accept`, `decline`, `pay`, `dialog answer`,
-`dialog ignore` and the two `handler` forms in an action; a dialog named
-in an action other than by `$ev`; and what "The changes" lists as
-waiting.
+`dialog ignore`, `tp`, `sit`, `stand`, `home` and the two `handler`
+forms in an action; a coordinate of `tp` as a value; a dialog named in
+an action other than by `$ev`; and what "The changes" lists as waiting.
 
 One thing the built part settles that this document leaves open: an
 avatar written by name is compared with the name the event carries, and
@@ -277,10 +294,17 @@ matches something the bot already does for the operator.
      handler that holds the avatar somewhere has to see where its own
      command left it. So do the events of the avatar and its session
      (`session`, `region`, `teleport`, `sit`, `attachment`, `friend` and
-     `alert`), which say what the simulator confirmed. No command of an
-     action moves the avatar, attaches anything or ends a friendship
-     yet; the change that brings one has to keep an action from firing
-     itself.
+     `alert`), which say what the simulator confirmed, with one
+     exception: while a `tp` or a `sit` on an object of an action, or its
+     `accept $ev` of a teleport offer, waits for its answer, the
+     `teleport`, `region` and `sit` events that fire are held back from
+     the scripted handlers, the one of its outcome among them; and so is
+     the next `sit:stood` after such a command, or a `stand` of an
+     action, took the avatar off a seat. That keeps an action from firing
+     itself, or another scripted handler, through the movement it began.
+     A handler written in Rust is handed them all: the one that holds the
+     placement has to see every movement. No command of an action
+     attaches anything or ends a friendship yet.
    - The `money` event of a payment that a handler's `pay` made fires,
      with `by` as `handler`. A handler for a `money` event other than
      `money:received` may not pay, so that no payment fires a payment
@@ -739,6 +763,16 @@ Decided, and built:
   a forced RLV command, a handler's command or a step the bot takes by
   itself: each of these events says what the simulator confirmed, and
   fires for all of them.
+- **But not to the scripted handlers for an action's movement.** A
+  scripted handler is not handed a `teleport`, `region` or `sit` event
+  while a `tp` or a `sit` on an object of an action, or its `accept $ev`
+  of a teleport offer, waits for its answer, nor the `sit:stood` owed to
+  such a command or a `stand` of an action that took the avatar off a
+  seat. The scripted handlers hold them back themselves, before any of
+  their filters is read: what is held back is not counted, queued or
+  logged. The `sit:stood` owed is forgotten when the command is refused
+  or fails, when a `sit:seated` fires outside such a wait, and with the
+  session. A handler written in Rust is handed every one of them.
 
 Not built: an attachment as an `Item` with its name, the seat as an
 `Object`, a `friend:begun` for an offer the bot accepts (that is a
@@ -1409,6 +1443,17 @@ login, a stood-up avatar and a new attachment from what the session
 raises. With it the events of "The avatar and its session" are built,
 but for `session:logout`, `state`, `moved` and `placement`.
 
+After that, `add-scripted-movement`, which is built: `tp`, `sit`,
+`stand` and `home` in an action, with the coordinates of `tp` written
+out and its region as words or `string` values, and a seat as a UUID,
+`ground` or an `Object`; an action that waits for where the avatar ends
+up; manual mode after a handler's movement and holding mode after its
+`home`, which the handler that holds the placement answers as a
+handler's command; and the events of an action's movement held back
+from the scripted handlers (rule 5 of "What a handler sees"). The
+arrival of a teleport offer that `accept $ev` accepted is held back with
+them.
+
 Decided to wait for later changes:
 
 - the replacement of the `perms autoaccept` command by scripted handlers
@@ -1418,8 +1463,11 @@ Decided to wait for later changes:
   session"), and with them `float` and `Location`;
 - `session:logout`, which nothing could act on since the bot exits on
   it;
-- commands of an action that move the avatar, attach anything or end a
-  friendship, with the rule that keeps such an action from firing itself;
+- commands of an action that attach anything or end a friendship;
+- a coordinate of `tp` as a value, which needs `float`; a teleport to
+  where an avatar or an object is, which needs `Location` and the state
+  of others; and the other commands that move the avatar, `tplm`,
+  `requesttp`, `sendtp`, `touch` and `persist`, in an action;
 - an attachment as an `Item` with its name, and the seat as an `Object`;
 - a share of an amount, or a sum worked out from one, in an action,
   which needs arithmetic the language does not have (question 9); a

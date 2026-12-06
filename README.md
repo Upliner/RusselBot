@@ -756,6 +756,13 @@ Configs written for earlier versions still load, but these things changed:
   used to pay as `ctl` does. No handler of this repository gives one.
   Scripted handlers may use `pay` in an action, see
   [Pay in an action](#pay-in-an-action).
+* A handler of the startup script for `region`, `teleport` or `sit`
+  events no longer hears the arrival of a teleport offer that another
+  handler accepted with `accept $ev`: the events of an action's movement
+  are held back, see [Movement in an action](#movement-in-an-action).
+  Put what it did into the accepting action, after `accept $ev`, which
+  goes on once the avatar has arrived. A handler written in Rust still
+  hears it.
 
 To keep the plain password out of the file:
 
@@ -3342,9 +3349,11 @@ An action may use:
 | `accept $ev`, `decline $ev` | In a handler for a `request` event: accepts or declines the request the event tells of. See [Requests](#requests) |
 | `pay AMOUNT avatar AVATAR [-d DESCRIPTION...]`, `pay AMOUNT object OBJECT` | Pays as `rslbot ctl pay` does, when `payments.perms` lists `handler`. See [Pay in an action](#pay-in-an-action) |
 | `dialog answer $ev LABEL [INDEX]`, `dialog ignore $ev` | In a handler for a `dialog` event: answers or ignores the dialog the event tells of. See [Dialogs](#dialogs) |
+| `tp X Y [Z] [REGION...]`, `sit OBJECT`, `sit ground`, `stand`, `home` | Moves the avatar as the command of that name does, and waits for where it ends up. See [Movement in an action](#movement-in-an-action) |
 
 Every other command is refused when the action is set, `prices`,
-`payees` and `dialog list` among them. A handler for a `sent` event may use none of `im`,
+`payees` and `dialog list` among them, and so are `tplm`, `requesttp`,
+`sendtp`, `touch` and `persist`. A handler for a `sent` event may use none of `im`,
 `say`, `shout`, `whisper` and `group chat`: what it sent would fire it,
 or another handler for a `sent` event, again. For the same reason only a
 handler for `money:received` may use `pay` among the handlers for
@@ -3358,7 +3367,8 @@ to join is left waiting, whether or not handlers may pay, see
 A command of an action is the handler's, not yours. [RLV
 restrictions](#restrictions) apply to it as to what the bot does by
 itself, it is never the command an [override](#override) lets through,
-and it leaves the override and the placement mode as they are.
+and it leaves the override as it is. It changes the placement mode only
+where it moves the avatar, see [Movement in an action](#movement-in-an-action).
 
 #### Requests
 
@@ -3987,7 +3997,10 @@ These events tell what happened to the avatar itself. They fire whatever
 caused it: the simulator, another avatar, you, an XMPP owner, a forced
 RLV command, a handler, or a step the bot takes by itself, such as
 sitting the avatar back on its seat. None of them carries `by`, and
-`enable` refuses a test on `$ev.by` in a handler for them.
+`enable` refuses a test on `$ev.by` in a handler for them. The
+`teleport`, `region` and `sit` events of a movement an action began are
+the one exception: they are handed to no handler of the startup script,
+see [Movement in an action](#movement-in-an-action).
 
 | Event | Fires | Fields |
 |---|---|---|
@@ -4080,10 +4093,126 @@ Cautions:
   reported as gone**, by the grid nor by a viewer: no
   `attachment:detached` fires for it, and the bot counts it as worn until
   the session ends.
-* **These events fire for what a handler caused.** A handler that
-  accepts a teleport offer with `accept $ev` fires `region:left` and
-  `region:entered` when the avatar arrives. No command of an action moves
-  the avatar, attaches anything or ends a friendship, so nothing loops.
+* **These events fire for what a handler caused**, but for the
+  movements of an action: a handler that accepts a teleport offer with
+  `accept $ev` fires no `region:left` and `region:entered` for the
+  handlers when the avatar arrives, see [Movement in an
+  action](#movement-in-an-action). No command of an action attaches
+  anything or ends a friendship.
+
+#### Movement in an action
+
+`tp`, `sit`, `stand` and `home` in an action move the avatar as the
+commands of those names do, see [Moving, and staying
+put](#moving-and-staying-put) and [Holding a place](#holding-a-place):
+
+| Command | In an action |
+|---|---|
+| `tp X Y [Z] [REGION...]` | X, Y and Z are written out, and read as `rslbot ctl tp` reads them: `tp north 128` is refused when the action is set. A value is never a coordinate. The region is the words after them, each written out or a `string` value, joined with single spaces: `tp 128 128 25 $params.place`. Without a region the avatar stays in the one it is in. A region without Z is reached at the height the avatar has, so that a region named `25` is never taken for a height |
+| `sit OBJECT`, `sit ground` | The object is a UUID written out or a value of the type `Object`, such as `$ev.sender` of `im:object`. A name, and a `uuid` value such as `$ev.object` of `sit:seated`, are refused. An object that does not say its UUID gives the firing up |
+| `stand`, `home` | Take no argument |
+
+The next command of the action waits for where the avatar ends up:
+after a `tp` until it has arrived or the teleport has failed, 60 seconds
+at most, and after a `sit` on an object until the simulator has seated
+it or refused, 15 seconds at most. A teleport that fails and a sit that
+is refused fail the action, with the reason in the log. `stand`,
+`sit ground` and `home` are answered at once; `home` when the bot holds
+its placement again, before the avatar is back.
+
+**A handler's movement puts the bot in manual mode**, as yours does: a
+`tp`, a `sit`, a `stand`, and an `accept $ev` of a teleport offer, once
+they are carried out. The bot then leaves the avatar where the handler
+put it, and `rslbot ctl status` prints `mode: manual`. `home` in an
+action puts it in holding mode again, and the bot takes the avatar back
+to the held place and seat. A movement that RLV refuses leaves the mode
+as it was. RLV holds a handler's movement as it holds what the bot does
+by itself, and an override of yours does not let it through.
+
+**The events of an action's movement are held back.** From the moment
+an action's `tp`, `sit` on an object or `accept $ev` of a teleport offer
+starts until it is answered, no handler of the startup script is handed
+a `teleport`, `region` or `sit` event, the one that tells of its own
+arrival, seat or failure among them. Nor is the next `sit:stood` after
+such a command, or a `stand` of an action, took the avatar off a seat,
+whether the simulator reports it before the arrival or after it. What is
+held back is not counted towards a rate limit, does not wait and has no
+line in the log. Everything else goes on: an `alert` that comes during a
+teleport is handed on. A handler written in Rust, the one that holds the
+placement among them, is handed every event. The arrival that `home`
+brings about is the bot's own and is handed on.
+
+This handler takes the avatar to the club when a trusted avatar asks,
+and says so when it is there; another one sends it back:
+
+```toml
+startup = '''
+# Those who may move the avatar.
+list trusted type Avatar
+list trusted add "Jane Doe"
+handler club event im:avatar
+handler club filter add $ev.sender in trusted
+handler club filter add $ev.text == "go club"
+handler club action "
+  tp 128 128 25 Club
+  im $ev.sender I am there
+"
+handler club enable
+handler homeward event im:avatar
+handler homeward filter add $ev.sender in trusted
+handler homeward filter add $ev.text == "go home"
+handler homeward action home
+handler homeward enable
+'''
+```
+
+This one leaves a region that announces its restart; `rslbot ctl home`,
+or `homeward` above, brings the avatar back once the region is up:
+
+```toml
+startup = '''
+handler leave event alert
+handler leave filter add $ev.text contains restart
+handler leave action tp 128 128 25 Home
+handler leave enable
+'''
+```
+
+And this one sits on the sofa whenever the avatar arrives in `Home`:
+
+```toml
+startup = '''
+handler sofa event region:entered
+handler sofa filter add $ev.region == Home
+handler sofa action sit 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0
+handler sofa enable
+'''
+```
+
+Cautions:
+
+* **Anyone who can fire the handler can move the avatar.** Nothing but
+  RLV holds a handler's movement back: test who sent the message
+  against a list, as `club` does, and not only what it says.
+* **After a handler has moved the avatar, the bot stays in manual
+  mode**, which is what keeps it from taking the avatar straight back.
+  Pair every handler that moves the avatar with a way home: a handler
+  with `home`, as `homeward` above, or `rslbot ctl home`.
+* **A handler that reports every arrival is silent for the arrivals an
+  action caused.** Put the report into the action, after its `tp`, as
+  `club` does with its message.
+* **A `tp` keeps its handler busy for up to 60 seconds**, and its
+  further firings wait their turn. The rate limit counts a firing when
+  its action starts.
+* **A sit the simulator refuses may come as an `alert` as well.** A
+  handler for `alert` that sits the avatar would be fired by its own
+  refusal until its rate limit disables it: test the alert's text, as
+  `leave` does.
+* **The stand-up owed to a teleport out of a seat can hide a later
+  one.** When the simulator never reports the avatar standing after such
+  a teleport, the next `sit:stood`, of your own `stand` say, is held
+  back in its place. A `sit:seated` and a lost session make the bot
+  forget it.
 
 #### Handlers in the log
 
@@ -4116,6 +4245,11 @@ handler: dialog ignore: ignored dialog 7 of Box <...>
 handler seat: dialog answer 8 Yes refused: dialog 8 has no button "Yes"; its buttons are "Red", "Green"
 handler seat: dialog answer 9 Yes refused: sendchat, held by Collar <...>
 handler ask: dialog answer 6 Yes refused: dialog 6 was answered
+handler club: acting on im:avatar
+handler club: tp 128 128 25 Club refused: region "Club" not found
+handler club: tp 128 128 25 Club refused: tploc, held by Collar <...>
+handler seat: sit bebebebe-... refused: no room
+handler seat: gave up on im:object: `$ev.sender` does not say which object it is: it has no UUID
 ```
 
 The log has a line for every action a handler starts, for every request
@@ -4136,7 +4270,10 @@ anything is sent has the handler's line only. A dialog an action answered
 or ignored has the line your own `dialog answer` or `dialog ignore` gets,
 with `handler` in place of `control`, and one that is refused the
 handler's line only; a firing dropped since its dialog no longer waited
-has none.
+has none. A movement of an action has the line your own command gets,
+with `handler` in place of `control`; one that is refused or fails has
+the handler's line with the reason; and nothing is written for the
+events it held back.
 
 ### Autoreplies
 

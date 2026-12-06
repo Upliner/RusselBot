@@ -41,6 +41,11 @@ struct Rig {
     dialog_requests: Vec<(String, DialogRequest)>,
     /// What the stand-in answers a `dialog` command with, when it refuses.
     dialog_refusal: Option<&'static str>,
+    /// The commands that move the avatar, which the stand-in answers
+    /// only when the test says: the handler, the request and its reply.
+    moving: VecDeque<(String, Request, mpsc::Sender<Response>)>,
+    /// The `accept` of a teleport offer waits among them too.
+    hold_accepts: bool,
 }
 
 impl Rig {
@@ -61,6 +66,8 @@ impl Rig {
             pay_refusal: None,
             dialog_requests: Vec::new(),
             dialog_refusal: None,
+            moving: VecDeque::new(),
+            hold_accepts: false,
         }
     }
 
@@ -126,6 +133,15 @@ impl Rig {
             assert_eq!(job.standing, Standing::Held);
             let (to, text, kind) = match job.request {
                 Request::Im { to, text, kind } => (to, text, kind),
+                // A movement waits for the test to answer it.
+                request @ (Request::Tp(_) | Request::Sit(_) | Request::Stand | Request::Home) => {
+                    self.moving.push_back((job.handler, request, job.reply));
+                    continue;
+                }
+                request @ Request::Accept { .. } if self.hold_accepts => {
+                    self.moving.push_back((job.handler, request, job.reply));
+                    continue;
+                }
                 // An answer to a request: it no longer waits when the
                 // stand-in takes the answer.
                 Request::Accept { kind, who, pay } => {
@@ -275,6 +291,7 @@ mod dialogs;
 mod group_chat;
 mod lists;
 mod money;
+mod movement;
 mod pay;
 mod requests;
 mod session;
@@ -1185,8 +1202,8 @@ fn an_action_uses_im_and_two_forms_of_handler() {
     let mut rig = Rig::new();
     rig.set(&["greet event im:avatar", "greet:seen event sent:im", "other event im"]);
     // Scenario "Not for an action" of "Commands an action may use".
-    let reason = rig.err("greet action tp 128 128 25");
-    assert!(reason.contains("`tp`") && reason.contains("`im`"), "{reason}");
+    let reason = rig.err("greet action quit");
+    assert!(reason.contains("`quit`") && reason.contains("`im`"), "{reason}");
     assert!(reason.contains("`say`, `shout` and `whisper`"), "{reason}");
     assert!(reason.contains("pause start") && reason.contains("pause reset"), "{reason}");
     for command in ["quit", "rlv cmd @clear", "autoreply off", "dance"] {

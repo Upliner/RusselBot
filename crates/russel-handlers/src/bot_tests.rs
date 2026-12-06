@@ -19,6 +19,7 @@ mod comparisons;
 mod dialogs;
 mod group_chat;
 mod money;
+mod movement;
 #[path = "bot_tests/session.rs"]
 mod own_events;
 mod pay;

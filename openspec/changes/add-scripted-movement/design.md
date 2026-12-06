@@ -43,6 +43,13 @@ Alternative considered: a typed `Request::Tp`. Every interface builds the reques
 
 Nothing is added: a `tp`, `sit` or `stand` of a scripted handler fires `moved` with `by` as `handler` and the handler's name, and the keeper goes to manual mode for it. `home` puts it back in holding mode by what it is. The delta of `event-handlers` only makes the requirement say what happens.
 
+### The specs that say otherwise
+
+Read against the deltas when the change was built:
+
+- `bot-events`, "The avatar's own events fire whatever caused them", reads true as it stands. The bot still fires every `teleport`, `region` and `sit` event of an action's movement; the scripted handlers hold them back themselves, and a handler written in Rust is handed them. Its scenario "A handler's command" passes as `bot_tests::movement::an_arrival_a_handler_caused_is_heard_by_handlers_written_in_rust`.
+- `avatar-commands`, "Commands that suspend automatic placement", is not contradicted but is incomplete. Its list of commands that put the bot in manual mode does not say whose they are, so a handler's `tp`, `sit`, `stand` and `accept tp` are among them, and `home` ends manual mode whoever gives it. But the sentence "Besides those commands, given by the operator or carried out for RLV, and the teleport offers it accepts by itself, the bot enters manual mode by itself only once" names the operator and RLV as the only givers. That was already so for `accept $ev` before this change. The change leaves `avatar-commands` as it is: `event-handlers`, "Whose commands an action's are", says what a handler's command does to the mode. A later change that touches `avatar-commands` can name a handler among the givers.
+
 ### Events that are held back
 
 The scripted handlers hold them back themselves, where they are handed an event, before any of their handlers is looked at:

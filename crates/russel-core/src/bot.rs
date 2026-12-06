@@ -1374,12 +1374,7 @@ impl Bot {
         // What the handler reads of the avatar is what it was last told.
         self.look_at_state(now);
         let answer = self.with_handlers(|handlers, bot| handlers.command(request, origin, bot, now));
-        answer.unwrap_or_else(|| {
-            Err(format!(
-                "`{}` is a command of a handler, and this bot has no handler that answers it",
-                request.name()
-            ))
-        })
+        answer.unwrap_or_else(|| Err(no_handler_answers(request)))
     }
 
     /// A line of local chat arrived. It is recorded as it was said; what
@@ -1651,6 +1646,21 @@ impl Bot {
         // A handler pays, and pays a group's fee, only as `handler` in
         // `payments.perms` allows.
         let (origin, via) = (commands::Origin::Handler(standing), Interface::Handler);
+        // A command a handler answers is offered to the handlers first,
+        // as the operator's is, told that it is a handler's. The one
+        // that gave it is among them, and declines.
+        if let Some(answer) = self.with_handlers(|handlers, bot| handlers.command(&request, origin, bot, now)) {
+            // The handler may have gone on without waiting.
+            let _ = reply.send(match answer {
+                Ok(answer) => Response::Ok(Some(answer)),
+                Err(reason) => Response::Error(reason),
+            });
+            return;
+        }
+        if handlers_answer(&request) {
+            let _ = reply.send(Response::Error(no_handler_answers(&request)));
+            return;
+        }
         if matches!(request, Request::Pay { .. } | Request::Prices(_) | Request::Payees) {
             return self.money_command_as(origin, request, reply, via, now);
         }
@@ -2530,6 +2540,28 @@ impl Bot {
 /// until it has entered a region.
 fn between_simulators(state: &Option<events::AvatarState>, last: &Option<events::AvatarState>, in_session: bool) -> bool {
     in_session && state.is_none() && last.is_some()
+}
+
+/// Whether a command is one only a handler answers: the bot does not
+/// carry it out itself.
+fn handlers_answer(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Persist { .. }
+            | Request::Home
+            | Request::Autoreply(_)
+            | Request::Handler(_)
+            | Request::List(_)
+            | Request::Perms(PermsRequest::Autoaccept { .. } | PermsRequest::Revoke { .. } | PermsRequest::Status)
+    )
+}
+
+/// The refusal of a command only a handler answers when none does.
+fn no_handler_answers(request: &Request) -> String {
+    format!(
+        "`{}` is a command of a handler, and this bot has no handler that answers it",
+        request.name()
+    )
 }
 
 /// How the avatar sits and whether its position is the place it is at,
@@ -5075,6 +5107,67 @@ mod tests {
         command(&mut bot, "stand");
         assert_eq!(moves(&got)[0].by, events::SentBy::Operator);
         assert!(script_is_over(&bot));
+    }
+
+    #[test]
+    fn a_handlers_command_that_a_handler_answers_is_answered_to_the_one_that_gave_it() {
+        let journal = handler::testing::Journal::default();
+        let (giver, gave) = journal.handler("giver", &[]);
+        let (keeper, got) = journal.handler("keeper", &[]);
+        let mut bot = bot_with(rlv_on(), vec![giver, keeper]);
+        bot.grid = Some(commands::testing::FakeGrid::default());
+        got.own("home", Ok("placement: holding Target/128/128/25 stand"));
+        let home = Request::decode(b"home").unwrap();
+        // The handler that holds the placement answers, told that the
+        // command is a handler's, and the answer goes to the giver.
+        gave.give("home");
+        assert!(bot.service_handlers(Instant::now()));
+        let held = commands::Origin::Handler(Standing::Held);
+        assert_eq!(got.asked(), [(home.clone(), held)]);
+        assert_eq!(
+            gave.answers(),
+            [Response::Ok(Some("placement: holding Target/128/128/25 stand".to_string()))]
+        );
+        assert_eq!(asked(&mut bot), []);
+        // An override stays in place for the operator's next command: the
+        // handler's is never the exempt one.
+        ok(&mut bot, "rlv\tmode\toverride");
+        gave.give("home");
+        assert!(bot.service_handlers(Instant::now()));
+        assert_eq!(got.asked(), [(home.clone(), held)]);
+        assert!(matches!(&gave.answers()[..], [Response::Ok(_)]));
+        assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: override"));
+        // A refusal is the answer the giver gets.
+        let (giver, gave) = recording("giver", &[]);
+        let (keeper, got) = recording("keeper", &[]);
+        let mut bot = bot_with(rlv_on(), vec![giver, keeper]);
+        got.own("home", Err("held back by RLV"));
+        gave.give("home");
+        bot.service_handlers(Instant::now());
+        assert_eq!(gave.answers(), [Response::Error("held back by RLV".to_string())]);
+        assert_eq!(got.asked().len(), 1);
+        // A command no handler answers is carried out as before, and
+        // none of them is asked about it.
+        bot.grid = Some(commands::testing::FakeGrid::default());
+        gave.give("say\thello");
+        assert!(bot.service_handlers(Instant::now()));
+        assert_eq!(asked(&mut bot), [said("hello")]);
+        assert!(matches!(&gave.answers()[..], [Response::Ok(_)]));
+        assert_eq!(got.asked(), []);
+    }
+
+    #[test]
+    fn a_handlers_command_that_no_handler_answers_is_refused_by_its_name() {
+        let (mut bot, got) = recorded_by(full(), &[]);
+        bot.grid = Some(commands::testing::FakeGrid::default());
+        got.give("home");
+        assert!(bot.service_handlers(Instant::now()));
+        let answered = got.answers();
+        assert!(
+            matches!(&answered[..], [Response::Error(reason)] if reason.contains("`home`")),
+            "{answered:?}"
+        );
+        assert_eq!(asked(&mut bot), []);
     }
 
     #[test]
