@@ -1106,6 +1106,14 @@ impl Bot {
     /// `pay`, `prices` and `payees`, for an interface that may pay. They
     /// never move the avatar and no RLV restriction applies to them.
     fn money_command(&mut self, request: Request, reply: Sender<Response>, own: bool, via: Interface, now: Instant) {
+        let origin = if own { commands::Origin::Page } else { commands::Origin::Operator };
+        self.money_command_as(origin, request, reply, via, now);
+    }
+
+    /// `money_command` for a command of `origin`. A quiet origin, a
+    /// handler's or the page's own, gets no line in the operator log for
+    /// a refusal: a handler writes its own.
+    fn money_command_as(&mut self, origin: commands::Origin, request: Request, reply: Sender<Response>, via: Interface, now: Instant) {
         let command = request.name();
         let refusal = match &self.config.payments {
             None => Some("payments are not enabled: the config has no `[payments]` table".to_string()),
@@ -1119,7 +1127,7 @@ impl Bot {
                 Request::Pay { amount, payee, .. } => format!("pay L${amount} to {}", payee_words(payee)),
                 _ => command.to_string(),
             };
-            if !own {
+            if !origin.quiet() {
                 info!("{via}: {what} refused: {reason}");
             }
             let _ = reply.send(Response::Error(reason));
@@ -1130,10 +1138,9 @@ impl Bot {
             let unwritten = self.logs.retry_transactions();
             self.commands.set_unwritten(unwritten);
         }
-        let origin = if own { commands::Origin::Page } else { commands::Origin::Operator };
         #[cfg(any(test, feature = "testing"))]
-        if let Some(grid) = self.grid.as_mut() {
-            self.commands.money_command(origin, via, request, reply, Some(grid), now);
+        if self.grid.is_some() {
+            self.with_grid(|commands, grid| commands.money_command(origin, via, request, reply, Some(grid), now));
             return;
         }
         let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
@@ -1613,7 +1620,12 @@ impl Bot {
         let Job {
             request, reply, standing, ..
         } = job;
-        let (origin, via) = (commands::Origin::Handler(standing), Interface::Ctl);
+        // A handler pays, and pays a group's fee, only as `handler` in
+        // `payments.perms` allows.
+        let (origin, via) = (commands::Origin::Handler(standing), Interface::Handler);
+        if matches!(request, Request::Pay { .. } | Request::Prices(_) | Request::Payees) {
+            return self.money_command_as(origin, request, reply, via, now);
+        }
         #[cfg(any(test, feature = "testing"))]
         if self.grid.is_some() {
             let sent = self.with_grid(|commands, grid| commands.handle_through(origin, via, request, reply, Some(grid), now));
@@ -1711,10 +1723,10 @@ impl Bot {
         let mut fired = !transactions.is_empty();
         if fired {
             let groups = self.commands.group_names();
-            for transaction in transactions {
+            for (transaction, by) in transactions {
                 // The event does not wait for a name the grid has yet to give.
                 let known = |id| self.recorder.known(id, now).or_else(|| self.commands.names_of(id));
-                let event = events::money(&transaction, &known, &groups);
+                let event = events::money(&transaction, by, &known, &groups);
                 self.recorder.push_transaction(transaction, now);
                 self.fire(&event, now);
             }
@@ -1729,7 +1741,7 @@ impl Bot {
     /// on the way out: no event fires, since nothing would carry out
     /// what a handler does about it.
     fn record_left(&mut self, now: Instant) {
-        for transaction in self.commands.take_transactions() {
+        for (transaction, _) in self.commands.take_transactions() {
             self.recorder.push_transaction(transaction, now);
         }
         self.queue_group_records(now);
@@ -1774,8 +1786,8 @@ impl Bot {
     /// log and the requests that waited for a name go on.
     pub fn names_resolved(&mut self, found: Vec<(Uuid, names::Names)>, missing: Vec<Uuid>, now: Instant) {
         #[cfg(any(test, feature = "testing"))]
-        if let Some(grid) = self.grid.as_mut() {
-            self.commands.names_resolved(&found, &missing, Some(grid), now);
+        if self.grid.is_some() {
+            self.with_grid(|commands, grid| commands.names_resolved(&found, &missing, Some(grid), now));
             self.recorder.names_resolved(found, missing, now);
             return self.take_arrivals(now);
         }
@@ -2663,7 +2675,15 @@ fn payments_start(config: &Config, back: &txlog::ReadBack, now: u64) -> (Ledger,
         ),
         (Some(limit), None) => format!("a limit of L${limit}, {} left", payments::limit_text(&ledger, now)),
     };
-    (ledger, vec![format!("payments: {who}, with {limit}")])
+    let mut lines = vec![format!("payments: {who}, with {limit}")];
+    if payments.may(Interface::Handler) && payments.limit.is_none() {
+        lines.push(
+            "warning: `handler` may pay and `payments.limit` is \"unlimited\": nothing bounds what the handlers pay; \
+             set a limit"
+                .to_string(),
+        );
+    }
+    (ledger, lines)
 }
 
 /// Runs the bot until it is done: starts its modules, logs in and keeps
@@ -2788,6 +2808,29 @@ pub mod testing {
     pub fn requests_due(bot: &mut Bot, now: Instant) {
         bot.commands.tick(now);
         bot.decide_requests(now);
+    }
+
+    /// What a pass of the main loop does at `now` about payments: what
+    /// waited too long is given up, a handler's payment that waited for
+    /// its turn starts, and the handlers go on with the answers.
+    pub fn pay_due(bot: &mut Bot, now: Instant) {
+        bot.pay_due(now);
+        bot.take_transactions(now);
+        bot.service_handlers(now);
+    }
+
+    /// The kinds of the transactions recorded since the last call, in
+    /// the order they were recorded.
+    pub fn transactions(bot: &mut Bot) -> Vec<txlog::Kind> {
+        bot.take_transactions(Instant::now());
+        bot.recorder
+            .flush_all(Instant::now())
+            .into_iter()
+            .filter_map(|recorded| match recorded {
+                Recorded::Transaction(transaction) => Some(transaction.kind),
+                _ => None,
+            })
+            .collect()
     }
 
     /// What a pass of the main loop does at `now` with what came in
@@ -6918,6 +6961,36 @@ mod tests {
             assert!(error(&through(&mut bot, Interface::Ctl, false, "pay\t10\tavatar\tJane Doe")).contains("`ctl`"));
         }
 
+        /// Hands the bot `line` as a command of the handler `refund`.
+        fn as_handler(bot: &mut Bot, line: &str) -> Receiver<Response> {
+            let (reply, answer) = mpsc::channel();
+            let job = Job {
+                handler: "refund".to_string(),
+                request: Request::decode(line.as_bytes()).unwrap(),
+                reply,
+                standing: Standing::Held,
+            };
+            bot.carry_out_job(job, Instant::now());
+            answer
+        }
+
+        #[test]
+        fn a_handler_pays_as_handler() {
+            let line = format!("pay\t10\tavatar\t{JANE}");
+            let mut ctl = paying(&[Interface::Ctl]);
+            let reason = error(&as_handler(&mut ctl, &line));
+            assert!(reason.contains("`handler`"), "{reason}");
+            assert_eq!(calls(&mut ctl), []);
+            let mut handler = paying(&[Interface::Handler]);
+            as_handler(&mut handler, &line);
+            let (id, names) = janes_names();
+            handler.names_resolved(vec![(id, names)], Vec::new(), Instant::now());
+            assert_eq!(calls(&mut handler), [Call::Pay(JANE, 10, TRANSACTION_GIFT, String::new())]);
+            report(&mut handler, 990, Some(gift(10)));
+            let reason = error(&through(&mut handler, Interface::Ctl, false, &line));
+            assert!(reason.contains("`ctl`"), "{reason}");
+        }
+
         #[test]
         fn nobody_listed_is_as_without_the_table() {
             let mut bot = paying(&[]);
@@ -7211,6 +7284,33 @@ mod tests {
             );
             assert_eq!(payments_start(&full(), &back, now).1, Vec::<String>::new());
             std::fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn handlers_without_a_limit_are_warned_of() {
+            let back = txlog::ReadBack::default();
+            let now = 1_796_126_400;
+            let config = |limit: Option<u32>| Config {
+                payments: Some(crate::payments::PaymentsConfig {
+                    limit,
+                    ..unlimited(&[Interface::Ctl, Interface::Handler])
+                }),
+                ..full()
+            };
+            let lines = payments_start(&config(None), &back, now).1;
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(
+                lines[0].starts_with("payments: `ctl` and `handler` may pay, with no limit"),
+                "{lines:?}"
+            );
+            assert!(lines[1].contains("`handler`") && lines[1].contains("payments.limit"), "{lines:?}");
+            let lines = payments_start(&config(Some(1000)), &back, now).1;
+            assert_eq!(lines.len(), 1, "{lines:?}");
+            let ctl_only = Config {
+                payments: Some(unlimited(&[Interface::Ctl])),
+                ..full()
+            };
+            assert_eq!(payments_start(&ctl_only, &back, now).1.len(), 1);
         }
 
         // ---------------------------------------------- the record of the limit
@@ -7548,9 +7648,101 @@ mod tests {
                 panic!("{fired:?}")
             };
             assert_eq!(group.uuid, fishers);
+            // The fee of the operator's join.
+            assert_eq!(fired[0].by, Some(events::SentBy::Operator));
             let rows = watched.rows();
             assert_eq!((rows.len(), rows[0].kind, rows[0].party), (1, txlog::Kind::Paid, Some(fishers)));
             drop(answer);
+        }
+
+        // -------------------------------------- whose payment a money event is
+
+        fn with_handlers(name: &str) -> Watched {
+            Watched::new(name, Some(unlimited(&[Interface::Ctl, Interface::Handler])), &[])
+        }
+
+        /// The handler `refund` pays Jane L$10, and the payment is sent.
+        fn refund(watched: &mut Watched) -> Receiver<Response> {
+            let answer = as_handler(&mut watched.bot, &format!("pay\t10\tavatar\t{JANE}"));
+            let (id, names) = janes_names();
+            watched.bot.names_resolved(vec![(id, names)], Vec::new(), Instant::now());
+            assert!(paid(&mut watched.bot));
+            answer
+        }
+
+        #[test]
+        fn the_operators_payment_and_a_handlers() {
+            // Scenarios "The operator's payment", "A handler's payment" and
+            // "The operator's payments only".
+            let mut watched = with_handlers("by-paid");
+            let answer = pay_jane(&mut watched.bot, Interface::Ctl);
+            watched.paid_to_jane(10, true);
+            assert!(matches!(answer.try_recv(), Ok(Response::Ok(_))));
+            let answer = refund(&mut watched);
+            watched.paid_to_jane(10, true);
+            assert!(matches!(answer.try_recv(), Ok(Response::Ok(_))));
+            let fired = watched.fired();
+            let by: Vec<(txlog::Kind, Option<events::SentBy>)> = fired.iter().map(|money| (money.kind, money.by)).collect();
+            assert_eq!(
+                by,
+                [
+                    (txlog::Kind::Paid, Some(events::SentBy::Operator)),
+                    (txlog::Kind::Paid, Some(events::SentBy::Handler))
+                ]
+            );
+            // The file and the modules have the rows they had before `by`.
+            let rows = watched.rows();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows, *watched.kept.borrow());
+            assert!(rows.iter().all(|row| row.kind == txlog::Kind::Paid && row.party == Some(JANE)));
+        }
+
+        #[test]
+        fn a_handlers_payment_that_fails() {
+            let mut watched = with_handlers("by-failed");
+            let answer = refund(&mut watched);
+            watched.paid_to_jane(10, false);
+            assert!(error(&answer).contains("Insufficient funds"));
+            let fired = watched.fired();
+            assert_eq!((fired[0].kind, fired[0].by), (txlog::Kind::Failed, Some(events::SentBy::Handler)));
+        }
+
+        #[test]
+        fn money_that_came_in_is_by_nobody() {
+            let mut watched = with_handlers("by-received");
+            watched.paid_by_jane(50);
+            let fired = watched.fired();
+            assert_eq!((fired[0].kind, fired[0].by), (txlog::Kind::Received, None));
+            let event = events::Event::Money(fired[0].clone());
+            assert_eq!(event.record().unwrap().at(&["by".to_string()]), events::Value::Absent);
+        }
+
+        #[test]
+        fn a_handlers_payment_confirmed_late() {
+            let mut watched = with_handlers("by-late");
+            refund(&mut watched);
+            let later = Instant::now() + Duration::from_secs(16);
+            watched.bot.pay_due(later);
+            watched.bot.take_transactions(later);
+            watched.paid_to_jane(10, true);
+            let fired = watched.fired();
+            let by: Vec<(txlog::Kind, Option<events::SentBy>)> = fired.iter().map(|money| (money.kind, money.by)).collect();
+            assert_eq!(
+                by,
+                [
+                    (txlog::Kind::Unconfirmed, Some(events::SentBy::Handler)),
+                    (txlog::Kind::Spent, None)
+                ]
+            );
+        }
+
+        #[test]
+        fn a_failed_payment_of_a_viewer_is_by_nobody() {
+            let mut watched = with_handlers("by-viewer");
+            watched.paid_to_jane(10, false);
+            let fired = watched.fired();
+            assert_eq!(fired.len(), 1, "{fired:?}");
+            assert_eq!((fired[0].kind, fired[0].by), (txlog::Kind::Failed, None));
         }
 
         #[test]

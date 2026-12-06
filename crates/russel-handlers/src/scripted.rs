@@ -16,7 +16,7 @@ use russel_core::autoreply::{self, format_duration, parse_duration};
 use russel_core::commands::{self, Origin, Prefix};
 use russel_core::config::Config;
 use russel_core::control::{
-    AutoreplyRequest, FilterOp, GroupRequest, HandlerForm, HandlerRequest, ImType, ListRequest, OpKind, Request, Response,
+    self, AutoreplyRequest, FilterOp, GroupRequest, HandlerForm, HandlerRequest, ImType, ListRequest, OpKind, PayTo, Request, Response,
 };
 use russel_core::events::{self, Event, EventDef, Key, Place, Record, Type, Value};
 use russel_core::handler::{Act, Job, Standing, View};
@@ -38,9 +38,13 @@ const AUTOREPLY: &str = "autoreply";
 const MAX_NAME: usize = 32;
 
 /// The commands an action may use, as an error lists them.
-const ACTION_COMMANDS: &str = "an action may use `im`, `say`, `shout` and `whisper`, `group chat`, `accept $ev` and \
-     `decline $ev` in a handler for a request, and `handler NAME pause start` and `handler NAME pause reset` on its own \
-     family";
+const ACTION_COMMANDS: &str = "an action may use `im`, `say`, `shout` and `whisper`, `group chat`, `pay`, `accept $ev` \
+     and `decline $ev` in a handler for a request, and `handler NAME pause start` and `handler NAME pause reset` on its \
+     own family";
+
+/// The forms of `pay` in an action, as an error shows them.
+const PAY_FORMS: &str = "`pay` in an action is `pay AMOUNT avatar AVATAR [-d DESCRIPTION...]` or `pay AMOUNT object OBJECT`, \
+     each of AMOUNT, AVATAR and OBJECT one word";
 
 /// What stands on the right of `in` and `not in`, as an error says it.
 const LIST_SIDE: &str = "the right of `in` and `not in` is a list's name, `$friends` or `$groups`";
@@ -289,6 +293,23 @@ enum Command {
     Accept(Word),
     /// `decline REQUEST`
     Decline(Word),
+    /// `pay AMOUNT avatar AVATAR [-d WORD...]` or `pay AMOUNT object
+    /// OBJECT`: a written amount, a written avatar and a written object's
+    /// UUID were read when the action was set.
+    Pay {
+        amount: Word,
+        to: PayWord,
+        /// The option as it was written, `-d` or `--desc`, and the words
+        /// of the description.
+        description: Option<(&'static str, Vec<Word>)>,
+    },
+}
+
+/// Whom a `pay` of an action pays.
+#[derive(Debug, Clone, PartialEq)]
+enum PayWord {
+    Avatar(Word),
+    Object(Word),
 }
 
 /// One command of an action, with whether its refusal ends the action.
@@ -326,6 +347,16 @@ impl fmt::Display for Step {
             Command::PauseReset { handler } => write!(f, "handler {handler} pause reset"),
             Command::Accept(request) => write!(f, "accept {request}"),
             Command::Decline(request) => write!(f, "decline {request}"),
+            Command::Pay { amount, to, description } => {
+                match to {
+                    PayWord::Avatar(avatar) => write!(f, "pay {amount} avatar {avatar}")?,
+                    PayWord::Object(object) => write!(f, "pay {amount} object {object}")?,
+                }
+                match description {
+                    Some((option, text)) => write!(f, " {option} {}", words(text)),
+                    None => Ok(()),
+                }
+            }
         }
     }
 }
@@ -789,9 +820,62 @@ impl Handlers {
                     _ => Command::Decline(request),
                 }
             }
+            ["pay", ref rest @ ..] => Handlers::read_pay(rest)?,
             [other, ..] => return Err(format!("`{other}` is no command for an action; {ACTION_COMMANDS}")),
         };
         Ok(Step { attempt, command })
+    }
+
+    /// Reads `pay` of an action by position: the amount, `avatar` or
+    /// `object`, one word for the payee, and after an avatar a written
+    /// `-d` or `--desc` with the words of the description. A written
+    /// amount and a written object are read now, so that a mistake shows
+    /// when the action is set.
+    fn read_pay(rest: &[&str]) -> Result<Command, String> {
+        let (amount, to, more) = match rest {
+            [amount, "avatar", to, more @ ..] => (amount, PayWord::Avatar(Word::read(to)?), more),
+            [amount, "object", object, more @ ..] => {
+                let object = match Word::read(object)? {
+                    Word::Literal(text) => match uuid::Uuid::parse_str(&text) {
+                        Ok(_) => Word::Literal(text),
+                        Err(_) => {
+                            return Err(format!(
+                                "an object is given by its UUID or by a value that is an `Object`, not \"{text}\"; \
+                                 `scan --pay` lists what takes money"
+                            ))
+                        }
+                    },
+                    value => value,
+                };
+                if !more.is_empty() {
+                    return Err(format!(
+                        "a payment to an object takes no description and no other word after the object; {PAY_FORMS}"
+                    ));
+                }
+                (amount, PayWord::Object(object), more)
+            }
+            _ => return Err(PAY_FORMS.to_string()),
+        };
+        let amount = match Word::read(amount)? {
+            Word::Literal(text) => {
+                control::parse_amount(&text).map_err(|e| format!("`pay`: {e}"))?;
+                Word::Literal(text)
+            }
+            value => value,
+        };
+        // Only a written option starts a description: a value in its place
+        // is no option, whatever it holds.
+        let description = match more {
+            [] => None,
+            [option @ ("-d" | "--desc")] => return Err(format!("`{option}` takes the words of a description; {PAY_FORMS}")),
+            [option @ ("-d" | "--desc"), text @ ..] => {
+                let option = if *option == "-d" { "-d" } else { "--desc" };
+                let text = text.iter().map(|word| Word::read(word)).collect::<Result<Vec<Word>, String>>()?;
+                Some((option, text))
+            }
+            _ => return Err(PAY_FORMS.to_string()),
+        };
+        Ok(Command::Pay { amount, to, description })
     }
 
     /// Reads `say`, `shout` or `whisper` of an action with these words.
@@ -1188,6 +1272,29 @@ impl Handlers {
                 }
                 Command::Accept(request) | Command::Decline(request) => {
                     Handlers::fits(request, ty(request).map_err(fail)?, Type::Request).map_err(fail)?;
+                }
+                Command::Pay { amount, to, description } => {
+                    if events::covers("money", handler.event.name) && handler.event.name != "money:received" {
+                        return Err(fail(
+                            "only a handler for `money:received` pays among the handlers for `money`: a payment of \
+                             the bot fires the others, which would fire it, or another such handler, again"
+                                .to_string(),
+                        ));
+                    }
+                    if !matches!(amount, Word::Literal(_)) {
+                        Handlers::fits(amount, ty(amount).map_err(fail)?, Type::Amount).map_err(fail)?;
+                    }
+                    let (payee, wanted) = match to {
+                        PayWord::Avatar(avatar) => (avatar, Type::Avatar),
+                        PayWord::Object(object) => (object, Type::Object),
+                    };
+                    if !matches!(payee, Word::Literal(_)) {
+                        Handlers::fits(payee, ty(payee).map_err(fail)?, wanted).map_err(fail)?;
+                    }
+                    let text = description.iter().flat_map(|(_, text)| text);
+                    for word in text.filter(|word| !matches!(word, Word::Literal(_))) {
+                        Handlers::fits(word, ty(word).map_err(fail)?, Type::String).map_err(fail)?;
+                    }
                 }
             }
         }
@@ -1873,6 +1980,76 @@ impl Handlers {
                 Some(Job {
                     handler: handler.name.clone(),
                     request,
+                    reply,
+                    standing: Standing::Held,
+                })
+            }
+            Command::Pay { amount, to, description } => {
+                // A written amount was read when the action was set; a
+                // value of 0 goes on, and the command refuses it.
+                let amount = match amount {
+                    Word::Literal(text) => match control::parse_amount(text) {
+                        Ok(amount) => amount,
+                        Err(_) => return self.give_up(index, &absent(amount)),
+                    },
+                    word => match word.get(&event, &me, &handler.params) {
+                        Value::Amount(amount) => amount,
+                        _ => return self.give_up(index, &absent(word)),
+                    },
+                };
+                // An avatar written out goes as it is, a name or a UUID,
+                // and a value as its UUID; an object by its UUID always.
+                let uuid_of = |word: &Word| match word.get(&event, &me, &handler.params) {
+                    value @ Value::Record(_) => match value.at(&["uuid".to_string()]) {
+                        Value::Uuid(uuid) => Some((uuid, value.show())),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let (payee, shown) = match to {
+                    PayWord::Avatar(Word::Literal(avatar)) => (PayTo::Avatar(avatar.clone()), format!("avatar {}", quote(avatar))),
+                    PayWord::Object(Word::Literal(object)) => match uuid::Uuid::parse_str(object) {
+                        Ok(uuid) => (PayTo::Object(uuid), format!("object {uuid}")),
+                        Err(_) => return self.give_up(index, &absent(&Word::Literal(object.clone()))),
+                    },
+                    PayWord::Avatar(word) => match uuid_of(word) {
+                        Some((uuid, shown)) => (PayTo::Avatar(uuid.to_string()), format!("avatar {shown}")),
+                        None => return self.give_up(index, &absent(word)),
+                    },
+                    PayWord::Object(word) => match uuid_of(word) {
+                        Some((uuid, shown)) => (PayTo::Object(uuid), format!("object {shown}")),
+                        None if word.get(&event, &me, &handler.params).is_absent() => return self.give_up(index, &absent(word)),
+                        None => return self.give_up(index, &format!("`{word}` does not say which object it is: it has no UUID")),
+                    },
+                };
+                // The words joined into one line, as `pay -d` joins them.
+                let mut parts = Vec::new();
+                for word in description.iter().flat_map(|(_, text)| text) {
+                    match word.get(&event, &me, &handler.params) {
+                        Value::Text(part) => parts.push(part),
+                        _ => return self.give_up(index, &absent(word)),
+                    }
+                }
+                let described = match description {
+                    Some((option, _)) => format!("pay {amount} {shown} {option} {}", parts.join(" ")),
+                    None => format!("pay {amount} {shown}"),
+                };
+                let description = description.as_ref().map(|_| parts.join(" "));
+                let (reply, answer) = mpsc::channel();
+                let running = handler.running.as_mut()?;
+                running.flight = Some(Flight {
+                    answer,
+                    described,
+                    attempt: step.attempt,
+                    answered: None,
+                });
+                Some(Job {
+                    handler: handler.name.clone(),
+                    request: Request::Pay {
+                        amount,
+                        payee,
+                        description,
+                    },
                     reply,
                     standing: Standing::Held,
                 })

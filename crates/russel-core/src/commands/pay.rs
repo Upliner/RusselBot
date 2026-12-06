@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::control::PayTo;
+use crate::events::SentBy;
 use crate::payments::{limit_text, Decision, Interface, Ledger, Offer, Payee, PaymentsConfig};
 use crate::txlog::{self, InFlight, Outcome, Transaction};
 use russel_protocol::escape::escape;
@@ -37,16 +38,20 @@ pub struct Money {
     unwritten: Option<PathBuf>,
     /// The wall clock, in seconds since the Unix epoch.
     clock: Box<dyn Fn() -> u64>,
-    /// The one `pay` that may wait.
+    /// The one payment or fee under way.
     pay: Option<Wait>,
+    /// The `pay` commands of handlers that wait for their turn, in the
+    /// order they arrived; nothing is asked for them yet.
+    held: std::collections::VecDeque<Wait>,
     /// `prices` commands that wait.
     prices: Vec<Wait>,
     /// `payees` commands that wait for names.
     payees: Vec<PayeesWait>,
     /// The avatars the grid said it does not know.
     not_avatars: HashSet<Uuid>,
-    /// Transactions recorded here, for the message log to take.
-    records: Vec<Transaction>,
+    /// Transactions recorded here, for the message log to take, with
+    /// whose command the payment was when it was one of the bot's.
+    records: Vec<(Transaction, Option<SentBy>)>,
     /// The ids of the transactions the grid reported last, newest last.
     reported: std::collections::VecDeque<Uuid>,
 }
@@ -64,6 +69,7 @@ impl Default for Money {
             unwritten: None,
             clock: Box::new(system_clock),
             pay: None,
+            held: std::collections::VecDeque::new(),
             prices: Vec::new(),
             payees: Vec::new(),
             not_avatars: HashSet::new(),
@@ -217,9 +223,33 @@ impl Commands {
         self.money.unwritten = file;
     }
 
-    /// The transactions recorded here since this was last asked.
-    pub fn take_transactions(&mut self) -> Vec<Transaction> {
+    /// The transactions recorded here since this was last asked, each
+    /// with whose command the payment was: none but for a payment or a
+    /// fee of the bot's that this record settles.
+    pub fn take_transactions(&mut self) -> Vec<(Transaction, Option<SentBy>)> {
         std::mem::take(&mut self.money.records)
+    }
+
+    /// The records alone, for the tests that look at nothing else.
+    #[cfg(test)]
+    pub fn take_records(&mut self) -> Vec<Transaction> {
+        self.take_transactions().into_iter().map(|(tx, _)| tx).collect()
+    }
+
+    /// Records a transaction of a payment or a fee of the bot's.
+    fn record_ours(&mut self, wait: &Wait, tx: Transaction) {
+        self.money.records.push((tx, Some(wait.origin.sent_by())));
+    }
+
+    /// Why a payment or a fee cannot start now, if one is under way or a
+    /// handler's waits.
+    fn under_way(&self) -> Option<String> {
+        let waiting = self.money.pay.as_ref().or(self.money.held.front())?;
+        Some(format!(
+            "a payment is under way: L${} to {}; wait for its answer",
+            waiting.amount.unwrap_or(0),
+            self.target_words(&waiting.target)
+        ))
     }
 
     // ------------------------------------------------------------ commands
@@ -265,14 +295,20 @@ impl Commands {
         grid: Option<&mut G>,
         now: Instant,
     ) -> Result<(), String> {
+        // A handler's amount is a value, which may be 0; the operator's
+        // was read as the command was.
+        crate::control::parse_amount(&amount.to_string())?;
+        // So is a handler's description: one line of at most 127 bytes.
+        let description = description.map(|text| crate::control::check_description(&text)).transpose()?;
         let grid = grid.ok_or(NOT_CONNECTED)?;
         grid.present()?;
-        if let Some(waiting) = &self.money.pay {
-            return Err(format!(
-                "a payment is under way: L${} to {}; wait for its answer",
-                waiting.amount.unwrap_or(0),
-                self.target_words(&waiting.target)
-            ));
+        // A handler's payment waits its turn; the operator learns at once
+        // that one is under way.
+        let held = matches!(origin, Origin::Handler(_)) && (self.money.pay.is_some() || !self.money.held.is_empty());
+        if !held {
+            if let Some(reason) = self.under_way() {
+                return Err(reason);
+            }
         }
         let target = match payee {
             PayTo::Avatar(given) => Target::Avatar {
@@ -302,11 +338,35 @@ impl Commands {
             description,
             held_back: false,
         };
+        if held {
+            self.money.held.push_back(wait);
+            return Ok(());
+        }
         let mut wait = wait;
         if self.begin(&mut wait, grid, now)? {
             self.money.pay = Some(wait);
         }
         Ok(())
+    }
+
+    /// Starts the handlers' payments that waited, the longest first, while
+    /// none is under way: each is checked as one that arrives now. Without
+    /// the avatar in a region every one is refused.
+    fn start_held<G: Grid>(&mut self, mut grid: Option<&mut G>, now: Instant) {
+        while self.money.pay.is_none() {
+            let Some(mut wait) = self.money.held.pop_front() else {
+                return;
+            };
+            let started = match grid.as_deref_mut() {
+                None => Err(NOT_CONNECTED.to_string()),
+                Some(grid) => grid.present().and_then(|()| self.begin(&mut wait, grid, now)),
+            };
+            match started {
+                Ok(true) => self.money.pay = Some(wait),
+                Ok(false) => {}
+                Err(reason) => self.refuse_wait(&wait, reason),
+            }
+        }
     }
 
     fn prices<G: Grid>(
@@ -865,6 +925,7 @@ impl Commands {
                 }
             }
         }
+        self.start_held(grid, now);
         self.payees_due(now);
     }
 
@@ -1029,7 +1090,7 @@ impl Commands {
         };
         match txlog::from_report(balance, success, description, info, own, in_flight.as_ref(), wall) {
             Outcome::Balance => {}
-            Outcome::Other(tx) => self.money.records.push(tx),
+            Outcome::Other(tx) => self.money.records.push((tx, None)),
             Outcome::Ours(tx) => {
                 let wait = self.money.pay.take().expect("a payment in flight");
                 if let Target::Group { group, .. } = wait.target {
@@ -1058,7 +1119,7 @@ impl Commands {
                         let _ = wait.reply.send(Response::Error(warned(&wait, answer)));
                     }
                 }
-                self.money.records.push(tx);
+                self.record_ours(&wait, tx);
             }
         }
     }
@@ -1078,7 +1139,8 @@ impl Commands {
                 wait.via
             ));
             let wall = (self.money.clock)();
-            self.money.records.push(in_flight.unconfirmed(wall));
+            let tx = in_flight.unconfirmed(wall);
+            self.record_ours(&wait, tx);
             return;
         }
         self.tell(format!("{}: pay L${amount} to {shown}: not confirmed: {why}", wait.via));
@@ -1088,7 +1150,8 @@ impl Commands {
         );
         let _ = wait.reply.send(Response::Error(warned(&wait, answer)));
         let wall = (self.money.clock)();
-        self.money.records.push(in_flight.unconfirmed(wall));
+        let tx = in_flight.unconfirmed(wall);
+        self.record_ours(&wait, tx);
     }
 
     /// Gives up on what waits too long.
@@ -1173,6 +1236,10 @@ impl Commands {
                 _ => self.refuse_wait(&wait, NOT_CONNECTED.to_string()),
             }
         }
+        // A handler's payment that waited is not sent after a later login.
+        for wait in std::mem::take(&mut self.money.held) {
+            self.refuse_wait(&wait, NOT_CONNECTED.to_string());
+        }
         for wait in std::mem::take(&mut self.money.prices) {
             self.refuse_wait(&wait, NOT_CONNECTED.to_string());
         }
@@ -1210,12 +1277,8 @@ impl Commands {
                 "payments are not enabled for `{via}`: `perms` in the config's `[payments]` table does not list it"
             ));
         }
-        if let Some(waiting) = &self.money.pay {
-            return Err(format!(
-                "a payment is under way: L${} to {}; wait for its answer",
-                waiting.amount.unwrap_or(0),
-                self.target_words(&waiting.target)
-            ));
+        if let Some(reason) = self.under_way() {
+            return Err(reason);
         }
         // A row the limit needs is written first, if it can be now; the
         // bot says whether one still waits before every command.
@@ -1263,7 +1326,7 @@ impl Commands {
                 self.fee_failed(group, &reason);
             }
         }
-        self.money.records.push(tx);
+        self.record_ours(&wait, tx);
     }
 
     /// The grid refused the join a fee was sent with: the fee is recorded
@@ -1292,11 +1355,14 @@ impl Commands {
             text: format!("{}: {reason}", flight.fallback),
             ..flight.unconfirmed(wall)
         };
-        self.money.records.push(record);
+        self.record_ours(&wait, record);
     }
 
-    /// The bot stops: a payment that was sent is recorded as unconfirmed.
+    /// The bot stops: a payment that was sent is recorded as unconfirmed,
+    /// and the handlers' payments that waited are dropped unsent, their
+    /// replies with them.
     pub fn money_stop(&mut self) {
+        self.money.held.clear();
         if let Some(wait) = self.money.pay.take() {
             match wait.stage {
                 Stage::Sent(_) => self.unconfirmed(wait, "the bot stopped before the grid confirmed it"),

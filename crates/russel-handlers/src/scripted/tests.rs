@@ -33,6 +33,10 @@ struct Rig {
     /// the number it gave last.
     requests: russel_core::perms::Waiting,
     numbered: u64,
+    /// The payments carried out: the handler and the request.
+    payments: Vec<(String, Request)>,
+    /// What the stand-in answers a payment with, when it refuses.
+    pay_refusal: Option<&'static str>,
 }
 
 impl Rig {
@@ -49,6 +53,8 @@ impl Rig {
             refusal: None,
             requests: russel_core::perms::Waiting::default(),
             numbered: 0,
+            payments: Vec::new(),
+            pay_refusal: None,
         }
     }
 
@@ -146,6 +152,16 @@ impl Rig {
                     let _ = job.reply.send(answer);
                     continue;
                 }
+                // A payment: kept as it was asked for, and answered.
+                request @ Request::Pay { .. } => {
+                    let answer = match self.pay_refusal {
+                        Some(reason) => Response::Error(reason.to_string()),
+                        None => Response::Ok(Some("paid".to_string())),
+                    };
+                    self.payments.push((job.handler, request));
+                    let _ = job.reply.send(answer);
+                    continue;
+                }
                 other => panic!("an action asked for {other:?}"),
             };
             let answer = match self.refused.contains(&text.as_str()) {
@@ -233,6 +249,7 @@ mod comparisons;
 mod group_chat;
 mod lists;
 mod money;
+mod pay;
 mod requests;
 
 const MINUTE: u64 = 60;

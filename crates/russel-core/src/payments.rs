@@ -21,16 +21,20 @@ pub enum Interface {
     Xmpp,
     /// The page of the web interface and its console.
     Web,
+    /// A command that a handler gives, whichever interface set the
+    /// handler up.
+    Handler,
 }
 
 impl Interface {
-    pub const ALL: [Interface; 3] = [Interface::Ctl, Interface::Xmpp, Interface::Web];
+    pub const ALL: [Interface; 4] = [Interface::Ctl, Interface::Xmpp, Interface::Web, Interface::Handler];
 
     pub fn name(self) -> &'static str {
         match self {
             Interface::Ctl => "ctl",
             Interface::Xmpp => "xmpp",
             Interface::Web => "web",
+            Interface::Handler => "handler",
         }
     }
 
@@ -57,7 +61,7 @@ pub struct PaymentsConfig {
     /// The length of a period; without it the limit never renews.
     pub renew: Option<Duration>,
     /// Which interfaces may pay, by `Interface::index`.
-    pub perms: [bool; 3],
+    pub perms: [bool; 4],
     /// `None` when the key is left out, which differs from an empty array.
     pub whitelist: Option<Vec<Entry>>,
     pub blacklist: Vec<Entry>,
@@ -367,7 +371,7 @@ mod tests {
         PaymentsConfig {
             limit: Some(1000),
             renew: None,
-            perms: [true, false, false],
+            perms: [true, false, false, false],
             whitelist: None,
             blacklist: Vec::new(),
             unlimited: Vec::new(),
@@ -396,13 +400,16 @@ mod tests {
     #[test]
     fn interfaces_are_named_and_switched_on_one_by_one() {
         let cfg = PaymentsConfig {
-            perms: [true, false, true],
+            perms: [true, false, true, false],
             ..config()
         };
         assert!(cfg.may(Interface::Ctl) && !cfg.may(Interface::Xmpp) && cfg.may(Interface::Web));
         assert_eq!(cfg.interfaces(), [Interface::Ctl, Interface::Web]);
         assert_eq!(Interface::parse("xmpp"), Some(Interface::Xmpp));
         assert_eq!(Interface::parse("socket"), None);
+        assert_eq!(Interface::parse("handler"), Some(Interface::Handler));
+        assert_eq!(Interface::Handler.to_string(), "handler");
+        assert!(!cfg.may(Interface::Handler));
     }
 
     // ------------------------------------------------ whom a payment goes to

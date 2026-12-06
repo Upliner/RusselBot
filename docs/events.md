@@ -25,8 +25,10 @@ events and `sent:chat`, the type `channel`, and `say`, `shout` and
 the `group` events and `sent:group`, `to` of the family `sent` as an
 `Avatar` or a `Group`, and `group chat` in an action. The change
 `add-scripted-money` has built the `money` events, with the enum
-`TransactionKind` and `party` as an `Avatar` or a `Group`. Everything
-else here is design, for later changes.
+`TransactionKind` and `party` as an `Avatar` or a `Group`. The change
+`add-scripted-pay` has built `pay` in an action, the interface `handler`
+of `payments.perms`, and `by` of the `money` events. Everything else
+here is design, for later changes.
 
 Built:
 
@@ -62,7 +64,9 @@ Built:
   records while it runs, when it learns the outcome, and none for what
   the transactions file does not get, for a row read back from it, nor
   on the way out (see "`money`: a transaction of the avatar"). `party` is
-  an `Avatar` or a `Group` on all five.
+  an `Avatar` or a `Group` on all five. `by` is `operator` or `handler`
+  on the record that settles a payment of the bot, and absent on every
+  other.
 - The `state` event, for handlers written in Rust only: the `handler`
   command does not accept its name, and no filter can read what it
   carries (see "The avatar and its session").
@@ -85,8 +89,13 @@ Built:
 - Of "What a handler sees": rules 1, 3, 4 and 5, for these events, and
   rule 2 for the `request` events. Of the
   exceptions to rule 5, `by` of `sent:im` and of `moved`, that `state`
-  always fires, and that an event a handler written in Rust raises goes
-  to every handler that wants it.
+  always fires, that an event a handler written in Rust raises goes
+  to every handler that wants it, and that the `money` event of a
+  handler's payment fires, with `by` as `handler`.
+- `pay` in an action, for the interface `handler` of `payments.perms`,
+  refused by `enable` in a handler for a `money` event other than
+  `money:received`; a handler's `pay` waits its turn while a payment is
+  under way.
 - The `--type` option of `im`, with its three values.
 - Of "Filters": every operator of the table of "Operators". Tests with
   `==` and `!=`, a union on the left among them when the right side is a
@@ -228,6 +237,10 @@ matches something the bot already does for the operator.
    - `state` always fires. It says what is, not what was done, and a
      handler that holds the avatar somewhere has to see where its own
      command left it.
+   - The `money` event of a payment that a handler's `pay` made fires,
+     with `by` as `handler`. A handler for a `money` event other than
+     `money:received` may not pay, so that no payment fires a payment
+     again.
    - An event that a handler written in Rust raises goes to every handler
      that wants it. A scripted handler raises none.
 
@@ -507,6 +520,7 @@ closes without an event, as it does for the modules today.
 | `object` | `Object?` | On `money:paid`, `money:failed` and `money:unconfirmed` of a payment of the bot to an object only: its `uuid` and `name` as the record has them, and the `party` as its `owner`. Absent on every other `money` event, a payout from an object among them |
 | `text` | `string` | The record's text: the grid's line, with the payer's description after a `:` (`Jane Doe paid you L$5: for the hat`) |
 | `code` | `int` | The grid's number for the kind of transaction, the record's `type`: 5001 for a gift, 5008 for a payment to an object, 1004 for a group's fee |
+| `by` | `SentBy?` | Whose command the payment was, on the record that settles a payment of the bot: `operator` for one given through `ctl`, `xmpp` or `web`, a group's fee among them, and `handler` for the `pay` of an action. Absent on every other `money` event, a `money:spent` that confirms a payment late among them. The transactions file has no column for it |
 
 Every one of the five events has these fields and `type` and `time`, and
 so does the family `money`. `time` is the record's: when the bot learned
@@ -1087,8 +1101,12 @@ none is left open. What waits for a later change is under "The changes".
    action. A handler acts under an origin of its own beside `Operator`,
    `Rlv` and `Bot` (`commands::Origin`), held to RLV as `Bot` is and never
    the exempt command of `rlv mode override`. It has an interface of its
-   own for payments (`payments::Interface`), which may pay only when the
-   config's `[payments]` names it, once an action may pay at all. `quit`
+   own for payments, `handler` (`payments::Interface::Handler`), which
+   may pay only when `payments.perms` names it. Built: `pay` in an
+   action, carried out for that interface whichever interface set the
+   handler up, under the same lists, limit and balance as every other
+   payment; a handler's `pay` that arrives while a payment is under way
+   waits its turn, where the operator's is refused. `quit`
    and `rlv cmd` are refused in an action, and `handler` commands in an
    action are held to the rule of "Dependent handlers".
 4. **Loops and floods.** Rule 5 keeps handlers from triggering each other.
@@ -1186,7 +1204,17 @@ After that, `add-scripted-money`, which is built: the `money` events for
 every handler, fired when the bot learns the outcome of a transaction
 and not when its names are settled, with the enum `TransactionKind` and
 `party` as an `Avatar` or a `Group`; none on the way out and none for
-the rows of the transactions file. An action still pays nothing.
+the rows of the transactions file.
+
+After that, `add-scripted-pay`, which is built: `pay` in an action, with
+its amount, its payee and its description as written words or typed
+values; the interface `handler` in `payments.perms`, which every payment
+a handler gives is held to, with a warning at startup when it may pay
+without a limit; a handler's `pay` that waits its turn while a payment
+is under way; and `by` of the `money` events, so that a handler's own
+payment fires its `money` event (rule 5 of "What a handler sees"), while
+`enable` refuses `pay` to a handler for a `money` event other than
+`money:received`.
 
 Decided to wait for later changes:
 
@@ -1195,10 +1223,11 @@ Decided to wait for later changes:
 - further events for the `handler` command: `state`, with a rate limit
   of its own (see "The avatar and its session"), and the session's
   events; and with them `float`;
-- `pay` in an action, with an interface of its own in `payments.perms`
-  (question 3), and with it whether a handler's own payment fires
-  `money:paid` (rule 5 of "What a handler sees"); and how much of a
-  payment counts against the limit, as a field of a `money` event;
+- a share of an amount, or a sum worked out from one, in an action,
+  which needs arithmetic the language does not have (question 9); a
+  limit, a whitelist or a period for the handlers' payments alone; a fee
+  paid by `accept $ev`; and how much of a payment counts against the
+  limit, as a field of a `money` event;
 - conferences: the bot drops their lines, so neither the message log nor
   a `group:chat` event has them;
 - a notice's attachment as an `Item`, and taking it; sending a notice;

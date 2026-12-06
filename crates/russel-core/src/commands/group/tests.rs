@@ -58,7 +58,7 @@ fn config() -> PaymentsConfig {
     PaymentsConfig {
         limit: Some(1000),
         renew: None,
-        perms: [true, true, true],
+        perms: [true, true, true, true],
         whitelist: None,
         blacklist: Vec::new(),
         unlimited: Vec::new(),
@@ -621,7 +621,7 @@ fn a_join_refused_for_a_group_the_avatar_is_in_succeeds() {
         text.contains("already") && text.contains("Fishers") && text.contains("was not paid"),
         "{text}"
     );
-    let records = rig.commands.take_transactions();
+    let records = rig.commands.take_records();
     assert_eq!((records[0].kind, records[0].counted), (TxKind::Failed, 0));
 }
 
@@ -864,7 +864,7 @@ fn a_sum_for_a_free_group_pays_nothing() {
     rig.commands.joined(dancers(), true, rig.now);
     rig.list(vec![member(dancers(), "Dancers", 0, true)]);
     ok(&answer);
-    assert!(rig.commands.take_transactions().is_empty());
+    assert!(rig.commands.take_records().is_empty());
 }
 
 // ------------------------------------------------------------ group fees
@@ -914,7 +914,7 @@ fn a_fee_is_paid_by_joining_with_pay() {
         text.contains("Fishers") && text.contains("L$250") && text.contains("L$750"),
         "{text}"
     );
-    let records = rig.commands.take_transactions();
+    let records = rig.commands.take_records();
     assert_eq!(records.len(), 1);
     assert_eq!(
         (
@@ -951,13 +951,13 @@ fn a_fee_reported_twice_is_recorded_once() {
     rig.commands.money_report(id, 750, true, text, Some(&info), own);
     rig.list(with_fishers());
     assert!(ok(&answer).unwrap().contains("L$750"));
-    let records = rig.commands.take_transactions();
+    let records = rig.commands.take_records();
     assert_eq!(records.len(), 1, "{records:?}");
     assert_eq!((records[0].kind, records[0].counted), (TxKind::Paid, 250));
     // Another transaction is recorded.
     rig.commands
         .money_report(Uuid::from_bytes([0x7B; 16]), 740, true, text, Some(&info), own);
-    assert_eq!(rig.commands.take_transactions().len(), 1);
+    assert_eq!(rig.commands.take_records().len(), 1);
 }
 
 #[test]
@@ -975,7 +975,7 @@ fn a_fee_without_a_sum_or_with_too_little_sends_nothing() {
 #[test]
 fn a_fee_is_paid_only_from_an_interface_that_may_pay() {
     let mut rig = Rig::paying(PaymentsConfig {
-        perms: [true, false, false],
+        perms: [true, false, false, false],
         ..config()
     });
     let answer = join_with_fee(&mut rig, Interface::Web, "250");
@@ -1039,7 +1039,7 @@ fn one_payment_at_a_time_with_fees() {
     assert!(error(&pay).contains("under way"));
     // The 15 seconds over, the fee is unconfirmed and keeps counting.
     rig.advance(15);
-    let records = rig.commands.take_transactions();
+    let records = rig.commands.take_records();
     assert_eq!(records.len(), 1);
     assert_eq!(
         (records[0].kind, records[0].counted, records[0].balance),
@@ -1067,14 +1067,14 @@ fn a_refused_join_or_a_failed_fee_stops_counting() {
     rig.commands.joined(fishers(), false, rig.now);
     rig.list(usual());
     assert!(error(&answer).contains("refused"));
-    let records = rig.commands.take_transactions();
+    let records = rig.commands.take_records();
     assert_eq!((records[0].kind, records[0].counted), (TxKind::Failed, 0));
     assert!(records[0].text.starts_with("Fee to join Fishers: "), "{}", records[0].text);
     assert!(rig.commands.limit_text().contains("1000"));
     let answer = join_with_fee(&mut rig, Interface::Ctl, "250");
     report(&mut rig, false, 250, 100);
     assert!(error(&answer).contains("Insufficient funds"));
-    let records = rig.commands.take_transactions();
+    let records = rig.commands.take_records();
     assert_eq!((records[0].kind, records[0].counted), (TxKind::Failed, 0));
     assert!(rig.commands.limit_text().contains("1000"));
 }
@@ -1086,16 +1086,16 @@ fn nothing_heard_of_a_fee_leaves_it_counting() {
     rig.advance(15);
     let reason = error(&answer);
     assert!(reason.contains("was sent") && reason.contains("counts as paid"), "{reason}");
-    assert_eq!(rig.commands.take_transactions()[0].kind, TxKind::Unconfirmed);
+    assert_eq!(rig.commands.take_records()[0].kind, TxKind::Unconfirmed);
     // The session's loss and the bot's stop leave the same record.
     let answer = join_with_fee(&mut rig, Interface::Ctl, "250");
     rig.commands.session_lost();
     assert!(error(&answer).contains("counts as paid"));
-    assert_eq!(rig.commands.take_transactions()[0].kind, TxKind::Unconfirmed);
+    assert_eq!(rig.commands.take_records()[0].kind, TxKind::Unconfirmed);
     let mut rig = Rig::paying(config());
     let _answer = join_with_fee(&mut rig, Interface::Ctl, "250");
     rig.commands.money_stop();
-    assert_eq!(rig.commands.take_transactions()[0].kind, TxKind::Unconfirmed);
+    assert_eq!(rig.commands.take_records()[0].kind, TxKind::Unconfirmed);
 }
 
 // ---------------------------------------------------------- group chat
@@ -1658,7 +1658,7 @@ fn accept_group_pays_the_fee_of_an_invitation() {
     rig.list(vec![member(builders(), "Builders", 0, true)]);
     let text = ok(&answer).unwrap();
     assert!(text.contains("Builders") && text.contains("L$250"), "{text}");
-    let records = rig.commands.take_transactions();
+    let records = rig.commands.take_records();
     assert_eq!(records[0].text, "You paid L$250 to join a group.");
 }
 
@@ -1786,4 +1786,55 @@ fn group_commands_leave_the_placement_alone() {
     }
     rig.commands.active_group(dancers(), "", "");
     assert!(!rig.commands.take_manual());
+}
+
+// ------------------------------------------- fees and a handler's payment
+
+/// `pay 10 avatar JANE` as a handler's command.
+fn handler_pays_jane(rig: &mut Rig) -> Receiver<Response> {
+    let (reply, answer) = mpsc::channel();
+    let request = Request::Pay {
+        amount: 10,
+        payee: crate::control::PayTo::Avatar(jane().to_string()),
+        description: None,
+    };
+    let origin = Origin::Handler(crate::handler::Standing::Held);
+    rig.commands
+        .money_command(origin, Interface::Handler, request, reply, Some(&mut rig.grid), rig.now);
+    answer
+}
+
+#[test]
+fn a_handlers_payment_waits_for_a_fee() {
+    let mut rig = Rig::paying(config());
+    let join = join_with_fee(&mut rig, Interface::Ctl, "250");
+    waits(&join);
+    rig.calls();
+    let pay = handler_pays_jane(&mut rig);
+    waits(&pay);
+    rig.commands.take_name_lookups();
+    report(&mut rig, true, 250, 750);
+    // The fee was the operator's.
+    let records = rig.commands.take_transactions();
+    assert_eq!(records.len(), 1);
+    assert_eq!(
+        (records[0].0.kind, records[0].1),
+        (TxKind::Paid, Some(crate::events::SentBy::Operator))
+    );
+    rig.advance(0);
+    // Its turn: the name of the payee is asked for.
+    assert_eq!(rig.commands.take_name_lookups(), [jane()]);
+    waits(&pay);
+}
+
+#[test]
+fn a_fee_while_a_handlers_payment_waits_is_refused() {
+    let mut rig = Rig::paying(config());
+    let first = rig.pay_jane();
+    let held = handler_pays_jane(&mut rig);
+    waits(&first);
+    waits(&held);
+    let join = join_with_fee(&mut rig, Interface::Ctl, "250");
+    let reason = error(&join);
+    assert!(reason.contains("under way"), "{reason}");
 }

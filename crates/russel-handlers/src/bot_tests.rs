@@ -18,6 +18,7 @@ mod chat;
 mod comparisons;
 mod group_chat;
 mod money;
+mod pay;
 mod requests;
 
 /// A bot that has not logged in, with the handlers `rslbot` gives its

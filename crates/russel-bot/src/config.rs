@@ -211,7 +211,7 @@ fn payment_list(key: &str, value: toml::Value) -> Result<Vec<Entry>, ConfigError
 
 /// The `[payments]` table.
 fn payments(value: Option<toml::Value>) -> Result<Option<PaymentsConfig>, ConfigError> {
-    const PERMS_FORM: &str = "an array of the interfaces that may pay: \"ctl\", \"xmpp\" and \"web\"";
+    const PERMS_FORM: &str = "an array of the interfaces that may pay: \"ctl\", \"xmpp\", \"web\" and \"handler\"";
     let Some(value) = value else {
         return Ok(None);
     };
@@ -243,7 +243,7 @@ fn payments(value: Option<toml::Value>) -> Result<Option<PaymentsConfig>, Config
     let toml::Value::Array(names) = required(perms, "payments.perms")? else {
         return err(format!("`payments.perms` must be {PERMS_FORM}"));
     };
-    let mut perms = [false; 3];
+    let mut perms = [false; Interface::ALL.len()];
     for name in names {
         let Some(interface) = name.as_str().and_then(Interface::parse) else {
             return err(format!("`payments.perms` must be {PERMS_FORM}"));
@@ -1616,7 +1616,7 @@ mod tests {
             PaymentsConfig {
                 limit: Some(1000),
                 renew: Some(Duration::from_secs(7 * 86_400)),
-                perms: [true, false, true],
+                perms: [true, false, true, false],
                 whitelist: None,
                 blacklist: Vec::new(),
                 unlimited: Vec::new(),
@@ -1629,7 +1629,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(lists.limit, Some(0));
-        assert_eq!(lists.perms, [false; 3]);
+        assert_eq!(lists.perms, [false; 4]);
         assert_eq!(lists.whitelist, Some(Vec::new()));
         assert_eq!(lists.blacklist, [entry("John Roe")]);
         assert_eq!(lists.unlimited, [entry("Jane Doe"), entry(OBJECT)]);
@@ -1646,7 +1646,15 @@ mod tests {
     #[test]
     fn an_interface_that_is_not_switched_on_may_be_listed() {
         let cfg = payments_of("limit = 10\nperms = [\"ctl\", \"xmpp\"]\n").unwrap().unwrap();
-        assert_eq!(cfg.perms, [true, true, false]);
+        assert_eq!(cfg.perms, [true, true, false, false]);
+    }
+
+    #[test]
+    fn handlers_may_pay() {
+        let cfg = payments_of("limit = 1000\nperms = [\"ctl\", \"handler\"]\n").unwrap().unwrap();
+        assert_eq!(cfg.perms, [true, false, false, true]);
+        assert!(cfg.may(Interface::Handler) && cfg.may(Interface::Ctl) && !cfg.may(Interface::Web));
+        assert_eq!(cfg.limit, Some(1000));
     }
 
     #[test]
@@ -1673,7 +1681,7 @@ mod tests {
         for bad in ["\"web\"", "[\"ctl\", \"socket\"]", "[1]"] {
             let error = payments_of(&format!("limit = 10\nperms = {bad}\n")).unwrap_err();
             assert!(
-                error.contains("`payments.perms`") && error.contains("\"ctl\", \"xmpp\" and \"web\""),
+                error.contains("`payments.perms`") && error.contains("\"ctl\", \"xmpp\", \"web\" and \"handler\""),
                 "{bad}: {error}"
             );
         }
@@ -2457,7 +2465,7 @@ mod tests {
         let payments = cfg.payments.clone().unwrap();
         assert_eq!(payments.limit, Some(1000));
         assert_eq!(payments.renew, Some(Duration::from_secs(7 * 86_400)));
-        assert_eq!(payments.perms, [true, false, true]);
+        assert_eq!(payments.perms, [true, false, true, false]);
         assert_eq!(payments.whitelist.map(|list| list.len()), Some(2));
         assert_eq!(payments.blacklist, [entry("John Roe")]);
         assert_eq!(payments.unlimited, [entry("Owner Resident")]);

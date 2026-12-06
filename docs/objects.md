@@ -20,7 +20,9 @@ change `add-scripted-chat` has built the scalar `channel`. The change
 and a `Group` as a value a command of an action takes. The change
 `add-scripted-money` has built `Transaction`, as the fields of a `money`
 event, with the enum `TransactionKind`, and `Avatar | Group` as the type
-of its `party`.
+of its `party`. The change `add-scripted-pay` has built `by` of a
+`Transaction`, a `SentBy`, and an `amount`, an `Avatar` and an `Object`
+as values `pay` in an action takes.
 Everything else here is design, for later changes.
 
 Built:
@@ -80,8 +82,12 @@ Built:
   its fields are. An `Experience` is written and compared by its UUID.
 - `Transaction` with every field of its table, as the fields of a
   `money` event: as typed values for a handler written in Rust
-  (`events::Money`), and as fields a filter reads. It is no value of its
-  own: `$ev` is an `event` in a handler for `money`.
+  (`events::Money`), and as fields a filter reads, `by` among them. It is
+  no value of its own: `$ev` is an `event` in a handler for `money`.
+- Of "Literals and `$` values", for `pay` in an action: an `amount` in
+  the amount's place, an `Avatar` or an `Object` in the payee's, and
+  `string` values in the description, none of them read again as text,
+  and a written amount, avatar or object read as `pay` reads it.
 - "Lists" and "Lists the bot keeps" as they stand.
 
 Not built: `float`, and so its order; `channel` as the type of a
@@ -133,7 +139,7 @@ type, and in a filter when the handler is checked.
 | `RequestKind` | `tp`, `tprequest`, `friend`, `inventory`, `group`, `anim`, `attach`, `controls`, `camera`, `experience`, `multiple` | `Request.kind`, and the elements of `kinds` and `permissions` | `perms::Kind`, which has no `multiple` |
 | `DialogKind` | `buttons`, `text` | `Dialog.kind` | `dialogs::Kind` |
 | `TransactionKind` | `paid`, `unconfirmed`, `failed`, `received`, `spent` | `Transaction.kind`, the `kind` of a `money` event | `txlog::Kind`, whose names it reads, in its order |
-| `SentBy` | `operator`, `handler`, `rlv`, `bot` | `by` of the `sent` and the `moved` events. A `sent:im` gives `operator` or `handler`; a `moved` gives any of the four | `events::SentBy`, from `commands::Origin::sent_by` |
+| `SentBy` | `operator`, `handler`, `rlv`, `bot` | `by` of the `sent`, the `moved` and the `money` events. A `sent:im` and a `money` event give `operator` or `handler`; a `moved` gives any of the four | `events::SentBy`, from `commands::Origin::sent_by` |
 | `Sitting` | `object`, `ground`, `none` | `AvatarState.sitting` | `events::SitKind`; the name `Sitting` is taken in the code by what the session tells (`surroundings::Sitting`) |
 | `PlacementMode` | `holding`, `manual` | `mode` of the `placement` event | `events::PlacementMode` |
 
@@ -722,6 +728,7 @@ In the code: `dialogs::Dialog`, `dialogs::Kind`, `surroundings::Received`.
 | `object` | `Object?` | For a payment of the bot to an object only: `paid`, `failed` or `unconfirmed`. Its `owner` is the `party`, and its `claimed_owner` is null |
 | `text` | `string` | The record's text: the grid's line, with the payer's description |
 | `code` | `int` | The grid's number for the kind of transaction, the record's `type` |
+| `by` | `SentBy?` | Whose command the payment was, on the record that settles a payment of the bot: `operator` or `handler`. Null on every other, money that came in and a late confirmation among them. The record in the transactions file has no such column |
 | `time` | `time` | When the bot learned the outcome |
 
 A `Transaction` is what a `money` event carries (see `docs/events.md`,

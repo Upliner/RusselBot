@@ -751,6 +751,12 @@ Configs written for earlier versions still load, but these things changed:
   The lines of a request that waits, of one RLV drops, and of your own
   `perms`, `accept` and `decline` commands keep their text.
 
+* A handler written in Rust that gives `pay` pays now only when
+  `payments.perms` lists `"handler"`, whichever interface set it up; it
+  used to pay as `ctl` does. No handler of this repository gives one.
+  Scripted handlers may use `pay` in an action, see
+  [Pay in an action](#pay-in-an-action).
+
 To keep the plain password out of the file:
 
 ```sh
@@ -3288,16 +3294,18 @@ An action may use:
 | `group chat GROUP MESSAGE...` | One line in a group's chat. The group is a value of the type `Group`, such as `$ev.group`, or written out as for `rslbot ctl group chat`. The message is words and `string` values, joined with single spaces. No other form of `group` is for an action. See [Group chat](#group-chat) |
 | `handler NAME pause start KEY...`, `handler NAME pause reset` | On the handler itself, the one it depends on, and those that depend on that one |
 | `accept $ev`, `decline $ev` | In a handler for a `request` event: accepts or declines the request the event tells of. See [Requests](#requests) |
+| `pay AMOUNT avatar AVATAR [-d DESCRIPTION...]`, `pay AMOUNT object OBJECT` | Pays as `rslbot ctl pay` does, when `payments.perms` lists `handler`. See [Pay in an action](#pay-in-an-action) |
 
-Every other command is refused when the action is set. A handler for a
-`sent` event may use none of `im`, `say`, `shout`, `whisper` and
-`group chat`: what it sent would fire it, or another handler for a `sent`
-event, again.
+Every other command is refused when the action is set, `prices` and
+`payees` among them. A handler for a `sent` event may use none of `im`,
+`say`, `shout`, `whisper` and `group chat`: what it sent would fire it,
+or another handler for a `sent` event, again. For the same reason only a
+handler for `money:received` may use `pay` among the handlers for
+`money`, see [Pay in an action](#pay-in-an-action).
 
-**An action pays nothing.** `pay`, `prices` and `payees` are none of its
-commands, whatever event the handler is for, and are refused when the
-action is set. `accept $ev` of an invitation into a group that costs L$
-to join leaves it waiting, see [Requests](#requests).
+**`accept $ev` pays no fee.** An invitation into a group that costs L$
+to join is left waiting, whether or not handlers may pay, see
+[Requests](#requests).
 
 A command of an action is the handler's, not yours. [RLV
 restrictions](#restrictions) apply to it as to what the bot does by
@@ -3401,9 +3409,10 @@ What to keep in mind:
   granted, from anyone. What stays out of its reach is what the commands
   refuse to everyone: a script that asks to take money never becomes a
   request, and RLV restrictions hold.
-* **An action pays nothing.** An invitation into a group that costs L$ to
-  join is refused to `accept $ev` as it is to `accept group` without
-  `--pay`, and goes on waiting; the log names the handler and the fee.
+* **An accepted invitation pays no fee.** An invitation into a group that
+  costs L$ to join is refused to `accept $ev` as it is to `accept group`
+  without `--pay`, and goes on waiting, even when `payments.perms` lists
+  `handler`; the log names the handler and the fee.
   `handler clubs filter add $ev.fee == 0` keeps a handler from trying.
 * **The rules of `perms autoaccept` come first.** They are asked about a
   request before any handler of yours, and a request they accept is gone
@@ -3625,6 +3634,7 @@ outcome, after the answer of `pay`, and does not wait for a name.
 | `object` | `Object` | The object the bot paid, on `money:paid`, `money:failed` and `money:unconfirmed` of a payment to an object only; its `owner` is the `party` |
 | `text` | `string` | The line of the transactions file: the grid's, such as `Jane Doe paid you L$5: for the hat`, with the payer's description |
 | `code` | `int` | The grid's number for the kind of transaction: `5001` a gift, `5008` a payment to an object, `1004` a group's fee |
+| `by` | `SentBy` | Whose command the bot's payment was: `operator` for one through `rslbot ctl`, XMPP or the web interface, a group's fee among them, and `handler` for the `pay` of an action. Absent on every other `money` event, also on a `money:spent` that confirms a payment late |
 
 `party` is an `Avatar` or a `Group`, as `to` of a `sent` event is:
 `$ev.party.kind` is `avatar` or `group`, `$ev.party.Avatar` and
@@ -3688,7 +3698,114 @@ Further cautions:
   should not add both.
 * **A handler for `money` sees the bot's own payments too**, and fees
   for uploads and groups: `money:received` is the only one that is
-  money coming in.
+  money coming in. `$ev.by == handler` tells a handler's payment from
+  yours, and `$ev.by == operator` yours from a handler's.
+
+#### Pay in an action
+
+An action pays with `pay`, as `rslbot ctl pay` does, only when
+`payments.perms` lists `"handler"`:
+
+```
+pay AMOUNT avatar AVATAR [-d DESCRIPTION...]
+pay AMOUNT object OBJECT
+```
+
+* `AMOUNT` is written in digits, or a value of the type `amount`, such
+  as `$ev.amount` or a parameter of that type. An `int` is refused by
+  `enable`, and a value of 0, such as the `fee` of a free group, is
+  refused when the action comes to it.
+* `AVATAR` is one word: written out as `im` takes its recipient
+  (`rig.owner`, `"Rig Owner"` in quotes, a UUID), or a value of the type
+  `Avatar`, such as `$ev.party.Avatar`. `$ev.party`, which may be a
+  group, and a `uuid` such as `$ev.party.uuid` are refused by `enable`.
+* `OBJECT` is a UUID written out or a value of the type `Object`, such as
+  `$ev.sender` of an `im:object` event. An object that does not say
+  which it is gives the firing up.
+* `-d` or `--desc`, written out after the avatar, starts a description:
+  the words after it, written out or `string` values, joined with single
+  spaces, at most 127 bytes. A value is never read as that option, and a
+  payment to an object takes no description.
+
+Every check of [Payments](#payments) holds: the lists, the limit, the
+balance and the transactions file, and RLV holds the description back as
+it would an instant message. One limit counts your payments and the
+handlers' together.
+
+This handler passes on to Rig Owner whatever the avatar receives, with
+the payer's line as the description, and pays nobody else and no more
+than L$1000 a day:
+
+```toml
+startup = '''
+handler forward event money:received
+handler forward action pay $ev.amount avatar "Rig Owner" -d passed on: $ev.text
+handler forward enable
+'''
+
+[logs]
+transactions = "transactions.tsv"
+
+[payments]
+limit = 1000
+limit_renew = "1d"
+perms = ["ctl", "handler"]
+whitelist = ["Rig Owner"]
+```
+
+When Jane Doe pays the avatar L$5 with the description `for the hat`,
+Rig Owner is paid L$5 with the description `passed on: Jane Doe paid you
+L$5: for the hat`. And this one gives every payer the money back, and
+says so once the grid has confirmed it:
+
+```
+handler refund event money:received
+handler refund action "
+  pay $ev.amount avatar $ev.party.Avatar
+  im $ev.party.Avatar back
+"
+handler refund enable
+```
+
+The action **waits for the payment**, as `rslbot ctl pay` does, and goes
+on when the grid has confirmed it. A payment the grid refuses, or does
+not confirm within 15 seconds, is a refused command: the action has
+failed and starts no pause, unless the `pay` has `try` in front. A
+payment that was not confirmed may have gone all the same: a
+`money:unconfirmed` event fires, and a `money:spent` when the grid
+confirms it later.
+
+**A handler's payment waits its turn.** While a payment or a group's fee
+waits for the grid, a handler's `pay` is held, and carried out when that
+one is answered, with every check made then: a limit that was free when
+the handler gave it may be used up by then. Two handlers that pay for one
+event pay one after the other. Your own `pay` meanwhile is refused at
+once, as before. A `pay` that still waits when the avatar is logged off
+is refused, and one that waits when the bot stops is dropped unsent.
+
+**Only a handler for `money:received` pays among the handlers for
+`money`.** A payment of the bot fires `money:paid`, `money:failed`,
+`money:unconfirmed` or `money:spent`, and a handler for one of these, or
+for the family `money`, would pay again for its own payment: `enable`
+refuses it, saying that only a handler for `money:received` pays among
+the handlers for `money`. A handler's own payment fires its `money`
+event, with `by` as `handler`.
+
+Cautions:
+
+* **Anyone who can cause a handler's event can make it pay**: with an
+  instant message, a line of chat, a payment of L$1. Keep a `limit`, and
+  a `whitelist` where the payee is always the same; with `handler` in
+  `perms` and `limit = "unlimited"` the bot warns at startup.
+* **Two bots that give money back to each other pay each other without
+  end**, until the rate limit disables the handler at 50 firings in a
+  minute or the limit runs out. Do not give money back to an avatar that
+  may be a bot.
+* **A handler that pays what it received keeps none of it**, and two such
+  handlers pay twice what one payment brought in.
+* **A handler's `pay` can wait long**: up to 15 seconds for every payment
+  before it that the grid does not confirm. Its further firings wait their
+  turn meanwhile.
 
 #### Handlers in the log
 
@@ -3709,6 +3826,11 @@ handler tell: group chat Builders hello refused: the avatar is in no group named
 handler notices: gave up on group:notice: `$ev.subject` is absent
 handler tips: acting on money:received
 handler tips: gave up on money:received: `$ev.party.Avatar` is absent
+handler refund: acting on money:received
+handler: pay L$50 to Jane Doe <11111111-...>: sent, counted against the limit (left: unlimited)
+handler: pay L$50 to Jane Doe <11111111-...>: made, balance L$1000
+handler refund: pay 50 avatar 11111111-... refused: payments are not enabled for `handler`: `perms` in the config's `[payments]` table does not list it
+handler refund: pay 50 avatar 11111111-... refused: L$50 is more than what is left of the limit: L$20
 ```
 
 The log has a line for every action a handler starts, for every request
@@ -3723,7 +3845,9 @@ answered has no line of the bot's own: neither that it waits nor
 has the line your own `say` gets, with `handler` in place of `control`.
 A line an action says in a group has no line of the handlers' beside
 `acting on`: it is in the [group log](#group-chat-and-notices) as
-`chat_out`, like your own.
+`chat_out`, like your own. A payment of an action has the lines your own
+`pay` gets, with `handler` in place of `ctl`; one that is refused before
+anything is sent has the handler's line only.
 
 ### Autoreplies
 
@@ -3853,7 +3977,7 @@ unlimited_list = ["Owner Resident"]
 | Key of `[payments]` | Required | Meaning |
 |---|---|---|
 | `limit` | yes | What the bot may pay in one period: a whole number of L$ from 0 to 2147483647, or `"unlimited"`. A number needs `transactions` under `[logs]` |
-| `perms` | yes | The interfaces that may pay: any of `"ctl"` (`rslbot ctl` and the startup script), `"xmpp"` (the [XMPP gateway](#xmpp-gateway)'s control contact, `$control@...`) and `"web"` (the [web interface](#web-interface) and its console). `[]` lets none pay |
+| `perms` | yes | The interfaces that may pay: any of `"ctl"` (`rslbot ctl` and the startup script), `"xmpp"` (the [XMPP gateway](#xmpp-gateway)'s control contact, `$control@...`) and `"web"` (the [web interface](#web-interface) and its console) and `"handler"` (the `pay` of an [event handler's](#event-handlers) action, see [Pay in an action](#pay-in-an-action)). `[]` lets none pay |
 | `limit_renew` | no | The length of a period: `7d`, `12h`, `1d12h`, up to 365 days. Without it the limit never renews |
 | `whitelist` | no | With it, only who is on it, or on `unlimited_list`, can be paid. `[]` lets only `unlimited_list` be paid |
 | `blacklist` | no | Who is on it is never paid, whatever the other lists say |
@@ -3912,7 +4036,8 @@ applies to payments.
 Before it sends a payment the bot checks, in this order: the object's
 amounts, the lists, the balance (it does not pay more than the avatar has,
 as a viewer does not), the record of the limit, and the limit. One payment
-waits for the grid at a time: a second `pay` meanwhile is refused.
+waits for the grid at a time: a second `pay` meanwhile is refused, and
+the `pay` of an [event handler](#pay-in-an-action) waits its turn.
 
 `pay` is answered when the grid reports the payment: with the amount, the
 payee and the new balance, or with the grid's reason when it failed. When
@@ -3945,7 +4070,10 @@ and UUIDs the grid does not know as avatars are left out.
 Every `pay` is written to the bot's log with the interface it came through,
 the amount, the payee, and what became of it. When the bot starts with a
 `[payments]` table it logs who may pay, the limit and what is left, and
-warns when `web` may pay and the `[web]` table has no `password`.
+warns when `web` may pay and the `[web]` table has no `password`, and when
+`handler` may pay while `limit` is `"unlimited"`: whoever can cause a
+handler's event, with an instant message, a line of chat or a payment of
+L$1, then sets off payments that nothing bounds.
 
 None of the three commands moves the avatar or touches the place the bot
 holds, no RLV restriction applies to them, and `rlv mode override` is not

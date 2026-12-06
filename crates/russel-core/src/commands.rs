@@ -309,7 +309,7 @@ impl Origin {
     }
 
     /// Whether what this origin asks for stays out of the operator log.
-    fn quiet(self) -> bool {
+    pub fn quiet(self) -> bool {
         matches!(self, Origin::Page | Origin::Handler(_))
     }
 

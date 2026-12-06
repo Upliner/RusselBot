@@ -433,9 +433,9 @@ const SENT: [Field; 7] = [
 ];
 
 /// Every `money` event has the same fields: `object` is there on a
-/// payment of the bot to an object only, and `party` is absent where the
-/// record names nobody.
-const MONEY: [Field; 9] = [
+/// payment of the bot to an object only, `party` is absent where the
+/// record names nobody, and `by` is there on a payment of the bot only.
+const MONEY: [Field; 10] = [
     has("type", Type::String),
     has("time", Type::Time),
     has("kind", Type::TransactionKind),
@@ -445,6 +445,7 @@ const MONEY: [Field; 9] = [
     may("object", Type::Object),
     has("text", Type::String),
     has("code", Type::Int),
+    may("by", Type::SentBy),
 ];
 
 /// `placed` carries nothing of its own.
@@ -1702,6 +1703,9 @@ pub struct Money {
     pub text: String,
     /// The grid's number for the kind of transaction.
     pub code: i32,
+    /// Whose command the payment was, on the record of a payment or a fee
+    /// of the bot's that settles it; absent on every other.
+    pub by: Option<SentBy>,
 }
 
 /// An event as it is handed to the handlers. One is made when it fires
@@ -1862,6 +1866,7 @@ impl Event {
                 ("object", money.object.as_ref().map_or(Value::Absent, Object::value)),
                 ("text", Value::Text(money.text.clone())),
                 ("code", Value::Int(i64::from(money.code))),
+                ("by", money.by.map_or(Value::Absent, |by| Value::Enum(Type::SentBy, by.name()))),
             ],
             // The table of the events has no types for what they carry.
             Event::State(_) | Event::Moved(_) | Event::Teleport(_) | Event::Placement(_) => return None,
@@ -2074,8 +2079,9 @@ pub fn request(request: &perms::Request, granted: &[perms::Kind], known: &dyn Fn
 /// its names are settled. `known` gives the names of an avatar the bot
 /// knows: the record's own login name comes first. `groups` are the
 /// avatar's groups with their names, which name a group that is the
-/// other party.
-pub fn money(transaction: &Transaction, known: &dyn Fn(Uuid) -> Option<Names>, groups: &[(Uuid, String)]) -> Event {
+/// other party. `by` is whose command the payment was, for a record that
+/// settles a payment or a fee of the bot's.
+pub fn money(transaction: &Transaction, by: Option<SentBy>, known: &dyn Fn(Uuid) -> Option<Names>, groups: &[(Uuid, String)]) -> Event {
     let party = transaction.party.map(|uuid| match transaction.party_group {
         true => {
             let name = groups.iter().find(|(group, _)| *group == uuid);
@@ -2107,6 +2113,7 @@ pub fn money(transaction: &Transaction, known: &dyn Fn(Uuid) -> Option<Names>, g
         object,
         text: transaction.text.clone(),
         code: transaction.code,
+        by,
     })
 }
 
@@ -2163,6 +2170,18 @@ pub mod testing {
             group_owned,
         };
         im(&message(source, "locked"), &nobody, 1_700_000_000)
+    }
+
+    /// The `im:object` event of the message `text` of an object named
+    /// Tip Jar with this owner.
+    pub fn objects_saying(id: Option<Uuid>, owner: Uuid, text: &str) -> Event {
+        let source = Source::Object {
+            id,
+            name: "Tip Jar".to_string(),
+            owner,
+            group_owned: false,
+        };
+        im(&message(source, text), &nobody, 1_700_000_000)
     }
 
     /// The `sent:im` event of a message to Jane.
@@ -2310,7 +2329,13 @@ pub mod testing {
 
     /// The `money` event of a record, with no names known and no groups.
     pub fn money_of(transaction: &Transaction) -> Event {
-        money(transaction, &nobody, &[])
+        money(transaction, None, &nobody, &[])
+    }
+
+    /// The `money` event of a record of a payment of the bot's, given by
+    /// `by`, with no names known and no groups.
+    pub fn money_by(transaction: &Transaction, by: SentBy) -> Event {
+        money(transaction, Some(by), &nobody, &[])
     }
 
     pub fn path(text: &str) -> Vec<String> {
@@ -4574,13 +4599,36 @@ mod tests {
                 ("object.owner", Type::Owner),
                 ("text", Type::String),
                 ("code", Type::Int),
+                ("by", Type::SentBy),
             ] {
                 assert_eq!(ty(name, at), Ok(wanted), "{name} {at}");
             }
             let error = ty(name, "counted").unwrap_err();
             assert!(error.contains("`counted`"), "{name}: {error}");
-            assert!(ty(name, "party.Object").is_err() && ty(name, "by").is_err(), "{name}");
+            assert!(ty(name, "party.Object").is_err(), "{name}");
         }
+    }
+
+    #[test]
+    fn a_payment_of_the_bot_says_whose_it_was() {
+        // "Whose payment a money event is": `by` on a payment of the bot,
+        // absent on money that came in.
+        let paid = money_by(&paid_to_jane(txlog::Kind::Paid, 25), SentBy::Handler);
+        assert_eq!(at(&paid, "by"), Value::Enum(Type::SentBy, "handler"));
+        let handler = read(Type::SentBy, "handler").unwrap();
+        let operator = read(Type::SentBy, "operator").unwrap();
+        assert_eq!(equal(&at(&paid, "by"), &handler), Some(true));
+        assert_eq!(equal(&at(&paid, "by"), &operator), Some(false));
+        let failed = money_by(&paid_to_jane(txlog::Kind::Failed, 25), SentBy::Operator);
+        assert_eq!(at(&failed, "by"), Value::Enum(Type::SentBy, "operator"));
+        let received = money_of(&paid_by_jane(50));
+        assert_eq!(at(&received, "by"), Value::Absent);
+        // An absent `by` is equal to no value.
+        assert_ne!(equal(&at(&received, "by"), &handler), Some(true));
+        let Event::Money(money) = &paid else {
+            panic!("a money event: {paid:?}")
+        };
+        assert_eq!(money.by, Some(SentBy::Handler));
     }
 
     #[test]
@@ -4704,14 +4752,14 @@ mod tests {
                 display: "Janie".to_string(),
             })
         };
-        let paid = money(&paid_by_jane(50), &known, &[]);
+        let paid = money(&paid_by_jane(50), None, &known, &[]);
         assert_eq!(at(&paid, "party.name"), text("Jane Doe"));
         assert_eq!(at(&paid, "party.display_name"), text("Janie"));
         // Scenario "The bot's payment": the login name the payment found.
         let ours = money_of(&paid_to_jane(txlog::Kind::Paid, 25));
         assert_eq!(at(&ours, "party.name"), text("Jane Doe"));
         assert_eq!(at(&ours, "party.display_name"), Value::Absent);
-        let ours = money(&paid_to_jane(txlog::Kind::Paid, 25), &known, &[]);
+        let ours = money(&paid_to_jane(txlog::Kind::Paid, 25), None, &known, &[]);
         assert_eq!(at(&ours, "party.display_name"), text("Janie"));
     }
 
@@ -4725,12 +4773,12 @@ mod tests {
             ..paid_by_jane(10)
         };
         let groups = [(grouplog::testing::builders(), "Builders".to_string())];
-        let event = money(&from_builders, &nobody, &groups);
+        let event = money(&from_builders, None, &nobody, &groups);
         assert_eq!(at(&event, "party.name"), text("Builders"));
         assert_eq!(at(&event, "party.Group.name"), text("Builders"));
         assert_eq!(at(&money_of(&from_builders), "party.name"), Value::Absent);
         let others = [(Uuid::from_bytes([0xB2; 16]), "Realms".to_string())];
-        assert_eq!(at(&money(&from_builders, &nobody, &others), "party.name"), Value::Absent);
+        assert_eq!(at(&money(&from_builders, None, &nobody, &others), "party.name"), Value::Absent);
     }
 
     #[test]

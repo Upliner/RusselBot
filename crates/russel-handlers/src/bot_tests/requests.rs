@@ -402,8 +402,20 @@ fn rlv_holds_a_handlers_accept_as_what_the_bot_does_by_itself() {
 
 #[test]
 fn an_action_does_not_pay_the_fee_of_an_invitation() {
-    // Scenario "An invitation with a fee".
-    let mut rig = Rig::rslbot(full());
+    // Scenario "An invitation with a fee", whether or not `handler` may
+    // pay.
+    use russel_core::payments::Interface;
+    let handlers_pay = Config {
+        payments: Some(russel_core::config::testing::unlimited(&[Interface::Handler])),
+        ..full()
+    };
+    for config in [full(), handlers_pay] {
+        does_not_pay_the_fee(config);
+    }
+}
+
+fn does_not_pay_the_fee(config: Config) {
+    let mut rig = Rig::rslbot(config);
     rig.set(&[
         "handler clubs event request:group",
         "handler clubs action accept $ev",

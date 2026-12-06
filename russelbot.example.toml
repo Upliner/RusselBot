@@ -247,8 +247,11 @@ sit = "00000000-0000-0000-0000-000000000000"
 # Optional: payments. Without this table the bot pays nothing. With it,
 # `pay`, `prices` and `payees` are carried out for the interfaces `perms`
 # lists: "ctl" (`rslbot ctl` and the startup script), "xmpp" (the control
-# contact of `[xmpp]`, $control@...) and "web" (the web interface and its
-# console); an empty array lets none of them pay.
+# contact of `[xmpp]`, $control@...), "web" (the web interface and its
+# console) and "handler" (the `pay` of an event handler's action, which
+# anybody who can cause its event sets off); an empty array lets none of
+# them pay. With "handler" and `limit = "unlimited"` the bot warns at
+# startup that nothing bounds what the handlers pay.
 #
 # `limit` is how many L$ the bot may pay in one period, or "unlimited". A
 # number needs `transactions` in `[logs]`: the bot counts what it paid from

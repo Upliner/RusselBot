@@ -45,7 +45,7 @@ fn config() -> PaymentsConfig {
     PaymentsConfig {
         limit: Some(1000),
         renew: None,
-        perms: [true, true, true],
+        perms: [true, true, true, true],
         whitelist: None,
         blacklist: Vec::new(),
         unlimited: Vec::new(),
@@ -204,7 +204,7 @@ fn by_name() {
         text.contains("L$25") && text.contains("Jane Doe") && text.contains("L$975"),
         "{text}"
     );
-    let records = rig.commands.take_transactions();
+    let records = rig.commands.take_records();
     assert_eq!(records.len(), 1);
     assert_eq!((records[0].kind, records[0].amount, records[0].counted), (Kind::Paid, 25, 25));
     assert_eq!(records[0].balance, Some(975));
@@ -286,7 +286,7 @@ fn paying_needs_the_avatar_in_a_region() {
 fn paying_more_than_the_avatar_has() {
     let mut rig = Rig::new(config());
     rig.report(5, true, "", None);
-    assert_eq!(rig.commands.take_transactions(), []);
+    assert_eq!(rig.commands.take_records(), []);
     let answer = rig.pay_avatar(25, &jane().to_string());
     rig.named(&[(jane(), names("Jane Doe", ""))], &[]);
     assert!(error(&answer).contains("L$5"));
@@ -321,7 +321,7 @@ fn the_grid_refuses() {
     rig.report(1000, false, "Insufficient funds", Some(gift(rig.grid.own, jane(), 400)));
     assert!(error(&answer).contains("Insufficient funds"));
     assert_eq!(rig.left(), "L$1000");
-    let records = rig.commands.take_transactions();
+    let records = rig.commands.take_records();
     assert_eq!((records[0].kind, records[0].counted), (Kind::Failed, 0));
 }
 
@@ -335,7 +335,7 @@ fn the_grid_says_nothing() {
     let reason = error(&answer);
     assert!(reason.contains("was sent") && reason.contains("counts as paid"), "{reason}");
     assert_eq!(rig.left(), "L$600");
-    let records = rig.commands.take_transactions();
+    let records = rig.commands.take_records();
     assert_eq!(
         (records[0].kind, records[0].amount, records[0].counted, records[0].balance),
         (Kind::Unconfirmed, 400, 400, None)
@@ -343,7 +343,7 @@ fn the_grid_says_nothing() {
     // A confirmation that comes later is a transaction of its own and
     // counts nothing more.
     rig.confirm(jane(), 400, 600);
-    let late = rig.commands.take_transactions();
+    let late = rig.commands.take_records();
     assert_eq!((late[0].kind, late[0].counted), (Kind::Spent, 0));
     assert_eq!(rig.left(), "L$600");
 }
@@ -355,7 +355,7 @@ fn kicked_while_waiting() {
     rig.commands.session_lost();
     let reason = error(&answer);
     assert!(reason.contains("was sent") && reason.contains("session was lost"), "{reason}");
-    assert_eq!(rig.commands.take_transactions()[0].kind, Kind::Unconfirmed);
+    assert_eq!(rig.commands.take_records()[0].kind, Kind::Unconfirmed);
 }
 
 #[test]
@@ -364,7 +364,7 @@ fn stopped_while_a_payment_waits() {
     let answer = rig.paid_jane(25);
     rig.commands.money_stop();
     assert!(error(&answer).contains("stopped"));
-    assert_eq!(rig.commands.take_transactions()[0].kind, Kind::Unconfirmed);
+    assert_eq!(rig.commands.take_records()[0].kind, Kind::Unconfirmed);
 }
 
 // ---------------------------------------------------------- the operator log
@@ -457,7 +457,7 @@ fn the_unlimited_list_with_the_limit_used_up() {
     rig.confirm(jane(), 5000, 4900);
     ok(&answer);
     assert_eq!(rig.left(), "L$0");
-    let records = rig.commands.take_transactions();
+    let records = rig.commands.take_records();
     assert_eq!(records.iter().map(|r| r.counted).collect::<Vec<_>>(), [100, 0]);
 }
 
@@ -549,7 +549,7 @@ fn a_tip_jar() {
     rig.report(990, true, "You paid Tip Jar.", Some(info));
     let text = ok(&answer);
     assert!(text.contains("L$10") && text.contains("Tip Jar") && text.contains("Jane Doe") && text.contains("L$990"));
-    let record = &rig.commands.take_transactions()[0];
+    let record = &rig.commands.take_records()[0];
     assert_eq!(
         (record.party, record.object_name.as_str(), record.object, record.code),
         (Some(jane()), "Tip Jar", Some(jar()), TRANSACTION_PAY_OBJECT)
@@ -772,7 +772,7 @@ fn a_payment_that_counts_waits_for_the_record_of_the_last() {
 fn received_payments_are_recorded() {
     let mut rig = Rig::new(config());
     rig.report(1250, true, "Jane Doe paid you L$50.", Some(gift(jane(), rig.grid.own, 50)));
-    let records = rig.commands.take_transactions();
+    let records = rig.commands.take_records();
     assert_eq!((records[0].kind, records[0].party), (Kind::Received, Some(jane())));
     assert_eq!(rig.commands.balance(), Some(1250));
 }
@@ -785,7 +785,7 @@ fn a_transaction_reported_again_is_recorded_once() {
     let text = "Jane Doe paid you L$50.";
     let report = |rig: &mut Rig, id: Uuid, balance: i32| {
         rig.commands.money_report(id, balance, true, text, Some(&info), own);
-        rig.commands.take_transactions().len()
+        rig.commands.take_records().len()
     };
     assert_eq!(report(&mut rig, id(0x01), 1250), 1);
     // Again: not recorded, the balance taken.
@@ -831,7 +831,7 @@ fn a_description_goes_with_the_payment() {
     let told = rig.commands.take_told();
     assert!(told[0].contains("with the description \"for the hat\""), "{told:?}");
     // The record says what was sent, as a viewer shows the payment.
-    assert_eq!(rig.commands.take_transactions()[0].text, "You paid: for the hat");
+    assert_eq!(rig.commands.take_records()[0].text, "You paid: for the hat");
 }
 
 #[test]
@@ -879,4 +879,318 @@ fn sendimto_and_exceptions_count_for_the_payee() {
     assert!(descriptions_blocked(rig.grid.restrictions()));
     // RLV off: nothing is in force.
     assert!(!descriptions_blocked(None));
+}
+
+// ------------------------------------------------- a handler's payment waits
+
+fn handler() -> Origin {
+    Origin::Handler(crate::handler::Standing::Held)
+}
+
+impl Rig {
+    /// `pay AMOUNT avatar WHO` as a command of a handler.
+    fn handler_pays(&mut self, amount: u32, who: &str) -> Receiver<Response> {
+        let (reply, answer) = mpsc::channel();
+        let request = Request::Pay {
+            amount,
+            payee: PayTo::Avatar(who.to_string()),
+            description: None,
+        };
+        self.commands
+            .money_command(handler(), Interface::Handler, request, reply, Some(&mut self.grid), self.now);
+        answer
+    }
+
+    /// The grid has named these avatars, as for an earlier command.
+    fn knows(&mut self, known: &[(Uuid, &str)]) {
+        for (id, _) in known {
+            self.commands.ask_name(*id);
+        }
+        let found: Vec<(Uuid, Names)> = known.iter().map(|(id, name)| (*id, names(name, ""))).collect();
+        self.named(&found, &[]);
+        self.commands.take_name_lookups();
+    }
+
+    /// A pass of the main loop.
+    fn pass(&mut self) {
+        self.commands.money_due(Some(&mut self.grid), self.now);
+    }
+}
+
+#[test]
+fn a_handlers_payment_waits_and_is_paid() {
+    // "Waits and is paid" of "A handler's payment waits its turn".
+    let mut rig = Rig::new(config());
+    let first = rig.paid_jane(10);
+    rig.commands.take_name_lookups();
+    let tips = rig.handler_pays(5, &john().to_string());
+    waiting(&tips);
+    rig.pass();
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.commands.take_name_lookups(), Vec::<Uuid>::new());
+    rig.confirm(jane(), 10, 990);
+    ok(&first);
+    // In the pass after the report that answered the first.
+    assert_eq!(rig.commands.take_name_lookups(), Vec::<Uuid>::new());
+    rig.pass();
+    assert_eq!(rig.commands.take_name_lookups(), [john()]);
+    rig.named(&[(john(), names("John Roe", ""))], &[]);
+    assert_eq!(rig.calls(), [Call::Pay(john(), 5, TRANSACTION_GIFT, String::new())]);
+    rig.confirm(john(), 5, 985);
+    assert!(ok(&tips).contains("L$5"));
+}
+
+#[test]
+fn two_at_once_from_the_operator() {
+    // "Two at once" of "One payment at a time".
+    let mut rig = Rig::new(config());
+    let _first = rig.paid_jane(10);
+    let second = rig.pay_avatar(10, &john().to_string());
+    assert!(error(&second).contains("under way"));
+    rig.pass();
+    assert_eq!(rig.calls(), []);
+}
+
+#[test]
+fn the_operators_payment_while_a_handlers_waits() {
+    let mut rig = Rig::new(config());
+    let first = rig.paid_jane(10);
+    let tips = rig.handler_pays(5, &john().to_string());
+    let operator = rig.pay_avatar(10, "John Roe");
+    assert!(error(&operator).contains("under way"));
+    rig.confirm(jane(), 10, 990);
+    ok(&first);
+    // Between the report and the next pass, only the handler's waits:
+    // the operator's is refused all the same.
+    let operator = rig.pay_avatar(10, "John Roe");
+    assert!(error(&operator).contains("under way"));
+    rig.pass();
+    rig.named(&[(john(), names("John Roe", ""))], &[]);
+    assert_eq!(rig.calls(), [Call::Pay(john(), 5, TRANSACTION_GIFT, String::new())]);
+    waiting(&tips);
+}
+
+#[test]
+fn checked_when_its_turn_comes() {
+    let run = |confirmed: bool| {
+        let mut rig = Rig::new(config());
+        rig.knows(&[(john(), "John Roe")]);
+        let early = rig.paid_jane(900);
+        rig.confirm(jane(), 900, 100);
+        ok(&early);
+        rig.report(5000, true, "", None);
+        let first = rig.paid_jane(100);
+        let tips = rig.handler_pays(50, &john().to_string());
+        match confirmed {
+            true => rig.confirm(jane(), 100, 4900),
+            false => rig.report(5000, false, "Insufficient funds", Some(gift(rig.grid.own, jane(), 100))),
+        }
+        let _ = first.try_recv();
+        rig.pass();
+        (rig, tips)
+    };
+    let (mut rig, tips) = run(true);
+    let reason = error(&tips);
+    assert!(reason.contains("L$0"), "{reason}");
+    assert_eq!(rig.calls(), []);
+    let (mut rig, tips) = run(false);
+    assert_eq!(rig.calls(), [Call::Pay(john(), 50, TRANSACTION_GIFT, String::new())]);
+    waiting(&tips);
+}
+
+#[test]
+fn in_the_order_they_arrived() {
+    let mut rig = Rig::new(config());
+    rig.knows(&[(john(), "John Roe"), (id(0x73), "Ann Other")]);
+    let under_way = rig.paid_jane(10);
+    let first = rig.handler_pays(5, &john().to_string());
+    let second = rig.handler_pays(6, &id(0x73).to_string());
+    rig.confirm(jane(), 10, 990);
+    ok(&under_way);
+    rig.pass();
+    assert_eq!(rig.calls(), [Call::Pay(john(), 5, TRANSACTION_GIFT, String::new())]);
+    waiting(&second);
+    rig.pass();
+    assert_eq!(rig.calls(), []);
+    rig.confirm(john(), 5, 985);
+    ok(&first);
+    rig.pass();
+    assert_eq!(rig.calls(), [Call::Pay(id(0x73), 6, TRANSACTION_GIFT, String::new())]);
+}
+
+#[test]
+fn waiting_through_a_payment_that_is_not_confirmed() {
+    let mut rig = Rig::new(config());
+    rig.knows(&[(john(), "John Roe")]);
+    let first = rig.paid_jane(10);
+    rig.wait(Duration::from_secs(2));
+    let tips = rig.handler_pays(5, &john().to_string());
+    // The main loop wakes no later than the confirm limit of the one
+    // under way.
+    assert_eq!(
+        rig.commands.money_deadline(),
+        Some(rig.now + CONFIRM_LIMIT - Duration::from_secs(2))
+    );
+    rig.wait(CONFIRM_LIMIT - Duration::from_secs(2) - Duration::from_millis(1));
+    assert_eq!(rig.calls(), []);
+    rig.wait(Duration::from_millis(1));
+    assert!(error(&first).contains("was sent"));
+    assert_eq!(rig.calls(), [Call::Pay(john(), 5, TRANSACTION_GIFT, String::new())]);
+    waiting(&tips);
+}
+
+#[test]
+fn kicked_while_a_handlers_payment_waits() {
+    let mut rig = Rig::new(config());
+    let first = rig.paid_jane(10);
+    let tips = rig.handler_pays(5, &john().to_string());
+    rig.commands.session_lost();
+    assert!(error(&first).contains("session was lost"));
+    assert_eq!(error(&tips), NOT_CONNECTED);
+    rig.pass();
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.commands.take_records().len(), 1);
+}
+
+#[test]
+fn a_handlers_payment_that_waits_without_a_region() {
+    let mut rig = Rig::new(config());
+    let first = rig.paid_jane(10);
+    let tips = rig.handler_pays(5, &john().to_string());
+    rig.confirm(jane(), 10, 990);
+    ok(&first);
+    rig.commands.money_due::<FakeGrid>(None, rig.now);
+    assert_eq!(error(&tips), NOT_CONNECTED);
+    // Nor when the simulator says the avatar is not in a region.
+    let first = rig.paid_jane(10);
+    let tips = rig.handler_pays(5, &john().to_string());
+    rig.confirm(jane(), 10, 980);
+    ok(&first);
+    rig.grid.offline = true;
+    rig.pass();
+    assert_eq!(error(&tips), NOT_CONNECTED);
+    assert_eq!(rig.calls(), []);
+}
+
+#[test]
+fn stopped_while_a_handlers_payment_waits() {
+    let mut rig = Rig::new(config());
+    let first = rig.paid_jane(10);
+    let tips = rig.handler_pays(5, &john().to_string());
+    rig.commands.money_stop();
+    assert!(error(&first).contains("stopped"));
+    // Dropped: its reply with it.
+    assert_eq!(tips.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    let records = rig.commands.take_records();
+    assert_eq!(records.len(), 1);
+    assert_eq!((records[0].kind, records[0].party), (Kind::Unconfirmed, Some(jane())));
+    rig.pass();
+    assert_eq!(rig.calls(), []);
+}
+
+#[test]
+fn a_handlers_payment_in_the_operator_log() {
+    // "A handler's payment" of "Payments appear in the operator log".
+    let mut rig = Rig::new(config());
+    rig.knows(&[(jane(), "Jane Doe")]);
+    let answer = rig.handler_pays(50, &jane().to_string());
+    rig.confirm(jane(), 50, 950);
+    ok(&answer);
+    let told = rig.commands.take_told();
+    let who = format!("Jane Doe <{}>", jane());
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(told[0].starts_with(&format!("handler: pay L$50 to {who}: sent")), "{told:?}");
+    assert_eq!(told[1], format!("handler: pay L$50 to {who}: made, balance L$950"));
+    // Failed and not confirmed are the handler's too.
+    let answer = rig.handler_pays(50, &jane().to_string());
+    rig.report(950, false, "Insufficient funds", Some(gift(rig.grid.own, jane(), 50)));
+    error(&answer);
+    let answer = rig.handler_pays(50, &jane().to_string());
+    rig.wait(CONFIRM_LIMIT);
+    error(&answer);
+    let told = rig.commands.take_told();
+    assert!(
+        told[1].starts_with(&format!("handler: pay L$50 to {who}: failed: Insufficient funds")),
+        "{told:?}"
+    );
+    assert!(
+        told[3].starts_with(&format!("handler: pay L$50 to {who}: not confirmed")),
+        "{told:?}"
+    );
+}
+
+#[test]
+fn a_handlers_payment_refused_leaves_no_line_of_the_commands() {
+    let mut rig = Rig::new(PaymentsConfig {
+        limit: Some(20),
+        ..config()
+    });
+    rig.knows(&[(jane(), "Jane Doe")]);
+    let answer = rig.handler_pays(50, &jane().to_string());
+    assert!(error(&answer).contains("L$20"));
+    // Nor one that waited and was refused when its turn came.
+    let first = rig.paid_jane(10);
+    let tips = rig.handler_pays(50, &jane().to_string());
+    rig.confirm(jane(), 10, 990);
+    ok(&first);
+    rig.pass();
+    assert!(error(&tips).contains("L$10"));
+    let told = rig.commands.take_told();
+    assert!(told.iter().all(|line| !line.contains("refused")), "{told:?}");
+}
+
+// ------------------------------------------------- whose payment a record is
+
+#[test]
+fn every_record_says_whose_payment_it_was() {
+    use crate::events::SentBy;
+    for (origin, via, by) in [
+        (Origin::Operator, Interface::Ctl, SentBy::Operator),
+        (handler(), Interface::Handler, SentBy::Handler),
+    ] {
+        let mut rig = Rig::new(config());
+        rig.knows(&[(jane(), "Jane Doe")]);
+        let pay = |rig: &mut Rig| {
+            let (reply, answer) = mpsc::channel();
+            let request = Request::Pay {
+                amount: 10,
+                payee: PayTo::Avatar(jane().to_string()),
+                description: None,
+            };
+            rig.commands
+                .money_command(origin, via, request, reply, Some(&mut rig.grid), rig.now);
+            answer
+        };
+        let _confirmed = pay(&mut rig);
+        rig.confirm(jane(), 10, 990);
+        let _failed = pay(&mut rig);
+        rig.report(990, false, "no", Some(gift(rig.grid.own, jane(), 10)));
+        let _unconfirmed = pay(&mut rig);
+        rig.wait(CONFIRM_LIMIT);
+        let records = rig.commands.take_transactions();
+        let kinds: Vec<(Kind, Option<SentBy>)> = records.iter().map(|(tx, by)| (tx.kind, *by)).collect();
+        assert_eq!(
+            kinds,
+            [(Kind::Paid, Some(by)), (Kind::Failed, Some(by)), (Kind::Unconfirmed, Some(by))]
+        );
+        // The late confirmation and money that came in are no payment of
+        // the bot's.
+        rig.confirm(jane(), 10, 980);
+        rig.report(1030, true, "Jane Doe paid you L$50.", Some(gift(jane(), rig.grid.own, 50)));
+        let records = rig.commands.take_transactions();
+        let kinds: Vec<(Kind, Option<SentBy>)> = records.iter().map(|(tx, by)| (tx.kind, *by)).collect();
+        assert_eq!(kinds, [(Kind::Spent, None), (Kind::Received, None)]);
+    }
+}
+
+#[test]
+fn nothing_to_pay_is_refused_by_the_command() {
+    // Scenario "Nothing to pay" of "The amount of an action's payment":
+    // a handler's value may be 0, which the command refuses.
+    let mut rig = Rig::new(config());
+    let answer = rig.handler_pays(0, &jane().to_string());
+    let reason = error(&answer);
+    assert!(reason.contains("\"0\""), "{reason}");
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.commands.take_name_lookups(), Vec::<Uuid>::new());
 }

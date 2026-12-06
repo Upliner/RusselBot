@@ -2540,3 +2540,75 @@ the later ones; and a handler that reaches its rate limit on L$1
 payments. All of these are unit-tested, through a bot on a stand-in for
 the simulator where the bot takes part. Nothing of this has been tried
 on Second Life.
+
+## Handlers that pay
+
+Run on 2026-12-06 after `pay` became a command of an action
+(`add-scripted-pay`). An operator is to notice that a handler pays only
+when `payments.perms` lists `handler`, and then under the same limit as
+everything else; that a handler's payment carries its description to the
+payee; that two handlers' payments go out one after the other, the
+second only once the first has been answered, also when that takes the
+15 seconds of a payment the grid never confirms; that a handler for
+`money:paid` can tell a handler's payment from the operator's by `by`;
+and that `enable` refuses a handler for `money:paid` that pays. The debug
+build, the avatar standing at 128, 128 in `Target`, the rig's money
+module enabled (`[RIG MONEY]: enabled; every avatar starts with L$1000`);
+`ctl` is `rslbot ctl` on the run's own socket. Three runs, each with a
+fresh transactions file: the first with `perms = ["ctl"]`, the second
+with `perms = ["ctl", "handler"]` and `limit = 100`, the third with
+`perms = ["ctl", "handler"]` and `limit = 1000`. The first two had this
+startup script:
+
+```toml
+startup = '''
+handler refund event money:received
+handler refund action pay $ev.amount avatar $ev.party.Avatar
+handler refund enable
+'''
+```
+
+and the third this one, to which the rows added handlers with `ctl`:
+
+```toml
+startup = '''
+handler forward event money:received
+handler forward action pay $ev.amount avatar "Rig Alt" -d passed on: $ev.text
+handler forward enable
+handler mine event money:paid
+handler mine filter add $ev.by == handler
+handler mine action say handler paid: $ev.text
+handler mine enable
+handler first event money:received
+handler first action pay 3 avatar $ev.party.Avatar
+handler second event money:received
+handler second action pay 4 avatar "Rig Owner"
+'''
+```
+
+| # | Inject | Expected | Result (2026-12-06, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 646 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-scripted-pay --strict` | All pass, and the default build runs the tests of before and the new ones | Pass: 2255 tests in the default build (2195 before the change, and 60 new: 13 of the waiting payments and the amount 0, 2 of fees beside them, 1 of the money event's `by`, 5 of `by` through the bot and 2 of the interface and the start line in `russel-core`, 1 of the config in `russel-bot`, 20 of the scripted handlers and 16 through a bot in `russel-handlers`, with two old tests that refused `pay` turned round); 108, 117 and 119 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy` |
+| 647 | First run: `test-rig/pay.py 20` | `refund` acts, and its `pay` is refused naming `handler`; nothing is paid back | Pass: `handler refund: acting on money:received`, then `handler refund: pay 20 avatar 7e570000-...-0000000000aa refused: payments are not enabled for \`handler\`: \`perms\` in the config's \`[payments]\` table does not list it`; no `handler:` line of a payment, and the file has the `received` row only |
+| 648 | Second run: the start line; `pay.py 20` six times | `handler` named among those who may pay; `Rig Owner` gets L$20 back five times, `pay.py` printing both balances; the sixth refused for the limit | Pass: `payments: \`ctl\` and \`handler\` may pay, with a limit of L$100, L$100 left`; `pay.py` printed `balance=L$960 ... You paid Sit Bot L$20.` and then `balance=L$980 ... Sit Bot paid you L$20.`; five pairs of `handler: pay L$20 to Rig Owner <...>: sent, counted against the limit (left: L$80)` down to `(left: L$0)` and `...: made`; the sixth `handler refund: pay 20 avatar Rig Owner <...> refused: L$20 is more than what is left of the limit: L$0`. 11 rows: 6 `received`, 5 `paid` with 20 counted |
+| 649 | Third run: `pay.py --as alt --balance --wait 30` in the background; `pay.py 10 --description "for the hat"` | `forward` passes L$10 on to `Rig Alt` with the description; `mine` says a line for it | Pass: `Rig Alt` was told `Sit Bot paid you L$10.` with `item='passed on: Rig Owner paid you L$10: for the hat'`; the log `handler: pay L$10 to Rig Alt <...>: sent, with the description "passed on: Rig Owner paid you L$10: for the hat", ...`, `...: made`, then `handler mine: acting on money:paid` and `handler: said on channel 0: handler paid: You paid Rig Alt L$10: passed on: ...` |
+| 650 | `ctl handler forward disable`; `ctl pay 5 avatar "Rig Owner"` | Paid; `mine` does not act, as `by` is `operator` | Pass: `paid L$5 to Rig Owner <...>; the balance is L$1035`, `ctl: pay ...: sent` and `...: made`; no line of `mine` |
+| 651 | `ctl handler x event money:paid`, `ctl handler x action pay 1 avatar '$ev.party.Avatar'`, `ctl handler x enable`; then `handler x event money:received` and `enable` again | Refused for `money:paid`, enabled for `money:received` | Pass: exit 1 with `the action of \`x\`: \`pay 1 avatar $ev.party.Avatar\`: only a handler for \`money:received\` pays among the handlers for \`money\`: ...`; then `handler x: enabled` (and disabled again) |
+| 652 | `payee.py`; the handler `jar` for `im:avatar` with the test `$ev.text == box` and the action `pay 5 object <Payee box>`; `listen.py 10 im=2 text=box` | The box is paid L$5 and says so | Pass: `handler jar: acting on im:avatar`, `handler: pay L$5 to Payee box <...> of Rig Owner <...>: sent, ...` and `...: made`; in local chat `Payee box: paid L$5 by Sit Bot (...)`; the row has type 5008 |
+| 653 | `first` and `second` enabled, `jar` and `mine` disabled; `pay.py 10` | Both act on the payment; `second`'s payment is sent after `first`'s is made | Pass: `first` sent L$3; `second: acting on money:received`; `pay L$3 ...: made`, and only then `pay L$4 ...: sent` and `...: made`; `pay.py` printed `Sit Bot paid you L$3.` and then `L$4.` |
+| 654 | `first` and `second` made for `im:avatar` (`first` paying `rig.owner`), the handler `late` for `money:unconfirmed` saying a line; `rigmoney silent on`; `listen.py 4 im=1 text=go`; 35 s; `rigmoney silent off` | `first`'s action fails 15 s after its payment was sent; `second`'s payment goes out only then, and fails 15 s later; `late` acts on each | Pass: `pay L$3 ...: sent` at 17:12:49 with `second: acting on im:avatar` beside it; at 17:13:04 `pay L$3 ...: not confirmed`, `pay L$4 ...: sent` and `handler first: pay 3 avatar rig.owner refused: the payment of L$3 ... was sent, but the grid has not confirmed it within 15 s; ...`; at 17:13:19 the same for L$4 and `second`; `handler late: acting on money:unconfirmed` after each. (A first try had `first` refused at once for a payee `ctl` had been given in literal quotes, `"\"Rig Owner\""`, which the grid knows no avatar by: a mistake of the shell line, not of the bot) |
+| 655 | `ctl quit`; the transactions files | A row for every payment that was sent | Pass: the second run's 5 `paid` rows for its 5 `sent` lines; the third run's 10 rows, 2 `received` and 8 of the bot's payments, `paid` 10, 5, 5 (type 5008), 3 and 4 and `unconfirmed` 4, 3 and 4, for its 8 `sent` lines |
+
+`payee.py`'s box was deleted on the console after the run.
+
+Not covered on this rig: a payment the grid refuses after it was sent,
+since the module refuses nothing the bot sends while it knows the
+balance, so a handler's action that fails for the grid's reason (the
+`try` before it, and the instant message after it that does not go out);
+a description that RLV holds back, which needs a worn object to hold
+`sendim` and was not set up; a handler's payment that waits when the
+avatar is logged off, or when the bot stops; a `money:spent` that
+confirms a handler's payment late; two bots that pay each other; a
+payment to an object that does not say which it is. All of these are
+unit-tested, through a bot on a stand-in for the simulator where the bot
+takes part. Nothing of this has been tried on Second Life.

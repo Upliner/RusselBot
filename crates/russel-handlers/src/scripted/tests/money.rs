@@ -1,5 +1,6 @@
 //! Money: the `money` events as the handlers read them, `TransactionKind`,
-//! `party` and `object`, and that an action pays nothing.
+//! `party` and `object`, and that `prices` and `payees` are no commands
+//! of an action.
 
 use super::*;
 use russel_core::txlog::{Kind, Transaction};
@@ -308,27 +309,27 @@ fn only_payments_to_objects_have_one() {
 // ------------------------------------------------------- an action pays
 
 #[test]
-fn an_action_pays_nothing() {
-    // Scenario "Money back" of "An action pays nothing" in
-    // `event-handlers`, and the same for `prices` and `payees`.
+fn an_action_may_pay_but_not_ask_for_prices() {
+    // Scenario "Money back" of "An accepted invitation pays no fee" in
+    // `event-handlers`, and "Prices are not for an action" with `payees`.
     let mut rig = Rig::new();
     rig.ok("refund event money:received");
-    for action in [
-        "pay $ev.amount avatar $ev.party.Avatar",
-        "try pay 10 avatar jane.doe",
-        &format!("prices {}", vendor()),
-        "payees",
-    ] {
-        let reason = rig.err(&format!("refund action {action}"));
-        let command = action.trim_start_matches("try ").split(' ').next().unwrap();
+    for action in ["pay $ev.amount avatar $ev.party.Avatar", "try pay 10 avatar jane.doe"] {
+        assert!(rig.ok(&format!("refund action {action}")).ends_with(action), "{action}");
+    }
+    rig.ok("tips event money:received");
+    for action in [&format!("prices {}", vendor()), "payees", "prices $ev.object"] {
+        let reason = rig.err(&format!("tips action {action}"));
+        let command = action.split(' ').next().unwrap();
         assert!(
             reason.contains(&format!("`{command}` is no command for an action")),
             "{action}: {reason}"
         );
         assert!(reason.contains("`im`, `say`, `shout` and `whisper`"), "{action}: {reason}");
+        assert!(reason.contains("`pay`"), "{action}: {reason}");
     }
     // Nothing was set.
-    assert!(rig.err("refund enable").contains("has no action"));
+    assert!(rig.err("tips enable").contains("has no action"));
 }
 
 #[test]

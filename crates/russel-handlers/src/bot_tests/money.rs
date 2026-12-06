@@ -224,9 +224,9 @@ fn payments_of_one_l_dollar_reach_the_rate_limit() {
 }
 
 #[test]
-fn money_is_for_the_handler_command_and_pay_is_no_action() {
+fn money_is_for_the_handler_command_and_prices_are_no_action() {
     // Scenario "Money is for the handler command" of "Event names", and
-    // "Money back" of "An action pays nothing", through the bot.
+    // "Money back" and "Prices are not for an action", through the bot.
     let mut bot = paying("");
     assert_eq!(
         ok(&mut bot, "handler\tx\tevent\tmoney:received"),
@@ -234,7 +234,8 @@ fn money_is_for_the_handler_command_and_pay_is_no_action() {
     );
     assert_eq!(ok(&mut bot, "handler\ty\tevent\tmoney"), "handler y: made, disabled, for money");
     ok(&mut bot, "handler\trefund\tevent\tmoney:received");
-    for action in ["pay\t$ev.amount\tavatar\t$ev.party.Avatar", "prices\tx", "payees"] {
+    ok(&mut bot, "handler\trefund\taction\tpay\t$ev.amount\tavatar\t$ev.party.Avatar");
+    for action in ["prices\tx", "payees"] {
         let reason = russel_core::bot::testing::refused(&mut bot, &format!("handler\trefund\taction\t{action}"));
         let command = action.split('\t').next().unwrap();
         assert!(reason.contains(&format!("`{command}` is no command for an action")), "{reason}");
