@@ -3721,16 +3721,20 @@ An action may use:
 |---|---|
 | `im [--type TYPE] AVATAR MESSAGE...` | The avatar is a value of the type `Avatar`, or written out as for `rslbot ctl im`. The message is words and `string` values, joined with single spaces. Without `--type` the message is an automatic response, see [Talking](#talking) |
 | `say WORD...`, `shout WORD...`, `whisper WORD...` | One line of local chat: words and `string` values, joined with single spaces, said as the command of that name says it. The first word of `say`, when it is written out, is read as [the chat bar reads it](#talking): `say /5 open` speaks on channel 5. See [Local chat](#local-chat) |
-| `group chat GROUP MESSAGE...` | One line in a group's chat. The group is a value of the type `Group`, such as `$ev.group`, or written out as for `rslbot ctl group chat`. The message is words and `string` values, joined with single spaces. No other form of `group` is for an action. See [Group chat](#group-chat) |
+| `group chat GROUP MESSAGE...` | One line in a group's chat. The group is a value of the type `Group`, such as `$ev.group`, or written out as for `rslbot ctl group chat`. The message is words and `string` values, joined with single spaces. `group invite` is the one other form of `group` for an action. See [Group chat](#group-chat) |
 | `handler NAME pause start KEY...`, `handler NAME pause reset` | On the handler itself, the one it depends on, and those that depend on that one |
 | `accept $ev`, `decline $ev` | In a handler for a `request` event: accepts or declines the request the event tells of. See [Requests](#requests) |
 | `pay AMOUNT avatar AVATAR [-d DESCRIPTION...]`, `pay AMOUNT object OBJECT` | Pays as `rslbot ctl pay` does, when `payments.perms` lists `handler`. See [Pay in an action](#pay-in-an-action) |
 | `dialog answer $ev LABEL [INDEX]`, `dialog ignore $ev` | In a handler for a `dialog` event: answers or ignores the dialog the event tells of. See [Dialogs](#dialogs) |
 | `tp X Y [Z] [REGION...]`, `sit OBJECT`, `sit ground`, `stand`, `home` | Moves the avatar as the command of that name does, and waits for where it ends up. See [Movement in an action](#movement-in-an-action) |
+| `tplm`, `requesttp`, `sendtp`, `addfriend`, `group invite`, `touch` | Teleports by a landmark, asks for or offers a teleport, offers friendship, invites into a group, or clicks an object, as the command of that name does. See [More commands in an action](#more-commands-in-an-action) |
+| `attach`, `wear`, `detach`, `anim play`, `anim stop`, `sound` | Changes what the avatar wears, plays or stops an animation, or plays a sound, as the command of that name does. See [More commands in an action](#more-commands-in-an-action) |
 
 Every other command is refused when the action is set, `prices`,
-`payees` and `dialog list` among them, and so are `tplm`, `requesttp`,
-`sendtp`, `touch` and `persist`. A handler for a `sent` event may use none of `im`,
+`payees` and `dialog list` among them, and so are `persist`, `list`,
+the forms of `group` that join, leave or activate, and the commands that
+only answer with text, such as `inventory`, `scan` and `status`: an
+action cannot read an answer. A handler for a `sent` event may use none of `im`,
 `say`, `shout`, `whisper` and `group chat`: what it sent would fire it,
 or another handler for a `sent` event, again. For the same reason only a
 handler for `money:received` may use `pay` among the handlers for
@@ -4495,8 +4499,10 @@ Cautions:
   movements of an action: a handler that accepts a teleport offer with
   `accept $ev` fires no `region:left` and `region:entered` for the
   handlers when the avatar arrives, see [Movement in an
-  action](#movement-in-an-action). No command of an action attaches
-  anything or ends a friendship.
+  action](#movement-in-an-action). Nor does an action's `attach`, `wear`
+  or `detach` fire `attachment` events for the handlers while it waits,
+  see [More commands in an action](#more-commands-in-an-action). No
+  command of an action ends a friendship.
 
 #### Movement in an action
 
@@ -4520,7 +4526,8 @@ its placement again, before the avatar is back.
 
 **A handler's movement puts the bot in manual mode**, as yours does: a
 `tp`, a `sit`, a `stand`, and an `accept $ev` of a teleport offer, once
-they are carried out. The bot then leaves the avatar where the handler
+they are carried out, and a `tplm` and a `requesttp` (see [More commands
+in an action](#more-commands-in-an-action)). The bot then leaves the avatar where the handler
 put it, and `rslbot ctl status` prints `mode: manual`. `home` in an
 action puts it in holding mode again, and the bot takes the avatar back
 to the held place and seat. A movement that RLV refuses leaves the mode
@@ -4612,6 +4619,125 @@ Cautions:
   back in its place. A `sit:seated` and a lost session make the bot
   forget it.
 
+#### More commands in an action
+
+These commands of yours can stand in an action as well, and are carried
+out and answered as the commands of those names are:
+
+| Command | In an action | The action goes on |
+|---|---|---|
+| `tplm ITEM` | Teleports by a landmark of the inventory, see [Moving, and staying put](#moving-and-staying-put) | When the avatar has arrived, or the teleport has failed: 60 seconds at most |
+| `requesttp AVATAR [WORD...]` | Asks the avatar for a teleport; the words are the message | When the request is sent |
+| `sendtp AVATAR [WORD...]` | Offers the avatar a teleport to where the bot's avatar is, see [Teleport offers](#teleport-offers) | When the offer is sent |
+| `addfriend AVATAR [WORD...]` | Offers the avatar friendship; the words are the offer's text, see [Friends](#friends) | When the offer is sent |
+| `group invite GROUP AVATAR` | Invites the avatar into the group, which the bot's avatar needs the right to invite into, see [Groups](#groups) | When the invitation is sent |
+| `touch OBJECT [--face N] [--at U,V]` | Clicks the object once, see [Touching objects](#touching-objects) | When the click is sent |
+| `attach ITEM [BODY PART...]` | Attaches the item, to the body part or else to the point the inventory records for it, see [Attachments](#attachments) | When the object shows on the avatar: 30 seconds at most |
+| `wear ITEM` | Wears the item, see [Clothing](#clothing) | When the outfit has changed |
+| `detach WHAT...` | Takes off an item, what is on an attachment point, or a kind of clothing | When it is gone: 15 seconds at most |
+| `anim play ITEM`, `anim stop ITEM` | Starts or stops an animation of the inventory, see [Animations and sounds](#animations-and-sounds) | When the animation is started or stopped |
+| `sound ITEM` | Plays a sound of the inventory | When the sound is played |
+
+How their arguments are given:
+
+* **AVATAR** is one word: written out as for `rslbot ctl im`, a name in
+  quotes or a UUID, or a value of the type `Avatar`, such as
+  `$ev.sender` of `im:avatar` or `$ev.party.Avatar` of `money:received`,
+  which goes as its UUID. `$ev.sender` of `im` and of `chat` is a
+  `Sender`, which `enable` refuses: it can be an object.
+* **The words of a message** are written out or `string` values, joined
+  with single spaces: `requesttp "Jane Doe" $params.note now`.
+* **GROUP** is given as `group chat` takes it: written out, a name or a
+  UUID, or a value of the type `Group`, such as `$ev.group`.
+* **OBJECT** is a UUID written out, or a value of the type `Object`, such
+  as `$ev.sender.Object` of `chat`. One that does not say its UUID gives
+  the firing up.
+* **ITEM** is one word written out, a path such as `Objects/Collar` or a
+  UUID, or a value of the type `uuid`, such as `$ev.item` of
+  `attachment`, or `Item`, such as `$ev.item` of `request:inventory`. A
+  `string` is refused: `wear $ev.text` would put on whatever a message
+  names. An `Item` that does not say its UUID, as an object's inventory
+  offer does not, gives the firing up.
+* **The options of `touch`, a body part, a point or kind for `detach`,
+  and `play` or `stop`** are written out: `touch $ev.sender.Object --face
+  $params.face` and `anim $params.what Dance` are refused when the action
+  is set, and the options are read there as `rslbot ctl touch` reads
+  them.
+
+**`tplm` and `requesttp` put the bot in manual mode**, as `tp` does; the
+others leave the mode as it is. A `requesttp` is answered when it is sent:
+the teleport comes when the other avatar offers it and the bot follows,
+up to ten minutes later.
+
+**Events of an action's commands are held back.** A `tplm` holds back the
+`teleport`, `region` and `sit` events as a `tp` does, see [Movement in an
+action](#movement-in-an-action). From the moment an action's `attach`,
+`wear` or `detach` starts until it is answered, no handler of the startup
+script is handed an `attachment` event, the one of its own outcome among
+them: a handler that puts back what comes off does not fire one that
+takes off what goes on. What is held back is not counted towards a rate
+limit and has no line in the log. A handler written in Rust is handed
+every event. Nothing is held back for a `requesttp` and the teleport
+that follows it, a `touch` and what the object does then, an offer, an
+animation or a sound.
+
+This handler puts the collar back on when it comes off the neck:
+
+```toml
+startup = '''
+handler keep event attachment:detached
+handler keep filter add $ev.point == 39
+handler keep action attach $ev.item
+handler keep enable
+'''
+```
+
+These invite a trusted avatar into `Builders` when it asks, and offer it
+a teleport:
+
+```toml
+startup = '''
+# Those who may ask for an invitation and a teleport.
+list trusted type Avatar
+list trusted add "Jane Doe"
+handler join event im:avatar
+handler join filter add $ev.sender in trusted
+handler join filter add $ev.text == "invite me"
+handler join action group invite Builders $ev.sender
+handler join enable
+handler lift event im:avatar
+handler lift filter add $ev.sender in trusted
+handler lift filter add $ev.text == "take me"
+handler lift action sendtp $ev.sender "This way"
+handler lift enable
+'''
+```
+
+Cautions:
+
+* **`sendtp`, `requesttp`, `addfriend` and `group invite` reach other
+  people.** A stranger who can fire such a handler can have the avatar
+  offer teleports and friendship and send invitations into its groups.
+  Test who asks against a list, as `join` and `lift` do, and not only
+  what the message says. The rate limit bounds a flood, at 50 firings a
+  minute for each handler unless you set another.
+* **Anyone who can fire a handler can make the avatar touch, and change
+  what it wears.** Nothing but RLV holds those back.
+* **`wear $ev.item` after `accept $ev` puts on what was given.** Test the
+  sender: an object worn can hold RLV restrictions over the avatar.
+* **A touch starts whatever the object's script does**: a dialog, a
+  teleport offer, a payment request. Those come as events of their own,
+  to handlers with filters of their own; nothing is held back for a
+  touch.
+* **An attachment that shows while an action's `attach` runs is held
+  back with it**, whatever brought it: the window is 30 seconds at most.
+  A handler written in Rust is handed it.
+* **What RLV locks on stays on, and what it locks off stays off**, as for
+  your own command without an override; the refusal is the handler's
+  line in the log.
+* **A `tplm` keeps its handler busy for up to 60 seconds, and an `attach`
+  for up to 30**, and further firings wait their turn.
+
 #### Handlers in the log
 
 ```
@@ -4648,6 +4774,14 @@ handler club: tp 128 128 25 Club refused: region "Club" not found
 handler club: tp 128 128 25 Club refused: tploc, held by Collar <...>
 handler seat: sit bebebebe-... refused: no room
 handler seat: gave up on im:object: `$ev.sender` does not say which object it is: it has no UUID
+handler club: tplm Landmarks/Club refused: no item named "Club" was found in "Landmarks"
+handler press: touch 6b6b6b6b-... refused: object 6b6b6b6b-... is not known to the bot
+handler press: gave up on chat:say: `$ev.sender.Object` does not say which object it is: it has no UUID
+handler join: group invite Builders Jane Doe <11111111-...> refused: the avatar may not invite into "Builders" <...>
+handler keep: acting on attachment:detached
+handler strip: detach c0c0c0c0-... refused: detach, held by Collar <...>
+handler dress: wear Clothing/Hat refused: no item named "Hat" was found in "Clothing"
+handler gift: gave up on request:inventory: `$ev.item` does not say which item it is: it has no UUID
 ```
 
 The log has a line for every action a handler starts, for every request
@@ -4671,7 +4805,11 @@ handler's line only; a firing dropped since its dialog no longer waited
 has none. A movement of an action has the line your own command gets,
 with `handler` in place of `control`; one that is refused or fails has
 the handler's line with the reason; and nothing is written for the
-events it held back.
+events it held back. A command of [More commands in an
+action](#more-commands-in-an-action) has the line your own command of
+that name gets, `control: touched ...` or `control: playing ...`, beside
+the handler's `acting on`, and a `tplm` the movement line with `handler`;
+one that is refused or fails has the handler's line with the reason.
 
 ### Autoreplies
 

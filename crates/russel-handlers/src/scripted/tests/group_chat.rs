@@ -219,14 +219,7 @@ fn group_chat_takes_a_group_and_a_message() {
     assert!(reason.contains("`group leave` is no command for an action"), "{reason}");
     assert!(reason.contains("`im`, `say`, `shout` and `whisper`, `group chat`"), "{reason}");
     assert!(reason.contains("`accept $ev`") && reason.contains("pause reset"), "{reason}");
-    for form in [
-        "list",
-        "activate Builders",
-        "invite Builders jane.doe",
-        "join x",
-        "info Builders",
-        "chats",
-    ] {
+    for form in ["list", "activate Builders", "join x", "info Builders", "chats"] {
         let reason = rig.err(&format!("club action group {form}"));
         assert!(reason.contains("is no command for an action"), "{form}: {reason}");
     }

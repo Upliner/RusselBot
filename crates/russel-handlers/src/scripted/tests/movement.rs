@@ -160,28 +160,18 @@ fn a_seat_is_a_uuid_ground_or_a_value() {
 }
 
 #[test]
-fn the_other_commands_that_move_are_not_for_an_action() {
+fn the_commands_that_move_are_listed() {
     let mut rig = Rig::new();
     rig.ok("greet event im:avatar");
-    // Scenario "Not for an action": the list names the four.
+    // Scenario "Not for an action": the list names the four, and `tplm`
+    // among them.
     let reason = rig.err("greet action quit");
     assert!(reason.contains("`quit` is no command for an action"), "{reason}");
-    assert!(reason.contains("`tp`, `sit`, `stand` and `home`"), "{reason}");
-    // Scenario "Other commands that move".
-    for (line, name) in [
-        ("tplm Home", "tplm"),
-        ("persist", "persist"),
-        ("requesttp jane.doe", "requesttp"),
-        ("sendtp jane.doe", "sendtp"),
-        (&format!("touch {}", sofa()) as &str, "touch"),
-    ] {
-        let reason = rig.err(&format!("greet action {line}"));
-        assert!(
-            reason.contains(&format!("`{name}` is no command for an action")),
-            "{line}: {reason}"
-        );
-        assert!(reason.contains("`tp`, `sit`, `stand` and `home`"), "{line}: {reason}");
-    }
+    assert!(reason.contains("`tp`, `tplm`, `sit`, `stand` and `home`"), "{reason}");
+    // `persist` stays the operator's: `scripted/tests/commands.rs` has
+    // the scenario "Other commands that move".
+    let reason = rig.err("greet action persist");
+    assert!(reason.contains("`persist` is no command for an action"), "{reason}");
 }
 
 // --------------------------------------------------------- what enable checks

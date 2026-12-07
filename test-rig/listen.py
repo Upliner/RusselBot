@@ -42,6 +42,7 @@ Output lines:
   said: <text>                        (a line of `say=`)
   bot at <x> <y> <z> parent <local id>   (parent 0: not sitting on an object)
   teleport request from <name>: <text>   teleport offer from <name>: <text>
+  group invitation from <name>: <text>
   touch prim <uuid>
   bot ground sit: yes|no                 (from the animations it plays)
   bot attachment <item uuid> on point <N>     bot attachment <item uuid> gone
@@ -412,6 +413,8 @@ while time.time() < deadline:
             offer_teleport(sender, "Join me in Target")
         elif dialog == 22:
             print("teleport offer from %s: %s" % (name, text), flush=True)
+        elif dialog == 3:  # an invitation into a group: printed, never answered
+            print("group invitation from %s: %s" % (name, text), flush=True)
 
 if prim:
     # DeRezObject (Low 291) to the trash.

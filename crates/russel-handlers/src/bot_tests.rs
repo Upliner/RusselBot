@@ -4,7 +4,7 @@
 
 use russel_core::bot::testing::{asked, bot_with, collar, group_records, hear, ok, recorded, refused, says, script_is_over, send};
 use russel_core::bot::{Bot, RLV_RECVIM_REPLY};
-use russel_core::commands;
+
 use russel_core::commands::testing::{Call, FakeGrid};
 use russel_core::config::testing::{away, full, rlv_on, script};
 use russel_core::config::Config;
@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 pub(crate) mod autoaccept;
 mod chat;
+mod commands;
 mod comparisons;
 mod dialogs;
 mod group_chat;
@@ -741,12 +742,12 @@ fn an_action_waits_for_a_name_the_grid_has_to_resolve() {
         other => panic!("{other:?}"),
     };
     bot.take_handler_lines();
-    commands::take_refusals();
+    russel_core::commands::take_refusals();
     bot.avatars_found(query, &[], Instant::now());
     let lines = bot.take_handler_lines();
     assert!(lines[0].starts_with("handler tell: im Nobody Here hello refused: "), "{lines:?}");
     assert!(lines[0].contains("knows no avatar"), "{lines:?}");
-    assert_eq!(commands::take_refusals(), [] as [String; 0]);
+    assert_eq!(russel_core::commands::take_refusals(), [] as [String; 0]);
 }
 
 #[test]

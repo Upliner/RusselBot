@@ -41,8 +41,13 @@ action, with the events of an action's movement held back from the
 scripted handlers, and a command a handler gives that another handler
 answers. The change `add-filter-expressions` has built expressions in a
 filter, tests joined with `and` and `or`, and rebuilt the short form of
-`perms` on them with one handler for a kind. Everything else here is
-design, for later changes.
+`perms` on them with one handler for a kind. The change
+`add-presence-test` has built `is null`, `is not null` and `is` with a
+type. The change `add-scripted-commands` has built `tplm`, `requesttp`,
+`sendtp`, `touch`, `addfriend`, `group invite`, `attach`, `wear`,
+`detach`, `anim` and `sound` in an action, with the `attachment` events
+of an action's outfit held back from the scripted handlers. Everything
+else here is design, for later changes.
 
 Built:
 
@@ -144,6 +149,23 @@ Built:
   teleport offer of an action put the bot in manual mode; `home` puts it
   in holding mode, and is answered by the handler that holds the
   placement, which is told that the command is a handler's.
+- `tplm ITEM`, `requesttp AVATAR [WORD...]`, `sendtp AVATAR [WORD...]`,
+  `touch OBJECT [--face N] [--at U,V]`, `addfriend AVATAR [WORD...]`,
+  `group invite GROUP AVATAR`, `attach ITEM [BODY PART...]`, `wear
+  ITEM`, `detach WHAT...`, `anim play ITEM`, `anim stop ITEM` and `sound
+  ITEM` in an action: carried out and answered as the operator's
+  commands of those names, `tplm` on arrival, `attach` when the object
+  shows and `detach` when it is gone; held to RLV as what the bot does by
+  itself. An avatar is a word written out or an `Avatar` value, sent on
+  by its UUID; a message is words written out and `string` values; a
+  group is given as `group chat` takes it; an object is a UUID written
+  out or an `Object` value; an item is a word written out, a path or a
+  UUID, or a `uuid` or `Item` value, never a `string`. The options of
+  `touch`, a body part, a `detach` by point or kind and `play` or `stop`
+  are written out. An `Object` or an `Item` without a UUID gives the
+  firing up. `tplm` and `requesttp` put the bot in manual mode. The
+  flight of `tplm` holds back what that of `tp` does; those of `attach`,
+  `wear` and `detach` hold back the `attachment` events (rule 5).
 - `pay` in an action, for the interface `handler` of `payments.perms`,
   refused by `enable` in a handler for a `money` event other than
   `money:received`; a handler's `pay` waits its turn while a payment is
@@ -209,10 +231,12 @@ as a `group:chat` event and `session:logout` among them; `state`,
 the type `float`, which no built event carries, and so its comparisons;
 the volume of a `sent:chat`; a notice's attachment as an `Item`;
 `$me.state` and `$me.online`; any command but `im`, `say`, `shout`,
-`whisper`, `group chat`, `accept`, `decline`, `pay`, `dialog answer`,
-`dialog ignore`, `tp`, `sit`, `stand`, `home` and the two `handler`
-forms in an action; a coordinate of `tp` as a value; a dialog named in
-an action other than by `$ev`; and what "The changes" lists as waiting.
+`whisper`, `group chat`, `group invite`, `accept`, `decline`, `pay`,
+`dialog answer`, `dialog ignore`, `tp`, `tplm`, `sit`, `stand`, `home`,
+`requesttp`, `sendtp`, `addfriend`, `touch`, `attach`, `wear`, `detach`,
+`anim`, `sound` and the two `handler` forms in an action; a coordinate
+of `tp` as a value; a dialog named in an action other than by `$ev`; and
+what "The changes" lists as waiting.
 
 One thing the built part settles that this document leaves open: an
 avatar written by name is compared with the name the event carries, and
@@ -300,16 +324,20 @@ matches something the bot already does for the operator.
      command left it. So do the events of the avatar and its session
      (`session`, `region`, `teleport`, `sit`, `attachment`, `friend` and
      `alert`), which say what the simulator confirmed, with one
-     exception: while a `tp` or a `sit` on an object of an action, or its
-     `accept $ev` of a teleport offer, waits for its answer, the
-     `teleport`, `region` and `sit` events that fire are held back from
-     the scripted handlers, the one of its outcome among them; and so is
-     the next `sit:stood` after such a command, or a `stand` of an
-     action, took the avatar off a seat. That keeps an action from firing
-     itself, or another scripted handler, through the movement it began.
-     A handler written in Rust is handed them all: the one that holds the
-     placement has to see every movement. No command of an action
-     attaches anything or ends a friendship yet.
+     exception: while a `tp`, a `tplm` or a `sit` on an object of an
+     action, or its `accept $ev` of a teleport offer, waits for its
+     answer, the `teleport`, `region` and `sit` events that fire are held
+     back from the scripted handlers, the one of its outcome among them;
+     and so is the next `sit:stood` after such a command, or a `stand` of
+     an action, took the avatar off a seat. While an `attach`, a `wear`
+     or a `detach` of an action waits for its answer, the `attachment`
+     events that fire are held back in the same way. That keeps an
+     action from firing itself, or another scripted handler, through the
+     movement or the change of outfit it began. A handler written in Rust
+     is handed them all: the one that holds the placement has to see
+     every movement. What comes after a command was answered is handed
+     on: the teleport that follows a `requesttp`, the dialog a touched
+     object shows. No command of an action ends a friendship.
    - The `money` event of a payment that a handler's `pay` made fires,
      with `by` as `handler`. A handler for a `money` event other than
      `money:received` may not pay, so that no payment fires a payment
@@ -1584,6 +1612,20 @@ owner the grid has not confirmed is accepted beside an avatar exception
 again. What is left of the gap is an invitation whose inviter the bot
 has not learned, once `group` has an exception that is an avatar.
 
+After that, `add-scripted-commands`, which is built: `tplm`, `requesttp`,
+`sendtp`, `touch`, `addfriend`, `group invite`, `attach`, `wear`,
+`detach`, `anim play`, `anim stop` and `sound` in an action, each
+carried out and answered as the operator's command of that name, with
+every argument typed: an avatar as a written word or an `Avatar`, a
+message as words and `string` values, an object as a written UUID or an
+`Object`, an item as a written word or a `uuid` or `Item` value, and the
+options of `touch`, a body part and `play` or `stop` written out.
+`tplm` and `requesttp` put the bot in manual mode; `tplm` holds back the
+events of its movement as `tp` does, and `attach`, `wear` and `detach`
+hold back the `attachment` events while they wait for their answer
+(rule 5 of "What a handler sees"). `group chat` and `group invite` are
+the forms of `group` an action uses.
+
 Decided to wait for later changes:
 
 - `not` over an expression, and an expression in a pause key or an
@@ -1595,11 +1637,17 @@ Decided to wait for later changes:
   session"), and with them `float` and `Location`;
 - `session:logout`, which nothing could act on since the bot exits on
   it;
-- commands of an action that attach anything or end a friendship;
-- a coordinate of `tp` as a value, which needs `float`; a teleport to
+- `removefriend`, which the bot does not have, in an action;
+- commands of an action that change what the bot is set to do: `persist`;
+  `list`, which would let a handler change what filters read; `perms`
+  and `rlv`; and the forms of `group` that join, leave or activate. Each
+  is a decision about what a handler may reconfigure;
+- the commands that only answer with text, such as `inventory`, `scan`
+  and `status`, in an action, which cannot read an answer;
+- a path or a body part as a value: a `string` is never read as one;
+- a coordinate of `tp` as a value, which needs `float`; and a teleport to
   where an avatar or an object is, which needs `Location` and the state
-  of others; and the other commands that move the avatar, `tplm`,
-  `requesttp`, `sendtp`, `touch` and `persist`, in an action;
+  of others;
 - an attachment as an `Item` with its name, and the seat as an `Object`;
 - a share of an amount, or a sum worked out from one, in an action,
   which needs arithmetic the language does not have (question 9); a
@@ -1622,8 +1670,6 @@ Decided to wait for later changes:
   a value, such as `$ev.buttons.0`; and an event for a dialog that was
   replaced or dropped;
 - `$me.state` and `$me.online`, and `$nearby` (`docs/objects.md`);
-- a test that a field is present or absent. Since a test on an absent
-  field never holds, no operator of "Filters" can say it;
 - text compared without regard to case, and patterns;
 - explicit casts, and `lazy<string>` for the names that come after a
   lookup (`docs/objects.md`).

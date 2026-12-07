@@ -20,12 +20,12 @@ use std::time::Instant;
 use uuid::Uuid;
 
 /// Where the avatar stands after it arrived somewhere.
-const HERE: Vector3 = [128.0, 128.0, 25.0];
+pub(super) const HERE: Vector3 = [128.0, 128.0, 25.0];
 /// Where a seat puts it.
 const SEATED: Vector3 = [129.33, 127.6, 26.45];
 
 /// The seat the config holds in `Target`.
-fn chair() -> Uuid {
+pub(super) fn chair() -> Uuid {
     Uuid::parse_str(OBJECT).unwrap()
 }
 
@@ -59,14 +59,14 @@ const BACK: [&str; 4] = [
 ];
 
 /// The lines of a startup script and more after them.
-fn lines(first: &[&str], more: &[&str]) -> Vec<String> {
+pub(super) fn lines(first: &[&str], more: &[&str]) -> Vec<String> {
     first.iter().chain(more).map(|line| line.to_string()).collect()
 }
 
 /// A bot with these handlers whose avatar sits on the config's chair in
 /// `Target`, held there; and a recording handler written in Rust after
 /// the others, which is handed the avatar's own events.
-fn seated_with(config: Config, script_lines: &[String]) -> (Bot, Recording) {
+pub(super) fn seated_with(config: Config, script_lines: &[String]) -> (Bot, Recording) {
     let config = Config {
         startup: script(&script_lines.join("\n")),
         persist: PERSIST_CFG,
@@ -99,12 +99,12 @@ fn seated_with(config: Config, script_lines: &[String]) -> (Bot, Recording) {
     (bot, got)
 }
 
-fn seated(script_lines: &[String]) -> Bot {
+pub(super) fn seated(script_lines: &[String]) -> Bot {
     seated_with(full(), script_lines).0
 }
 
 /// The avatar arrives in `region` from another one, and stands there.
-fn arrive(bot: &mut Bot, region: &str) {
+pub(super) fn arrive(bot: &mut Bot, region: &str) {
     hear(bot, SessionEvent::RegionEntered(region.to_string()));
     looks(bot, Some(Around::standing(region, HERE)));
 }
@@ -112,7 +112,7 @@ fn arrive(bot: &mut Bot, region: &str) {
 /// It leaves the region it is in and arrives in `region`, as a teleport
 /// to another region ends; the new simulator reports it standing, which
 /// is a stand-up when it sat before.
-fn teleported(bot: &mut Bot, region: &str) {
+pub(super) fn teleported(bot: &mut Bot, region: &str) {
     hear(bot, SessionEvent::RegionLeft { worn: Vec::new() });
     looks(bot, None);
     arrive(bot, region);
@@ -120,13 +120,13 @@ fn teleported(bot: &mut Bot, region: &str) {
 }
 
 /// The simulator seats the avatar on `prim`, and says where the seat is.
-fn seat(bot: &mut Bot, region: &str, prim: Uuid) {
+pub(super) fn seat(bot: &mut Bot, region: &str, prim: Uuid) {
     hear(bot, SessionEvent::Seated(session::Sat { prim, requested: None }));
     looks(bot, Some(Around::seated(region, prim, SEATED, true)));
 }
 
 /// The placement mode `status` prints.
-fn mode(bot: &mut Bot) -> String {
+pub(super) fn mode(bot: &mut Bot) -> String {
     let status = ok(bot, "status");
     let line = status.lines().find_map(|line| line.strip_prefix("mode: "));
     line.unwrap_or_else(|| panic!("{status}")).to_string()
@@ -134,7 +134,7 @@ fn mode(bot: &mut Bot) -> String {
 
 /// The texts of the automatic messages sent to Jane since the last look,
 /// and what else the stand-in was asked.
-fn to_jane(calls: &[Call]) -> Vec<String> {
+pub(super) fn to_jane(calls: &[Call]) -> Vec<String> {
     let texts = calls.iter().filter_map(|call| match call {
         Call::AutoIm(to, text) if *to == jane_id() => Some(text.clone()),
         _ => None,
@@ -142,17 +142,17 @@ fn to_jane(calls: &[Call]) -> Vec<String> {
     texts.collect()
 }
 
-fn teleport(region: &str, position: Vector3) -> Call {
+pub(super) fn teleport(region: &str, position: Vector3) -> Call {
     Call::Teleport(region.to_string(), position)
 }
 
 /// The names of the events the recording handler was handed.
-fn handed(got: &Recording) -> Vec<&'static str> {
+pub(super) fn handed(got: &Recording) -> Vec<&'static str> {
     got.events().iter().map(Event::name).collect()
 }
 
 /// The lines of the scripted handlers that say a command was refused.
-fn refusals(bot: &mut Bot) -> Vec<String> {
+pub(super) fn refusals(bot: &mut Bot) -> Vec<String> {
     let lines = bot.take_handler_lines();
     let refused = |line: &String| line.starts_with("handler ") && line.contains(" refused: ");
     lines.into_iter().filter(refused).collect()

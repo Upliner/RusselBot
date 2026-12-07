@@ -41,10 +41,24 @@ const AUTOREPLY: &str = "autoreply";
 const MAX_NAME: usize = 32;
 
 /// The commands an action may use, as an error lists them.
-const ACTION_COMMANDS: &str = "an action may use `im`, `say`, `shout` and `whisper`, `group chat`, `pay`, `tp`, `sit`, \
-     `stand` and `home`, `accept $ev` and `decline $ev` in a handler for a request, `dialog answer $ev LABEL [INDEX]` and \
-     `dialog ignore $ev` in a handler for a dialog, and `handler NAME pause start` and `handler NAME pause reset` on its \
-     own family";
+const ACTION_COMMANDS: &str = "an action may use `im`, `say`, `shout` and `whisper`, `group chat` and `group invite`, \
+     `pay`, `tp`, `tplm`, `sit`, `stand` and `home`, `requesttp`, `sendtp` and `addfriend`, `touch`, `attach`, `wear`, \
+     `detach`, `anim play`, `anim stop` and `sound`, `accept $ev` and `decline $ev` in a handler for a request, \
+     `dialog answer $ev LABEL [INDEX]` and `dialog ignore $ev` in a handler for a dialog, and `handler NAME pause start` \
+     and `handler NAME pause reset` on its own family";
+
+/// The form of `touch` in an action, as an error shows it.
+const TOUCH_FORM: &str = "`touch` in an action is `touch OBJECT [--face N] [--at U,V]`, with OBJECT a UUID or a value \
+     that is an `Object`, and the options and what they take written out";
+
+/// What names an inventory item in an action, as an error says it.
+const ITEM_FORM: &str = "an item is one word written out, a path or a UUID, or a value that is a `uuid` or an `Item`";
+
+/// The families of events a command of an action holds back while it
+/// waits for its answer: those of its movement, and those of what the
+/// avatar wears.
+const MOVEMENT: &[&str] = &["teleport", "region", "sit"];
+const ATTACHMENTS: &[&str] = &["attachment"];
 
 /// The forms of `dialog` in an action, as an error shows them.
 const DIALOG_FORMS: &str = "`dialog answer $ev LABEL [INDEX]` or `dialog ignore $ev`, with LABEL one word and INDEX a \
@@ -642,6 +656,36 @@ enum Command {
     Stand,
     /// `home`
     Home,
+    /// `tplm ITEM`: a landmark of the inventory.
+    Tplm(Word),
+    /// `requesttp AVATAR [WORD...]`, `sendtp AVATAR [WORD...]` or
+    /// `addfriend AVATAR [WORD...]`: the avatar written out or a value
+    /// that is an `Avatar`, and the words of the message, each written
+    /// out or a value that is a `string`.
+    ToAvatar {
+        /// The command as it was written.
+        name: &'static str,
+        to: Word,
+        text: Vec<Word>,
+    },
+    /// `touch OBJECT [--face N] [--at U,V]`: a UUID written out or a
+    /// value that is an `Object`, and the options as they were written,
+    /// which the `touch` command read when the action was set.
+    Touch { object: Word, options: Vec<String> },
+    /// `group invite GROUP AVATAR`: each written out or a value.
+    GroupInvite { group: Word, avatar: Word },
+    /// `attach ITEM [BODY PART...]`: the words of the body part written
+    /// out.
+    Attach { item: Word, part: Vec<String> },
+    /// `wear ITEM`
+    Wear(Word),
+    /// `detach WHAT...`: one item, or the written words of a body part or
+    /// a kind of clothing.
+    Detach(Vec<Word>),
+    /// `anim play ITEM` or `anim stop ITEM`.
+    Anim { stop: bool, item: Word },
+    /// `sound ITEM`
+    Sound(Word),
 }
 
 /// What a `sit` of an action sits on.
@@ -719,6 +763,23 @@ impl fmt::Display for Step {
             Command::Sit(Seat::Ground(ground)) => write!(f, "sit {ground}"),
             Command::Stand => f.write_str("stand"),
             Command::Home => f.write_str("home"),
+            Command::Tplm(item) => write!(f, "tplm {item}"),
+            Command::ToAvatar { name, to, text } if text.is_empty() => write!(f, "{name} {to}"),
+            Command::ToAvatar { name, to, text } => write!(f, "{name} {to} {}", words(text)),
+            Command::Touch { object, options } => {
+                write!(f, "touch {object}")?;
+                options.iter().try_for_each(|option| write!(f, " {}", quote(option)))
+            }
+            Command::GroupInvite { group, avatar } => write!(f, "group invite {group} {avatar}"),
+            Command::Attach { item, part } => {
+                write!(f, "attach {item}")?;
+                part.iter().try_for_each(|word| write!(f, " {}", quote(word)))
+            }
+            Command::Wear(item) => write!(f, "wear {item}"),
+            Command::Detach(what) => write!(f, "detach {}", words(what)),
+            Command::Anim { stop: false, item } => write!(f, "anim play {item}"),
+            Command::Anim { stop: true, item } => write!(f, "anim stop {item}"),
+            Command::Sound(item) => write!(f, "sound {item}"),
         }
     }
 }
@@ -732,10 +793,12 @@ struct Flight {
     /// What the log says when the command has succeeded: the request an
     /// `accept` or a `decline` answered, and which of the two it was.
     answered: Option<String>,
-    /// It moves the avatar and is answered when the avatar has arrived or
-    /// sits: a `tp`, a `sit` on an object or the `accept` of a teleport
-    /// offer. The events of that movement are held back until then.
-    moves: bool,
+    /// The families of events it holds back until it is answered: those
+    /// of the movement of a `tp`, a `tplm`, a `sit` on an object or the
+    /// `accept` of a teleport offer, which are answered when the avatar
+    /// has arrived or sits, and the `attachment` events of an `attach`, a
+    /// `wear` or a `detach`.
+    holds: &'static [&'static str],
     /// It may take the avatar off its seat: the `sit:stood` that follows
     /// is owed to it while it is in flight.
     unseats: bool,
@@ -1201,6 +1264,19 @@ impl Handlers {
                 },
                 _ => return Err("`group chat` takes a group and a message: `group chat GROUP MESSAGE...`".to_string()),
             },
+            ["group", "invite", ref rest @ ..] => match rest {
+                [group, avatar] => Command::GroupInvite {
+                    group: Word::read(group)?,
+                    avatar: Word::read(avatar)?,
+                },
+                _ => {
+                    return Err(
+                        "`group invite` takes a group and an avatar: `group invite GROUP AVATAR`; a name with \
+                         spaces has to be quoted"
+                            .to_string(),
+                    )
+                }
+            },
             ["group", form, ..] => return Err(format!("`group {form}` is no command for an action; {ACTION_COMMANDS}")),
             ["handler", target, ref form @ ..] => {
                 if base(target) != base(name) {
@@ -1263,9 +1339,150 @@ impl Handlers {
                     _ => Command::Home,
                 }
             }
+            ["tplm", ref rest @ ..] => match rest {
+                [item] => Command::Tplm(Word::read(item)?),
+                _ => return Err(format!("`tplm` takes one landmark: `tplm ITEM`; {ITEM_FORM}")),
+            },
+            [name @ ("requesttp" | "sendtp" | "addfriend"), ref rest @ ..] => {
+                let [to, text @ ..] = rest else {
+                    return Err(format!(
+                        "`{name}` takes an avatar and, if wanted, a message: `{name} AVATAR [WORD...]`; a name of two \
+                         words has to be quoted"
+                    ));
+                };
+                let name = match name {
+                    "requesttp" => "requesttp",
+                    "sendtp" => "sendtp",
+                    _ => "addfriend",
+                };
+                Command::ToAvatar {
+                    name,
+                    to: Word::read(to)?,
+                    text: values(text)?,
+                }
+            }
+            ["touch", ref rest @ ..] => Handlers::read_touch(rest)?,
+            ["attach", ref rest @ ..] => {
+                let [item, part @ ..] = rest else {
+                    return Err(format!(
+                        "`attach` takes an item and, if wanted, a body part: `attach ITEM [BODY PART...]`; {ITEM_FORM}"
+                    ));
+                };
+                Command::Attach {
+                    item: Word::read(item)?,
+                    part: Handlers::written(part, "a body part")?,
+                }
+            }
+            ["wear", ref rest @ ..] => match rest {
+                [item] => Command::Wear(Word::read(item)?),
+                _ => return Err(format!("`wear` takes one item: `wear ITEM`; {ITEM_FORM}")),
+            },
+            ["detach", ref rest @ ..] => match rest {
+                [] => {
+                    return Err(format!(
+                        "`detach` takes an item, an attachment point or a kind of clothing: `detach WHAT...`; {ITEM_FORM}"
+                    ))
+                }
+                [what] => Command::Detach(vec![Word::read(what)?]),
+                what => {
+                    let what = Handlers::written(what, "an attachment point or a kind of clothing")?;
+                    Command::Detach(what.into_iter().map(Word::Literal).collect())
+                }
+            },
+            ["anim", ref rest @ ..] => match rest {
+                ["play", item] => Command::Anim {
+                    stop: false,
+                    item: Word::read(item)?,
+                },
+                ["stop", item] => Command::Anim {
+                    stop: true,
+                    item: Word::read(item)?,
+                },
+                _ => {
+                    return Err(format!(
+                        "`anim` in an action is `anim play ITEM` or `anim stop ITEM`, with `play` or `stop` written \
+                         out; {ITEM_FORM}"
+                    ))
+                }
+            },
+            ["sound", ref rest @ ..] => match rest {
+                [item] => Command::Sound(Word::read(item)?),
+                _ => return Err(format!("`sound` takes one item: `sound ITEM`; {ITEM_FORM}")),
+            },
             [other, ..] => return Err(format!("`{other}` is no command for an action; {ACTION_COMMANDS}")),
         };
         Ok(Step { attempt, command })
+    }
+
+    /// Reads words that are written out, the words of `what`: a value is
+    /// never read as one.
+    fn written(words: &[&str], what: &str) -> Result<Vec<String>, String> {
+        let mut written = Vec::new();
+        for word in words {
+            match Word::read(word)? {
+                Word::Literal(text) => written.push(text),
+                value => {
+                    return Err(format!(
+                        "`{value}` cannot be {what}: {what} is written out, and a value is never read as one"
+                    ))
+                }
+            }
+        }
+        Ok(written)
+    }
+
+    /// Reads `touch OBJECT [--face N] [--at U,V]` of an action: the
+    /// object a UUID written out or a value, and the options written out
+    /// and read as the `touch` command reads them, so that a mistake
+    /// shows when the action is set.
+    fn read_touch(rest: &[&str]) -> Result<Command, String> {
+        let (mut object, mut options) = (None, Vec::new());
+        let mut words = rest.iter();
+        while let Some(word) = words.next() {
+            if let option @ ("--face" | "--at") = *word {
+                options.push(option.to_string());
+                if let Some(taken) = words.next() {
+                    match Word::read(taken)? {
+                        Word::Literal(text) => options.push(text),
+                        value => {
+                            return Err(format!(
+                                "what `{option}` takes is written out, not `{value}`: a value is never read as an \
+                                 option or as what one takes; {TOUCH_FORM}"
+                            ))
+                        }
+                    }
+                }
+                continue;
+            }
+            let read = match Word::read(word)? {
+                Word::Literal(text) if uuid::Uuid::parse_str(&text).is_err() => {
+                    return Err(format!(
+                        "an object is given by its UUID or by a value that is an `Object`, not \"{text}\"; {TOUCH_FORM}"
+                    ))
+                }
+                read => read,
+            };
+            match object {
+                None => object = Some(read),
+                Some(_) => return Err(format!("`touch` takes one object, not also `{read}`; {TOUCH_FORM}")),
+            }
+        }
+        let Some(object) = object else {
+            return Err(format!("`touch` takes an object; {TOUCH_FORM}"));
+        };
+        Handlers::click(&options)?;
+        Ok(Command::Touch { object, options })
+    }
+
+    /// Where the options of a `touch` have the click land, as the `touch`
+    /// command reads them.
+    fn click(options: &[String]) -> Result<russel_protocol::udp::messages::Click, String> {
+        let mut args = vec!["touch".to_string(), uuid::Uuid::nil().to_string()];
+        args.extend(options.iter().cloned());
+        match Request::decode(control::request_line(&args).as_bytes())? {
+            Request::Touch(_, click) => Ok(click),
+            other => unreachable!("`touch` read as {other:?}"),
+        }
     }
 
     /// Reads the dialog of `dialog answer` or `dialog ignore` of an
@@ -1843,9 +2060,66 @@ impl Handlers {
                     Handlers::fits(object, ty(object).map_err(fail)?, Type::Object).map_err(fail)?;
                 }
                 Command::Sit(_) | Command::Stand | Command::Home => {}
+                Command::ToAvatar { to, text, .. } => {
+                    if !matches!(to, Word::Literal(_)) {
+                        Handlers::fits(to, ty(to).map_err(fail)?, Type::Avatar).map_err(fail)?;
+                    }
+                    for word in text.iter().filter(|word| !matches!(word, Word::Literal(_))) {
+                        Handlers::fits(word, ty(word).map_err(fail)?, Type::String).map_err(fail)?;
+                    }
+                }
+                Command::Touch { object, .. } => {
+                    if !matches!(object, Word::Literal(_)) {
+                        Handlers::fits(object, ty(object).map_err(fail)?, Type::Object).map_err(fail)?;
+                    }
+                }
+                Command::GroupInvite { group, avatar } => {
+                    // A written group is read when the action is carried
+                    // out, as that of `group chat`.
+                    if !matches!(group, Word::Literal(_)) {
+                        Handlers::fits(group, ty(group).map_err(fail)?, Type::Group).map_err(fail)?;
+                    }
+                    if !matches!(avatar, Word::Literal(_)) {
+                        Handlers::fits(avatar, ty(avatar).map_err(fail)?, Type::Avatar).map_err(fail)?;
+                    }
+                }
+                Command::Tplm(item)
+                | Command::Attach { item, .. }
+                | Command::Wear(item)
+                | Command::Anim { item, .. }
+                | Command::Sound(item) => {
+                    if !matches!(item, Word::Literal(_)) {
+                        Handlers::fits_item(item, ty(item).map_err(fail)?).map_err(fail)?;
+                    }
+                }
+                Command::Detach(what) => {
+                    for word in what.iter().filter(|word| !matches!(word, Word::Literal(_))) {
+                        Handlers::fits_item(word, ty(word).map_err(fail)?).map_err(fail)?;
+                    }
+                }
             }
         }
         Ok(checks)
+    }
+
+    /// Whether the value `word`, of the type `ty`, can name an inventory
+    /// item: a `uuid` or an `Item`. A `string` is no path: a value is
+    /// never read again as text.
+    fn fits_item(word: &Word, ty: Type) -> Result<(), String> {
+        if ty.fits(Type::Uuid) || ty.fits(Type::Item) {
+            return Ok(());
+        }
+        match word {
+            Word::Param(name) if ty == Type::Any => Err(format!(
+                "the parameter `{name}` has no type, and a `uuid` or an `Item` is asked for there: `{name}` needs the \
+                 type `uuid`"
+            )),
+            _ => Err(format!(
+                "`{word}` is {}, and a `uuid` or an `Item` is asked for there: a path is written out, and a value is \
+                 never read as one",
+                a_type(ty)
+            )),
+        }
     }
 
     /// Checks a test of the handler's filter; returns it as it is read.
@@ -2329,19 +2603,20 @@ impl Handlers {
         }
     }
 
-    /// Whether an event of this full name is one of the movement of an
-    /// action, which no handler is handed, counted for or logged: while
-    /// a command that moves the avatar waits for its answer, every
-    /// `teleport`, `region` and `sit` event, and the `sit:stood` owed to
+    /// Whether an event of this full name is one an action brings about,
+    /// which no handler is handed, counted for or logged: while a command
+    /// that moves the avatar waits for its answer, every `teleport`,
+    /// `region` and `sit` event; while one that changes what the avatar
+    /// wears does, every `attachment` event; and the `sit:stood` owed to
     /// a command that took the avatar off its seat. What the avatar does
     /// otherwise forgets that a `sit:stood` is owed.
     fn holds_back(&mut self, name: &str) -> bool {
         let family = name.split(':').next().unwrap_or(name);
-        let moving = |handler: &Handler| {
+        let holding = |handler: &Handler| {
             let flight = handler.running.as_ref().and_then(|running| running.flight.as_ref());
-            flight.is_some_and(|flight| flight.moves)
+            flight.is_some_and(|flight| flight.holds.contains(&family))
         };
-        if matches!(family, "teleport" | "region" | "sit") && self.list.iter().any(moving) {
+        if self.list.iter().any(holding) {
             // A stand-up within the movement is the one that was owed.
             if name == "sit:stood" {
                 self.stood_owed = false;
@@ -2568,7 +2843,7 @@ impl Handlers {
                     described: format!("im {option}{shown} {text}"),
                     attempt: step.attempt,
                     answered: None,
-                    moves: false,
+                    holds: &[],
                     unseats: false,
                 });
                 Some(Job {
@@ -2606,7 +2881,7 @@ impl Handlers {
                     described: format!("{written} {text}"),
                     attempt: step.attempt,
                     answered: None,
-                    moves: false,
+                    holds: &[],
                     unseats: false,
                 });
                 Some(Job {
@@ -2651,7 +2926,7 @@ impl Handlers {
                     described: format!("group chat {shown} {text}"),
                     attempt: step.attempt,
                     answered: None,
-                    moves: false,
+                    holds: &[],
                     unseats: false,
                 });
                 Some(Job {
@@ -2713,7 +2988,7 @@ impl Handlers {
                     described: shown,
                     attempt: step.attempt,
                     answered: Some(format!("{described}: {done}")),
-                    moves: teleports,
+                    holds: if teleports { MOVEMENT } else { &[] },
                     unseats: teleports,
                 })
             }
@@ -2775,7 +3050,7 @@ impl Handlers {
                     described,
                     attempt: step.attempt,
                     answered: None,
-                    moves: false,
+                    holds: &[],
                     unseats: false,
                 });
                 Some(Job {
@@ -2836,7 +3111,7 @@ impl Handlers {
                     described,
                     attempt: step.attempt,
                     answered: None,
-                    moves: false,
+                    holds: &[],
                     unseats: false,
                 });
                 Some(Job {
@@ -2876,7 +3151,7 @@ impl Handlers {
                     described,
                     attempt: step.attempt,
                     answered: None,
-                    moves: true,
+                    holds: MOVEMENT,
                     unseats: true,
                 })
             }
@@ -2885,7 +3160,7 @@ impl Handlers {
                 described: "sit ground".to_string(),
                 attempt: step.attempt,
                 answered: None,
-                moves: false,
+                holds: &[],
                 unseats: false,
             }),
             Command::Sit(Seat::Object(object)) => {
@@ -2909,7 +3184,7 @@ impl Handlers {
                     described: format!("sit {shown}"),
                     attempt: step.attempt,
                     answered: None,
-                    moves: true,
+                    holds: MOVEMENT,
                     unseats: true,
                 })
             }
@@ -2918,7 +3193,7 @@ impl Handlers {
                 described: "stand".to_string(),
                 attempt: step.attempt,
                 answered: None,
-                moves: false,
+                holds: &[],
                 unseats: true,
             }),
             Command::Home => self.fly(index, Request::Home, view, |answer| Flight {
@@ -2926,10 +3201,142 @@ impl Handlers {
                 described: "home".to_string(),
                 attempt: step.attempt,
                 answered: None,
-                moves: false,
+                holds: &[],
                 unseats: false,
             }),
+            command => {
+                let params = &handler.params;
+                let (request, described, holds, unseats) = match Handlers::request(command, &event, &me, params) {
+                    Ok(request) => request,
+                    Err(why) => return self.give_up(index, &why),
+                };
+                self.fly(index, request, view, |answer| Flight {
+                    answer,
+                    described,
+                    attempt: step.attempt,
+                    answered: None,
+                    holds,
+                    unseats,
+                })
+            }
         }
+    }
+
+    /// The request of a command of an action that names an avatar, an
+    /// object, a group or an inventory item, with the values of a firing
+    /// put into it: the command as the log describes it, the families of
+    /// events it holds back while it waits for its answer, and whether it
+    /// may take the avatar off its seat. Err says why the firing is given
+    /// up: a value it needs is absent, or does not say which it is.
+    fn request(
+        command: &Command,
+        event: &Record,
+        me: &Value,
+        params: &[Param],
+    ) -> Result<(Request, String, &'static [&'static str], bool), String> {
+        // A word written out goes as it is, and a value by its UUID.
+        let named = |word: &Word, what: &str| -> Result<(String, String), String> {
+            match word {
+                Word::Literal(text) => Ok((text.clone(), quote(text))),
+                word => match word.get(event, me, params) {
+                    Value::Uuid(uuid) => Ok((uuid.to_string(), uuid.to_string())),
+                    value @ Value::Record(_) => match value.at(&["uuid".to_string()]) {
+                        Value::Uuid(uuid) => Ok((uuid.to_string(), value.show())),
+                        _ => Err(format!("`{word}` does not say which {what} it is: it has no UUID")),
+                    },
+                    _ => Err(format!("`{word}` is absent")),
+                },
+            }
+        };
+        // The words of a message joined with single spaces.
+        let joined = |words: &[Word]| -> Result<String, String> {
+            let mut parts = Vec::new();
+            for word in words {
+                match word.get(event, me, params) {
+                    Value::Text(part) => parts.push(part),
+                    _ => return Err(format!("`{word}` is absent")),
+                }
+            }
+            Ok(parts.join(" "))
+        };
+        let with = |shown: String, text: &str| match text.is_empty() {
+            true => shown,
+            false => format!("{shown} {text}"),
+        };
+        Ok(match command {
+            Command::Tplm(item) => {
+                let (item, shown) = named(item, "item")?;
+                (Request::Tplm(item), format!("tplm {shown}"), MOVEMENT, true)
+            }
+            Command::ToAvatar { name, to, text } => {
+                let (to, shown) = named(to, "avatar")?;
+                let message = joined(text)?;
+                let described = with(format!("{name} {shown}"), &message);
+                let request = match *name {
+                    "requesttp" => Request::AskTp { to, message },
+                    "sendtp" => Request::SendTp { to, message },
+                    _ => Request::AddFriend { to, message },
+                };
+                (request, described, &[], false)
+            }
+            Command::Touch { object, options } => {
+                let (object, shown) = named(object, "object")?;
+                // Read when the action was set.
+                let click = Handlers::click(options)?;
+                let options: Vec<String> = options.iter().map(|option| quote(option)).collect();
+                let described = with(format!("touch {shown}"), &options.join(" "));
+                (Request::Touch(object, click), described, &[], false)
+            }
+            Command::GroupInvite { group, avatar } => {
+                let (group, group_shown) = named(group, "group")?;
+                let (avatar, avatar_shown) = named(avatar, "avatar")?;
+                let described = format!("group invite {group_shown} {avatar_shown}");
+                (Request::Group(GroupRequest::Invite { group, avatar }), described, &[], false)
+            }
+            Command::Attach { item, part } => {
+                let (item, shown) = named(item, "item")?;
+                let words: Vec<String> = part.iter().map(|word| quote(word)).collect();
+                let described = with(format!("attach {shown}"), &words.join(" "));
+                let part = (!part.is_empty()).then(|| part.join(" "));
+                (Request::Attach { item, part }, described, ATTACHMENTS, false)
+            }
+            Command::Wear(item) => {
+                let (item, shown) = named(item, "item")?;
+                (Request::Wear(item), format!("wear {shown}"), ATTACHMENTS, false)
+            }
+            Command::Detach(what) => {
+                // One item, or the written words of a body part or a kind
+                // of clothing, joined as the `detach` command joins them.
+                let (what, shown) = match &what[..] {
+                    [item] => named(item, "item")?,
+                    words => {
+                        let written = words.iter().map(|word| match word {
+                            Word::Literal(text) => text.clone(),
+                            value => value.to_string(),
+                        });
+                        let shown: Vec<String> = words.iter().map(Word::to_string).collect();
+                        (written.collect::<Vec<_>>().join(" "), shown.join(" "))
+                    }
+                };
+                (Request::Detach(what), format!("detach {shown}"), ATTACHMENTS, false)
+            }
+            Command::Anim { stop, item } => {
+                let (item, shown) = named(item, "item")?;
+                let verb = if *stop { "stop" } else { "play" };
+                (Request::Anim { stop: *stop, item }, format!("anim {verb} {shown}"), &[], false)
+            }
+            Command::Sound(item) => {
+                let (item, shown) = named(item, "item")?;
+                (Request::Sound(item), format!("sound {shown}"), &[], false)
+            }
+            other => unreachable!(
+                "`{}` is carried out by itself",
+                Step {
+                    attempt: false,
+                    command: other.clone()
+                }
+            ),
+        })
     }
 
     /// Hands a command of the firing the handler at `index` is carrying

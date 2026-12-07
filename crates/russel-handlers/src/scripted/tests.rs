@@ -46,6 +46,13 @@ struct Rig {
     moving: VecDeque<(String, Request, mpsc::Sender<Response>)>,
     /// The `accept` of a teleport offer waits among them too.
     hold_accepts: bool,
+    /// The commands of `scripted/tests/commands.rs` that are answered
+    /// when they are handed to the simulator, as they were asked for: the
+    /// handler and the request. A `tplm`, an `attach`, a `wear` and a
+    /// `detach` wait among the movements instead.
+    given: Vec<(String, Request)>,
+    /// What the stand-in answers such a command with, when it refuses.
+    given_refusal: Option<&'static str>,
 }
 
 impl Rig {
@@ -68,6 +75,8 @@ impl Rig {
             dialog_refusal: None,
             moving: VecDeque::new(),
             hold_accepts: false,
+            given: Vec::new(),
+            given_refusal: None,
         }
     }
 
@@ -136,6 +145,28 @@ impl Rig {
                 // A movement waits for the test to answer it.
                 request @ (Request::Tp(_) | Request::Sit(_) | Request::Stand | Request::Home) => {
                     self.moving.push_back((job.handler, request, job.reply));
+                    continue;
+                }
+                // A command that waits for what the avatar comes to
+                // wear, or for its arrival.
+                request @ (Request::Tplm(_) | Request::Attach { .. } | Request::Wear(_) | Request::Detach(_)) => {
+                    self.moving.push_back((job.handler, request, job.reply));
+                    continue;
+                }
+                // One that is answered when it is handed on.
+                request @ (Request::AskTp { .. }
+                | Request::SendTp { .. }
+                | Request::AddFriend { .. }
+                | Request::Touch(..)
+                | Request::Group(GroupRequest::Invite { .. })
+                | Request::Anim { .. }
+                | Request::Sound(_)) => {
+                    let answer = match self.given_refusal {
+                        Some(reason) => Response::Error(reason.to_string()),
+                        None => Response::Ok(None),
+                    };
+                    self.given.push((job.handler, request));
+                    let _ = job.reply.send(answer);
                     continue;
                 }
                 request @ Request::Accept { .. } if self.hold_accepts => {
@@ -287,6 +318,7 @@ impl Rig {
 
 mod autoaccept;
 mod chat;
+mod commands;
 mod comparisons;
 mod dialogs;
 mod expressions;

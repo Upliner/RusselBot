@@ -2976,3 +2976,113 @@ group's object and the inviter also through a bot on a stand-in for the
 simulator. The run rezzed the two boxes of `Rig Alt` and deleted them at
 its end, leaving the asker boxes of `Rig Owner` and the seat in `Target`;
 nothing is saved. Nothing of this has been tried on Second Life.
+
+## More commands in an action
+
+Run on 2026-12-07 after `tplm`, `requesttp`, `sendtp`, `touch`,
+`addfriend`, `group invite`, `attach`, `wear`, `detach`, `anim` and
+`sound` became commands of an action (`add-scripted-commands`), with the
+debug build on a fresh simulator started on a pipe. Before the bot
+started, `stock.py Home` stocked `Bot gear/` with `Rig landmark`, a
+landmark of 120, 120, 25 in `Home`, the region next door; `group.py
+as=bot create Builders` made the group with the bot's avatar as its owner;
+and the old asker boxes were deleted and rezzed again by `asker.py`, whose
+box script now has `say TEXT...` and answers a touch with `touched by
+<name>` on channel 0 (added for item 726). `listen.py` now prints a group
+invitation (added for item 727). The bot held the `Seat` in `Target`
+(`d26dc640-...`) and wore the `Relay` of earlier runs. `ctl` is `rslbot
+ctl` on the run's own socket; `Rig Owner` and `Rig Alt` sent their
+messages with `listen.py ... im=3 text=...` (and `as=alt`). The config
+was `login_url`, `user`, `password`, `region = "Target"`, `position =
+[128.0, 128.0, 25.0]`, `sit` the `Seat`, `persist = "cfg"`, `socket =
+true` and this startup script:
+
+```toml
+startup = '''
+list trusted type Avatar
+list trusted add "Rig Owner"
+handler lift event im:avatar
+handler lift filter add $ev.sender in trusted
+handler lift filter add $ev.text == "take me"
+handler lift action sendtp $ev.sender "This way"
+handler lift enable
+handler fetch event im:avatar
+handler fetch filter add $ev.sender in trusted
+handler fetch filter add $ev.text == "come here"
+handler fetch action requesttp $ev.sender
+handler fetch enable
+handler club event im:avatar
+handler club filter add $ev.sender in trusted
+handler club filter add $ev.text == "go club"
+handler club action "
+  tplm \"Bot gear/Rig landmark\"
+  im $ev.sender arrived
+"
+handler club enable
+handler arrived event region:entered
+handler arrived action im "Rig Owner" entered $ev.region
+handler arrived enable
+handler press event chat
+handler press filter add $ev.sender is Object
+handler press filter add $ev.text == "touch me"
+handler press action touch $ev.sender.Object
+handler press enable
+handler join event im:avatar
+handler join filter add $ev.sender in trusted
+handler join filter add $ev.text == "invite me"
+handler join action group invite Builders $ev.sender
+handler join enable
+handler keep event attachment:detached
+handler keep action attach $ev.item
+handler keep enable
+handler worn event attachment:attached
+handler worn action im "Rig Owner" attached
+handler worn enable
+handler dance event im:avatar
+handler dance filter add $ev.sender in trusted
+handler dance filter add $ev.text == dance
+handler dance action anim play "Bot gear/Dance"
+handler dance enable
+handler still event im:avatar
+handler still filter add $ev.sender in trusted
+handler still filter add $ev.text == stop
+handler still action anim stop "Bot gear/Dance"
+handler still enable
+handler bell event im:avatar
+handler bell filter add $ev.sender in trusted
+handler bell filter add $ev.text == bell
+handler bell action sound "Bot gear/Bell"
+handler bell enable
+'''
+```
+
+| # | Inject | Expected | Result (2026-12-07, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 722 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-scripted-commands --strict` | All pass, and the default build runs the tests of before and the new ones | Pass: 2524 tests pass in the default build and 1 is ignored (2485 before the change, and 39 new, all in `russel-handlers`: 26 in `scripted/tests/commands.rs` and 13 through a bot in `bot_tests/commands.rs`, two of them the README's examples; one test of `scripted/tests/movement.rs` that refused `tplm`, `requesttp`, `sendtp` and `touch` in an action rewritten, and three others that used them, or `group invite`, as commands an action refuses, changed); 108, 126 and 126 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy` |
+| 723 | Seated and holding: `Rig Owner` sends `take me`; `ctl status` | `lift` offers `Rig Owner` a teleport with `This way`; `mode: holding` | Pass: `handler lift: acting on im:avatar`, `control: offered 7e570000-...-0000000000aa a teleport`; `listen.py` printed `teleport offer from Sit Bot: This way`; `mode: holding` |
+| 724 | `Rig Owner` sends `come here`; `ctl status` | `fetch` asks `Rig Owner` for a teleport; `mode: manual` | Pass: `handler fetch: acting on im:avatar`, `control: asked 7e570000-...-0000000000aa for a teleport`, `placement: manual; ...`; `listen.py` printed `teleport request from Sit Bot:` and answered with an offer, which the bot accepted (`accepted, as requested`, `teleport arrived` inside `Target`); `seat: none`, `mode: manual` |
+| 725 | `ctl home`; `Rig Owner` sends `go club`; `ctl status` | `club` teleports by the landmark into `Home` and sends `arrived` after the arrival; `arrived` is silent for that arrival; `mode: manual` | Pass: `handler club: acting on im:avatar`, `handler: teleporting to the landmark "Rig landmark" <f3f75583-...>`, `placement: manual; ...`, `unseated`, `connected, in region "Home"`, then `im [im_auto] Rig Owner (Rig Owner): arrived`, which `listen.py` printed; no `acting on` of `arrived`; `region: Home`, `mode: manual`. The `ctl home` that followed brought the avatar back, and `arrived` spoke for that arrival (`entered Target`) |
+| 726 | `ctl say /78 say touch me` | The `Asker box` says `touch me`, `press` touches it, and the box says `touched by Sit Bot` | Pass: `handler press: acting on chat:say`, `control: touched 0100a463-...` (the box), and the chat `touched by Sit Bot`, which `listen.py` heard too |
+| 727 | `Rig Owner` sends `invite me` | `join` invites `Rig Owner` into `Builders` | Pass: `handler join: acting on im:avatar`; `listen.py` printed `group invitation from Sit Bot: Sit Bot has invited you to join a group called Builders. ...`. A first try, before `listen.py` printed invitations, showed only the `acting on` line: the bot has no line of its own for an invitation sent |
+| 728 | `ctl attach "Bot gear/Radio"`; then `ctl detach "Bot gear/Radio"` | `worn` speaks for the operator's attachment; after the detach `keep` attaches the Radio again, and `worn` is silent for that | Pass: `"Radio" <d1f17afb-...> is attached to Left Hand`, `handler worn: acting on attachment:attached` and `attached` to `Rig Owner`; then `detached "Radio"`, `handler keep: acting on attachment:detached`, `control: attaching "Radio" ... to the point it was last on`, `is attached to Left Hand`, and no `acting on` of `worn`; `listen.py` printed the attachment, `gone`, and the attachment again, and one `attached` |
+| 729 | `Rig Owner` sends `dance`, `stop` and `bell` | `dance` starts `Bot gear/Dance`, `still` stops it, `bell` plays `Bot gear/Bell` | Pass: `control: playing "Dance" <74cb2ff0-...>` and `listen.py` printed the animation's asset beside the seat's; `control: stopped "Dance"`, and only the seat's animation was left; `control: played "Bell" <6000edde-...>` and `bot sound c6b545f1-... gain 1.0`. A first `dance` found `Rig Owner` still logged in by the `listen.py` of item 728 and was sent again |
+| 730 | `Rig Alt`, who is not in `trusted`, sends `take me`, `come here`, `go club`, `invite me`, `dance` and `bell`; `ctl status` | Nothing of it | Pass: six `im [im] Rig Alt (Rig Alt): ...` lines and no `acting on`; `listen.py` printed no offer, request, invitation or sound; `region: Target`, `seat: target`, `mode: holding` |
+
+The log lines of a handler's `sendtp`, `requesttp`, `touch`, `attach`,
+`anim` and `sound` are those of the operator's command, with `control:`;
+those of its `tplm` say `handler:`, as for `tp`.
+
+Not covered on this rig: `addfriend`, which no item ran (`friend.py
+await` would accept it; the bot and `Rig Owner` were not friends and the
+run made no friendship); `wear`, which the rig's items do not exercise
+apart from `attach` (the simulator has no outfit service the bot uses);
+`detach` by a body part; a `touch --face` or `--at` of an action; a
+landmark that is not there, an object the bot has not learned of, a group
+the avatar may not invite into, an attachment RLV locks, and an inventory
+offer whose item a handler wears; a `tplm` out of a seat whose stand-up
+comes after the arrival. All of these are unit-tested, and the refusals
+and the inventory offer also through a bot on a stand-in for the
+simulator. The run left the `Builders` group of the bot (in memory, gone
+with the simulator), the new asker boxes in `Target` in place of the old
+ones, and `Bot gear/` stocked anew; the Radio was taken off at the end.
+Nothing of this has been tried on Second Life.

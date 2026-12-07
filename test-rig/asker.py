@@ -21,6 +21,11 @@ Each box does what anyone tells it on its channel (78 for the first box,
                                 on that channel
   rslbot ctl say /78 im locked  the box sends the bot an instant message
                                 (llInstantMessage) with the words after `im`
+  rslbot ctl say /78 say touch me
+                                the box says the words after `say` in local
+                                chat, on channel 0
+
+A box says `touched by <name>` on channel 0 whenever it is touched.
 
 After `dialog` and `textbox` the box listens on the named channel too and
 says `heard <channel>: <message> from <name>` on channel 0 for whatever is
@@ -92,6 +97,7 @@ default
         if (command == "ask") llRequestPermissions(id, (integer)llList2String(words, 1));
         else if (command == "give") llGiveInventory(id, llGetScriptName());
         else if (command == "im") llInstantMessage(id, llDumpList2String(llList2List(words, 1, -1), " "));
+        else if (command == "say") llSay(0, llDumpList2String(llList2List(words, 1, -1), " "));
         else if (command == "dialog" || command == "textbox")
         {
             integer to = (integer)llList2String(words, 1);
@@ -107,6 +113,10 @@ default
     run_time_permissions(integer granted)
     {
         llSay(0, "granted: " + (string)granted);
+    }
+    touch_start(integer count)
+    {
+        llSay(0, "touched by " + llDetectedName(0));
     }
 }
 """
