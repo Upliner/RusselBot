@@ -391,6 +391,66 @@ fn group_invite_is_refused_without_the_right_or_for_the_bot_itself() {
     assert_eq!(rig.calls(), []);
 }
 
+#[test]
+fn group_invite_by_a_name_nobody_has_is_refused_however_its_search_ends() {
+    for end in ["nobody", "failed", "timed out", "lost"] {
+        let mut rig = Rig::listed();
+        crate::commands::take_refusals();
+        let answer = rig.group(GroupRequest::Invite {
+            group: "Builders".into(),
+            avatar: "Nobody Here".into(),
+        });
+        let query = rig.lookup("Nobody Here");
+        waits(&answer);
+        let reason = match end {
+            "nobody" => {
+                let found = [(jane(), "Jane Doe".to_string())];
+                rig.commands.avatars_found(query, &found, Some(&mut rig.grid), rig.now);
+                "the grid knows no avatar named \"Nobody Here\"".to_string()
+            }
+            "failed" => {
+                rig.commands.lookup_failed(query, "HTTP 500");
+                "the lookup of \"Nobody Here\" failed: HTTP 500".to_string()
+            }
+            "timed out" => {
+                rig.commands.tick(rig.now + LOOKUP_LIMIT);
+                "the grid did not answer the lookup of \"Nobody Here\" within 10 s".to_string()
+            }
+            _ => {
+                rig.commands.session_lost();
+                NOT_CONNECTED.to_string()
+            }
+        };
+        assert_eq!(error(&answer), reason, "{end}");
+        assert_eq!(
+            crate::commands::take_refusals(),
+            [format!("control: group invite refused: {reason}")],
+            "{end}"
+        );
+        assert_eq!(rig.calls(), [], "{end}");
+        assert_eq!(rig.commands.next_deadline(), None, "{end}");
+    }
+}
+
+#[test]
+fn group_invite_given_before_the_groups_are_known_searches_once_they_are() {
+    let mut rig = Rig::new();
+    let answer = rig.group(GroupRequest::Invite {
+        group: "Builders".into(),
+        avatar: "Jane Doe".into(),
+    });
+    waits(&answer);
+    assert_eq!(rig.calls(), [], "nothing is searched for before the list");
+    rig.list(usual());
+    let query = rig.lookup("Jane Doe");
+    waits(&answer);
+    rig.commands
+        .avatars_found(query, &[(jane(), "Jane Doe".into())], Some(&mut rig.grid), rig.now);
+    assert_eq!(rig.calls(), [Call::Invite(builders(), jane())]);
+    let text = ok(&answer).unwrap();
+    assert!(text.starts_with(&format!("invited Jane Doe <{}> into", jane())), "{text}");
+}
+
 // ---------------------------------------------------------------- info
 
 #[test]

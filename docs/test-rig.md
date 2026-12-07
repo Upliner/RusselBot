@@ -3172,3 +3172,58 @@ hand the line on as `ctl` does (tested through a bot with both); a
 spawned `sit`. A sit on the seat the avatar already sits on gets no
 confirmation from this simulator, with or without this change. Nothing of
 this has been tried on Second Life.
+
+## The avatar lookup on the runtime
+
+Run on 2026-12-07 after `im`, `requesttp`, `sendtp`, `addfriend`,
+`profile` and `group invite` moved onto the runtime of the bot's own
+(`move-avatar-lookup`), with the debug build on a fresh simulator started
+on a pipe; `Rig Owner` and `Rig Alt` logged in once with `listen.py`
+before the bot did, `group.py as=bot create Builders` made the group, and
+`friend.py end` left the bot and `Rig Owner` no friends. The searches the
+bot made were counted on the simulator's console with `debug http in 3`,
+which logs each `GET .../?page_size=100&names=...` of the
+`AvatarPickerSearch` capability; the bot's own log does not show them.
+`ctl` is `rslbot ctl` on the run's own socket. The config was
+`login_url`, `user`, `password`, `region = "Target"`, `position =
+[128.0, 128.0, 25.0]`, `socket = true`, `[logs]` with `im = "im.tsv"`,
+and as its startup script the `lift`, `fetch` and `join` handlers of
+[More commands in an action](#more-commands-in-an-action), with the list
+`trusted` of `Rig Owner`. The bot was restarted before item 751 so that
+it knew no name.
+
+Item 754 ran on two more bots, one of this build and one of the commit
+before the change (`e11e6eb`), each started fresh, with no handlers and
+this startup script, while `listen.py 40 as=alt` was logged in:
+
+```toml
+startup = '''
+rlv mode on
+rlv cmd @sendim=n
+spawn im "Rig Alt" one
+sendtp rig.alt come over
+'''
+```
+
+| # | Inject | Expected | Result (2026-12-07, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 747 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate move-avatar-lookup --strict` | All pass; the default build runs the 2597 tests of before and the new ones; no test body of before changed; no `unsafe` and no new dependency | Pass: 2612 tests pass and 1 is ignored: 126 in `russel-bot`, 1104 in `russel-core` (1089 before; 13 written first against the code as it was, and passing there, and 2 after the move), 779 in `russel-handlers`, 385 in `russel-protocol`, 93 in `russel-web` and 125 in `russel-xmpp`. No line of a test of before changed. 108, 126 and 126 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy` (`cargo clippy -p russel-core` alone has the one of `bot.rs` it had before, from the build without the feature `testing`); `Cargo.lock` unchanged |
+| 748 | `ctl im "Rig Owner" are you there?`, `ctl im rig.owner second message`, `ctl im "Nobody Here" hello`, `ctl im` to `Rig Owner`'s UUID | The first two sent, the third refused naming the avatar; the one by UUID sent without a search | Pass: `sent to Rig Owner <7e570000-...-0000000000aa>` twice, `rslbot: the grid knows no avatar named "Nobody Here"` (status 1) and `control: im refused: ...`, `sent to 7e570000-...-0000000000aa`; `listen.py` printed the three messages |
+| 749 | `ctl requesttp "Rig Owner" please bring me over`; `ctl sendtp rig.owner come and see` | Asked, and the helper's offer accepted as requested; the offer shows at the helper | Pass: `asked Rig Owner <...> for a teleport`, `teleport offer from Rig Owner <...>: accepted, as requested`, `teleport arrived`; `offered Rig Owner <...> a teleport`, and `listen.py` printed `teleport request from Sit Bot: please bring me over` and `teleport offer from Sit Bot: come and see` |
+| 750 | `ctl profile "Rig Owner"`; `ctl spawn im "Rig Owner" known`; `ctl spawn im "Rig Alt" not met`; `ctl group invite Builders "Rig Alt"` | The profile; the `spawn` to the known name answers as `im`, the one to a name not met `spawned`; the invitation answered as sent | Pass: the profile (`id`, `name: Rig Owner`, `online: yes`, `friend: no`, `born: 2026-11-21`) and `control: profile of Rig Owner <...>`; `sent to Rig Owner <...>` and `spawned`, then `im [im_out] Rig Alt (Rig Alt): not met` in the same second; `invited Rig Alt <7e570000-...-0000000000a1> into "Builders" <a43a03de-...>; the grid does not report whether the invitation arrived` |
+| 751 | Restarted: `ctl im "Rig Owner" are you there?` and `ctl im rig.owner second message` sent at the same moment | Both reach the helper; one search between them | Pass: both `sent to Rig Owner <...>`, one `GET .../?page_size=100&names=rig%20owner` on the console; `listen.py` printed both. The bot read `second message` first (two clients raced), and sent and logged them in that order |
+| 752 | `friend.py await`, and `ctl addfriend "Rig Owner" hello friend` once it waits; `ctl friends`; `ctl addfriend rig.owner again` | The offer goes out and is accepted; the second is refused | Pass: `offered Rig Owner <...> friendship`, `accepted the offer "hello friend"` at the helper and `... accepted the avatar's offer of friendship` in the log; `friends` listed `Rig Owner`; `rslbot: Rig Owner <...> is a friend already` (status 1). A first try sent the offer while `listen.py` still held `Rig Owner`'s session, before `friend.py await` was logged in, and it was not seen |
+| 753 | `Rig Owner` sends `take me`, `come here` and `invite me` (`listen.py 12 im=3 text=...`) | `lift` offers a teleport, `fetch` asks for one, `join` invites into `Builders` | Pass: `handler lift: acting on im:avatar`, `control: offered 7e570000-... a teleport` and `teleport offer from Sit Bot: This way` at the helper; `handler fetch: acting on im:avatar`, `control: asked ... for a teleport`, the helper's offer `accepted, as requested`; `handler join: acting on im:avatar` and `group invitation from Sit Bot: ... Builders` at the helper |
+| 754 | The startup script above on a bot that has not met `Rig Alt`, of this build and of the one before | The refusal of the `im` naming `sendim` before the line that `Rig Alt` was offered a teleport; one search; the same lines in the same order on both builds | Pass, on both: `startup: line 3 answered: spawned`, `startup: line 4: sendtp rig.alt come over`, `control: im refused: refused by RLV: sendim, held by the operator; ...`, `control: offered Rig Alt <7e570000-...-0000000000a1> a teleport`, `startup: line 4 answered: ...`, all in one second, and one `names=rig%20alt` on the console for each. `listen.py as=alt` printed `teleport offer from Sit Bot: come over` for this build; for the build before, it had not logged in again yet (`already logged in`) |
+| 755 | `im.tsv` | An `im_out` row for every message that went out | Pass: `are you there?`, `second message`, `by uuid`, `known` and `not met` (to `Rig Alt`) of the first bot, and the two of item 751, each an `im_out` row; the helper's `pong` answers and the handlers' triggers as `im` rows |
+
+Not covered on this rig: a search that fails or that the grid does not
+answer, a Calling Cards folder that does not come or comes after the
+session or the simulator changed, and a session lost while a command
+waits for a search, its folder or a profile; all of these are
+unit-tested, each for all six commands, and the order of three commands
+behind one search too. `addfriend "Rig Alt"`, as the plan had it: the
+rig's `friend.py await` logs in as `Rig Owner` only, so `addfriend` was
+run on `Rig Owner`, and the friendship was ended again at the end. The
+run left the `Builders` group of the bot (in memory, gone with the
+simulator). Nothing of this has been tried on Second Life.

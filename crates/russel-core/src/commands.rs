@@ -595,16 +595,23 @@ impl Filing {
     }
 }
 
-/// An `addfriend` command whose avatar is known, while the grid is being
-/// asked for the Calling Cards folder its offer names.
-struct Befriending {
+/// A task waiting for the inventory to name a folder, by the id of the
+/// inventory job that finds it.
+struct FolderWait {
+    /// When the worker, which keeps this deadline itself, is given up on.
+    deadline: Instant,
+    /// Ends with the folder, or with why there is none.
+    end: rt::Sender<Result<Uuid, String>>,
+}
+
+/// An `addfriend` whose avatar is known, while the grid is being asked
+/// for the Calling Cards folder its offer names.
+struct FriendOffer {
     to: Uuid,
     /// The avatar's name, as far as known.
     name: String,
     text: String,
-    origin: Origin,
-    reply: Sender<Response>,
-    deadline: Instant,
+    folder: rt::Receiver<Result<Uuid, String>>,
 }
 
 /// What a friendship offer says when the command gives no message.
@@ -746,55 +753,20 @@ pub struct SentIm {
     pub by: SentBy,
 }
 
-/// What a command does with an avatar once it is known who that is.
-#[derive(Debug, Clone, PartialEq)]
-enum After {
-    /// The text, and whether it goes out as an automatic response.
-    Im(String, bool),
-    RequestTp(String),
-    SendTp(String),
-    AddFriend(String),
-    Profile,
-    /// `group invite` into this group, named so.
-    Invite {
-        group: Uuid,
-        words: String,
-    },
-}
-
-impl After {
-    fn command(&self) -> &'static str {
-        match self {
-            After::Im(..) => "im",
-            After::RequestTp(_) => "requesttp",
-            After::SendTp(_) => "sendtp",
-            After::AddFriend(_) => "addfriend",
-            After::Profile => "profile",
-            After::Invite { .. } => "group invite",
-        }
-    }
-}
-
-/// A command waiting for its avatar's name to be resolved.
-struct Waiting {
+/// A command that waits as a task for the search for its avatar's name.
+struct NameWait {
     query: Uuid,
     /// The full name in lower case.
     name: String,
-    /// The avatar as the command gave it.
-    given: String,
-    then: After,
-    /// Whose command it is: the operator's, exempt or not.
-    origin: Origin,
-    reply: Sender<Response>,
+    /// When the command gives up on the search.
     deadline: Instant,
+    end: rt::Sender<NameEnd>,
 }
 
 /// How far a command got.
 enum Done {
     /// Carried out; this is the answer's text.
     Answer(Option<String>),
-    /// An instant message went out; the answer's text and the message.
-    Sent(String, SentIm),
     /// The answer comes later: the reply has been put aside.
     Parked,
 }
@@ -822,14 +794,24 @@ enum Restore {
 }
 
 /// Carries out commands. Lives as long as the bot, across sessions.
+///
+/// A command that waits is a task of the runtime (`tasks`), or one that
+/// has not moved yet, parked in a table of its own until what it waits
+/// for comes: the inventory, the listings, the payments, the groups, the
+/// requests. The entry points that end a wait drive the tasks.
 pub struct Commands {
     /// The channel `//` stands for.
     last_channel: i32,
     /// Resolved names: lower-case full name to id and the name as the grid
     /// spells it.
     known: HashMap<String, (Uuid, String)>,
-    waiting: Vec<Waiting>,
+    /// The commands waiting as tasks for the search for a name, in the
+    /// order they were given.
+    lookups: Vec<NameWait>,
     queries: u128,
+    /// The instant messages the tasks sent, for `handle_through` and
+    /// `avatars_found` to hand on.
+    sent: Vec<SentIm>,
     /// How long an asked avatar's teleport offer is accepted unprompted.
     offer_timeout: Duration,
     /// The avatars asked for a teleport, when, and whether the command
@@ -853,9 +835,9 @@ pub struct Commands {
     /// Inventory offers being accepted, by the id of the inventory job
     /// that finds their folder.
     filing: HashMap<u64, Filing>,
-    /// `addfriend` commands, by the id of the inventory job that finds
-    /// the Calling Cards folder.
-    befriending: HashMap<u64, Befriending>,
+    /// Tasks waiting for a folder of the inventory, `addfriend` for its
+    /// Calling Cards folder, by the id of the inventory job that finds it.
+    folders: HashMap<u64, FolderWait>,
     /// Avatars whose names `undecided` requests wait for, not asked yet.
     wanted_names: Vec<Uuid>,
     /// The `sit` command waiting for the simulator's verdict, and whose
@@ -867,7 +849,11 @@ pub struct Commands {
     /// `sit` commands waiting for their object to be looked for.
     sit_looks: Vec<(Uuid, rt::Sender<Looked>)>,
     /// The commands that wait as tasks of the runtime: `tp` and `sit`,
-    /// and what waits for the end of a teleport.
+    /// and what waits for the end of a teleport; and the commands that
+    /// name an avatar, `im`, `requesttp`, `sendtp`, `addfriend`, `profile`
+    /// and `group invite`, which wait for it in `lookups`, `addfriend` for
+    /// its folder in `folders` too, and `profile` until it waits in
+    /// `profiles`.
     tasks: Vec<Task>,
     mailbox: rt::Mailbox<ForCommands>,
     /// The tasks are being driven: a call that would drive them in the
@@ -1010,8 +996,9 @@ impl Commands {
         Commands {
             last_channel: 0,
             known: HashMap::new(),
-            waiting: Vec::new(),
+            lookups: Vec::new(),
             queries: 0,
+            sent: Vec::new(),
             offer_timeout,
             asked: HashMap::new(),
             talking: HashSet::new(),
@@ -1020,7 +1007,7 @@ impl Commands {
             put_back: Vec::new(),
             undecided: Vec::new(),
             filing: HashMap::new(),
-            befriending: HashMap::new(),
+            folders: HashMap::new(),
             wanted_names: Vec::new(),
             sit_slot: rt::Slot::default(),
             teleport: rt::Slot::default(),
@@ -1144,96 +1131,101 @@ impl Commands {
         self.origin = origin;
         self.via = via;
         let command = request.name();
-        let done = match request {
-            Request::Say(message) => self.say(&message, grid.as_deref_mut(), now),
-            Request::Shout(message) => self.say_plainly(0, SHOUT, &message, grid.as_deref_mut(), now),
-            Request::Whisper(message) => self.say_plainly(0, WHISPER, &message, grid.as_deref_mut(), now),
-            // An action's chat: it neither uses nor changes the channel
-            // that `//` stands for.
-            Request::Chat { channel, volume, text } => self.say_plainly(channel, volume, &text, grid.as_deref_mut(), now),
-            Request::Im { to, text, kind } => {
-                // What `default` stands for is the origin's to say.
-                let auto = match kind {
-                    ImType::Default => matches!(origin, Origin::Handler(_)),
-                    ImType::Regular => false,
-                    ImType::Autoresponse => true,
-                };
-                check_text(&text).and_then(|()| self.with_avatar(&to, After::Im(text, auto), &reply, grid.as_deref_mut(), now))
-            }
-            Request::Stand => self.stand(grid.as_deref_mut(), now),
-            // A command that has moved onto the runtime is a task, which
-            // the drive below starts.
-            Request::Sit(target) => {
-                let task = sit(self.mailbox.cx(), origin, target, reply.clone());
-                self.tasks.push(Task::new(task));
-                Ok(Done::Parked)
-            }
-            Request::Tp(args) => {
-                let task = tp(self.mailbox.cx(), origin, args, reply.clone());
-                self.tasks.push(Task::new(task));
-                Ok(Done::Parked)
-            }
-            Request::AskTp { to, message } => check_length(&message, MAX_TEXT)
-                .and_then(|()| self.with_avatar(&to, After::RequestTp(message), &reply, grid.as_deref_mut(), now)),
-            Request::Accept { kind, who, pay } if kind == "group" => {
-                self.accept_group(who.as_deref(), pay, &reply, grid.as_deref_mut(), now)
-            }
-            Request::Accept { kind, who, .. } => self.accept_command(&kind, who.as_deref(), &reply, grid.as_deref_mut(), now),
-            Request::Decline { kind, who } if kind == "group" => self.decline_group(who.as_deref(), grid.as_deref_mut(), now),
-            Request::Decline { kind, who } => self.decline_command(&kind, who.as_deref(), &reply, grid.as_deref_mut(), now),
-            Request::AddFriend { to, message } => check_length(&message, MAX_TEXT)
-                .and_then(|()| self.with_avatar(&to, After::AddFriend(message), &reply, grid.as_deref_mut(), now)),
-            Request::Group(request) => self.group_command(request, &reply, grid.as_deref_mut(), now),
-            Request::Dialog(request) => self.dialog_command(request, grid.as_deref_mut(), now),
-            Request::Perms(request) => self.perms(request),
-            Request::SendTp { to, message } => check_length(&message, MAX_OFFER_TEXT)
-                .and_then(|()| self.with_avatar(&to, After::SendTp(message), &reply, grid.as_deref_mut(), now)),
-            Request::Tplm(landmark) => {
-                let then = Then::Landmark { given: landmark.clone() };
-                self.find(&landmark, then, command, &reply, grid.as_deref_mut(), now)
-            }
-            Request::Touch(object, click) => self.touch(&object, click, &reply, grid.as_deref_mut(), now),
-            Request::Scan(args) => self.scan(&args, &reply, grid.as_deref_mut(), now),
-            Request::Friends => self.friends(&reply, grid.as_deref_mut(), now),
-            Request::Profile(avatar) => self.with_avatar(&avatar, After::Profile, &reply, grid.as_deref_mut(), now),
-            Request::Persist { .. }
-            | Request::Home
-            | Request::Status
-            | Request::Rlv(_)
-            | Request::Autoreply(_)
-            | Request::Handler(_)
-            | Request::List(_)
-            | Request::Xmpp(_)
-            | Request::Quit
-            | Request::Pay { .. }
-            | Request::Prices(_)
-            | Request::Payees => Err("not a command for the grid".to_string()),
-            Request::Sleep(_) => Err(SLEEP_WHERE.to_string()),
-            Request::Spawn(_) => Err("a spawned command is carried out as the command itself".to_string()),
-            Request::Inventory(args) => self.inventory(&args, &reply, grid.as_deref_mut(), now),
-            Request::Attach { item, part } => self.find_for_attach(&item, part.as_deref(), &reply, grid.as_deref_mut(), now),
-            Request::Wear(item) => {
-                let then = Then::Wear { given: item.clone() };
-                self.find(&item, then, command, &reply, grid.as_deref_mut(), now)
-            }
-            Request::Detach(what) => self.detach(&what, &reply, grid.as_deref_mut(), now),
-            Request::Anim { stop, item } => {
-                let then = Then::Anim {
-                    given: item.clone(),
-                    start: !stop,
-                };
-                self.find(&item, then, command, &reply, grid.as_deref_mut(), now)
-            }
-            Request::Sound(item) => {
-                let then = Then::Sound { given: item.clone() };
-                self.find(&item, then, command, &reply, grid.as_deref_mut(), now)
-            }
-        };
-        let sent = finish(origin, command, done, &reply);
+        let done =
+            match request {
+                Request::Say(message) => self.say(&message, grid.as_deref_mut(), now),
+                Request::Shout(message) => self.say_plainly(0, SHOUT, &message, grid.as_deref_mut(), now),
+                Request::Whisper(message) => self.say_plainly(0, WHISPER, &message, grid.as_deref_mut(), now),
+                // An action's chat: it neither uses nor changes the channel
+                // that `//` stands for.
+                Request::Chat { channel, volume, text } => self.say_plainly(channel, volume, &text, grid.as_deref_mut(), now),
+                Request::Im { to, text, kind } => {
+                    // What `default` stands for is the origin's to say.
+                    let auto = match kind {
+                        ImType::Default => matches!(origin, Origin::Handler(_)),
+                        ImType::Regular => false,
+                        ImType::Autoresponse => true,
+                    };
+                    // The text is checked before the task is begun, so that
+                    // its refusal comes before anything another command does.
+                    check_text(&text).map(|()| self.begin_task(im(self.mailbox.cx(), origin, to, text, auto, reply.clone())))
+                }
+                Request::Stand => self.stand(grid.as_deref_mut(), now),
+                // A command that has moved onto the runtime is a task, which
+                // the drive below starts.
+                Request::Sit(target) => Ok(self.begin_task(sit(self.mailbox.cx(), origin, target, reply.clone()))),
+                Request::Tp(args) => Ok(self.begin_task(tp(self.mailbox.cx(), origin, args, reply.clone()))),
+                Request::AskTp { to, message } => check_length(&message, MAX_TEXT)
+                    .map(|()| self.begin_task(requesttp(self.mailbox.cx(), origin, to, message, reply.clone()))),
+                Request::Accept { kind, who, pay } if kind == "group" => {
+                    self.accept_group(who.as_deref(), pay, &reply, grid.as_deref_mut(), now)
+                }
+                Request::Accept { kind, who, .. } => self.accept_command(&kind, who.as_deref(), &reply, grid.as_deref_mut(), now),
+                Request::Decline { kind, who } if kind == "group" => self.decline_group(who.as_deref(), grid.as_deref_mut(), now),
+                Request::Decline { kind, who } => self.decline_command(&kind, who.as_deref(), &reply, grid.as_deref_mut(), now),
+                Request::AddFriend { to, message } => check_length(&message, MAX_TEXT)
+                    .map(|()| self.begin_task(addfriend(self.mailbox.cx(), origin, to, message, reply.clone()))),
+                Request::Group(request) => self.group_command(request, &reply, grid.as_deref_mut(), now),
+                Request::Dialog(request) => self.dialog_command(request, grid.as_deref_mut(), now),
+                Request::Perms(request) => self.perms(request),
+                Request::SendTp { to, message } => check_length(&message, MAX_OFFER_TEXT)
+                    .map(|()| self.begin_task(sendtp(self.mailbox.cx(), origin, to, message, reply.clone()))),
+                Request::Tplm(landmark) => {
+                    let then = Then::Landmark { given: landmark.clone() };
+                    self.find(&landmark, then, command, &reply, grid.as_deref_mut(), now)
+                }
+                Request::Touch(object, click) => self.touch(&object, click, &reply, grid.as_deref_mut(), now),
+                Request::Scan(args) => self.scan(&args, &reply, grid.as_deref_mut(), now),
+                Request::Friends => self.friends(&reply, grid.as_deref_mut(), now),
+                Request::Profile(avatar) => Ok(self.begin_task(profile(self.mailbox.cx(), origin, avatar, reply.clone()))),
+                Request::Persist { .. }
+                | Request::Home
+                | Request::Status
+                | Request::Rlv(_)
+                | Request::Autoreply(_)
+                | Request::Handler(_)
+                | Request::List(_)
+                | Request::Xmpp(_)
+                | Request::Quit
+                | Request::Pay { .. }
+                | Request::Prices(_)
+                | Request::Payees => Err("not a command for the grid".to_string()),
+                Request::Sleep(_) => Err(SLEEP_WHERE.to_string()),
+                Request::Spawn(_) => Err("a spawned command is carried out as the command itself".to_string()),
+                Request::Inventory(args) => self.inventory(&args, &reply, grid.as_deref_mut(), now),
+                Request::Attach { item, part } => self.find_for_attach(&item, part.as_deref(), &reply, grid.as_deref_mut(), now),
+                Request::Wear(item) => {
+                    let then = Then::Wear { given: item.clone() };
+                    self.find(&item, then, command, &reply, grid.as_deref_mut(), now)
+                }
+                Request::Detach(what) => self.detach(&what, &reply, grid.as_deref_mut(), now),
+                Request::Anim { stop, item } => {
+                    let then = Then::Anim {
+                        given: item.clone(),
+                        start: !stop,
+                    };
+                    self.find(&item, then, command, &reply, grid.as_deref_mut(), now)
+                }
+                Request::Sound(item) => {
+                    let then = Then::Sound { given: item.clone() };
+                    self.find(&item, then, command, &reply, grid.as_deref_mut(), now)
+                }
+            };
+        finish(origin, command, done, &reply);
         self.origin = Origin::Operator;
         self.via = crate::payments::Interface::Ctl;
         self.run(grid, now);
-        sent
+        // Only the `im` begun here can have gone out in this call: a wait
+        // for a name ends as found in `avatars_found` alone.
+        debug_assert!(self.sent.len() <= 1);
+        self.sent.pop()
+    }
+
+    /// Begins a command that waits as a task; the drive at the end of the
+    /// entry point starts it.
+    fn begin_task(&mut self, task: impl std::future::Future<Output = ()> + 'static) -> Done {
+        self.tasks.push(Task::new(task));
+        Done::Parked
     }
 
     /// The operator sent the bot home: an answer to an earlier `requesttp`
@@ -2173,14 +2165,15 @@ impl Commands {
             };
             return self.filed(filing, sent);
         }
-        if let Some(offer) = self.befriending.remove(&id) {
-            let sent = match (result, grid) {
-                (Ok(Outcome::Folder(folder)), Some(grid)) => grid.offer_friendship(offer.to, folder, &offer.text, now),
-                (Ok(Outcome::Folder(_)), None) => Err(NOT_CONNECTED.to_string()),
-                (Ok(_), _) => Err("the inventory answered something else than a folder".to_string()),
-                (Err(failed), _) => Err(no_folder(failed)),
+        if let Some(wait) = self.folders.remove(&id) {
+            // What waits for it goes on in the drive that follows.
+            let folder = match result {
+                Ok(Outcome::Folder(folder)) => Ok(folder),
+                Ok(_) => Err("the inventory answered something else than a folder".to_string()),
+                Err(failed) => Err(no_folder(failed)),
             };
-            return self.befriended(offer, sent);
+            let _ = wait.end.send(folder);
+            return;
         }
         if let Some(what) = self.notes.remove(&id) {
             match result {
@@ -2687,145 +2680,191 @@ impl Commands {
         for (_, filing) in std::mem::take(&mut self.filing) {
             self.filed(filing, Err(reason.to_string()));
         }
-        for (_, offer) in std::mem::take(&mut self.befriending) {
-            self.befriended(offer, Err(reason.to_string()));
+        for (_, wait) in std::mem::take(&mut self.folders) {
+            let _ = wait.end.send(Err(reason.to_string()));
         }
+        // Refused here, before what comes after the inventory, as ever.
+        self.drive(None, None);
     }
 
-    /// Does `then` with the avatar `to` names if it is known, and otherwise
-    /// starts (or joins) a lookup and parks the command.
-    fn with_avatar<G: Grid>(
-        &mut self,
-        to: &str,
-        then: After,
-        reply: &Sender<Response>,
-        grid: Option<&mut G>,
-        now: Instant,
-    ) -> Result<Done, String> {
+    /// The first round trip of `avatar`: reads `to`, and settles it when
+    /// it is a UUID or a name the bot has resolved before; otherwise
+    /// starts the search for the name, or joins the one under way, and
+    /// gives the wait for its end.
+    fn look_up(&mut self, to: &str, grid: Option<&mut (dyn Grid + '_)>, now: Instant) -> Result<Lookup, String> {
         let recipient = parse_recipient(to)?;
         let grid = grid.ok_or(NOT_CONNECTED)?;
         let name = match recipient {
-            Recipient::Id(id) => return self.act(grid, id, String::new(), then, reply, now),
+            Recipient::Id(id) => return Ok(Lookup::Known(id, String::new())),
             Recipient::Name(name) => name,
         };
         if let Some((id, proper)) = self.known.get(&name).cloned() {
-            return self.act(grid, id, proper, then, reply, now);
+            return Ok(Lookup::Known(id, proper));
         }
-        let query = match self.waiting.iter().find(|w| w.name == name) {
-            Some(same) => same.query,
-            None => {
-                self.queries += 1;
-                let query = Uuid::from_u128(self.queries);
-                grid.find_avatar(query, search_text(&name), now)?;
-                query
-            }
-        };
-        let deadline = now + LOOKUP_LIMIT;
-        let given = to.trim().to_string();
-        self.waiting.push(Waiting {
+        let query = self.search(&name, grid, now)?;
+        let (end, wait) = rt::oneshot();
+        self.lookups.push(NameWait {
             query,
             name,
-            given,
-            then,
-            origin: self.origin,
-            reply: reply.clone(),
-            deadline,
+            deadline: now + LOOKUP_LIMIT,
+            end,
         });
+        Ok(Lookup::Searching(wait))
+    }
+
+    /// The search for `name` (lower case): the one under way for another
+    /// command, or one started now.
+    fn search<G: Grid + ?Sized>(&mut self, name: &str, grid: &mut G, now: Instant) -> Result<Uuid, String> {
+        if let Some(same) = self.lookups.iter().find(|wait| wait.name == name) {
+            return Ok(same.query);
+        }
+        self.queries += 1;
+        let query = Uuid::from_u128(self.queries);
+        grid.find_avatar(query, search_text(name), now)?;
+        Ok(query)
+    }
+
+    /// Ends the waits for a name that `ends` picks, each with what it
+    /// gives for it.
+    fn end_lookups(&mut self, ends: impl FnMut(&NameWait) -> Option<NameEnd>) {
+        end_waits(&mut self.lookups, ends);
+    }
+
+    /// `im` once its avatar is known: the restrictions, the message, and
+    /// the message kept for whoever hands it on.
+    fn im_to(
+        &mut self,
+        origin: Origin,
+        grid: Option<&mut (dyn Grid + '_)>,
+        (id, name): (Uuid, String),
+        text: String,
+        auto: bool,
+        now: Instant,
+    ) -> Result<Done, String> {
+        let grid = grid.ok_or(NOT_CONNECTED)?;
+        let allowed = origin.limits(grid.restrictions()).im(id, self.talking.contains(&id));
+        allowed.map_err(|refusal| origin.refused(refusal))?;
+        match auto {
+            true => grid.autoresponse(id, &text, now)?,
+            false => grid.instant_message(id, &text, now)?,
+        }
+        self.talking.insert(id);
+        let who = whom(id, &name);
+        self.sent.push(SentIm {
+            to: id,
+            name,
+            text,
+            auto,
+            by: origin.sent_by(),
+        });
+        Ok(Done::Answer(Some(format!("sent to {who}"))))
+    }
+
+    /// `requesttp` once its avatar is known.
+    fn request_tp(
+        &mut self,
+        origin: Origin,
+        grid: Option<&mut (dyn Grid + '_)>,
+        id: Uuid,
+        name: &str,
+        message: &str,
+        now: Instant,
+    ) -> Result<Done, String> {
+        let grid = grid.ok_or(NOT_CONNECTED)?;
+        let who = whom(id, name);
+        grid.request_teleport(id, message, now)?;
+        self.asked.insert(id, (now, origin == Origin::Exempt));
+        // No teleport yet, but the avatar is on its way: the bot stops
+        // holding its place as for one.
+        self.moved_by(origin, MoveKind::Tp, None, None);
+        crate::info!("control: asked {who} for a teleport");
+        Ok(Done::Answer(Some(format!("asked {who} for a teleport"))))
+    }
+
+    /// `sendtp` once its avatar is known.
+    fn send_tp(&mut self, grid: Option<&mut (dyn Grid + '_)>, id: Uuid, name: &str, message: String, now: Instant) -> Result<Done, String> {
+        let grid = grid.ok_or(NOT_CONNECTED)?;
+        let who = whom(id, name);
+        let message = match message.is_empty() {
+            true => format!("Join me in {}", grid.region().ok_or(NOT_CONNECTED)?),
+            false => message,
+        };
+        grid.offer_teleport(id, &message, now)?;
+        crate::info!("control: offered {who} a teleport");
+        // What that avatar asked for is answered with it.
+        if let Some(asked) = self.requests.forget_tp_request(id) {
+            self.tell(format!("{}: answered with the offer", asked.describe()));
+        }
+        Ok(Done::Answer(Some(format!("offered {who} a teleport"))))
+    }
+
+    /// `profile` once its avatar is known: asks the grid for the profile
+    /// and the names, and waits with the listings for them.
+    fn profile_of(
+        &mut self,
+        grid: Option<&mut (dyn Grid + '_)>,
+        id: Uuid,
+        name: String,
+        reply: Sender<Response>,
+        now: Instant,
+    ) -> Result<Done, String> {
+        grid.ok_or(NOT_CONNECTED)?.ask_profile(id, now)?;
+        self.named(id);
+        self.profiles.push(ProfileWait {
+            id,
+            name,
+            profile: None,
+            reply,
+            deadline: now + LOOKUP_LIMIT,
+        });
+        self.scan_poll = Some(now);
         Ok(Done::Parked)
     }
 
-    /// What a command does once its avatar is known to be `id`.
-    fn act<G: Grid>(
+    /// `addfriend` once its avatar is known: the checks, and the question
+    /// for the Calling Cards folder its offer names, as a viewer's does.
+    fn befriend(
         &mut self,
-        grid: &mut G,
+        grid: Option<&mut (dyn Grid + '_)>,
         id: Uuid,
         name: String,
-        then: After,
-        reply: &Sender<Response>,
+        text: String,
         now: Instant,
-    ) -> Result<Done, String> {
-        let who = whom(id, &name);
-        match then {
-            After::Im(text, auto) => {
-                let allowed = self.limits(&*grid).im(id, self.talking.contains(&id));
-                allowed.map_err(|refusal| self.refused(refusal))?;
-                match auto {
-                    true => grid.autoresponse(id, &text, now)?,
-                    false => grid.instant_message(id, &text, now)?,
-                }
-                self.talking.insert(id);
-                let sent = SentIm {
-                    to: id,
-                    name,
-                    text,
-                    auto,
-                    by: self.origin.sent_by(),
-                };
-                Ok(Done::Sent(format!("sent to {who}"), sent))
-            }
-            After::RequestTp(message) => {
-                grid.request_teleport(id, &message, now)?;
-                self.asked.insert(id, (now, self.origin == Origin::Exempt));
-                // No teleport yet, but the avatar is on its way: the bot
-                // stops holding its place as for one.
-                self.moved(MoveKind::Tp, None, None);
-                crate::info!("control: asked {who} for a teleport");
-                Ok(Done::Answer(Some(format!("asked {who} for a teleport"))))
-            }
-            After::SendTp(message) => {
-                let message = match message.is_empty() {
-                    true => format!("Join me in {}", grid.region().ok_or(NOT_CONNECTED)?),
-                    false => message,
-                };
-                grid.offer_teleport(id, &message, now)?;
-                crate::info!("control: offered {who} a teleport");
-                // What that avatar asked for is answered with it.
-                if let Some(asked) = self.requests.forget_tp_request(id) {
-                    self.tell(format!("{}: answered with the offer", asked.describe()));
-                }
-                Ok(Done::Answer(Some(format!("offered {who} a teleport"))))
-            }
-            After::AddFriend(text) => {
-                if id == grid.own_id() {
-                    return Err("the avatar cannot be its own friend".to_string());
-                }
-                if grid.friends().is_friend(id) {
-                    return Err(format!("{who} is a friend already"));
-                }
-                let text = match text.is_empty() {
-                    true => FRIEND_TEXT.to_string(),
-                    false => text,
-                };
-                // The offer names the folder for calling cards, as a viewer's does.
-                self.job_ids += 1;
-                let deadline = now + inventory::LIMIT;
-                grid.inventory(self.job_ids, deadline, What::FolderOfType(inventory::ASSET_CALLING_CARD))?;
-                let offer = Befriending {
-                    to: id,
-                    name,
-                    text,
-                    origin: self.origin,
-                    reply: reply.clone(),
-                    deadline,
-                };
-                self.befriending.insert(self.job_ids, offer);
-                Ok(Done::Parked)
-            }
-            After::Invite { group, words } => self.invite(grid, group, &words, id, &name),
-            After::Profile => {
-                grid.ask_profile(id, now)?;
-                self.named(id);
-                self.profiles.push(ProfileWait {
-                    id,
-                    name,
-                    profile: None,
-                    reply: reply.clone(),
-                    deadline: now + LOOKUP_LIMIT,
-                });
-                self.scan_poll = Some(now);
-                Ok(Done::Parked)
-            }
+    ) -> Result<FriendOffer, String> {
+        let grid = grid.ok_or(NOT_CONNECTED)?;
+        if id == grid.own_id() {
+            return Err("the avatar cannot be its own friend".to_string());
         }
+        if grid.friends().is_friend(id) {
+            return Err(format!("{} is a friend already", whom(id, &name)));
+        }
+        let text = match text.is_empty() {
+            true => FRIEND_TEXT.to_string(),
+            false => text,
+        };
+        let folder = self.folder_of_type(grid, inventory::ASSET_CALLING_CARD, now)?;
+        Ok(FriendOffer {
+            to: id,
+            name,
+            text,
+            folder,
+        })
+    }
+
+    /// Asks the inventory for the folder of `folder_type`, and gives the
+    /// wait for its answer.
+    fn folder_of_type(
+        &mut self,
+        grid: &mut (dyn Grid + '_),
+        folder_type: i32,
+        now: Instant,
+    ) -> Result<rt::Receiver<Result<Uuid, String>>, String> {
+        self.job_ids += 1;
+        let deadline = now + inventory::LIMIT;
+        grid.inventory(self.job_ids, deadline, What::FolderOfType(folder_type))?;
+        let (end, wait) = rt::oneshot();
+        self.folders.insert(self.job_ids, FolderWait { deadline, end });
+        Ok(wait)
     }
 
     /// The grid answered a lookup: the commands that waited for it go on.
@@ -2839,70 +2878,42 @@ impl Commands {
     ) -> Vec<SentIm> {
         self.money_found(query, avatars, grid.as_deref_mut(), now);
         self.inviter_found(query, avatars, grid.as_deref_mut(), now);
-        let mut sent = Vec::new();
-        let (answered, waiting) = std::mem::take(&mut self.waiting).into_iter().partition(|w| w.query == query);
-        self.waiting = waiting;
-        for command in answered {
-            let Waiting {
-                name,
-                given,
-                then,
-                origin,
-                reply,
-                ..
-            } = command;
-            let what = then.command();
-            // What follows is still that command, exempt or not.
-            self.origin = origin;
-            let done = match (exact_match(&name, avatars), grid.as_deref_mut()) {
-                (None, _) => Err(format!("the grid knows no avatar named \"{given}\"")),
-                (Some(_), None) => Err(NOT_CONNECTED.to_string()),
-                (Some((id, proper)), Some(grid)) => {
-                    self.known.insert(name, (*id, proper.clone()));
-                    self.act(grid, *id, proper.clone(), then, &reply, now)
+        // The tasks that waited for it, in the order they were given. A
+        // name is remembered only with a grid to use it on.
+        let connected = grid.is_some();
+        let known = &mut self.known;
+        let ends = |wait: &NameWait| {
+            if wait.query != query {
+                return None;
+            }
+            Some(match exact_match(&wait.name, avatars) {
+                Some((id, proper)) => {
+                    if connected {
+                        known.insert(wait.name.clone(), (*id, proper.clone()));
+                    }
+                    NameEnd::Found(*id, proper.clone())
                 }
-            };
-            self.origin = Origin::Operator;
-            sent.extend(finish(origin, what, done, &reply));
-        }
-        sent
+                None => NameEnd::Nobody,
+            })
+        };
+        end_waits(&mut self.lookups, ends);
+        self.run(grid, now);
+        std::mem::take(&mut self.sent)
     }
 
     /// A lookup came to nothing: fails the commands that waited for it.
     pub fn lookup_failed(&mut self, query: Uuid, reason: &str) {
         self.money_lookup_failed(query, reason);
         self.inviter_lookup_failed(query);
-        let (failed, waiting) = std::mem::take(&mut self.waiting).into_iter().partition(|w| w.query == query);
-        self.waiting = waiting;
-        for command in failed {
-            let Waiting {
-                given,
-                then,
-                origin,
-                reply,
-                ..
-            } = command;
-            let reason = format!("the lookup of \"{given}\" failed: {reason}");
-            refuse_from(origin, then.command(), &reply, reason);
-        }
+        self.end_lookups(|wait| (wait.query == query).then(|| NameEnd::Failed(reason.to_string())));
+        self.drive(None, None);
     }
 
     /// Fails the commands whose lookup has gone unanswered for too long.
     pub fn tick(&mut self, now: Instant) {
-        let (late, waiting) = std::mem::take(&mut self.waiting).into_iter().partition(|w| now >= w.deadline);
-        self.waiting = waiting;
-        for command in late {
-            let Waiting {
-                given,
-                then,
-                origin,
-                reply,
-                ..
-            } = command;
-            let limit = LOOKUP_LIMIT.as_secs();
-            let reason = format!("the grid did not answer the lookup of \"{given}\" within {limit} s");
-            refuse_from(origin, then.command(), &reply, reason);
-        }
+        // Refused here, before what the inventory did not answer, as ever.
+        self.end_lookups(|wait| (now >= wait.deadline).then_some(NameEnd::TimedOut));
+        self.drive(None, Some(now));
         // The worker answers by the deadline; this is for one that does not.
         let late: Vec<u64> = self
             .jobs
@@ -2927,14 +2938,14 @@ impl Commands {
             }
         }
         let late: Vec<u64> = self
-            .befriending
+            .folders
             .iter()
-            .filter(|(_, offer)| now >= offer.deadline + JOB_GRACE)
+            .filter(|(_, wait)| now >= wait.deadline + JOB_GRACE)
             .map(|(id, _)| *id)
             .collect();
         for id in late {
-            if let Some(offer) = self.befriending.remove(&id) {
-                self.befriended(offer, Err(no_folder(Failed::TimedOut)));
+            if let Some(wait) = self.folders.remove(&id) {
+                let _ = wait.end.send(Err(no_folder(Failed::TimedOut)));
             }
         }
         self.drive(None, Some(now));
@@ -2946,9 +2957,9 @@ impl Commands {
         self.money_lost();
         self.groups_lost();
         self.dialogs.session_ended();
-        for command in std::mem::take(&mut self.waiting) {
-            refuse_from(command.origin, command.then.command(), &command.reply, NOT_CONNECTED.to_string());
-        }
+        // Refused here, before the sits and the teleports, as ever.
+        self.end_lookups(|_| Some(NameEnd::Lost));
+        self.drive(None, None);
         self.sit_slot.send(SitEnd::Lost);
         self.teleport.send(TeleportEnd::Lost);
         self.drive(None, None);
@@ -2991,9 +3002,6 @@ impl Commands {
                 refuse(CONTROL, command, &reply, "the session was lost".to_string());
             }
         }
-        for (_, offer) in std::mem::take(&mut self.befriending) {
-            refuse(offer.origin.tag(), "addfriend", &offer.reply, "the session was lost".to_string());
-        }
         self.requests.clear();
         self.undecided.clear();
         self.wanted_names.clear();
@@ -3003,10 +3011,10 @@ impl Commands {
 
     /// When `tick` next has something to do.
     pub fn next_deadline(&self) -> Option<Instant> {
-        let lookups = self.waiting.iter().map(|w| w.deadline);
+        let lookups = self.lookups.iter().map(|wait| wait.deadline);
         let jobs = self.jobs.values().map(|job| job.deadline + JOB_GRACE);
         let filing = self.filing.values().map(|filing| filing.deadline + JOB_GRACE);
-        let befriending = self.befriending.values().map(|offer| offer.deadline + JOB_GRACE);
+        let folders = self.folders.values().map(|wait| wait.deadline + JOB_GRACE);
         let undecided = self.undecided.iter().map(|waiting| waiting.deadline);
         let restore = match self.restore {
             Restore::Due(at) => Some(at),
@@ -3021,7 +3029,7 @@ impl Commands {
             .chain(groups)
             .chain(jobs)
             .chain(filing)
-            .chain(befriending)
+            .chain(folders)
             .chain(undecided)
             .chain(restore)
             .chain(scans)
@@ -3314,18 +3322,6 @@ impl Commands {
         };
         self.filing.insert(self.job_ids, filing);
         Ok(Done::Parked)
-    }
-
-    /// An `addfriend`'s offer went out, or could not.
-    fn befriended(&mut self, offer: Befriending, sent: Result<(), String>) {
-        let who = whom(offer.to, &offer.name);
-        match sent {
-            Ok(()) => {
-                crate::info!("{}: addfriend: offered {who} friendship", offer.origin.tag());
-                let _ = offer.reply.send(Response::Ok(Some(format!("offered {who} friendship"))));
-            }
-            Err(reason) => refuse(offer.origin.tag(), "addfriend", &offer.reply, reason),
-        }
     }
 
     /// An inventory offer's answer went out, or could not: the command
@@ -3901,8 +3897,6 @@ fn check_length(text: &str, limit: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Answers a command that has come to an end, and hands back the instant
-/// message it sent, if it did.
 /// What the tasks of `Commands` are lent: the commands, the grid the
 /// entry point that drives them was given, and the time.
 struct ForCommands;
@@ -4028,21 +4022,155 @@ async fn sit(cx: rt::Cx<ForCommands>, origin: Origin, target: String, reply: Sen
     }
 }
 
-fn finish(origin: Origin, command: &str, done: Result<Done, String>, reply: &Sender<Response>) -> Option<SentIm> {
+/// How the wait of a command for its avatar's name ended.
+enum NameEnd {
+    /// The avatar, with its name as the grid spells it.
+    Found(Uuid, String),
+    /// The grid knows nobody of that name.
+    Nobody,
+    /// The search failed, for this reason.
+    Failed(String),
+    /// The grid did not answer within `LOOKUP_LIMIT`.
+    TimedOut,
+    /// The session is gone.
+    Lost,
+}
+
+/// How far the first round trip of `avatar` got.
+enum Lookup {
+    /// Given by UUID, with no name, or by a name resolved before.
+    Known(Uuid, String),
+    /// A search was started or joined; its end comes here.
+    Searching(rt::Receiver<NameEnd>),
+}
+
+/// Ends the waits among `waits` that `ends` gives an end for.
+fn end_waits(waits: &mut Vec<NameWait>, mut ends: impl FnMut(&NameWait) -> Option<NameEnd>) {
+    for wait in std::mem::take(waits) {
+        match ends(&wait) {
+            Some(end) => {
+                let _ = wait.end.send(end);
+            }
+            None => waits.push(wait),
+        }
+    }
+}
+
+/// The avatar `to` names, for a command: its UUID and its name as the
+/// grid spells it, empty for one given by UUID; or what the command is
+/// refused with when there is none to be had.
+async fn avatar(cx: &rt::Cx<ForCommands>, to: String) -> Result<(Uuid, String), String> {
+    let given = to.trim().to_string();
+    let lookup = cx
+        .with(move |lent| lent.commands.look_up(&to, lent.grid.as_deref_mut(), lent.now))
+        .await;
+    let end = match lookup? {
+        Lookup::Known(id, name) => return Ok((id, name)),
+        Lookup::Searching(end) => end.await,
+    };
+    match end {
+        Some(NameEnd::Found(id, name)) => Ok((id, name)),
+        Some(NameEnd::Nobody) => Err(format!("the grid knows no avatar named \"{given}\"")),
+        Some(NameEnd::Failed(reason)) => Err(format!("the lookup of \"{given}\" failed: {reason}")),
+        Some(NameEnd::TimedOut) => Err(format!(
+            "the grid did not answer the lookup of \"{given}\" within {} s",
+            LOOKUP_LIMIT.as_secs()
+        )),
+        Some(NameEnd::Lost) | None => Err(NOT_CONNECTED.to_string()),
+    }
+}
+
+/// What a command that names an avatar does once it has it: given the
+/// avatar's UUID and name.
+type WithAvatar = Box<dyn for<'a, 'b> FnOnce(&'b mut Lent<'a>, Uuid, String) -> Result<Done, String>>;
+
+/// A command of `origin` that names an avatar: waits for the avatar, then
+/// does what `then` does with it and answers, in one closure, so that two
+/// commands behind one search are each carried out and answered before
+/// the next.
+async fn named(cx: rt::Cx<ForCommands>, origin: Origin, command: &'static str, to: String, reply: Sender<Response>, then: WithAvatar) {
+    let found = avatar(&cx, to).await;
+    cx.with(move |lent| {
+        let done = found.and_then(|(id, name)| then(lent, id, name));
+        finish(origin, command, done, &reply);
+    })
+    .await;
+}
+
+/// `im`: the avatar, then the restrictions and the message.
+async fn im(cx: rt::Cx<ForCommands>, origin: Origin, to: String, text: String, auto: bool, reply: Sender<Response>) {
+    let then: WithAvatar = Box::new(move |lent, id, name| {
+        lent.commands
+            .im_to(origin, lent.grid.as_deref_mut(), (id, name), text, auto, lent.now)
+    });
+    named(cx, origin, "im", to, reply, then).await;
+}
+
+/// `requesttp`: the avatar, then the request.
+async fn requesttp(cx: rt::Cx<ForCommands>, origin: Origin, to: String, message: String, reply: Sender<Response>) {
+    let then: WithAvatar = Box::new(move |lent, id, name| {
+        lent.commands
+            .request_tp(origin, lent.grid.as_deref_mut(), id, &name, &message, lent.now)
+    });
+    named(cx, origin, "requesttp", to, reply, then).await;
+}
+
+/// `sendtp`: the avatar, then the offer.
+async fn sendtp(cx: rt::Cx<ForCommands>, origin: Origin, to: String, message: String, reply: Sender<Response>) {
+    let then: WithAvatar = Box::new(move |lent, id, name| lent.commands.send_tp(lent.grid.as_deref_mut(), id, &name, message, lent.now));
+    named(cx, origin, "sendtp", to, reply, then).await;
+}
+
+/// `profile`: the avatar, then the question to the grid. The rest waits
+/// with `scan avatars` and `friends`.
+async fn profile(cx: rt::Cx<ForCommands>, origin: Origin, to: String, reply: Sender<Response>) {
+    let waits = reply.clone();
+    let then: WithAvatar = Box::new(move |lent, id, name| lent.commands.profile_of(lent.grid.as_deref_mut(), id, name, waits, lent.now));
+    named(cx, origin, "profile", to, reply, then).await;
+}
+
+/// `addfriend`: the avatar; the checks and the question for the Calling
+/// Cards folder; the wait for the folder; then the offer.
+async fn addfriend(cx: rt::Cx<ForCommands>, origin: Origin, to: String, text: String, reply: Sender<Response>) {
+    let found = avatar(&cx, to).await;
+    let refused = reply.clone();
+    let asked = cx
+        .with(move |lent| {
+            let asked = found.and_then(|(id, name)| lent.commands.befriend(lent.grid.as_deref_mut(), id, name, text, lent.now));
+            asked.map_err(|reason| refuse_from(origin, "addfriend", &refused, reason)).ok()
+        })
+        .await;
+    let Some(offer) = asked else {
+        return;
+    };
+    let folder = offer.folder.await;
+    cx.with(move |lent| {
+        let who = whom(offer.to, &offer.name);
+        let folder = folder.unwrap_or_else(|| Err("the session was lost".to_string()));
+        let sent = folder.and_then(|folder| {
+            let grid = lent.grid.as_deref_mut().ok_or(NOT_CONNECTED)?;
+            grid.offer_friendship(offer.to, folder, &offer.text, lent.now)
+        });
+        match sent {
+            Ok(()) => {
+                crate::info!("{}: addfriend: offered {who} friendship", origin.tag());
+                let _ = reply.send(Response::Ok(Some(format!("offered {who} friendship"))));
+            }
+            // Unlike the refusals before it, written for a handler too.
+            Err(reason) => refuse(origin.tag(), "addfriend", &reply, reason),
+        }
+    })
+    .await;
+}
+
+/// Answers a command that has come to an end.
+fn finish(origin: Origin, command: &str, done: Result<Done, String>, reply: &Sender<Response>) {
     match done {
         Ok(Done::Answer(text)) => {
             let _ = reply.send(Response::Ok(text));
-            None
         }
-        Ok(Done::Sent(text, sent)) => {
-            let _ = reply.send(Response::Ok(Some(text)));
-            Some(sent)
-        }
-        Ok(Done::Parked) => None,
-        Err(reason) => {
-            refuse_from(origin, command, reply, reason);
-            None
-        }
+        Ok(Done::Parked) => {}
+        Err(reason) => refuse_from(origin, command, reply, reason),
     }
 }
 
@@ -4648,6 +4776,198 @@ mod tests {
         drop(answer);
         let query = rig.lookup("jane doe");
         assert_eq!(rig.found(query, &jane_found()), [sent_to_jane("hello")]);
+    }
+
+    // ------------------------------------------- commands behind one search
+
+    #[test]
+    fn commands_behind_one_search_each_time_out_at_their_own_ten_seconds() {
+        let mut rig = Rig::new();
+        let start = rig.now;
+        let (first, _) = rig.im("Jane Doe", "one");
+        let query = rig.lookup("jane doe");
+        rig.now += Duration::from_secs(4);
+        let (second, _) = rig.im("jane.doe", "two");
+        assert_eq!(rig.calls(), [], "the second joins the search of the first");
+        assert_eq!(rig.commands.next_deadline(), Some(start + LOOKUP_LIMIT));
+        rig.commands.tick(start + LOOKUP_LIMIT - Duration::from_millis(1));
+        assert!(first.try_recv().is_err() && second.try_recv().is_err());
+        rig.commands.tick(start + LOOKUP_LIMIT);
+        assert!(error(&first).contains("\"Jane Doe\" within 10 s"));
+        assert!(second.try_recv().is_err(), "it has four seconds left");
+        assert_eq!(rig.commands.next_deadline(), Some(rig.now + LOOKUP_LIMIT));
+        rig.commands.tick(rig.now + LOOKUP_LIMIT);
+        assert!(error(&second).contains("\"jane.doe\" within 10 s"));
+        assert_eq!(rig.commands.next_deadline(), None);
+        assert_eq!(rig.found(query, &jane_found()), []);
+        assert_eq!(rig.calls(), []);
+    }
+
+    /// `sendtp`, `requesttp` and `im`, in that order, for Jane written
+    /// three ways.
+    fn three_for_jane(rig: &mut Rig) -> [Receiver<Response>; 3] {
+        let sendtp = rig.command(Request::SendTp {
+            to: "Jane Doe".into(),
+            message: "come over".into(),
+        });
+        let requesttp = rig.command(Request::AskTp {
+            to: "jane.doe".into(),
+            message: "may I?".into(),
+        });
+        let (im, sent) = rig.im("JANE DOE", "hello");
+        assert_eq!(sent, None);
+        [sendtp, requesttp, im]
+    }
+
+    #[test]
+    fn commands_behind_one_search_go_on_in_the_order_they_were_given() {
+        let mut rig = Rig::new();
+        let [sendtp, requesttp, im] = three_for_jane(&mut rig);
+        let query = rig.lookup("jane doe");
+        assert_eq!(rig.found(query, &jane_found()), [sent_to_jane("hello")]);
+        assert_eq!(
+            rig.calls(),
+            [
+                Call::OfferTp(jane(), "come over".into()),
+                Call::RequestTp(jane(), "may I?".into()),
+                Call::Im(jane(), "hello".into()),
+            ]
+        );
+        assert_eq!(ok(&sendtp), Some(format!("offered Jane Doe <{}> a teleport", jane())));
+        assert_eq!(ok(&requesttp), Some(format!("asked Jane Doe <{}> for a teleport", jane())));
+        assert_eq!(ok(&im), Some(format!("sent to Jane Doe <{}>", jane())));
+
+        // With `sendim` in force, the `im` alone is refused.
+        let mut rig = Rig::new();
+        rig.hold(&["sendim"]);
+        take_refusals();
+        let [sendtp, requesttp, im] = three_for_jane(&mut rig);
+        let query = rig.lookup("jane doe");
+        assert_eq!(rig.found(query, &jane_found()), []);
+        assert_eq!(
+            rig.calls(),
+            [Call::OfferTp(jane(), "come over".into()), Call::RequestTp(jane(), "may I?".into())]
+        );
+        assert!(ok(&sendtp).is_some() && ok(&requesttp).is_some());
+        let reason = held_back(&im, "sendim");
+        assert_eq!(take_refusals(), [format!("control: im refused: {reason}")]);
+    }
+
+    #[test]
+    fn an_operators_im_and_a_handlers_behind_one_search_go_out_each_as_its_own() {
+        let mut rig = Rig::new();
+        let (operators, _) = rig.im("Jane Doe", "from the operator");
+        let (reply, handlers) = mpsc::channel();
+        let request = Request::Im {
+            to: "jane.doe".into(),
+            text: "from a handler".into(),
+            kind: ImType::Default,
+        };
+        let sent = rig
+            .commands
+            .handle_from(Origin::Handler(Standing::Held), request, reply, Some(&mut rig.grid), rig.now);
+        assert_eq!(sent, None);
+        let query = rig.lookup("jane doe");
+        assert_eq!(
+            rig.found(query, &jane_found()),
+            [
+                sent_to_jane("from the operator"),
+                SentIm {
+                    auto: true,
+                    by: SentBy::Handler,
+                    ..sent_to_jane("from a handler")
+                }
+            ]
+        );
+        assert_eq!(
+            rig.calls(),
+            [
+                Call::Im(jane(), "from the operator".into()),
+                Call::AutoIm(jane(), "from a handler".into())
+            ]
+        );
+        assert!(ok(&operators).is_some() && ok(&handlers).is_some());
+    }
+
+    /// How a search for a name ends without the avatar.
+    #[derive(Debug, Clone, Copy)]
+    enum SearchEnd {
+        Nobody,
+        Failed,
+        TimedOut,
+        Lost,
+    }
+
+    const SEARCH_ENDS: [SearchEnd; 4] = [SearchEnd::Nobody, SearchEnd::Failed, SearchEnd::TimedOut, SearchEnd::Lost];
+
+    /// Gives the command `request` makes, for "Nobody Here", and ends its
+    /// search each way it can end: the command is refused with the text
+    /// for that, and nothing more is asked of the grid or waits.
+    fn refused_by_the_search(request: impl Fn() -> Request, command: &str) {
+        for end in SEARCH_ENDS {
+            let mut rig = Rig::new();
+            take_refusals();
+            let answer = rig.command(request());
+            let query = rig.lookup("nobody here");
+            assert!(answer.try_recv().is_err(), "{end:?}");
+            let reason = match end {
+                SearchEnd::Nobody => {
+                    rig.found(query, &jane_found());
+                    "the grid knows no avatar named \"Nobody Here\"".to_string()
+                }
+                SearchEnd::Failed => {
+                    rig.commands.lookup_failed(query, "HTTP 500");
+                    "the lookup of \"Nobody Here\" failed: HTTP 500".to_string()
+                }
+                SearchEnd::TimedOut => {
+                    rig.commands.tick(rig.now + LOOKUP_LIMIT);
+                    "the grid did not answer the lookup of \"Nobody Here\" within 10 s".to_string()
+                }
+                SearchEnd::Lost => {
+                    rig.commands.session_lost();
+                    NOT_CONNECTED.to_string()
+                }
+            };
+            assert_eq!(error(&answer), reason, "{end:?}");
+            assert_eq!(take_refusals(), [format!("control: {command} refused: {reason}")], "{end:?}");
+            assert_eq!(rig.calls(), [], "{end:?}");
+            assert!(rig.grid.jobs.is_empty(), "{end:?}");
+            assert!(!rig.commands.take_manual(), "{end:?}");
+            rig.look();
+            assert_eq!(rig.commands.next_deadline(), None, "{end:?}");
+        }
+    }
+
+    #[test]
+    fn requesttp_by_a_name_nobody_has_is_refused_however_its_search_ends() {
+        let request = || Request::AskTp {
+            to: "Nobody Here".into(),
+            message: String::new(),
+        };
+        refused_by_the_search(request, "requesttp");
+    }
+
+    #[test]
+    fn sendtp_by_a_name_nobody_has_is_refused_however_its_search_ends() {
+        let request = || Request::SendTp {
+            to: "Nobody Here".into(),
+            message: String::new(),
+        };
+        refused_by_the_search(request, "sendtp");
+    }
+
+    #[test]
+    fn addfriend_by_a_name_nobody_has_is_refused_however_its_search_ends() {
+        let request = || Request::AddFriend {
+            to: "Nobody Here".into(),
+            message: String::new(),
+        };
+        refused_by_the_search(request, "addfriend");
+    }
+
+    #[test]
+    fn profile_by_a_name_nobody_has_is_refused_however_its_search_ends() {
+        refused_by_the_search(|| Request::Profile("Nobody Here".into()), "profile");
     }
 
     // ------------------------------------------------------------ parsing
@@ -9951,5 +10271,215 @@ mod tests {
         let answer = rig.addfriend(&ann().to_string(), "");
         rig.commands.session_lost();
         assert!(error(&answer).contains("the session was lost"));
+    }
+
+    impl Rig {
+        /// An `addfriend` to Ann, as `origin`'s, up to its wait for the
+        /// Calling Cards folder: the answer, the job's id and its deadline.
+        fn asking_friendship_as(&mut self, origin: Origin) -> (Receiver<Response>, u64, Instant) {
+            let (reply, answer) = mpsc::channel();
+            let request = Request::AddFriend {
+                to: ann().to_string(),
+                message: String::new(),
+            };
+            self.commands.handle_from(origin, request, reply, Some(&mut self.grid), self.now);
+            match &std::mem::take(&mut self.grid.jobs)[..] {
+                [(id, deadline, What::FolderOfType(inventory::ASSET_CALLING_CARD))] => (answer, *id, *deadline),
+                other => panic!("expected the look for the Calling Cards folder, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn addfriend_is_refused_when_its_folder_does_not_come_in_time() {
+        let mut rig = Rig::new();
+        take_refusals();
+        let (answer, id, deadline) = rig.asking_friendship_as(Origin::Operator);
+        assert_eq!(deadline, rig.now + inventory::LIMIT);
+        assert_eq!(rig.commands.next_deadline(), Some(deadline + JOB_GRACE));
+        rig.commands.tick(deadline + JOB_GRACE - Duration::from_millis(1));
+        not_answered(&answer);
+        rig.commands.tick(deadline + JOB_GRACE);
+        let reason = format!(
+            "the grid did not say within {} s which folder the offer goes into",
+            inventory::LIMIT.as_secs()
+        );
+        assert_eq!(error(&answer), reason);
+        assert_eq!(take_refusals(), [format!("control: addfriend refused: {reason}")]);
+        assert_eq!(rig.commands.next_deadline(), None);
+        // A folder that comes after all offers nothing.
+        rig.answer(id, Ok(Outcome::Folder(calling_cards())));
+        assert_eq!(rig.calls(), []);
+    }
+
+    #[test]
+    fn addfriend_is_refused_when_the_simulator_changes_or_no_folder_comes() {
+        let mut rig = Rig::new();
+        take_refusals();
+        let (answer, _, _) = rig.asking_friendship_as(Origin::Operator);
+        rig.commands.simulator_changed();
+        let reason = "the avatar changed simulator while the inventory was being read";
+        assert_eq!(error(&answer), reason);
+        assert_eq!(take_refusals(), [format!("control: addfriend refused: {reason}")]);
+        assert_eq!(rig.commands.next_deadline(), None);
+        // The inventory answers with something that is no folder.
+        let (answer, id, _) = rig.asking_friendship_as(Origin::Operator);
+        rig.answer(id, Ok(Outcome::Items(Vec::new())));
+        let reason = "the inventory answered something else than a folder";
+        assert_eq!(error(&answer), reason);
+        assert_eq!(take_refusals(), [format!("control: addfriend refused: {reason}")]);
+        assert_eq!(rig.calls(), []);
+        assert_eq!(rig.commands.next_deadline(), None);
+    }
+
+    #[test]
+    fn addfriend_whose_folder_comes_too_late_for_the_session_offers_nothing() {
+        let mut rig = Rig::new();
+        take_refusals();
+        let (answer, id, _) = rig.asking_friendship_as(Origin::Operator);
+        rig.commands
+            .inventory_answer(id, Ok(Outcome::Folder(calling_cards())), None::<&mut FakeGrid>, rig.now);
+        assert_eq!(error(&answer), NOT_CONNECTED);
+        assert_eq!(take_refusals(), [format!("control: addfriend refused: {NOT_CONNECTED}")]);
+        // Out of the region, likewise.
+        let (answer, id, _) = rig.asking_friendship_as(Origin::Operator);
+        rig.grid.offline = true;
+        rig.answer(id, Ok(Outcome::Folder(calling_cards())));
+        assert_eq!(error(&answer), NOT_CONNECTED);
+        assert_eq!(take_refusals(), [format!("control: addfriend refused: {NOT_CONNECTED}")]);
+        assert_eq!(rig.calls(), []);
+        assert_eq!(rig.commands.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_handlers_addfriend_that_gets_no_folder_is_refused_in_the_log_as_today() {
+        let mut rig = Rig::new();
+        take_refusals();
+        let (answer, _, deadline) = rig.asking_friendship_as(Origin::Handler(Standing::Held));
+        rig.commands.tick(deadline + JOB_GRACE);
+        let reason = error(&answer);
+        assert!(reason.contains("which folder the offer goes into"), "{reason}");
+        // Unlike its search, the wait for its folder writes the refusal.
+        assert_eq!(take_refusals(), [format!("handler: addfriend refused: {reason}")]);
+    }
+
+    // ------------------------------------- the six commands that name one
+
+    /// The commands that name an avatar, each naming `to`, in this order.
+    fn the_six(to: &str) -> Vec<Request> {
+        vec![
+            Request::Im {
+                to: to.into(),
+                text: "hello".into(),
+                kind: ImType::Default,
+            },
+            Request::AskTp {
+                to: to.into(),
+                message: "may I?".into(),
+            },
+            Request::SendTp {
+                to: to.into(),
+                message: "come over".into(),
+            },
+            Request::AddFriend {
+                to: to.into(),
+                message: String::new(),
+            },
+            Request::Profile(to.into()),
+            Request::Group(crate::control::GroupRequest::Invite {
+                group: "Builders".into(),
+                avatar: to.into(),
+            }),
+        ]
+    }
+
+    impl Rig {
+        /// In `Builders`, with the right to invite into it.
+        fn in_builders() -> Rig {
+            use crate::groups::testing::{builders, member};
+            let mut rig = Rig::new();
+            let groups = vec![member(builders(), "Builders", russel_protocol::udp::messages::POWER_INVITE, true)];
+            rig.commands.groups_listed(groups, Some(&mut rig.grid), rig.now);
+            rig.commands.take_told();
+            rig
+        }
+
+        /// Nothing waits as a task, or for a name or a folder.
+        fn nothing_waits(&self) -> bool {
+            self.commands.tasks.is_empty() && self.commands.lookups.is_empty() && self.commands.folders.is_empty()
+        }
+    }
+
+    /// The one answer `answer` gets: its sender is gone with it.
+    fn answered_once(answer: &Receiver<Response>) -> Response {
+        let response = answer.try_recv().expect("an answer");
+        assert_eq!(answer.try_recv(), Err(mpsc::TryRecvError::Disconnected), "answered once");
+        response
+    }
+
+    #[test]
+    fn the_six_commands_end_with_the_session_at_each_of_their_waits() {
+        // At the search, all six.
+        let mut rig = Rig::in_builders();
+        let answers: Vec<_> = the_six("Jane Doe").into_iter().map(|request| rig.command(request)).collect();
+        rig.lookup("jane doe");
+        assert_eq!(rig.commands.tasks.len(), 6);
+        rig.commands.session_lost();
+        for answer in &answers {
+            assert_eq!(answered_once(answer), Response::Error(NOT_CONNECTED.into()));
+        }
+        assert!(rig.nothing_waits());
+        assert_eq!((rig.calls(), rig.grid.jobs.len()), (vec![], 0));
+        assert_eq!(rig.commands.next_deadline(), None);
+        // `addfriend` at its folder, `profile` at the grid's answer.
+        let mut rig = Rig::new();
+        let addfriend = rig.addfriend(&ann().to_string(), "");
+        let profile = rig.profile(&jane().to_string());
+        assert_eq!(rig.calls(), [Call::Profile(jane())]);
+        let (folder, _) = rig.job();
+        assert_eq!(rig.commands.tasks.len(), 1, "the profile waits with the listings");
+        rig.commands.session_lost();
+        assert_eq!(answered_once(&addfriend), Response::Error("the session was lost".into()));
+        assert_eq!(answered_once(&profile), Response::Error("the session was lost".into()));
+        assert!(rig.nothing_waits());
+        assert_eq!(rig.commands.next_deadline(), None);
+        rig.answer(folder, Ok(Outcome::Folder(calling_cards())));
+        assert_eq!(rig.calls(), []);
+    }
+
+    #[test]
+    fn the_six_commands_behind_one_search_go_on_in_the_order_they_were_given() {
+        let mut rig = Rig::in_builders();
+        let answers: Vec<_> = the_six("Jane Doe").into_iter().map(|request| rig.command(request)).collect();
+        let query = rig.lookup("jane doe");
+        assert_eq!(rig.found(query, &jane_found()), [sent_to_jane("hello")]);
+        let builders = crate::groups::testing::builders();
+        assert_eq!(
+            rig.calls(),
+            [
+                Call::Im(jane(), "hello".into()),
+                Call::RequestTp(jane(), "may I?".into()),
+                Call::OfferTp(jane(), "come over".into()),
+                Call::Profile(jane()),
+                Call::Invite(builders, jane()),
+            ]
+        );
+        rig.finds(inventory::ASSET_CALLING_CARD, calling_cards());
+        assert_eq!(rig.calls(), [Call::OfferFriendship(jane(), calling_cards(), FRIEND_TEXT.into())]);
+        rig.commands.profile_received(janes_profile(true));
+        rig.name_all();
+        rig.look();
+        let who = format!("Jane Doe <{}>", jane());
+        let [im, requesttp, sendtp, addfriend, profile, invite] = &answers[..] else {
+            panic!("six answers");
+        };
+        assert_eq!(answered_once(im), Response::Ok(Some(format!("sent to {who}"))));
+        assert_eq!(answered_once(requesttp), Response::Ok(Some(format!("asked {who} for a teleport"))));
+        assert_eq!(answered_once(sendtp), Response::Ok(Some(format!("offered {who} a teleport"))));
+        assert_eq!(answered_once(addfriend), Response::Ok(Some(format!("offered {who} friendship"))));
+        assert!(matches!(answered_once(profile), Response::Ok(Some(text)) if text.contains("\nname: Jane Doe\n")));
+        assert!(matches!(answered_once(invite), Response::Ok(Some(text)) if text.starts_with(&format!("invited {who} into"))));
+        assert!(rig.nothing_waits());
+        assert_eq!(rig.commands.next_deadline(), None);
     }
 }

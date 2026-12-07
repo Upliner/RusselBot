@@ -261,11 +261,8 @@ impl Commands {
                 if !group.may_invite() {
                     return Err(format!("the avatar may not invite into {}", group.words()));
                 }
-                let then = After::Invite {
-                    group: group.id,
-                    words: group.words(),
-                };
-                self.with_avatar(&avatar, then, reply, Some(grid), now)
+                let task = group_invite(self.mailbox.cx(), self.origin, group.id, group.words(), avatar, reply.clone());
+                Ok(self.begin_task(task))
             }
             GroupRequest::Chat { group, text } => {
                 let group = groups.named(&group).map_err(|e| e.to_string())?.clone();
@@ -347,15 +344,25 @@ impl Commands {
         Ok(Done::Parked)
     }
 
-    /// `group invite`, once the avatar is known: never the bot's own.
-    pub(super) fn invite<G: Grid>(&mut self, grid: &mut G, group: Uuid, words: &str, id: Uuid, name: &str) -> Result<Done, String> {
+    /// `group invite` of `origin`, once the avatar is known: never the
+    /// bot's own.
+    fn invite(
+        &mut self,
+        origin: Origin,
+        grid: Option<&mut (dyn Grid + '_)>,
+        group: Uuid,
+        words: &str,
+        id: Uuid,
+        name: &str,
+    ) -> Result<Done, String> {
+        let grid = grid.ok_or(NOT_CONNECTED)?;
         let who = whom(id, name);
         if id == grid.own_id() {
             return Err("the bot's own avatar cannot be invited into a group".to_string());
         }
         grid.invite_to_group(group, id, Instant::now())?;
-        if !self.origin.quiet() {
-            self.tell(format!("{}: group invite {who} into {words}: sent", self.origin.tag()));
+        if !origin.quiet() {
+            self.tell(format!("{}: group invite {who} into {words}: sent", origin.tag()));
         }
         yes_answer(format!(
             "invited {who} into {words}; the grid does not report whether the invitation arrived"
@@ -900,6 +907,9 @@ impl Commands {
             self.origin = Origin::Operator;
             self.via = Interface::Ctl;
             finish(early.origin, command, done, &early.reply);
+            // A `group invite` begun here looks for its avatar now, before
+            // the next command does anything.
+            self.run(grid.as_deref_mut(), now);
         }
         self.group.fresh = false;
     }
@@ -1591,3 +1601,10 @@ impl Commands {
 
 #[cfg(test)]
 mod tests;
+
+/// `group invite`: the avatar, then the invitation into `group`, named
+/// `words`, whose right to invite into has been checked.
+async fn group_invite(cx: rt::Cx<ForCommands>, origin: Origin, group: Uuid, words: String, to: String, reply: Sender<Response>) {
+    let then: WithAvatar = Box::new(move |lent, id, name| lent.commands.invite(origin, lent.grid.as_deref_mut(), group, &words, id, &name));
+    named(cx, origin, "group invite", to, reply, then).await;
+}
