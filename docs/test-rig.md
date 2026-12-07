@@ -2944,3 +2944,35 @@ four and the rate limit through a bot on a stand-in for the simulator.
 694, not by a worn object. The run rezzed nothing and left the boxes and
 the seat in `Target`; the bot's rules end as the config has them, and
 nothing is saved. Nothing of this has been tried on Second Life.
+
+## Tests with is
+
+Run on 2026-12-07 after `is null`, `is not null` and `is` with a type
+were added to filters and the short form of `perms` was changed to use
+`is null` (`add-presence-test`), with the debug build. The config was that
+of item 1 with the seat `Seat`, `socket = true` and the startup script
+`persist cfg cfg`, and no `[perms]` tables. `asker.py as=alt name="Alt
+box"` rezzed two boxes of `Rig Alt` beside the two asker boxes of `Rig
+Owner` left in `Target`, on the same channels, and `asker.py 1 nobox`
+logged `Rig Owner` in once before the bot started. `ctl` is `rslbot ctl`
+on the run's own socket.
+
+| # | Inject | Expected | Result (2026-12-07, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 717 | `handler objs event im`, `filter add '$ev.sender' is not Avatar`, `action say not an avatar: '$ev.text'`, `enable`; `handler avs` the same with `is Avatar` and `say an avatar: ...`; `say /79 im hello`; `listen.py 6 im=1 text=howdy` | The boxes' messages answered by `objs` only, `Rig Owner`'s by `avs` only (scenarios "Which sort of sender" and "Not that sort") | Pass: `handler objs: test 1: $ev.sender is not Avatar`, and `show` gives it back so; `handler objs: acting on im:object` twice, for `Asker box 2` of `Rig Owner` and `Alt box 2` of `Rig Alt`, and `Sit Bot: not an avatar: hello` twice; then `handler avs: acting on im:avatar` and `Sit Bot: an avatar: howdy`, and nothing of `objs` |
+| 718 | The bot restarted, so that it knows no names; `handler named event im:avatar`, `filter add '$ev.sender.display_name' is not null`, `action say hello '$ev.sender.display_name'`, `enable`; `listen.py 6 im=1 text=first as=alt`; the same with `text=second` | The first message of `Rig Alt`, whose display name the bot does not know yet, passes no test and gives no firing up; once the bot knows the name, `named` answers with it (scenario "A name the bot knows") | Pass: for `first` only `im [im] Rig Alt (Rig Alt): first`, no line of `named` and no `gave up`; for `second` `handler named: acting on im:avatar` and `Sit Bot: hello Rig Alt`. Before the restart `Rig Owner`'s name was known and `named` answered `hello Rig Owner` at once |
+| 719 | `handler bad event im`; `filter add '$ev.sender.owner' is missing`; `filter add '$ev.sender.owner' not is null`; `filter add '$ev.sender.owner' == null`, an action and `enable` | Each refused with its hint: the first two when the test is added, `== null` at `enable` | Pass, status 1 each: `` `missing`: `is` takes `null` or a type written out, one of `Avatar`, `Object`, `System` and `Group` ``; `` `not is` is no operator: `not` comes after `is`, as in `$ev.sender.owner is not null` ``; `== null` added as test 1 and `enable` answered `` test 1 of `bad`: an absent value is tested with `is null` and `is not null`, as in `$ev.sender.owner is null`: `null` stands after `is` and `is not` only ``, the handler left disabled |
+| 720 | `perms autoaccept anim all`; `perms revoke anim "Rig Alt"`; `handler accept-script show`; `say /78 ask 16`; `perms waiting`; `decline anim` | The exception's entry with `is null`; the box of `Rig Owner` accepted, the box of `Rig Alt` waiting ("Revoked under all" for a script permission) | Pass: `anim: Rig Alt is not auto-accepted any more (an exception to \`all\`)`; entry 4 of `accept-script` is `$ev.permissions not contains anim or $ev.sender.person is null or $ev.sender.person not in except-anim`; `permission request (anim) from Alt box <uuid> of Rig Alt <uuid>: waits; \`rslbot ctl accept anim\` accepts it`, and `handler accept-script: permission request (anim) from Asker box <uuid> of Rig Owner <uuid>: accepted` with `granted: 16` from the box; `perms waiting` lists the `Alt box` request, which `decline anim` declined |
+| 721 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-presence-test --strict` | All pass | Pass: 2485 tests in the default build, 1 of them ignored (2461 before the change, item 716): 22 in `scripted/tests/is.rs`, and 2 more in `scripted/tests/autoaccept.rs`; 711 in `russel-handlers`; 108, 126 and 126 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy` |
+
+Not covered on this rig: an object whose owner the simulator does not
+confirm, which is the case the change lets through beside an avatar
+exception (OpenSim answers every `RequestObjectPropertiesFamily` of the
+boxes with their owner); an object a group owns; an inviter the grid does
+not find; `$ev.party is Group` of a group's fee (Groups V2 sends none);
+the grid's own message for `is System`; and a text box answered with the
+empty text. All of these are unit-tested, the unconfirmed owner, the
+group's object and the inviter also through a bot on a stand-in for the
+simulator. The run rezzed the two boxes of `Rig Alt` and deleted them at
+its end, leaving the asker boxes of `Rig Owner` and the seat in `Target`;
+nothing is saved. Nothing of this has been tried on Second Life.
