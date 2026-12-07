@@ -3442,3 +3442,81 @@ answers the commands that wait on it, a `touch` decided by the
 restrictions in force when its object is described, and what a handler's
 and the page's commands write. Nothing of this has been tried on Second
 Life.
+
+## The groups on the runtime
+
+Run on 2026-12-07 after the `group` commands and `accept group` moved onto
+the runtime of the bot's own (`move-group-commands`), with the debug build
+on a fresh simulator started on a pipe, the money module enabled. The
+simulator being new, `Rig Owner` made the groups again with `group.py
+create`: `Builders` (open, free), `Dancers` (open, L$250), `Fishers`
+(open, L$900), `Closed` (closed, free) and `Free` (open, free). `ctl` is
+`rslbot ctl` on the run's own socket.
+
+Items 800 to 810 ran on one bot of this build: the config `login_url`,
+`user`, `password`, `region = "Target"`, `position = [128.0, 128.0,
+25.0]`, `socket = true`, `[web]` on 127.0.0.1 without a password, the
+four log files, `[payments]` with `limit = 1000` and `perms = ["ctl",
+"web"]`, and as startup script the handler `door` of [Handlers for group
+chat](#handlers-for-group-chat). Free groups stand in for `Dancers` where
+the rows of before left and joined it free: `Free` in items 808 and 812.
+
+Items 811 and 812 each ran on two more bots, one of this build and one of
+the commit before the change (`0aa5fc0`, built in a worktree of its own),
+each started fresh, with `perms = ["ctl"]`, no handlers and fresh log
+files. Before each, the avatar was in `Builders` alone (`group.py eject
+Free`) and `rigmoney set Sit Bot 1000` gave it its L$1000. The startup
+script (the UUIDs of `Fishers`, `Free` and `Dancers` written out):
+
+```toml
+startup = '''
+group list
+group info Builders
+group info <Fishers>
+group join <Free>
+group join <Dancers> --pay 250
+group activate Dancers
+group chat Builders first line of the script
+group chat Builders second line of the script
+group leave Free
+group leave Dancers
+spawn group join <Free>
+say ready
+'''
+```
+
+| # | Inject | Expected | Result (2026-12-07, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 798 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate move-group-commands --strict` | All pass; the default build runs the 2689 tests of before and the new ones; no `unsafe` and no new dependency | Pass: 2715 tests pass and 1 is ignored: 126 in `russel-bot`, 1207 in `russel-core` (1181 before; 24 written first against the code as it was, and passing there, 23 in `commands/group/tests.rs` and 1 in `bot.rs`, and 2 after the move, in `commands/group/tests.rs`), 779 in `russel-handlers`, 385 in `russel-protocol`, 93 in `russel-web` and 125 in `russel-xmpp`. 108, 117 and 119 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy` (`cargo clippy -p russel-core` alone has the one of `bot.rs` it had before); `Cargo.lock` unchanged |
+| 799 | `git diff` against `0aa5fc0` | No line of a test of before changed in `russel-core`, `russel-handlers`, `russel-web` or `russel-xmpp`; `README.md`, `rt.rs` and `openspec/specs` untouched | Pass: the test modules gain the new tests at their ends and lose no line; under `crates/` only `bot.rs`, `commands.rs`, `commands/group.rs`, `commands/group/tests.rs` and `commands/pay.rs` changed, the last in `pay_fee` alone (it takes the origin and the interface of the command it pays for). The `via` of `Commands`, which nothing read any more, is gone |
+| 800 | Items 317 to 320: the start; `group.py invite Builders`, `ctl group invitations`, `ctl perms status`; `ctl accept group builders`, `ctl group list`; `ctl group activate Builders`, `ctl group info Builders` | As those rows | Pass: `groups: the grid lists 0 groups of the avatar; no group is active` and an empty list; the invitation waiting with `rslbot ctl accept group <uuid>`, its line in `group invitations`, `group: none` and the `waiting:` line; `control: accept group: invitation from Rig Owner <...aa> into "Builders" <...>: sent`, the list, then `...: confirmed` and `joined "Builders" <...>, invited by Rig Owner <...aa>`, Builders `active,notices`; `... is the active group now, with the title "Member of Builders"` and the profile lines, `members: 1`, `member: yes` |
+| 801 | Items 321 and 322: `group.py listen 20`; `ctl group chat Builders hello from the bot`, then `second line`; `group.py as=alt join <Builders>`, `as=alt say Builders anyone around?`, then `hello` | As those rows | Pass: `groups: entering the chat session of "Builders" <...>`, a second later `in the chat session`, then `control: group chat in "Builders" <...>: sent` for each line; the listener printed the first `(first line, as an event)` and the second plain; two `chat_out` rows and two `chat` rows of `Rig Alt`, nothing said back |
+| 802 | Items 325 and 326: `ctl group join Dancers`; `ctl group join <Dancers>`; `--pay 100`; `--pay 300`; `ctl group join <Fishers> --pay 900`; `<Closed>`; `<Dancers>` | As those rows | Pass: `a group is joined by its UUID, not "Dancers"` as a bad command; `costs L$250; give --pay 250`; `more than the L$100 of --pay`; `ctl: join, paying L$250 to the group "Dancers" <...>: sent, counted against the limit (left: L$750)`, the report, the list and `ctl: group join ...: confirmed`, answered `joined "Dancers" <...>; paid L$250, the balance is L$750` (the report came before the list this time); a `paid` row `250 750 250 1004 <Dancers>`; `the avatar has L$750, less than L$900`; `takes an invitation: its enrollment is closed`; `the avatar is in "Dancers" <...> already`, each with its `control: group join refused:` line |
+| 803 | Items 327 to 330 and the first half of 697: `ctl perms autoaccept group "Rig Owner"`, `group.py invite Free`; `ctl perms revoke group all`, `group.py invite Closed`, `ctl decline group closed`; `group.py eject Builders`; `ctl group invite Free "Rig Alt"`; `ctl group chat Nonexistent hi` | As those rows | Pass: `handler accept-group: acting on request:group`, `groups: the avatar is in "Free" <...> now`, `handler accept-group: invitation from Rig Owner <...aa> into "Free" <...>: accepted`; the invitation into `Closed` waits, is listed and declined (`control: decline group: ...: declined`), none listed after; the ejection's instant message and `groups: the avatar is no longer in "Builders" <...>`, the list with Dancers and Free; `the avatar may not invite into "Free" <...>`; `the avatar is in no group named "Nonexistent"` |
+| 804 | Item 331: `ctl quit`, start again; `ctl group list` | As that row | Pass: `groups: the grid lists 2 groups of the avatar; no group is active`, Builders and Free |
+| 805 | Items 332 and 333 at `/#groups`: an invitation into `Closed` waiting, `group.py say Free 'hello <b>bold</b> & co'` and a notice in Free with two lines; `hi from the page` and Enter; "Info"; "Reject"; 360 px wide; "Activate" on Dancers | As those rows | Pass: the tab marked `An invitation waits`, the row with "Accept" and "Reject", Free `active`; the markup as text, the notice set apart with its two lines; the line as the avatar's own and a `chat_out` row, with `control: group chat in "Free" <...>: sent`; the info with `Title: Member of Free`; the row and the mark gone, `control: decline group: ...: declined`; page width 360; Dancers marked active and `control: group activate "Dancers" <...>: the active group now` |
+| 806 | Item 335: "Leave" on Dancers, Escape; "Leave", "Cancel"; "Leave" and the dialog's "Leave" | As that row | Pass: the dialog names Dancers and its UUID, says joining again may take an invitation or a fee, "Cancel" focused; no `group leave` line until the dialog's "Leave", then `control: group leave "Dancers" <...>: sent`, the drop and `...: confirmed` in the same second; Dancers kept by its name as `not a member`, without "Leave" |
+| 807 | Items 338 to 340: `ctl group chat Builders before leaving`, `ctl group leave Builders` and at once `ctl group list`; `group.py say Builders said after the leave`, `ctl group join <Builders>`, `ctl group chat Builders back again`; `ctl group leave Build`, `<a UUID of no group>`, `ctl group leave` | As those rows | Pass: `left "Builders" <...>` and the list without Builders and nothing `active`; no row for the line said after the leave; `joined "Builders" <...>` and `entering the chat session` anew, then `in the chat session`; `the avatar is in no group named "Build"`, `the avatar is not in the group <uuid>`, `` `group leave` takes a group ``, status 1 each |
+| 808 | Items 341 to 343: `ctl rlv mode on`, `ctl rlv cmd @setgroup=n`, `ctl group activate none`, `ctl group leave Free`, `ctl rlv reset`; `ctl group join <Free> && ctl group activate Free` seven seconds after it; three rounds of `group join <Free>`, `group activate Free`, `group leave Free` with no pause | As those rows | Pass: `refused by RLV: setgroup, held by the operator`, the leave carried out; joined and activated; each command of the three rounds answered as carried out, the joins, activations and leaves logged as `sent` and `confirmed` within the second they were given, and `group list` 8 s later without Free and with nothing active, as on the grid |
+| 809 | Item 622: `group.py listen 22`; `listen.py 10 as=alt say=3 'text=!group'` | As that row | Pass: `handler door: acting on chat:say`, `groups: entering the chat session of "Builders" <...>`, `in the chat session` and `group [chat_out] Builders: Sit Bot (Sit Bot): somebody asked for the group`; the listener printed it `(first line, as an event)`; no `control:` line for it |
+| 810 | The rest of item 697: items 318 and 319 with `accept-group` made by item 803 | As that row | Pass: `accept-group` in `handler list`; with nothing auto-accepted the invitation into `Builders` waits, `group: none`, and `accept group builders` answers `joined "Builders" <...>, invited by Rig Owner <...aa>` |
+| 811 | The script above on a bot of this build and on one of the build before | The same lines of the script's commands in the same order; the group and transactions files the same but for their times | Pass: the same 87 lines from the login on, but for the circuit code and for one line, `groups: the active group is "Free" <...> now`, which the grid sends in its own time, before the list on one build and after it on the other. On both: `line 4 answered: joined "Free" <...>`, the fee `sent`, the list, `confirmed` and `line 5 answered: joined "Dancers" <...>; the fee of L$250 counts as paid, as the grid has not reported it yet`, the report after it; `entering` and `in the chat session of "Builders"` once for the two lines; `line 11 answered: spawned`, `said on channel 0: ready`, `the script is done`, then the spawned join `confirmed`. The two `chat_out` rows and the `paid` row of L$250 the same but for the time |
+| 812 | On each of those bots after the script, the avatar in `Free` by the spawned join: three rounds of `ctl group join <Free>`, `ctl group activate Free` and `ctl group leave Free` with no pause | The same answers on both | Pass: the same nine answers and statuses: `the avatar is in "Free" <...> already` (status 1) first, then activated, left, and twice joined, activated, left; the same 21 log lines in the same order |
+
+The simulator was stopped after the run, and its groups with it.
+
+Not covered on this rig: a grid that does not list the groups or does not
+answer for the active group (the rig answers each within the second); a
+join or a leave the grid refuses (OpenSim refuses neither: items 345 and
+346 met them on Second Life); an invitation with a fee and a fee the grid
+fails (Groups V2 offers none and takes the fee whenever it lets an avatar
+join); a session the grid does not let the avatar into (OpenSim lets the
+avatar into every session of its groups); a session lost while a command
+waits (each is answered before a kick can come); and an ejection the grid
+does not tell of, which is Second Life's (item 344). All of these are
+unit-tested: each wait of the `group` commands and of `accept group`
+ended by each of its ends, a session lost at every wait, the order in
+which one list, one profile, one deadline or one lost session answers the
+commands that wait on it, the lines that wait for a session said or
+refused in the order they were given, and what a handler's and the page's
+commands write. Nothing of this has been tried on Second Life.

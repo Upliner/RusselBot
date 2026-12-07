@@ -4799,6 +4799,36 @@ mod tests {
     }
 
     #[test]
+    fn a_spawned_group_command_is_refused_at_once_or_answered_spawned() {
+        // Scenarios "Refused at once" and "A command that waits" of
+        // "Answer of a spawned command", for the `group` commands.
+        use crate::groups::testing::{dancers, profile};
+        use commands::testing::Call;
+        let (mut bot, _got) = recorded_by(full(), &[]);
+        let builders = in_builders(&mut bot);
+        asked(&mut bot);
+        // A group the avatar is not in.
+        let reason = refused(&mut bot, &format!("spawn\tgroup\tleave\t{dancers}", dancers = dancers()));
+        assert_eq!(reason, refused(&mut bot, &format!("group\tleave\t{}", dancers())));
+        assert!(reason.contains("not in the group"), "{reason}");
+        // A group with closed enrollment, whose profile the bot has.
+        let club = Uuid::from_bytes([0xC1; 16]);
+        let answer = send(&mut bot, &format!("group\tjoin\t{club}"));
+        assert_eq!(asked(&mut bot), [Call::GroupProfile(club)]);
+        hear(&mut bot, SessionEvent::GroupProfile(profile(club, "Club", 0, false)));
+        let Ok(Response::Error(first)) = answer.try_recv() else {
+            panic!("a refusal")
+        };
+        let reason = refused(&mut bot, &format!("spawn\tgroup\tjoin\t{club}"));
+        assert_eq!(reason, first);
+        assert!(reason.contains("takes an invitation"), "{reason}");
+        assert_eq!(asked(&mut bot), []);
+        // One that waits for the grid: spawned, and carried out.
+        assert_eq!(ok(&mut bot, "spawn\tgroup\tactivate\tBuilders"), "spawned");
+        assert_eq!(asked(&mut bot), [Call::Activate(builders)]);
+    }
+
+    #[test]
     fn a_spawned_attach_is_refused_at_once_or_answered_spawned() {
         // Scenarios "Refused at once" and "A command that waits" of
         // "Answer of a spawned command", for a command that asks the

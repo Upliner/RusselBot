@@ -793,10 +793,11 @@ enum Restore {
 
 /// Carries out commands. Lives as long as the bot, across sessions.
 ///
-/// A command that waits is a task of the runtime (`tasks`), or one that
-/// has not moved yet, parked in a table of its own until what it waits
-/// for comes: the groups, with the fee of a group, and the requests. The
-/// entry points that end a wait drive the tasks.
+/// A command that waits is a task of the runtime (`tasks`). What has not
+/// moved yet waits in a table of its own until what it waits for comes:
+/// the requests that wait to know who is behind them, the invitations
+/// among them, and the fee of a group, which outlives the command that
+/// paid it. The entry points that end a wait drive the tasks.
 pub struct Commands {
     /// The channel `//` stands for.
     last_channel: i32,
@@ -860,8 +861,12 @@ pub struct Commands {
     /// their turns in `scanning`, `avatar_scans`, `friend_lists` and
     /// `profiles`; `touch`, which waits for its object to be described in
     /// `looking` and for the touch the simulator connection holds in
-    /// `touches`; and `pay`, `prices` and `payees`, which wait in the
-    /// places of `money`.
+    /// `touches`; `pay`, `prices` and `payees`, which wait in the
+    /// places of `money`; and the `group` commands and `accept group`,
+    /// which wait in the tables of `group` for the grid to list the
+    /// avatar's groups, to name the active group, to answer for a
+    /// profile, to name a founder, to bear out a join or a leave and to
+    /// let the avatar into a chat session.
     tasks: Vec<Task>,
     mailbox: rt::Mailbox<ForCommands>,
     /// The tasks are being driven: a call that would drive them in the
@@ -926,8 +931,6 @@ pub struct Commands {
     group: group::GroupState,
     /// The dialogs scripts have shown the avatar.
     dialogs: crate::dialogs::Dialogs,
-    /// The interface the command being carried out came through.
-    via: crate::payments::Interface,
     /// The lines `tell` wrote.
     #[cfg(any(test, feature = "testing"))]
     told: Vec<String>,
@@ -1053,7 +1056,6 @@ impl Commands {
             money: pay::Money::default(),
             group: group::GroupState::default(),
             dialogs: crate::dialogs::Dialogs::default(),
-            via: crate::payments::Interface::Ctl,
             #[cfg(any(test, feature = "testing"))]
             told: Vec::new(),
         }
@@ -1143,7 +1145,6 @@ impl Commands {
         now: Instant,
     ) -> Option<SentIm> {
         self.origin = origin;
-        self.via = via;
         let command = request.name();
         let done =
             match request {
@@ -1171,15 +1172,21 @@ impl Commands {
                 Request::Tp(args) => Ok(self.begin_task(tp(self.mailbox.cx(), origin, args, reply.clone()))),
                 Request::AskTp { to, message } => check_length(&message, MAX_TEXT)
                     .map(|()| self.begin_task(requesttp(self.mailbox.cx(), origin, to, message, reply.clone()))),
-                Request::Accept { kind, who, pay } if kind == "group" => {
-                    self.accept_group(who.as_deref(), pay, &reply, grid.as_deref_mut(), now)
-                }
+                Request::Accept { kind, who, pay } if kind == "group" => Ok(self.begin_task(group::accept_group(
+                    self.mailbox.cx(),
+                    origin,
+                    via,
+                    command,
+                    who,
+                    pay,
+                    reply.clone(),
+                ))),
                 Request::Accept { kind, who, .. } => self.accept_command(&kind, who.as_deref(), &reply, grid.as_deref_mut(), now),
                 Request::Decline { kind, who } if kind == "group" => self.decline_group(who.as_deref(), grid.as_deref_mut(), now),
                 Request::Decline { kind, who } => self.decline_command(&kind, who.as_deref(), &reply, grid.as_deref_mut(), now),
                 Request::AddFriend { to, message } => check_length(&message, MAX_TEXT)
                     .map(|()| self.begin_task(addfriend(self.mailbox.cx(), origin, to, message, reply.clone()))),
-                Request::Group(request) => self.group_command(request, &reply, grid.as_deref_mut(), now),
+                Request::Group(request) => Ok(self.begin_task(group::group(self.mailbox.cx(), origin, via, request, reply.clone()))),
                 Request::Dialog(request) => self.dialog_command(request, grid.as_deref_mut(), now),
                 Request::Perms(request) => self.perms(request),
                 Request::SendTp { to, message } => check_length(&message, MAX_OFFER_TEXT)
@@ -1212,7 +1219,6 @@ impl Commands {
             };
         finish(origin, command, done, &reply);
         self.origin = Origin::Operator;
-        self.via = crate::payments::Interface::Ctl;
         self.run(grid, now);
         // Only the `im` begun here can have gone out in this call: a wait
         // for a name ends as found in `avatars_found` alone.

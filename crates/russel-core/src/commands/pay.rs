@@ -1639,15 +1639,17 @@ impl Commands {
     // ------------------------------------------------------- group fees
 
     /// Pays `fee` to `group` by sending the join or the acceptance `how`
-    /// names, with every check of a payment first. Errors refuse it, and
-    /// nothing is sent then.
+    /// names, with every check of a payment first, as a payment of
+    /// `origin`'s through `via`. Errors refuse it, and nothing is sent
+    /// then.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn pay_fee<G: Grid>(
+    pub(super) fn pay_fee<G: Grid + ?Sized>(
         &mut self,
         fee: u32,
         group: Uuid,
         name: &str,
         how: FeeFor,
+        origin: Origin,
         via: Interface,
         grid: &mut G,
         now: Instant,
@@ -1680,7 +1682,7 @@ impl Commands {
         let in_flight = self.send_payment(&mut payment, grid, now)?;
         self.money.pay = Some(Place::Fee(Fee {
             payment,
-            origin: self.origin,
+            origin,
             in_flight,
             deadline: now + CONFIRM_LIMIT,
         }));

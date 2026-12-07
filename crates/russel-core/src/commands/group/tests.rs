@@ -1898,3 +1898,1827 @@ fn a_fee_while_a_handlers_payment_waits_is_refused() {
     let reason = error(&join);
     assert!(reason.contains("under way"), "{reason}");
 }
+
+// ======================================================================
+// The waits as they were found before the commands moved onto the
+// runtime: each way each wait can end, with its answer, its lines, what
+// the grid was asked and what `next_deadline` names.
+
+/// A group as the operator log and the answers name it.
+fn words(id: Uuid, name: &str) -> String {
+    format!("\"{name}\" <{id}>")
+}
+
+/// The answer a command was given, as `Ok` of its text or `Err` of the
+/// reason; a panic when there is none.
+fn outcome(answer: &Receiver<Response>) -> Result<String, String> {
+    match answer.try_recv() {
+        Ok(Response::Ok(text)) => Ok(text.unwrap_or_default()),
+        Ok(Response::Error(reason)) => Err(reason),
+        other => panic!("expected an answer, got {other:?}"),
+    }
+}
+
+/// A command dropped without an answer.
+fn dropped(answer: &Receiver<Response>) {
+    assert_eq!(answer.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+}
+
+impl Rig {
+    /// The refusals written to the operator log since the last call.
+    fn refusals(&mut self) -> Vec<String> {
+        crate::commands::take_refusals()
+    }
+
+    fn deadline(&self) -> Option<Instant> {
+        self.commands.next_deadline()
+    }
+
+    /// When `next_deadline` names, in seconds from `from`.
+    fn due_in(&self, from: Instant) -> Option<u64> {
+        self.deadline().map(|at| at.duration_since(from).as_secs())
+    }
+
+    /// The grid lists the groups, and the bot is handed no grid.
+    fn list_without_grid(&mut self, groups: Vec<Membership>) {
+        self.commands.groups_listed(groups, None::<&mut FakeGrid>, self.now);
+    }
+
+    fn lose(&mut self) {
+        self.commands.session_lost();
+    }
+
+    /// Nothing written or asked since the last look.
+    fn quiet(&mut self) {
+        assert_eq!(self.told(), Vec::<String>::new());
+        assert_eq!(self.refusals(), Vec::<String>::new());
+        assert_eq!(self.calls(), []);
+    }
+}
+
+// --------------------------------------------------- the wait for the list
+
+/// The command of an `Early`: a line, or `group invite` of Jane Doe,
+/// whose name has a space.
+fn early_request(line: &str) -> Request {
+    match line {
+        "group invite Builders Jane Doe" => Request::Group(GroupRequest::Invite {
+            group: "Builders".into(),
+            avatar: "Jane Doe".into(),
+        }),
+        line => Request::decode(line.replace(' ', "\t").as_bytes()).unwrap(),
+    }
+}
+
+/// A command given before the list, and what it does once the list is
+/// there: what the grid is asked, the lines, its answer (`None` while it
+/// waits) and in how many seconds from the list `next_deadline` falls.
+struct Early {
+    line: String,
+    name: &'static str,
+    calls: Vec<Call>,
+    told: Vec<String>,
+    answer: Option<Result<String, String>>,
+    due: Option<u64>,
+}
+
+fn early_ones() -> Vec<Early> {
+    let listed = format!(
+        "{}\tactive,invite,notices\tBuilders\n{}\tnotices\tDancers\n{}\tinvite\tNight Owls",
+        builders(),
+        dancers(),
+        night_owls()
+    );
+    vec![
+        Early {
+            line: "group list".into(),
+            name: "group list",
+            calls: vec![],
+            told: vec![],
+            answer: Some(Ok(listed)),
+            due: None,
+        },
+        Early {
+            line: "group activate Dancers".into(),
+            name: "group activate",
+            calls: vec![Call::Activate(dancers())],
+            told: vec![],
+            answer: None,
+            due: Some(10),
+        },
+        Early {
+            line: "group invite Builders Jane Doe".into(),
+            name: "group invite",
+            calls: vec![Call::Find(Uuid::from_u128(1), "jane doe".into())],
+            told: vec![],
+            answer: None,
+            due: Some(10),
+        },
+        Early {
+            line: "group chat Builders hello".into(),
+            name: "group chat",
+            calls: vec![Call::StartSession(builders())],
+            told: vec![format!("groups: entering the chat session of {}", words(builders(), "Builders"))],
+            answer: None,
+            due: Some(10),
+        },
+        Early {
+            line: "group info Dancers".into(),
+            name: "group info",
+            calls: vec![Call::GroupProfile(dancers())],
+            told: vec![],
+            answer: None,
+            due: Some(10),
+        },
+        Early {
+            line: format!("group join {}", fishers()),
+            name: "group join",
+            calls: vec![Call::GroupProfile(fishers())],
+            told: vec![],
+            answer: None,
+            due: Some(10),
+        },
+        Early {
+            line: "group leave Dancers".into(),
+            name: "group leave",
+            calls: vec![Call::Leave(dancers())],
+            told: vec![format!("control: group leave {}: sent", words(dancers(), "Dancers"))],
+            answer: None,
+            due: Some(15),
+        },
+    ]
+}
+
+/// The usual groups announced, as the first list writes them.
+fn first_list_told() -> String {
+    format!(
+        "groups: the grid lists 3 groups of the avatar; the active group is {}",
+        words(builders(), "Builders")
+    )
+}
+
+#[test]
+fn each_command_given_before_the_list_is_carried_out_or_refused_by_how_the_wait_ends() {
+    for early in early_ones() {
+        let line = early.line.as_str();
+        let request = || early_request(line);
+        // The list comes.
+        let mut rig = Rig::new();
+        rig.commands.active_group(builders(), "", "Builders");
+        rig.refusals();
+        let t0 = rig.now;
+        let answer = rig.run(request());
+        waits(&answer);
+        rig.quiet();
+        assert_eq!(rig.due_in(t0), Some(10), "{line}");
+        rig.advance(1);
+        waits(&answer);
+        rig.quiet();
+        let t1 = rig.now;
+        rig.list(usual());
+        assert_eq!(rig.calls(), early.calls, "{line}");
+        let mut told = vec![first_list_told()];
+        told.extend(early.told.clone());
+        assert_eq!(rig.told(), told, "{line}");
+        assert_eq!(rig.refusals(), Vec::<String>::new(), "{line}");
+        match &early.answer {
+            None => waits(&answer),
+            Some(wanted) => assert_eq!(&outcome(&answer), wanted, "{line}"),
+        }
+        assert_eq!(rig.due_in(t1), early.due, "{line}");
+
+        // The list comes, and the bot is handed no grid.
+        let mut rig = Rig::new();
+        rig.refusals();
+        let answer = rig.run(request());
+        rig.list_without_grid(usual());
+        assert_eq!(outcome(&answer), Err(NOT_CONNECTED.to_string()), "{line}");
+        assert_eq!(
+            rig.refusals(),
+            [format!("control: {} refused: {NOT_CONNECTED}", early.name)],
+            "{line}"
+        );
+        assert_eq!(rig.calls(), [], "{line}");
+        assert_eq!(rig.deadline(), None, "{line}");
+
+        // The session is lost.
+        let mut rig = Rig::new();
+        rig.refusals();
+        let answer = rig.run(request());
+        rig.lose();
+        assert_eq!(outcome(&answer), Err(NOT_CONNECTED.to_string()), "{line}");
+        assert_eq!(
+            rig.refusals(),
+            [format!("control: {} refused: {NOT_CONNECTED}", early.name)],
+            "{line}"
+        );
+        assert_eq!(rig.told(), Vec::<String>::new(), "{line}");
+        assert_eq!(rig.deadline(), None, "{line}");
+
+        // No list comes.
+        let mut rig = Rig::new();
+        rig.refusals();
+        let answer = rig.run(request());
+        rig.advance(9);
+        waits(&answer);
+        rig.advance(1);
+        let reason = "the grid has not told the avatar's groups within 10 s".to_string();
+        assert_eq!(outcome(&answer), Err(reason.clone()), "{line}");
+        assert_eq!(rig.refusals(), [format!("control: {} refused: {reason}", early.name)], "{line}");
+        assert_eq!(rig.told(), Vec::<String>::new(), "{line}");
+        assert_eq!(rig.calls(), [], "{line}");
+        assert_eq!(rig.deadline(), None, "{line}");
+    }
+    // `group invitations` waits for nothing.
+    let mut rig = Rig::new();
+    assert_eq!(outcome(&rig.line("group invitations")), Ok(String::new()));
+    rig.quiet();
+    assert_eq!(rig.deadline(), None);
+}
+
+// --------------------------------------------------------- the activation
+
+#[test]
+fn an_activation_ends_by_its_group_named_by_none_by_the_time_or_by_the_session() {
+    let dancers_words = words(dancers(), "Dancers");
+    // Confirmed by the grid naming its group, not by its naming another.
+    let mut rig = Rig::listed();
+    rig.refusals();
+    let t0 = rig.now;
+    let answer = rig.line("group activate Dancers");
+    assert_eq!(rig.calls(), [Call::Activate(dancers())]);
+    assert_eq!(rig.due_in(t0), Some(10));
+    rig.quiet();
+    rig.commands.active_group(night_owls(), "", "Night Owls");
+    waits(&answer);
+    assert_eq!(
+        rig.told(),
+        [format!("groups: the active group is {} now", words(night_owls(), "Night Owls"))]
+    );
+    rig.commands.active_group(dancers(), "", "Dancers");
+    assert_eq!(
+        outcome(&answer),
+        Ok(format!("{dancers_words} is the active group now, without a title"))
+    );
+    assert_eq!(
+        rig.told(),
+        [format!("control: group activate {dancers_words}: the active group now")]
+    );
+    assert_eq!(rig.deadline(), None);
+    rig.quiet();
+
+    // `none`.
+    let answer = rig.line("group activate none");
+    assert_eq!(rig.calls(), [Call::Activate(Uuid::nil())]);
+    rig.commands.active_group(Uuid::nil(), "", "");
+    assert_eq!(outcome(&answer), Ok("no group is active now".to_string()));
+    assert_eq!(rig.told(), ["control: group activate no group: the active group now"]);
+
+    // Not confirmed in time.
+    let t0 = rig.now;
+    let answer = rig.line("group activate Dancers");
+    rig.calls();
+    rig.advance(9);
+    waits(&answer);
+    rig.advance(1);
+    assert_eq!(
+        outcome(&answer),
+        Err(format!("the grid has not confirmed within 10 s that {dancers_words} is active"))
+    );
+    assert_eq!(rig.told(), [format!("control: group activate {dancers_words}: not confirmed")]);
+    assert_eq!(rig.refusals(), Vec::<String>::new());
+    assert_eq!(rig.deadline(), None);
+    assert!(rig.now >= t0);
+
+    // Under way when the session is lost.
+    let answer = rig.line("group activate Dancers");
+    rig.calls();
+    rig.lose();
+    assert_eq!(outcome(&answer), Err("the session was lost".to_string()));
+    assert_eq!(rig.refusals(), ["control: group activate refused: the session was lost"]);
+    assert_eq!(rig.told(), Vec::<String>::new());
+    assert_eq!(rig.deadline(), None);
+
+    // Two for one group, answered by one answer of the grid.
+    let mut rig = Rig::listed();
+    let first = rig.line("group activate Dancers");
+    let second = rig.line("group activate dancers");
+    assert_eq!(rig.calls(), [Call::Activate(dancers()), Call::Activate(dancers())]);
+    rig.commands.active_group(dancers(), "Member", "Dancers");
+    let text = format!("{dancers_words} is the active group now, with the title \"Member\"");
+    assert_eq!(outcome(&first), Ok(text.clone()));
+    assert_eq!(outcome(&second), Ok(text));
+    let line = format!("control: group activate {dancers_words}: the active group now");
+    assert_eq!(rig.told(), [line.clone(), line]);
+    assert_eq!(rig.deadline(), None);
+}
+
+// ------------------------------------------------------------- the leave
+
+#[test]
+fn a_leave_ends_by_each_of_its_ways() {
+    let dancers_words = words(dancers(), "Dancers");
+    let gone = format!("groups: the avatar is no longer in {dancers_words}");
+    let confirmed = format!("control: group leave {dancers_words}: confirmed");
+    let without: Vec<Membership> = usual().into_iter().filter(|group| group.id != dancers()).collect();
+    for end in [
+        "answer",
+        "drop",
+        "list",
+        "refused, list without",
+        "refused, list with",
+        "refused, no list",
+        "late",
+        "lost",
+    ] {
+        let mut rig = Rig::listed();
+        rig.refusals();
+        let t0 = rig.now;
+        let answer = rig.line("group leave Dancers");
+        assert_eq!(rig.calls(), [Call::Leave(dancers())], "{end}");
+        assert_eq!(rig.told(), [format!("control: group leave {dancers_words}: sent")], "{end}");
+        assert_eq!(rig.due_in(t0), Some(15), "{end}");
+        let (result, told, calls) = match end {
+            "answer" => {
+                rig.commands.left(dancers(), true, rig.now);
+                (Ok(format!("left {dancers_words}")), vec![gone.clone(), confirmed.clone()], vec![])
+            }
+            "drop" => {
+                rig.commands.group_dropped(dancers(), rig.now);
+                (Ok(format!("left {dancers_words}")), vec![gone.clone(), confirmed.clone()], vec![])
+            }
+            "list" => {
+                rig.list(without.clone());
+                (Ok(format!("left {dancers_words}")), vec![gone.clone(), confirmed.clone()], vec![])
+            }
+            "refused, list without" => {
+                rig.commands.left(dancers(), false, rig.now);
+                waits(&answer);
+                assert_eq!(rig.due_in(t0), Some(0), "{end}");
+                rig.advance(0);
+                assert_eq!(rig.due_in(t0), Some(10), "{end}");
+                rig.list(without.clone());
+                let text =
+                    format!("the avatar is not in {dancers_words} any more: the grid refused the leave, and no longer lists the group");
+                (Ok(text), vec![gone.clone(), confirmed.clone()], vec![Call::AskGroups])
+            }
+            "refused, list with" => {
+                rig.commands.left(dancers(), false, rig.now);
+                rig.advance(0);
+                rig.list(usual());
+                let reason = format!("the grid refused to let the avatar leave {dancers_words}");
+                let told = vec![format!("control: group leave {dancers_words}: not confirmed: {reason}")];
+                (Err(reason), told, vec![Call::AskGroups])
+            }
+            "refused, no list" => {
+                rig.commands.left(dancers(), false, rig.now);
+                rig.advance(9);
+                waits(&answer);
+                rig.advance(1);
+                let reason =
+                    format!("the grid refused to let the avatar leave {dancers_words}, and has not told the avatar's groups since");
+                let told = vec![format!("control: group leave {dancers_words}: not confirmed: {reason}")];
+                (Err(reason), told, vec![Call::AskGroups])
+            }
+            "late" => {
+                rig.advance(14);
+                waits(&answer);
+                rig.advance(1);
+                let reason = format!("the grid has not confirmed within 15 s that the avatar left {dancers_words}");
+                let told = vec![format!("control: group leave {dancers_words}: not confirmed: {reason}")];
+                (Err(reason), told, vec![])
+            }
+            _ => {
+                rig.lose();
+                let reason = format!("the session was lost before the grid confirmed that the avatar left {dancers_words}");
+                let told = vec![format!("control: group leave {dancers_words}: not confirmed: {reason}")];
+                (Err(reason), told, vec![])
+            }
+        };
+        assert_eq!(outcome(&answer), result, "{end}");
+        assert_eq!(rig.told(), told, "{end}");
+        assert_eq!(rig.calls(), calls, "{end}");
+        assert_eq!(rig.refusals(), Vec::<String>::new(), "{end}");
+        assert_eq!(rig.deadline(), None, "{end}");
+    }
+}
+
+// ---------------------------------------------------- the profile and info
+
+/// `Fishers`, which the avatar is not in, founded by Jane Doe.
+fn fishers_profile(fee: i32, open: bool) -> Profile {
+    profile(fishers(), "Fishers", fee, open)
+}
+
+#[test]
+fn group_info_ends_by_its_profile_and_by_its_founders_name() {
+    let fishers_words = words(fishers(), "Fishers");
+    // The profile answered, the founder known from an earlier one.
+    let mut rig = Rig::listed();
+    let answer = rig.line(&format!("group info {}", fishers()));
+    rig.profile(fishers_profile(250, true));
+    rig.named(jane(), "Jane Doe");
+    assert!(outcome(&answer).is_ok());
+    rig.advance(30);
+    rig.refusals();
+    rig.calls();
+    let t0 = rig.now;
+    let answer = rig.line(&format!("group info {}", fishers()));
+    assert_eq!(rig.calls(), [Call::GroupProfile(fishers())]);
+    assert_eq!(rig.due_in(t0), Some(10));
+    rig.profile(fishers_profile(250, true));
+    let text = outcome(&answer).unwrap();
+    assert!(text.contains("founder: Jane Doe") && text.contains("member: no"), "{text}");
+    rig.quiet();
+    assert_eq!(rig.deadline(), None);
+
+    // Not answered in time.
+    let answer = rig.line(&format!("group info {}", fishers()));
+    // The profile of a moment ago is used.
+    assert!(outcome(&answer).is_ok());
+    rig.advance(30);
+    rig.calls();
+    let answer = rig.line(&format!("group info {}", fishers()));
+    assert_eq!(rig.calls(), [Call::GroupProfile(fishers())]);
+    rig.advance(9);
+    waits(&answer);
+    rig.advance(1);
+    let reason = format!("the grid knows no group {} or has not answered for it within 10 s", fishers());
+    assert_eq!(outcome(&answer), Err(reason.clone()));
+    assert_eq!(rig.refusals(), [format!("control: group info refused: {reason}")]);
+    assert_eq!(rig.told(), Vec::<String>::new());
+    assert_eq!(rig.deadline(), None);
+
+    // Answered when the bot is handed no grid.
+    let mut rig = Rig::listed();
+    rig.refusals();
+    let answer = rig.line(&format!("group info {}", fishers()));
+    rig.calls();
+    rig.commands.group_profile(fishers_profile(0, true), None::<&mut FakeGrid>, rig.now);
+    assert_eq!(outcome(&answer), Err(NOT_CONNECTED.to_string()));
+    assert_eq!(rig.refusals(), [format!("control: group info refused: {NOT_CONNECTED}")]);
+    rig.quiet();
+    assert_eq!(rig.deadline(), None);
+
+    // The session lost while it waits for the profile.
+    let mut rig = Rig::listed();
+    rig.refusals();
+    let answer = rig.line(&format!("group info {}", fishers()));
+    rig.lose();
+    assert_eq!(outcome(&answer), Err("the session was lost".to_string()));
+    assert_eq!(rig.refusals(), ["control: group info refused: the session was lost"]);
+    assert_eq!(rig.deadline(), None);
+
+    // The founder's name: given, failed, not given in time, the session
+    // lost.
+    for end in ["given", "failed", "late", "lost"] {
+        let mut rig = Rig::listed();
+        rig.refusals();
+        let answer = rig.line(&format!("group info {}", fishers()));
+        rig.profile(fishers_profile(0, true));
+        assert_eq!(rig.commands.take_name_lookups(), [jane()], "{end}");
+        waits(&answer);
+        assert_eq!(rig.due_in(rig.now), Some(5), "{end}");
+        let founder = match end {
+            "given" => {
+                rig.named(jane(), "Jane Doe");
+                Some("Jane Doe".to_string())
+            }
+            "failed" => {
+                rig.commands.names_failed(&[jane()], Some(&mut rig.grid), rig.now);
+                Some(jane().to_string())
+            }
+            "late" => {
+                rig.advance(4);
+                waits(&answer);
+                rig.advance(1);
+                Some(jane().to_string())
+            }
+            _ => {
+                rig.lose();
+                None
+            }
+        };
+        match founder {
+            Some(founder) => {
+                let text = outcome(&answer).unwrap();
+                assert!(text.contains(&format!("founder: {founder}\n")), "{end}: {text}");
+                assert!(text.starts_with(&format!("name: Fishers\ngroup: {}\n", fishers())), "{end}: {text}");
+                assert_eq!(rig.refusals(), Vec::<String>::new(), "{end}");
+            }
+            None => {
+                assert_eq!(outcome(&answer), Err("the session was lost".to_string()));
+                assert_eq!(rig.refusals(), ["control: group info refused: the session was lost"]);
+            }
+        }
+        assert_eq!(rig.calls(), [Call::GroupProfile(fishers())], "{end}");
+        assert_eq!(rig.told(), Vec::<String>::new(), "{end}");
+        assert_eq!(rig.deadline(), None, "{end}");
+    }
+    let _ = fishers_words;
+}
+
+// ------------------------------------------------------ a join for nothing
+
+#[test]
+fn a_join_that_pays_nothing_ends_by_each_of_its_ways() {
+    let fishers_words = words(fishers(), "Fishers");
+    let sent = format!("control: group join {fishers_words}: sent");
+    let is_in = format!("groups: the avatar is in {fishers_words} now");
+    let confirmed = format!("control: group join {fishers_words}: confirmed");
+    let not_confirmed = |reason: &str| format!("control: group join {fishers_words}: not confirmed: {reason}");
+    for end in [
+        "list",
+        "granted, not listed",
+        "refused, listed",
+        "refused, not listed",
+        "refused, no list",
+        "late",
+        "lost",
+    ] {
+        let mut rig = Rig::listed();
+        rig.refusals();
+        let answer = rig.line(&format!("group join {}", fishers()));
+        rig.profile(fishers_profile(0, true));
+        assert_eq!(rig.calls(), [Call::GroupProfile(fishers()), Call::Join(fishers())], "{end}");
+        assert_eq!(rig.told(), std::slice::from_ref(&sent), "{end}");
+        assert_eq!(rig.due_in(rig.now), Some(15), "{end}");
+        let (result, told, calls) = match end {
+            "list" => {
+                rig.list(with_fishers());
+                (
+                    Ok(format!("joined {fishers_words}")),
+                    vec![is_in.clone(), confirmed.clone()],
+                    vec![],
+                )
+            }
+            "granted, not listed" => {
+                rig.commands.joined(fishers(), true, rig.now);
+                rig.list(usual());
+                waits(&answer);
+                rig.advance(14);
+                waits(&answer);
+                rig.advance(1);
+                let reason = format!(
+                    "the grid has not confirmed within 15 s that the avatar is in {fishers_words}; \
+                     it accepted the join, and has not listed the group since"
+                );
+                (Err(reason.clone()), vec![not_confirmed(&reason)], vec![])
+            }
+            "refused, listed" => {
+                rig.commands.joined(fishers(), false, rig.now);
+                rig.advance(0);
+                rig.list(with_fishers());
+                let text = format!("the avatar is in {fishers_words} already: the grid refused the join, and lists the group");
+                (Ok(text), vec![is_in.clone(), confirmed.clone()], vec![Call::AskGroups])
+            }
+            "refused, not listed" => {
+                rig.commands.joined(fishers(), false, rig.now);
+                rig.advance(0);
+                rig.list(usual());
+                let reason = format!("the grid refused to let the avatar join {fishers_words}");
+                (Err(reason.clone()), vec![not_confirmed(&reason)], vec![Call::AskGroups])
+            }
+            "refused, no list" => {
+                rig.commands.joined(fishers(), false, rig.now);
+                rig.advance(9);
+                waits(&answer);
+                rig.advance(1);
+                let reason = format!("the grid refused to let the avatar join {fishers_words}, and has not told the avatar's groups since");
+                (Err(reason.clone()), vec![not_confirmed(&reason)], vec![Call::AskGroups])
+            }
+            "late" => {
+                rig.advance(14);
+                waits(&answer);
+                rig.advance(1);
+                let reason = format!("the grid has not confirmed within 15 s that the avatar is in {fishers_words}");
+                (Err(reason.clone()), vec![not_confirmed(&reason)], vec![])
+            }
+            _ => {
+                rig.lose();
+                let reason = format!("the session was lost before the grid confirmed that the avatar is in {fishers_words}");
+                (Err(reason.clone()), vec![not_confirmed(&reason)], vec![])
+            }
+        };
+        assert_eq!(outcome(&answer), result, "{end}");
+        assert_eq!(rig.told(), told, "{end}");
+        assert_eq!(rig.calls(), calls, "{end}");
+        assert_eq!(rig.refusals(), Vec::<String>::new(), "{end}");
+        assert_eq!(rig.deadline(), None, "{end}");
+    }
+}
+
+#[test]
+fn a_join_and_a_leave_of_one_group_under_way_at_once() {
+    let dancers_words = words(dancers(), "Dancers");
+    // The leave is sent; the join finds the avatar in the group still,
+    // and asks the grid.
+    let mut rig = Rig::listed();
+    rig.refusals();
+    let leave = rig.line("group leave Dancers");
+    let join = rig.line(&format!("group join {}", dancers()));
+    assert_eq!(rig.calls(), [Call::Leave(dancers())]);
+    rig.advance(0);
+    assert_eq!(rig.calls(), [Call::AskGroups]);
+    // The list without it ends the leave, and the join goes on.
+    rig.list(usual().into_iter().filter(|group| group.id != dancers()).collect());
+    assert_eq!(outcome(&leave), Ok(format!("left {dancers_words}")));
+    waits(&join);
+    assert_eq!(rig.calls(), [Call::GroupProfile(dancers())]);
+    rig.profile(profile(dancers(), "Dancers", 0, true));
+    assert_eq!(rig.calls(), [Call::Join(dancers())]);
+    rig.list(usual());
+    assert_eq!(outcome(&join), Ok(format!("joined {dancers_words}")));
+    assert_eq!(
+        rig.told(),
+        [
+            format!("control: group leave {dancers_words}: sent"),
+            format!("groups: the avatar is no longer in {dancers_words}"),
+            format!("control: group leave {dancers_words}: confirmed"),
+            format!("control: group join {dancers_words}: sent"),
+            format!("groups: the avatar is in {dancers_words} now"),
+            format!("control: group join {dancers_words}: confirmed"),
+        ]
+    );
+    assert_eq!(rig.refusals(), Vec::<String>::new());
+
+    // The leave refused; the list that ends it with the group refuses the
+    // join too, which it waited for.
+    let mut rig = Rig::listed();
+    rig.refusals();
+    let leave = rig.line("group leave Dancers");
+    rig.commands.left(dancers(), false, rig.now);
+    let join = rig.line(&format!("group join {}", dancers()));
+    rig.advance(0);
+    assert_eq!(rig.calls(), [Call::Leave(dancers()), Call::AskGroups]);
+    rig.list(usual());
+    let refused = format!("the grid refused to let the avatar leave {dancers_words}");
+    assert_eq!(outcome(&leave), Err(refused.clone()));
+    let already = format!("the avatar is in {dancers_words} already");
+    assert_eq!(outcome(&join), Err(already.clone()));
+    assert_eq!(
+        rig.told(),
+        [
+            format!("control: group leave {dancers_words}: sent"),
+            format!("control: group leave {dancers_words}: not confirmed: {refused}"),
+        ]
+    );
+    assert_eq!(rig.refusals(), [format!("control: group join refused: {already}")]);
+    assert_eq!(rig.calls(), []);
+}
+
+// ---------------------------------------------- a join with a fee, accept
+
+/// The grid reports the fee of L$250 to `group` as made or as failed.
+fn fee_report(rig: &mut Rig, group: Uuid, success: bool, balance: i32) {
+    let info = russel_protocol::udp::messages::TransactionInfo {
+        kind: 1004,
+        source: rig.grid.own,
+        source_group: false,
+        dest: group,
+        dest_group: true,
+        amount: 250,
+        item: String::new(),
+    };
+    let description = if success { "" } else { "Insufficient funds" };
+    let own = rig.grid.own;
+    rig.commands
+        .money_report(Uuid::nil(), balance, success, description, Some(&info), own);
+}
+
+/// A join or an acceptance under way, and what names it.
+struct Joining {
+    rig: Rig,
+    answer: Receiver<Response>,
+    group: Uuid,
+    /// The group in the operator log and the answers.
+    words: String,
+    /// What the line of its end says it was.
+    what: String,
+    /// Whose its line at the end is.
+    tag: &'static str,
+    /// What the answer of a join says after "joined" and the group.
+    joined: String,
+    /// The list with the group, and without it.
+    with: Vec<Membership>,
+    without: Vec<Membership>,
+}
+
+/// A `group join` of `Fishers` with its fee of L$250, the profile
+/// answered, or an `accept group` of Jane Doe's invitation into
+/// `Builders` with the same fee; or, `fee` false, of John Roe's free one
+/// into `Dancers`. The lines that it was sent are taken and checked.
+fn joining(accept: bool, fee: bool) -> Joining {
+    if !accept {
+        let mut rig = Rig::paying(config());
+        rig.refusals();
+        let answer = join_with_fee(&mut rig, Interface::Ctl, "250");
+        let words = words(fishers(), "Fishers");
+        assert_eq!(rig.calls(), [Call::GroupProfile(fishers()), Call::Join(fishers())]);
+        assert_eq!(
+            rig.told(),
+            [format!(
+                "ctl: join, paying L$250 to the group {words}: sent, counted against the limit (left: L$750)"
+            )]
+        );
+        return Joining {
+            rig,
+            answer,
+            group: fishers(),
+            what: format!("group join {words}"),
+            tag: "ctl",
+            joined: String::new(),
+            words,
+            with: with_fishers(),
+            without: usual(),
+        };
+    }
+    let mut rig = three_waiting();
+    rig.commands.set_payments(Some(config()), Ledger::from_config(&config()));
+    rig.refusals();
+    let (group, name, line) = match fee {
+        true => (builders(), "Builders", "accept group --pay 250 Builders"),
+        false => (dancers(), "Dancers", "accept group Dancers"),
+    };
+    let request = rig
+        .commands
+        .requests
+        .all_invitations()
+        .into_iter()
+        .find(|request| matches!(request.ask, Ask::Group { group: g, .. } if g == group))
+        .cloned()
+        .unwrap();
+    let (inviter, described) = (request.sender.to_string(), request.describe());
+    let answer = rig.line(line);
+    let id = match fee {
+        true => invitation(1),
+        false => invitation(2),
+    };
+    assert_eq!(rig.calls(), [Call::Answer(group, id, true)]);
+    let words = words(group, name);
+    let mut sent = Vec::new();
+    if fee {
+        sent.push(format!(
+            "ctl: accept the invitation, paying L$250 to the group {words}: sent, counted against the limit (left: L$750)"
+        ));
+    }
+    sent.push(format!("control: accept group: {described}: sent"));
+    assert_eq!(rig.told(), sent);
+    Joining {
+        rig,
+        answer,
+        group,
+        what: format!("accept group: invitation from {inviter} into {words}"),
+        tag: if fee { "ctl" } else { "control" },
+        joined: format!(", invited by {inviter}"),
+        words,
+        with: vec![member(group, name, 0, true)],
+        without: vec![],
+    }
+}
+
+#[test]
+fn a_join_or_an_acceptance_with_a_fee_ends_by_each_of_its_ways() {
+    for accept in [false, true] {
+        for end in [
+            "reported, listed",
+            "listed, reported",
+            "fee failed",
+            "refused",
+            "late, reported",
+            "late",
+            "lost",
+        ] {
+            let case = format!("{} {end}", if accept { "accept" } else { "join" });
+            let Joining {
+                mut rig,
+                answer,
+                group,
+                words,
+                what,
+                tag,
+                joined,
+                with,
+                without,
+            } = joining(accept, true);
+            let shown = format!("the group {words}");
+            let made = format!("ctl: fee of L$250 to {shown}: made, balance L$750");
+            let is_in = format!("groups: the avatar is in {words} now");
+            let confirmed = format!("{tag}: {what}: confirmed");
+            let not_confirmed = |reason: &str| format!("{tag}: {what}: not confirmed: {reason}");
+            let (result, told, calls, kind, left) = match end {
+                "reported, listed" => {
+                    fee_report(&mut rig, group, true, 750);
+                    waits(&answer);
+                    rig.list(with.clone());
+                    let text = format!("joined {words}{joined}; paid L$250, the balance is L$750");
+                    (
+                        Ok(text),
+                        vec![made.clone(), is_in.clone(), confirmed.clone()],
+                        vec![],
+                        TxKind::Paid,
+                        750,
+                    )
+                }
+                "listed, reported" => {
+                    rig.list(with.clone());
+                    let text = format!("joined {words}{joined}; the fee of L$250 counts as paid, as the grid has not reported it yet");
+                    assert_eq!(outcome(&answer), Ok(text), "{case}");
+                    fee_report(&mut rig, group, true, 750);
+                    let told = vec![is_in.clone(), confirmed.clone(), made.clone()];
+                    (Err(String::new()), told, vec![], TxKind::Paid, 750)
+                }
+                "fee failed" => {
+                    fee_report(&mut rig, group, false, 1000);
+                    let reason = format!("the grid refused the fee of L$250 to join {words}: Insufficient funds");
+                    let told = vec![
+                        format!("ctl: fee of L$250 to {shown}: failed: Insufficient funds"),
+                        not_confirmed(&reason),
+                    ];
+                    (Err(reason), told, vec![], TxKind::Failed, 1000)
+                }
+                "refused" => {
+                    rig.commands.joined(group, false, rig.now);
+                    assert_eq!(
+                        rig.told(),
+                        [format!("ctl: fee of L$250 to {shown}: failed: the grid refused the join")],
+                        "{case}"
+                    );
+                    rig.advance(0);
+                    rig.list(without.clone());
+                    let reason = format!("the grid refused to let the avatar join {words}");
+                    (
+                        Err(reason.clone()),
+                        vec![not_confirmed(&reason)],
+                        vec![Call::AskGroups],
+                        TxKind::Failed,
+                        1000,
+                    )
+                }
+                "late, reported" => {
+                    fee_report(&mut rig, group, true, 750);
+                    rig.advance(14);
+                    waits(&answer);
+                    rig.advance(1);
+                    let reason =
+                        format!("the fee of L$250 was paid, and the grid has not confirmed within 15 s that the avatar is in {words}");
+                    (
+                        Err(reason.clone()),
+                        vec![made.clone(), not_confirmed(&reason)],
+                        vec![],
+                        TxKind::Paid,
+                        750,
+                    )
+                }
+                "late" => {
+                    rig.advance(14);
+                    waits(&answer);
+                    rig.advance(1);
+                    let reason = format!(
+                        "the join was sent, and the grid has not confirmed within 15 s that the avatar is in {words}; \
+                         the fee of L$250 counts as paid"
+                    );
+                    let told = vec![
+                        not_confirmed(&reason),
+                        format!("ctl: fee of L$250 to {shown}: not reported: the grid has not reported it within 15 s; it counts as paid"),
+                    ];
+                    (Err(reason), told, vec![], TxKind::Unconfirmed, 750)
+                }
+                _ => {
+                    rig.lose();
+                    let reason = format!(
+                        "the join was sent, and the session was lost before the grid confirmed that the avatar is in {words}; \
+                         the fee of L$250 counts as paid"
+                    );
+                    let told = vec![
+                        format!(
+                            "ctl: fee of L$250 to {shown}: not reported: the session was lost before the grid confirmed it; it counts as paid"
+                        ),
+                        not_confirmed(&reason),
+                    ];
+                    (Err(reason), told, vec![], TxKind::Unconfirmed, 750)
+                }
+            };
+            if end != "listed, reported" {
+                assert_eq!(outcome(&answer), result, "{case}");
+            }
+            assert_eq!(rig.told(), told, "{case}");
+            assert_eq!(rig.calls(), calls, "{case}");
+            assert_eq!(rig.refusals(), Vec::<String>::new(), "{case}");
+            let records = rig.commands.take_transactions();
+            assert_eq!(records.len(), 1, "{case}");
+            assert_eq!(
+                (records[0].0.kind, records[0].0.party, records[0].1),
+                (kind, Some(group), Some(crate::events::SentBy::Operator)),
+                "{case}"
+            );
+            assert_eq!(rig.commands.limit_text(), format!("L${left}"), "{case}");
+            assert_eq!(rig.deadline(), None, "{case}");
+        }
+    }
+}
+
+#[test]
+fn an_acceptance_without_a_fee_ends_by_each_of_its_ways() {
+    for end in ["listed", "refused, not listed", "late", "lost"] {
+        let Joining {
+            mut rig,
+            answer,
+            group,
+            words,
+            what,
+            tag,
+            joined,
+            with,
+            without,
+        } = joining(true, false);
+        assert_eq!(rig.due_in(rig.now), Some(15), "{end}");
+        let not_confirmed = |reason: &str| format!("{tag}: {what}: not confirmed: {reason}");
+        let (result, told, calls) = match end {
+            "listed" => {
+                rig.list(with.clone());
+                let told = vec![format!("groups: the avatar is in {words} now"), format!("{tag}: {what}: confirmed")];
+                (Ok(format!("joined {words}{joined}")), told, vec![])
+            }
+            "refused, not listed" => {
+                rig.commands.joined(group, false, rig.now);
+                rig.advance(0);
+                rig.list(without.clone());
+                let reason = format!("the grid refused to let the avatar join {words}");
+                (Err(reason.clone()), vec![not_confirmed(&reason)], vec![Call::AskGroups])
+            }
+            "late" => {
+                rig.advance(15);
+                let reason = format!("the grid has not confirmed within 15 s that the avatar is in {words}");
+                (Err(reason.clone()), vec![not_confirmed(&reason)], vec![])
+            }
+            _ => {
+                rig.lose();
+                let reason = format!("the session was lost before the grid confirmed that the avatar is in {words}");
+                (Err(reason.clone()), vec![not_confirmed(&reason)], vec![])
+            }
+        };
+        assert_eq!(outcome(&answer), result, "{end}");
+        assert_eq!(rig.told(), told, "{end}");
+        assert_eq!(rig.calls(), calls, "{end}");
+        assert_eq!(rig.refusals(), Vec::<String>::new(), "{end}");
+        assert!(rig.commands.take_transactions().is_empty(), "{end}");
+        assert_eq!(rig.deadline(), None, "{end}");
+    }
+}
+
+#[test]
+fn an_acceptance_refused_before_it_is_sent_puts_the_invitation_back() {
+    let mut rig = three_waiting();
+    let before = ok(&rig.group(GroupRequest::Invitations)).unwrap();
+    // Payments are not enabled: the fee is refused, nothing is sent.
+    rig.refusals();
+    let answer = rig.line("accept group --pay 250 Builders");
+    let reason = "payments are not enabled: the config has no `[payments]` table".to_string();
+    assert_eq!(outcome(&answer), Err(reason.clone()));
+    assert_eq!(rig.refusals(), [format!("control: accept refused: {reason}")]);
+    rig.quiet();
+    assert_eq!(ok(&rig.group(GroupRequest::Invitations)).unwrap(), before);
+    assert_eq!(rig.deadline(), None);
+}
+
+// ------------------------------------------------------ the chat session
+
+/// Three origins whose lines in the operator log tell them apart.
+fn three_origins() -> [Origin; 3] {
+    [
+        Origin::Operator,
+        Origin::Rlv(crate::rlv::Who::Object(Uuid::from_bytes([0xC0; 16]))),
+        Origin::Bot,
+    ]
+}
+
+/// Three lines in `Builders`, of the three origins, given while the
+/// session is entered.
+fn three_lines(rig: &mut Rig) -> Vec<Receiver<Response>> {
+    let answers: Vec<Receiver<Response>> = three_origins()
+        .into_iter()
+        .zip(["one", "two", "three"])
+        .map(|(origin, text)| rig.chat_as(origin, "Builders", text))
+        .collect();
+    assert_eq!(rig.calls(), [Call::StartSession(builders())]);
+    assert_eq!(
+        rig.told(),
+        [format!("groups: entering the chat session of {}", words(builders(), "Builders"))]
+    );
+    for answer in &answers {
+        waits(answer);
+    }
+    answers
+}
+
+#[test]
+fn the_lines_that_wait_for_a_session_are_said_in_the_order_they_were_given() {
+    let builders_words = words(builders(), "Builders");
+    let mut rig = Rig::listed();
+    rig.refusals();
+    let t0 = rig.now;
+    let answers = three_lines(&mut rig);
+    assert_eq!(rig.due_in(t0), Some(10));
+    // A line of the group heard meanwhile lets none of them out.
+    rig.commands
+        .group_line(builders(), jane(), "Jane Doe", "anyone?", Some(&mut rig.grid));
+    rig.records();
+    rig.firing();
+    for answer in &answers {
+        waits(answer);
+    }
+    rig.quiet();
+    rig.commands.group_session(builders(), true, "", Some(&mut rig.grid), rig.now);
+    assert_eq!(
+        rig.calls(),
+        [
+            Call::GroupChat(builders(), "one".into()),
+            Call::GroupChat(builders(), "two".into()),
+            Call::GroupChat(builders(), "three".into()),
+        ]
+    );
+    for answer in &answers {
+        assert_eq!(outcome(answer), Ok(format!("said in {builders_words}")));
+    }
+    let records = rig.records();
+    let texts: Vec<&str> = records.iter().map(|record| record.text.as_str()).collect();
+    assert_eq!(texts, ["one", "two", "three"]);
+    let origins: Vec<Origin> = rig
+        .firing()
+        .into_iter()
+        .map(|firing| match firing {
+            GroupFiring::Said(_, origin) => origin,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(origins, three_origins());
+    assert_eq!(
+        rig.told(),
+        [
+            format!("groups: in the chat session of {builders_words}"),
+            format!("control: group chat in {builders_words}: sent"),
+            format!("rlv: group chat in {builders_words}: sent"),
+            format!("bot: group chat in {builders_words}: sent"),
+        ]
+    );
+    assert_eq!(rig.refusals(), Vec::<String>::new());
+    assert_eq!(rig.deadline(), None);
+}
+
+#[test]
+fn the_lines_that_wait_for_a_session_are_refused_in_the_order_they_were_given() {
+    let builders_words = words(builders(), "Builders");
+    for end in ["reason", "no reason", "late", "lost"] {
+        let mut rig = Rig::listed();
+        rig.refusals();
+        let answers = three_lines(&mut rig);
+        let (told, reason) = match end {
+            "reason" => {
+                rig.commands
+                    .group_session(builders(), false, "You are not a member", Some(&mut rig.grid), rig.now);
+                (
+                    vec![format!(
+                        "groups: the grid did not let the avatar into the chat session of {builders_words}: You are not a member"
+                    )],
+                    format!(
+                        "nothing said in {builders_words}: the grid did not let the avatar into its chat session: You are not a member"
+                    ),
+                )
+            }
+            "no reason" => {
+                rig.commands.group_session(builders(), false, " ", Some(&mut rig.grid), rig.now);
+                (
+                    vec![format!(
+                        "groups: the grid did not let the avatar into the chat session of {builders_words}: the grid gave no reason"
+                    )],
+                    format!(
+                        "nothing said in {builders_words}: the grid did not let the avatar into its chat session: the grid gave no reason"
+                    ),
+                )
+            }
+            "late" => {
+                rig.advance(9);
+                for answer in &answers {
+                    waits(answer);
+                }
+                rig.advance(1);
+                (
+                    vec![format!(
+                        "groups: the grid has not let the avatar into the chat session of {builders_words} within 10 s"
+                    )],
+                    format!("nothing said in {builders_words}: the grid has not let the avatar into its chat session within 10 s"),
+                )
+            }
+            _ => {
+                rig.lose();
+                (vec![], "the session was lost".to_string())
+            }
+        };
+        for answer in &answers {
+            assert_eq!(outcome(answer), Err(reason.clone()), "{end}");
+        }
+        assert_eq!(rig.told(), told, "{end}");
+        assert_eq!(
+            rig.refusals(),
+            ["control", "rlv", "bot"].map(|tag| format!("{tag}: group chat refused: {reason}")),
+            "{end}"
+        );
+        assert_eq!(rig.calls(), [], "{end}");
+        assert!(rig.records().is_empty(), "{end}");
+        assert_eq!(rig.firing(), [], "{end}");
+        assert_eq!(rig.deadline(), None, "{end}");
+    }
+}
+
+#[test]
+fn lines_for_two_groups_wait_for_their_own_session() {
+    let mut rig = Rig::listed();
+    let builders_line = rig.line("group chat Builders hello");
+    let dancers_line = rig.line("group chat Dancers hello");
+    assert_eq!(rig.calls(), [Call::StartSession(builders()), Call::StartSession(dancers())]);
+    rig.commands.group_session(dancers(), true, "", Some(&mut rig.grid), rig.now);
+    assert_eq!(rig.calls(), [Call::GroupChat(dancers(), "hello".into())]);
+    assert_eq!(outcome(&dancers_line), Ok(format!("said in {}", words(dancers(), "Dancers"))));
+    waits(&builders_line);
+    rig.commands.group_session(builders(), true, "", Some(&mut rig.grid), rig.now);
+    assert_eq!(rig.calls(), [Call::GroupChat(builders(), "hello".into())]);
+    assert_eq!(outcome(&builders_line), Ok(format!("said in {}", words(builders(), "Builders"))));
+}
+
+// -------------------------------------------------------------- the order
+
+/// A group the avatar is not in and whose join the grid refuses.
+fn club() -> Uuid {
+    Uuid::from_bytes([0xC1; 16])
+}
+
+/// A group an invitation comes from.
+fn knitters() -> Uuid {
+    Uuid::from_bytes([0xAC; 16])
+}
+
+#[test]
+fn one_list_ends_the_joins_the_leaves_and_the_early_commands_in_their_order() {
+    let w = |id, name| words(id, name);
+    let mut rig = Rig::listed();
+    rig.refusals();
+    // A join, confirmed by the list.
+    let join = rig.line(&format!("group join {}", fishers()));
+    rig.profile(fishers_profile(0, true));
+    // A leave, confirmed by the list.
+    let leave = rig.line("group leave Dancers");
+    // A join the grid refused, which the list bears out.
+    let refused_join = rig.line(&format!("group join {}", club()));
+    rig.profile(profile(club(), "Club", 0, true));
+    rig.commands.joined(club(), false, rig.now);
+    // A leave the grid refused, which the list bears out.
+    let refused_leave = rig.line("group leave Night Owls");
+    rig.commands.left(night_owls(), false, rig.now);
+    // A join of a group the avatar is in, which waits for the list.
+    let early = rig.line(&format!("group join {}", builders()));
+    rig.advance(0);
+    assert_eq!(
+        rig.calls(),
+        [
+            Call::GroupProfile(fishers()),
+            Call::Join(fishers()),
+            Call::Leave(dancers()),
+            Call::GroupProfile(club()),
+            Call::Join(club()),
+            Call::Leave(night_owls()),
+            Call::AskGroups,
+        ]
+    );
+    rig.told();
+    let list = vec![
+        member(builders(), "Builders", POWER_INVITE, true),
+        member(night_owls(), "Night Owls", POWER_INVITE, false),
+        member(fishers(), "Fishers", 0, true),
+    ];
+    rig.list(list);
+    assert_eq!(outcome(&join), Ok(format!("joined {}", w(fishers(), "Fishers"))));
+    assert_eq!(outcome(&leave), Ok(format!("left {}", w(dancers(), "Dancers"))));
+    let club_refused = format!("the grid refused to let the avatar join {}", w(club(), "Club"));
+    assert_eq!(outcome(&refused_join), Err(club_refused.clone()));
+    let owls_refused = format!("the grid refused to let the avatar leave {}", w(night_owls(), "Night Owls"));
+    assert_eq!(outcome(&refused_leave), Err(owls_refused.clone()));
+    let already = format!("the avatar is in {} already", w(builders(), "Builders"));
+    assert_eq!(outcome(&early), Err(already.clone()));
+    assert_eq!(
+        rig.told(),
+        [
+            format!("groups: the avatar is in {} now", w(fishers(), "Fishers")),
+            format!("groups: the avatar is no longer in {}", w(dancers(), "Dancers")),
+            format!("control: group join {}: confirmed", w(fishers(), "Fishers")),
+            format!("control: group leave {}: confirmed", w(dancers(), "Dancers")),
+            format!("control: group join {}: not confirmed: {club_refused}", w(club(), "Club")),
+            format!(
+                "control: group leave {}: not confirmed: {owls_refused}",
+                w(night_owls(), "Night Owls")
+            ),
+        ]
+    );
+    assert_eq!(rig.refusals(), [format!("control: group join refused: {already}")]);
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.deadline(), None);
+
+    // The first list lets the commands given before it through in their
+    // order, each as far as it goes before the next.
+    let mut rig = Rig::new();
+    rig.commands.active_group(builders(), "", "Builders");
+    rig.refusals();
+    let list = rig.group(GroupRequest::List);
+    let invite = rig.group(GroupRequest::Invite {
+        group: "Builders".into(),
+        avatar: "Jane Doe".into(),
+    });
+    let leave = rig.line("group leave Dancers");
+    rig.quiet();
+    rig.list(usual());
+    assert_eq!(outcome(&list).unwrap().lines().count(), 3);
+    waits(&invite);
+    waits(&leave);
+    assert_eq!(
+        rig.calls(),
+        [Call::Find(Uuid::from_u128(1), "jane doe".into()), Call::Leave(dancers())]
+    );
+    assert_eq!(
+        rig.told(),
+        [first_list_told(), format!("control: group leave {}: sent", w(dancers(), "Dancers"))]
+    );
+}
+
+/// One command at each of the seven waits and an invitation that waits,
+/// on the usual groups: a `group join` of `Builders` that waits for the
+/// list, a `group activate`, a `group info` of `Fishers` that waits for
+/// the profile, one of `Night Owls` that waits for its founder's name, a
+/// `group join` of `Club`, a `group leave` of `Dancers`, a `group chat`
+/// in `Builders`, and an invitation into `Knitters`. Their answers in
+/// that order.
+fn at_each_wait(rig: &mut Rig) -> Vec<Receiver<Response>> {
+    let early = rig.line(&format!("group join {}", builders()));
+    let activate = rig.line("group activate Dancers");
+    let info = rig.line(&format!("group info {}", fishers()));
+    let founder = rig.line("group info Night Owls");
+    rig.profile(profile(night_owls(), "Night Owls", 0, false));
+    assert_eq!(rig.commands.take_name_lookups(), [jane()]);
+    let join = rig.line(&format!("group join {}", club()));
+    rig.profile(profile(club(), "Club", 0, true));
+    let leave = rig.line("group leave Dancers");
+    let chat = rig.line("group chat Builders hello");
+    rig.invited(knitters(), invitation(7), "Jane Doe", 0);
+    assert_eq!(
+        rig.calls(),
+        [
+            Call::Activate(dancers()),
+            Call::GroupProfile(fishers()),
+            Call::GroupProfile(night_owls()),
+            Call::GroupProfile(club()),
+            Call::Join(club()),
+            Call::Leave(dancers()),
+            Call::StartSession(builders()),
+            Call::Find(Uuid::from_u128(1), "jane doe".into()),
+            Call::GroupProfile(knitters()),
+        ]
+    );
+    let answers = vec![early, activate, info, founder, join, leave, chat];
+    for answer in &answers {
+        waits(answer);
+    }
+    answers
+}
+
+#[test]
+fn one_pass_of_groups_due_ends_every_wait_whose_time_is_up_in_its_order() {
+    let w = |id, name| words(id, name);
+    let mut rig = Rig::listed();
+    rig.refusals();
+    let answers = at_each_wait(&mut rig);
+    rig.told();
+    rig.advance(15);
+    let early = "the grid has not told the avatar's groups within 10 s".to_string();
+    let activate = format!("the grid has not confirmed within 10 s that {} is active", w(dancers(), "Dancers"));
+    let info = format!("the grid knows no group {} or has not answered for it within 10 s", fishers());
+    let join = format!("the grid has not confirmed within 15 s that the avatar is in {}", w(club(), "Club"));
+    let leave = format!(
+        "the grid has not confirmed within 15 s that the avatar left {}",
+        w(dancers(), "Dancers")
+    );
+    let chat = format!(
+        "nothing said in {}: the grid has not let the avatar into its chat session within 10 s",
+        w(builders(), "Builders")
+    );
+    assert_eq!(outcome(&answers[0]), Err(early.clone()));
+    assert_eq!(outcome(&answers[1]), Err(activate));
+    assert_eq!(outcome(&answers[2]), Err(info.clone()));
+    let text = outcome(&answers[3]).unwrap();
+    assert!(text.contains(&format!("founder: {}\n", jane())), "{text}");
+    assert_eq!(outcome(&answers[4]), Err(join.clone()));
+    assert_eq!(outcome(&answers[5]), Err(leave.clone()));
+    assert_eq!(outcome(&answers[6]), Err(chat.clone()));
+    assert_eq!(rig.calls(), [Call::AskGroups]);
+    assert_eq!(
+        rig.refusals(),
+        [
+            format!("control: group join refused: {early}"),
+            format!("control: group info refused: {info}"),
+            format!("control: group chat refused: {chat}"),
+        ]
+    );
+    let told = rig.told();
+    assert_eq!(
+        told[..4],
+        [
+            format!("control: group activate {}: not confirmed", w(dancers(), "Dancers")),
+            format!("control: group join {}: not confirmed: {join}", w(club(), "Club")),
+            format!("control: group leave {}: not confirmed: {leave}", w(dancers(), "Dancers")),
+            format!(
+                "groups: the grid has not let the avatar into the chat session of {} within 10 s",
+                w(builders(), "Builders")
+            ),
+        ]
+    );
+    // The invitation is decided last.
+    assert_eq!(told.len(), 5, "{told:?}");
+    assert!(told[4].starts_with("invitation from Jane Doe into the group "), "{told:?}");
+    assert_eq!(rig.deadline(), None);
+}
+
+#[test]
+fn a_lost_session_ends_every_wait_in_its_order() {
+    let w = |id, name| words(id, name);
+    let mut rig = Rig::listed();
+    rig.refusals();
+    let answers = at_each_wait(&mut rig);
+    rig.told();
+    rig.lose();
+    let lost = "the session was lost".to_string();
+    let join = format!(
+        "the session was lost before the grid confirmed that the avatar is in {}",
+        w(club(), "Club")
+    );
+    let leave = format!(
+        "the session was lost before the grid confirmed that the avatar left {}",
+        w(dancers(), "Dancers")
+    );
+    assert_eq!(outcome(&answers[0]), Err(NOT_CONNECTED.to_string()));
+    assert_eq!(outcome(&answers[1]), Err(lost.clone()));
+    assert_eq!(outcome(&answers[2]), Err(lost.clone()));
+    assert_eq!(outcome(&answers[3]), Err(lost.clone()));
+    assert_eq!(outcome(&answers[4]), Err(join.clone()));
+    assert_eq!(outcome(&answers[5]), Err(leave.clone()));
+    assert_eq!(outcome(&answers[6]), Err(lost.clone()));
+    assert_eq!(
+        rig.refusals(),
+        [
+            format!("control: group join refused: {NOT_CONNECTED}"),
+            format!("control: group activate refused: {lost}"),
+            format!("control: group info refused: {lost}"),
+            format!("control: group info refused: {lost}"),
+            format!("control: group chat refused: {lost}"),
+        ]
+    );
+    assert_eq!(
+        rig.told(),
+        [
+            format!("control: group join {}: not confirmed: {join}", w(club(), "Club")),
+            format!("control: group leave {}: not confirmed: {leave}", w(dancers(), "Dancers")),
+        ]
+    );
+    assert_eq!(rig.commands.take_arrivals(), []);
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.deadline(), None);
+}
+
+#[test]
+fn one_profile_answers_an_info_then_a_join_then_an_invitation() {
+    let mut rig = Rig::listed();
+    rig.refusals();
+    let info = rig.line(&format!("group info {}", fishers()));
+    let join = rig.line(&format!("group join {}", fishers()));
+    rig.invited(fishers(), invitation(5), "Jane Doe", 0);
+    let query = Uuid::from_u128(1);
+    assert_eq!(rig.calls(), [Call::GroupProfile(fishers()), Call::Find(query, "jane doe".into())]);
+    rig.commands
+        .avatars_found(query, &[(jane(), "Jane Doe".into())], Some(&mut rig.grid), rig.now);
+    assert_eq!(rig.commands.take_arrivals(), []);
+    rig.profile(Profile {
+        founder: Uuid::nil(),
+        ..fishers_profile(0, true)
+    });
+    let text = outcome(&info).unwrap();
+    assert!(text.contains("name: Fishers"), "{text}");
+    waits(&join);
+    assert_eq!(rig.calls(), [Call::Join(fishers())]);
+    let told = rig.told();
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(told[0], format!("control: group join {}: sent", words(fishers(), "Fishers")));
+    assert!(
+        told[1].starts_with(&format!(
+            "invitation from Jane Doe <{}> into {}",
+            jane(),
+            words(fishers(), "Fishers")
+        )),
+        "{told:?}"
+    );
+    assert_eq!(rig.refusals(), Vec::<String>::new());
+}
+
+// ------------------------------------------- whether a join waited for it
+
+#[test]
+fn a_join_of_a_group_the_avatar_is_in_decides_by_the_list_it_waited_for() {
+    let builders_words = words(builders(), "Builders");
+    let already = format!("the avatar is in {builders_words} already");
+    // Given before the list: that list decides, and no other is asked.
+    let mut rig = Rig::new();
+    rig.refusals();
+    let answer = rig.line(&format!("group join {}", builders()));
+    rig.list(usual());
+    assert_eq!(outcome(&answer), Err(already.clone()));
+    assert_eq!(rig.refusals(), [format!("control: group join refused: {already}")]);
+    rig.advance(0);
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.deadline(), None);
+
+    // Given after it: the next pass asks, and the list decides.
+    for end in ["in", "out", "none"] {
+        let mut rig = Rig::listed();
+        rig.refusals();
+        let t0 = rig.now;
+        let answer = rig.line(&format!("group join {}", builders()));
+        rig.quiet();
+        assert_eq!(rig.due_in(t0), Some(0), "{end}");
+        rig.advance(0);
+        assert_eq!(rig.calls(), [Call::AskGroups], "{end}");
+        assert_eq!(rig.due_in(t0), Some(10), "{end}");
+        waits(&answer);
+        match end {
+            "in" => {
+                rig.list(usual());
+                assert_eq!(outcome(&answer), Err(already.clone()));
+                assert_eq!(rig.refusals(), [format!("control: group join refused: {already}")]);
+                assert_eq!(rig.calls(), []);
+            }
+            "out" => {
+                rig.list(usual().into_iter().filter(|group| group.id != builders()).collect());
+                waits(&answer);
+                assert_eq!(rig.calls(), [Call::GroupProfile(builders())]);
+                assert_eq!(rig.due_in(t0), Some(10), "{end}");
+                rig.profile(profile(builders(), "Builders", 0, true));
+                assert_eq!(rig.calls(), [Call::Join(builders())]);
+            }
+            _ => {
+                rig.advance(9);
+                waits(&answer);
+                rig.advance(1);
+                let reason = "the grid has not told the avatar's groups within 10 s".to_string();
+                assert_eq!(outcome(&answer), Err(reason.clone()));
+                assert_eq!(rig.refusals(), [format!("control: group join refused: {reason}")]);
+                assert_eq!(rig.calls(), []);
+                assert_eq!(rig.deadline(), None);
+            }
+        }
+    }
+}
+
+// ------------------------------------------------- what is kept as found
+
+#[test]
+fn the_lines_of_a_join_and_of_an_acceptance_are_written_by_whose_or_through_which() {
+    let fishers_words = words(fishers(), "Fishers");
+    // A join that pays nothing: whose command it is, from the line it
+    // was sent to the line of its end.
+    let mut rig = Rig::paying(config());
+    let answer = rig.run_via(
+        Interface::Xmpp,
+        Request::decode(format!("group\tjoin\t{}", fishers()).as_bytes()).unwrap(),
+    );
+    rig.profile(fishers_profile(0, true));
+    rig.list(with_fishers());
+    ok(&answer);
+    assert_eq!(
+        rig.told(),
+        [
+            format!("control: group join {fishers_words}: sent"),
+            format!("groups: the avatar is in {fishers_words} now"),
+            format!("control: group join {fishers_words}: confirmed"),
+        ]
+    );
+    // One that pays: no line of its own that it was sent, and its end
+    // written by the interface it came through.
+    let mut rig = Rig::paying(config());
+    let answer = join_with_fee(&mut rig, Interface::Xmpp, "250");
+    rig.list(with_fishers());
+    ok(&answer);
+    assert_eq!(
+        rig.told(),
+        [
+            format!("xmpp: join, paying L$250 to the group {fishers_words}: sent, counted against the limit (left: L$750)"),
+            format!("groups: the avatar is in {fishers_words} now"),
+            format!("xmpp: group join {fishers_words}: confirmed"),
+        ]
+    );
+}
+
+#[test]
+fn a_line_that_waits_for_a_session_is_dropped_when_the_avatar_leaves_the_group() {
+    for how in ["list", "drop"] {
+        let mut rig = Rig::listed();
+        rig.refusals();
+        let answer = rig.line("group chat Dancers hello");
+        rig.calls();
+        rig.told();
+        match how {
+            "list" => rig.list(usual().into_iter().filter(|group| group.id != dancers()).collect()),
+            _ => rig.commands.group_dropped(dancers(), rig.now),
+        }
+        dropped(&answer);
+        assert_eq!(
+            rig.told(),
+            [format!("groups: the avatar is no longer in {}", words(dancers(), "Dancers"))],
+            "{how}"
+        );
+        assert_eq!(rig.refusals(), Vec::<String>::new(), "{how}");
+        // A late answer of the grid says nothing.
+        rig.commands.group_session(dancers(), true, "", Some(&mut rig.grid), rig.now);
+        assert_eq!(rig.calls(), [], "{how}");
+        assert_eq!(rig.deadline(), None, "{how}");
+    }
+}
+
+#[test]
+fn the_lines_of_entering_a_session_are_written_for_a_handlers_line_too() {
+    let builders_words = words(builders(), "Builders");
+    let mut rig = Rig::listed();
+    let answer = rig.chat_as(HANDLER, "Builders", "hello");
+    rig.commands.group_session(builders(), true, "", Some(&mut rig.grid), rig.now);
+    ok(&answer);
+    assert_eq!(
+        rig.told(),
+        [
+            format!("groups: entering the chat session of {builders_words}"),
+            format!("groups: in the chat session of {builders_words}"),
+        ]
+    );
+    // Refused: the line of the grid's refusal, and none of the handler's.
+    let mut rig = Rig::listed();
+    rig.refusals();
+    let answer = rig.chat_as(HANDLER, "Builders", "hello");
+    rig.advance(10);
+    error(&answer);
+    assert_eq!(
+        rig.told(),
+        [
+            format!("groups: entering the chat session of {builders_words}"),
+            format!("groups: the grid has not let the avatar into the chat session of {builders_words} within 10 s"),
+        ]
+    );
+    assert_eq!(rig.refusals(), Vec::<String>::new());
+}
+
+// ------------------------------------------- whose command, across waits
+
+#[test]
+fn lines_that_wait_for_a_session_stay_whose_they_are() {
+    let builders_words = words(builders(), "Builders");
+    let mut rig = Rig::listed();
+    let handler = rig.chat_as(HANDLER, "Builders", "from a handler");
+    let (reply, xmpp) = mpsc::channel();
+    let request = Request::Group(GroupRequest::Chat {
+        group: "Builders".into(),
+        text: "from xmpp".into(),
+    });
+    rig.commands
+        .handle_through(Origin::Operator, Interface::Xmpp, request, reply, Some(&mut rig.grid), rig.now);
+    // The operator's command meanwhile.
+    ok(&rig.group(GroupRequest::List));
+    rig.commands.group_session(builders(), true, "", Some(&mut rig.grid), rig.now);
+    ok(&handler);
+    ok(&xmpp);
+    let records = rig.records();
+    assert_eq!(
+        rig.firing(),
+        [
+            GroupFiring::Said(records[0].clone(), HANDLER),
+            GroupFiring::Said(records[1].clone(), Origin::Operator)
+        ]
+    );
+    assert_eq!(
+        rig.told(),
+        [
+            format!("groups: entering the chat session of {builders_words}"),
+            format!("groups: in the chat session of {builders_words}"),
+            format!("control: group chat in {builders_words}: sent"),
+        ]
+    );
+}
+
+#[test]
+fn a_join_with_a_fee_given_through_the_page_before_the_list_pays_through_the_page() {
+    let fishers_words = words(fishers(), "Fishers");
+    let line = format!("group\tjoin\t{}\t--pay\t250", fishers());
+    // Paid through `web`, recorded as the operator's.
+    let mut rig = Rig::new();
+    rig.commands.set_payments(Some(config()), Ledger::from_config(&config()));
+    rig.refusals();
+    let answer = rig.run_via(Interface::Web, Request::decode(line.as_bytes()).unwrap());
+    rig.list(usual());
+    assert_eq!(rig.calls(), [Call::GroupProfile(fishers())]);
+    rig.profile(fishers_profile(250, true));
+    assert_eq!(rig.calls(), [Call::Join(fishers())]);
+    fee_report(&mut rig, fishers(), true, 750);
+    rig.list(with_fishers());
+    ok(&answer);
+    let told = rig.told();
+    assert_eq!(
+        told[1..],
+        [
+            format!("web: join, paying L$250 to the group {fishers_words}: sent, counted against the limit (left: L$750)"),
+            format!("web: fee of L$250 to the group {fishers_words}: made, balance L$750"),
+            format!("groups: the avatar is in {fishers_words} now"),
+            format!("web: group join {fishers_words}: confirmed"),
+        ]
+    );
+    let records = rig.commands.take_transactions();
+    assert_eq!(
+        (records[0].0.kind, records[0].1),
+        (TxKind::Paid, Some(crate::events::SentBy::Operator))
+    );
+    // Refused where `web` may not pay.
+    let mut rig = Rig::new();
+    let config = PaymentsConfig {
+        perms: [true, true, false, true],
+        ..config()
+    };
+    rig.commands.set_payments(Some(config.clone()), Ledger::from_config(&config));
+    rig.refusals();
+    let answer = rig.run_via(Interface::Web, Request::decode(line.as_bytes()).unwrap());
+    rig.list(usual());
+    rig.profile(fishers_profile(250, true));
+    let reason = "payments are not enabled for `web`: `perms` in the config's `[payments]` table does not list it".to_string();
+    assert_eq!(outcome(&answer), Err(reason.clone()));
+    assert_eq!(rig.refusals(), [format!("control: group join refused: {reason}")]);
+    assert_eq!(rig.calls(), [Call::GroupProfile(fishers())]);
+    assert!(rig.commands.take_transactions().is_empty());
+}
+
+#[test]
+fn a_handlers_acceptance_writes_no_line_of_its_own() {
+    let dancers_words = words(dancers(), "Dancers");
+    let mut rig = three_waiting();
+    rig.refusals();
+    let accept = |rig: &mut Rig, who: &str| {
+        let (reply, answer) = mpsc::channel();
+        let request = Request::Accept {
+            kind: "group".into(),
+            who: Some(who.into()),
+            pay: None,
+        };
+        rig.commands
+            .handle_through(HANDLER, Interface::Handler, request, reply, Some(&mut rig.grid), rig.now);
+        answer
+    };
+    // Sent and confirmed.
+    let answer = accept(&mut rig, "Dancers");
+    assert_eq!(rig.calls(), [Call::Answer(dancers(), invitation(2), true)]);
+    assert_eq!(rig.told(), Vec::<String>::new());
+    rig.list(vec![member(dancers(), "Dancers", 0, true)]);
+    ok(&answer);
+    assert_eq!(rig.told(), [format!("groups: the avatar is in {dancers_words} now")]);
+    // Sent and not confirmed.
+    let answer = accept(&mut rig, "Fishers");
+    assert_eq!(rig.calls(), [Call::Answer(fishers(), invitation(3), true)]);
+    rig.advance(15);
+    error(&answer);
+    assert_eq!(rig.told(), Vec::<String>::new());
+    assert_eq!(rig.refusals(), Vec::<String>::new());
+}
+
+// ----------------------------------------------------- the tasks, at last
+
+/// Each `group` command and `accept group` at each of its waits, given
+/// on a bot that has or has not the list as the wait needs: what it is,
+/// and the bot with its answer.
+fn at_each_of_its_waits() -> Vec<(&'static str, Rig, Receiver<Response>)> {
+    let mut all = Vec::new();
+    for line in [
+        "group list",
+        "group activate Dancers",
+        "group chat Builders hello",
+        "group info Dancers",
+        "group leave Dancers",
+    ] {
+        let mut rig = Rig::new();
+        let answer = rig.line(line);
+        all.push((line, rig, answer));
+    }
+    let mut rig = Rig::new();
+    let answer = rig.group(GroupRequest::Invite {
+        group: "Builders".into(),
+        avatar: "Jane Doe".into(),
+    });
+    all.push(("group invite, the list", rig, answer));
+    let mut rig = Rig::listed();
+    let answer = rig.group(GroupRequest::Invite {
+        group: "Builders".into(),
+        avatar: "Jane Doe".into(),
+    });
+    all.push(("group invite, the avatar", rig, answer));
+    let mut rig = Rig::new();
+    let answer = rig.line(&format!("group join {}", fishers()));
+    all.push(("group join, the list", rig, answer));
+    let mut rig = Rig::listed();
+    let answer = rig.line(&format!("group join {}", builders()));
+    all.push(("group join, the list again", rig, answer));
+    for (what, rig_of) in [
+        ("group activate", "group activate Dancers"),
+        ("group chat, the session", "group chat Builders hello"),
+        ("group leave", "group leave Dancers"),
+    ] {
+        let mut rig = Rig::listed();
+        let answer = rig.line(rig_of);
+        all.push((what, rig, answer));
+    }
+    let mut rig = Rig::listed();
+    let answer = rig.line(&format!("group info {}", fishers()));
+    all.push(("group info, the profile", rig, answer));
+    let mut rig = Rig::listed();
+    let answer = rig.line(&format!("group info {}", fishers()));
+    rig.profile(fishers_profile(0, true));
+    all.push(("group info, the founder", rig, answer));
+    let mut rig = Rig::listed();
+    let answer = rig.line(&format!("group join {}", fishers()));
+    all.push(("group join, the profile", rig, answer));
+    let mut rig = Rig::listed();
+    let answer = rig.line(&format!("group join {}", fishers()));
+    rig.profile(fishers_profile(0, true));
+    all.push(("group join, the join", rig, answer));
+    let mut rig = Rig::paying(config());
+    let answer = join_with_fee(&mut rig, Interface::Ctl, "250");
+    all.push(("group join, the join with a fee", rig, answer));
+    for fee in [false, true] {
+        let Joining { rig, answer, .. } = joining(true, fee);
+        all.push((if fee { "accept group with a fee" } else { "accept group" }, rig, answer));
+    }
+    all
+}
+
+#[test]
+fn a_lost_session_answers_each_command_at_each_of_its_waits_once_and_leaves_no_task() {
+    for (what, mut rig, answer) in at_each_of_its_waits() {
+        waits(&answer);
+        assert_eq!(rig.commands.tasks.len(), 1, "{what}");
+        rig.lose();
+        assert!(outcome(&answer).is_err(), "{what}");
+        // Answered once: the task is gone, and its reply with it.
+        dropped(&answer);
+        assert!(rig.commands.tasks.is_empty(), "{what}");
+        assert_eq!(rig.deadline(), None, "{what}");
+    }
+}
+
+#[test]
+fn five_commands_answered_last_first_each_get_their_own_answer() {
+    let mut rig = Rig::listed();
+    let activate = rig.line("group activate Dancers");
+    let info = rig.line(&format!("group info {}", fishers()));
+    let join = rig.line(&format!("group join {}", club()));
+    let leave = rig.line("group leave Night Owls");
+    let chat = rig.line("group chat Builders hello");
+    assert_eq!(
+        rig.calls(),
+        [
+            Call::Activate(dancers()),
+            Call::GroupProfile(fishers()),
+            Call::GroupProfile(club()),
+            Call::Leave(night_owls()),
+            Call::StartSession(builders()),
+        ]
+    );
+    assert_eq!(rig.commands.tasks.len(), 5);
+    rig.commands.group_session(builders(), true, "", Some(&mut rig.grid), rig.now);
+    assert_eq!(outcome(&chat), Ok(format!("said in {}", words(builders(), "Builders"))));
+    rig.commands.left(night_owls(), true, rig.now);
+    assert_eq!(outcome(&leave), Ok(format!("left {}", words(night_owls(), "Night Owls"))));
+    rig.profile(profile(club(), "Club", 0, true));
+    assert_eq!(rig.calls(), [Call::GroupChat(builders(), "hello".into()), Call::Join(club())]);
+    let mut list = usual().into_iter().filter(|group| group.id != night_owls()).collect::<Vec<_>>();
+    list.push(member(club(), "Club", 0, true));
+    rig.list(list);
+    assert_eq!(outcome(&join), Ok(format!("joined {}", words(club(), "Club"))));
+    rig.profile(Profile {
+        founder: Uuid::nil(),
+        ..fishers_profile(0, true)
+    });
+    assert!(outcome(&info).unwrap().starts_with("name: Fishers\n"));
+    waits(&activate);
+    rig.commands.active_group(dancers(), "", "Dancers");
+    assert_eq!(
+        outcome(&activate),
+        Ok(format!("{} is the active group now, without a title", words(dancers(), "Dancers")))
+    );
+    assert!(rig.commands.tasks.is_empty());
+    assert_eq!(rig.deadline(), None);
+}

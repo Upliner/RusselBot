@@ -1,7 +1,16 @@
 //! The `group` commands, invitations into groups (requests of the kind
-//! `group`), group chat and notices, and what waits for the grid: the list
-//! of the avatar's groups, a group's profile, the confirmation of a join
-//! or a leave, and entering a group's chat session.
+//! `group`), group chat and notices.
+//!
+//! A `group` command is a task of the runtime (`group`), and so is
+//! `accept group` (`accept_group`). What they wait for the grid to say
+//! waits in the tables of `GroupState`, each entry with the end of its
+//! task's wait and what the grid's events change while it waits: the
+//! list of the avatar's groups, which group is active, a group's
+//! profile, the name of its founder, the confirmation of a join or a
+//! leave, and entering a group's chat session. The entry points that
+//! hear of these end the waits one at a time and drive the tasks after
+//! each. An invitation waits in a table of its own for its group's name
+//! and its inviter's UUID.
 
 use super::pay::FeeFor;
 use super::*;
@@ -38,13 +47,27 @@ const STORED_AGE: u64 = 60;
 /// UUID before it is decided.
 pub const INVITATION_LIMIT: Duration = Duration::from_secs(10);
 
-/// A command that came before the grid listed the avatar's groups.
+// ------------------------------------------------------------ the waits
+
+/// How the wait for the list of the avatar's groups ended.
+enum Listed {
+    There,
+    Late,
+    Lost,
+}
+
+/// A command waiting for the grid to list the avatar's groups.
 struct Early {
-    request: GroupRequest,
-    origin: Origin,
-    via: Interface,
-    reply: Sender<Response>,
     deadline: Instant,
+    end: rt::Sender<Listed>,
+}
+
+/// How the wait of a `group activate` ended.
+enum Activated {
+    /// The grid named the group as the active one: the answer's text.
+    Active(String),
+    Late,
+    Lost,
 }
 
 /// A `group activate` waiting for the grid to say which group is active.
@@ -52,31 +75,45 @@ struct Activating {
     /// The group, `None` for none.
     target: Option<Uuid>,
     words: String,
+    /// Whose command it is: `active_group` writes its line.
     origin: Origin,
-    reply: Sender<Response>,
     deadline: Instant,
+    end: rt::Sender<Activated>,
 }
 
-/// What waits for a group's profile.
-enum ForProfile {
-    Info {
-        origin: Origin,
-        reply: Sender<Response>,
-    },
-    Join {
-        origin: Origin,
-        via: Interface,
-        pay: Option<u32>,
-        reply: Sender<Response>,
-    },
+/// How the wait for a group's profile ended.
+enum Profiled {
+    Came(Profile),
+    Late,
+    Lost,
+}
+
+/// A command waiting for a group's profile.
+struct ForGroup {
+    group: Uuid,
+    deadline: Instant,
+    end: rt::Sender<Profiled>,
+}
+
+/// The profile of a group as a command finds it: the one the bot still
+/// has, or the wait for the one the grid is asked for.
+enum ProfileNow {
+    Have(Profile),
+    Wait(Uuid, rt::Receiver<Profiled>),
+}
+
+/// How the wait for a founder's name ended: the name is known, or its
+/// time is up, either way the answer goes; or the session was lost.
+enum Founder {
+    Go,
+    Lost,
 }
 
 /// A `group info` with its profile, waiting for the founder's name.
-struct InfoWait {
-    profile: Profile,
-    origin: Origin,
-    reply: Sender<Response>,
+struct Naming {
+    founder: Uuid,
     deadline: Instant,
+    end: rt::Sender<Founder>,
 }
 
 /// What the grid reported of the fee a join was sent with.
@@ -88,20 +125,32 @@ enum Report {
     Paid(i64),
 }
 
+/// How the wait of a join or an acceptance ended.
+enum JoinEnd {
+    /// The grid lists the group: joined, or in it already where the grid
+    /// refused the join.
+    In {
+        refused: bool,
+        report: Report,
+    },
+    /// The grid refused the join, and the list it was asked for since
+    /// bears that out.
+    Refused,
+    /// The grid refused the fee, for this reason.
+    FeeFailed(String),
+    Late {
+        report: Report,
+        granted: bool,
+        refused: bool,
+    },
+    Lost,
+}
+
 /// A join or an acceptance waiting for the grid to list the group.
 struct Joining {
     group: Uuid,
-    words: String,
-    /// The command that waits; nobody for an invitation the bot accepted
-    /// by itself.
-    reply: Option<Sender<Response>>,
-    origin: Origin,
-    via: Interface,
-    /// `group join` or `accept group`, for the log.
-    command: &'static str,
-    /// Who invited, for an acceptance.
-    inviter: Option<String>,
-    fee: Option<u32>,
+    /// Whether it was sent with a fee.
+    fee: bool,
     report: Report,
     /// The grid answered the `JoinGroupRequest` with success; the join is
     /// confirmed by the list that follows.
@@ -110,6 +159,25 @@ struct Joining {
     /// the avatar is in the group all the same.
     refused: bool,
     deadline: Instant,
+    end: rt::Sender<JoinEnd>,
+}
+
+/// What the end of a join or an acceptance is told with: its group, its
+/// fee and how it came.
+struct JoinWords {
+    words: String,
+    /// `group join` or `accept group`, for the log.
+    command: &'static str,
+    /// Who invited, for an acceptance.
+    inviter: Option<String>,
+    fee: Option<u32>,
+    via: Interface,
+}
+
+/// A join or an acceptance that was sent, with its wait.
+struct JoinSent {
+    wait: rt::Receiver<JoinEnd>,
+    words: JoinWords,
 }
 
 /// A join or a leave the grid confirmed a moment ago.
@@ -121,29 +189,48 @@ struct Settled {
     until: Instant,
 }
 
+/// How the wait of a `group leave` ended.
+enum LeaveEnd {
+    /// The avatar is no longer in the group; the grid had refused the
+    /// leave or not.
+    Gone {
+        refused: bool,
+    },
+    /// The grid refused the leave, and the list it was asked for since
+    /// still has the group.
+    Still,
+    Late {
+        refused: bool,
+    },
+    Lost,
+}
+
 /// A `group leave` waiting for the grid to say the avatar left.
 struct Leaving {
     group: Uuid,
-    words: String,
-    origin: Origin,
-    reply: Sender<Response>,
     /// The grid refused the leave; the list asked for since says whether
     /// the avatar is still in the group.
     refused: bool,
     deadline: Instant,
+    end: rt::Sender<LeaveEnd>,
 }
 
-/// A line `group chat` waits to say until the avatar is in the session.
-struct Line {
-    text: String,
-    origin: Origin,
-    reply: Sender<Response>,
+/// How the wait of a line for its group's chat session ended.
+enum Session {
+    In,
+    /// Not let in, or not in time: the refusal.
+    Refused(String),
+    Lost,
 }
 
 /// How far the avatar is in a group's chat session.
 enum Chat {
     In,
-    Entering { lines: Vec<Line>, deadline: Instant },
+    /// The lines that wait for it, in the order they were given.
+    Entering {
+        lines: Vec<rt::Sender<Session>>,
+        deadline: Instant,
+    },
 }
 
 /// A group message that is an event for the handlers.
@@ -165,7 +252,9 @@ struct Inviting {
     deadline: Instant,
 }
 
-/// What groups need, for one session.
+/// What groups need, for one session: the avatar's groups, and the waits
+/// of the `group` and `accept group` tasks for what the grid says, each
+/// table in the order its commands began to wait.
 #[derive(Default)]
 pub(super) struct GroupState {
     groups: Groups,
@@ -175,8 +264,8 @@ pub(super) struct GroupState {
     profiles: HashMap<Uuid, (Profile, Instant)>,
     /// When a profile was last asked for and not answered.
     asked: HashMap<Uuid, Instant>,
-    for_profile: Vec<(Uuid, ForProfile, Instant)>,
-    infos: Vec<InfoWait>,
+    for_profile: Vec<ForGroup>,
+    infos: Vec<Naming>,
     joining: Vec<Joining>,
     leaving: Vec<Leaving>,
     /// Joins and leaves confirmed within `SETTLE_TIME`.
@@ -186,9 +275,6 @@ pub(super) struct GroupState {
     /// When to ask the grid for the list, as what the bot holds may be
     /// out of date: a grid that ejects the avatar may not say so.
     refresh: Option<Instant>,
-    /// The list has just come: the commands that waited for it decide on
-    /// it without asking again.
-    fresh: bool,
     sessions: HashMap<Uuid, Chat>,
     inviting: Vec<Inviting>,
     /// Group messages for the message log to take.
@@ -207,125 +293,97 @@ fn yes_answer(text: String) -> Result<Done, String> {
     Ok(Done::Answer(Some(text)))
 }
 
-/// Answers a command that has come to an end later, as `finish` does.
-fn answer_later(origin: Origin, command: &str, reply: &Sender<Response>, result: Result<Option<String>, String>) {
-    match result {
-        Ok(text) => {
-            let _ = reply.send(Response::Ok(text));
+/// What a step of a `group` or `accept group` task comes to.
+enum Next<T> {
+    /// The command is answered with this text.
+    Answer(Option<String>),
+    /// It goes on with this.
+    Go(T),
+}
+
+/// Runs a step of a command of `origin`, `command`, with the commands,
+/// the grid and the time; without a grid it is refused as not connected.
+/// The command is answered or refused here when the step says so, and
+/// `None` given then.
+fn step<T>(
+    lent: &mut Lent<'_>,
+    origin: Origin,
+    command: &str,
+    reply: &Sender<Response>,
+    then: impl FnOnce(&mut Commands, &mut dyn Grid, Instant) -> Result<Next<T>, String>,
+) -> Option<T> {
+    let now = lent.now;
+    let done = match lent.grid.as_deref_mut() {
+        None => Err(NOT_CONNECTED.to_string()),
+        Some(grid) => then(lent.commands, grid, now),
+    };
+    match done {
+        Ok(Next::Go(then)) => Some(then),
+        Ok(Next::Answer(text)) => {
+            finish(origin, command, Ok(Done::Answer(text)), reply);
+            None
         }
-        Err(reason) => refuse_from(origin, command, reply, reason),
+        Err(reason) => {
+            refuse_from(origin, command, reply, reason);
+            None
+        }
     }
+}
+
+/// The grid an entry point was handed, lent again for one drive.
+fn again<'a>(grid: &'a mut Option<&mut dyn Grid>) -> Option<&'a mut dyn Grid> {
+    grid.as_deref_mut().map(|grid| grid as &mut dyn Grid)
+}
+
+/// Answers `reply` with `result`, as an error without a line.
+fn answer(reply: &Sender<Response>, result: Result<String, String>) {
+    let _ = reply.send(match result {
+        Ok(text) => Response::Ok(Some(text)),
+        Err(reason) => Response::Error(reason),
+    });
 }
 
 impl Commands {
     // ------------------------------------------------------------ commands
 
-    /// A `group` command.
-    pub(super) fn group_command<G: Grid>(
-        &mut self,
-        request: GroupRequest,
-        reply: &Sender<Response>,
-        grid: Option<&mut G>,
-        now: Instant,
-    ) -> Result<Done, String> {
-        let grid = grid.ok_or(NOT_CONNECTED)?;
+    /// The first step of a `group` command: the grid and the region, then
+    /// the answer to `group invitations`, or the wait for the list where
+    /// the bot has none yet.
+    fn group_begun(&mut self, grid: &mut dyn Grid, invitations: bool, now: Instant) -> Result<Next<Option<rt::Receiver<Listed>>>, String> {
         grid.present()?;
-        if request == GroupRequest::Invitations {
-            return Ok(Done::Answer(self.invitations_text()));
+        if invitations {
+            return Ok(Next::Answer(self.invitations_text()));
         }
-        if !self.group.groups.known() {
-            self.group.early.push(Early {
-                request,
-                origin: self.origin,
-                via: self.via,
-                reply: reply.clone(),
-                deadline: now + GROUPS_LIMIT,
-            });
-            return Ok(Done::Parked);
+        if self.group.groups.known() {
+            return Ok(Next::Go(None));
         }
-        self.group_now(request, reply, grid, now)
+        Ok(Next::Go(Some(self.wait_for_list(now))))
     }
 
-    /// A `group` command once the avatar's groups are known.
-    fn group_now<G: Grid>(&mut self, request: GroupRequest, reply: &Sender<Response>, grid: &mut G, now: Instant) -> Result<Done, String> {
-        let groups = &self.group.groups;
-        match request {
-            GroupRequest::List => {
-                let text = groups.list_text();
-                Ok(Done::Answer((!text.is_empty()).then_some(text)))
-            }
-            GroupRequest::Invitations => Ok(Done::Answer(self.invitations_text())),
-            GroupRequest::Activate(given) => self.activate(&given, reply, grid, now),
-            GroupRequest::Invite { group, avatar } => {
-                let group = groups.named(&group).map_err(|e| e.to_string())?.clone();
-                if !group.may_invite() {
-                    return Err(format!("the avatar may not invite into {}", group.words()));
-                }
-                let task = group_invite(self.mailbox.cx(), self.origin, group.id, group.words(), avatar, reply.clone());
-                Ok(self.begin_task(task))
-            }
-            GroupRequest::Chat { group, text } => {
-                let group = groups.named(&group).map_err(|e| e.to_string())?.clone();
-                self.group_chat(&group, text, reply, grid, now)
-            }
-            GroupRequest::Info(given) => {
-                let id = groups.any(&given).map_err(|e| e.to_string())?;
-                let then = ForProfile::Info {
-                    origin: self.origin,
-                    reply: reply.clone(),
-                };
-                self.with_profile(id, then, grid, now)
-            }
-            GroupRequest::Join { group, pay } => {
-                if let Some(member) = groups.get(group) {
-                    if self.group.fresh {
-                        return Err(format!("the avatar is in {} already", member.words()));
-                    }
-                    // The grid may have ejected the avatar without saying
-                    // so: the list decides.
-                    crate::debug!("asking the grid whether the avatar is still in {}", member.words());
-                    self.group.early.push(Early {
-                        request: GroupRequest::Join { group, pay },
-                        origin: self.origin,
-                        via: self.via,
-                        reply: reply.clone(),
-                        deadline: now + GROUPS_LIMIT,
-                    });
-                    self.group.refresh = Some(now);
-                    return Ok(Done::Parked);
-                }
-                let then = ForProfile::Join {
-                    origin: self.origin,
-                    via: self.via,
-                    pay,
-                    reply: reply.clone(),
-                };
-                self.with_profile(group, then, grid, now)
-            }
-            GroupRequest::Leave(given) => {
-                let group = groups.named(&given).map_err(|e| e.to_string())?;
-                let (id, words) = (group.id, group.words());
-                grid.leave_group(id, now)?;
-                if !self.origin.quiet() {
-                    self.tell(format!("{}: group leave {words}: sent", self.origin.tag()));
-                }
-                self.group.leaving.push(Leaving {
-                    group: id,
-                    words,
-                    origin: self.origin,
-                    reply: reply.clone(),
-                    refused: false,
-                    deadline: now + LEAVE_LIMIT,
-                });
-                Ok(Done::Parked)
-            }
-        }
+    /// A wait for the list, from `now` on.
+    fn wait_for_list(&mut self, now: Instant) -> rt::Receiver<Listed> {
+        let (end, wait) = rt::oneshot();
+        self.group.early.push(Early {
+            deadline: now + GROUPS_LIMIT,
+            end,
+        });
+        wait
     }
 
-    /// `group activate`: asks for the group, or none, to be active, and
-    /// waits for the grid to say so.
-    fn activate<G: Grid>(&mut self, given: &str, reply: &Sender<Response>, grid: &mut G, now: Instant) -> Result<Done, String> {
-        self.limits(&*grid).set_group().map_err(|refusal| self.refused(refusal))?;
+    /// `group activate` of `origin`: asks for the group, or none, to be
+    /// active. Gives the wait for the grid to say so, and the words for
+    /// the group.
+    fn activate(
+        &mut self,
+        origin: Origin,
+        given: &str,
+        grid: &mut dyn Grid,
+        now: Instant,
+    ) -> Result<(rt::Receiver<Activated>, String), String> {
+        origin
+            .limits(grid.restrictions())
+            .set_group()
+            .map_err(|refusal| origin.refused(refusal))?;
         let (target, words) = match given.trim() {
             none if none.eq_ignore_ascii_case("none") => (None, "no group".to_string()),
             given => {
@@ -334,14 +392,15 @@ impl Commands {
             }
         };
         grid.activate_group(target.unwrap_or_default(), now)?;
+        let (end, wait) = rt::oneshot();
         self.group.activating.push(Activating {
             target,
-            words,
-            origin: self.origin,
-            reply: reply.clone(),
+            words: words.clone(),
+            origin,
             deadline: now + ACTIVATE_LIMIT,
+            end,
         });
-        Ok(Done::Parked)
+        Ok((wait, words))
     }
 
     /// `group invite` of `origin`, once the avatar is known: never the
@@ -369,54 +428,50 @@ impl Commands {
         ))
     }
 
-    /// `group chat`: says the line now, or enters the session first.
-    fn group_chat<G: Grid>(
+    /// `group chat` of `origin`: says the line now, or gives the wait for
+    /// the session it enters or is entering, with the group and the text.
+    fn group_chat(
         &mut self,
-        group: &Membership,
+        origin: Origin,
+        given: &str,
         text: String,
-        reply: &Sender<Response>,
-        grid: &mut G,
+        grid: &mut dyn Grid,
         now: Instant,
-    ) -> Result<Done, String> {
+    ) -> Result<Next<(rt::Receiver<Session>, Uuid, String)>, String> {
+        let group = self.group.groups.named(given).map_err(|e| e.to_string())?.clone();
         let words = group.words();
         let checked = check_text(&text).and_then(|()| {
-            self.limits(&*grid)
+            origin
+                .limits(grid.restrictions())
                 .group_chat(group.id, &group.name)
-                .map_err(|refusal| self.refused(refusal))
+                .map_err(|refusal| origin.refused(refusal))
         });
         if let Err(reason) = checked {
             return Err(format!("nothing said in {words}: {reason}"));
         }
-        let line = Line {
-            text,
-            origin: self.origin,
-            reply: reply.clone(),
-        };
+        let (end, wait) = rt::oneshot();
         match self.group.sessions.get_mut(&group.id) {
             Some(Chat::In) => {
-                let said = self.say_in_group(group.id, &line.text, line.origin, grid, now)?;
-                Ok(Done::Answer(Some(said)))
+                let said = self.say_in_group(group.id, &text, origin, grid, now)?;
+                return Ok(Next::Answer(Some(said)));
             }
-            Some(Chat::Entering { lines, .. }) => {
-                lines.push(line);
-                Ok(Done::Parked)
-            }
+            Some(Chat::Entering { lines, .. }) => lines.push(end),
             None => {
                 grid.start_group_session(group.id, now)?;
                 self.tell(format!("groups: entering the chat session of {words}"));
                 let entering = Chat::Entering {
-                    lines: vec![line],
+                    lines: vec![end],
                     deadline: now + SESSION_LIMIT,
                 };
                 self.group.sessions.insert(group.id, entering);
-                Ok(Done::Parked)
             }
         }
+        Ok(Next::Go((wait, group.id, text)))
     }
 
     /// Says a line in a group the avatar is in the session of, and records
     /// it. The answer's text.
-    fn say_in_group<G: Grid>(&mut self, group: Uuid, text: &str, origin: Origin, grid: &mut G, now: Instant) -> Result<String, String> {
+    fn say_in_group(&mut self, group: Uuid, text: &str, origin: Origin, grid: &mut dyn Grid, now: Instant) -> Result<String, String> {
         let (name, words) = match self.group.groups.get(group) {
             Some(member) => (member.name.clone(), member.words()),
             None => (String::new(), format!("the group {group}")),
@@ -444,17 +499,47 @@ impl Commands {
         Ok(format!("said in {words}"))
     }
 
+    /// `group leave` of `origin`: asks for it, and gives the wait for the
+    /// grid to say the avatar left, with the words for the group.
+    fn leave(
+        &mut self,
+        origin: Origin,
+        given: &str,
+        grid: &mut dyn Grid,
+        now: Instant,
+    ) -> Result<(rt::Receiver<LeaveEnd>, String), String> {
+        let group = self.group.groups.named(given).map_err(|e| e.to_string())?;
+        let (id, words) = (group.id, group.words());
+        grid.leave_group(id, now)?;
+        if !origin.quiet() {
+            self.tell(format!("{}: group leave {words}: sent", origin.tag()));
+        }
+        let (end, wait) = rt::oneshot();
+        self.group.leaving.push(Leaving {
+            group: id,
+            refused: false,
+            deadline: now + LEAVE_LIMIT,
+            end,
+        });
+        Ok((wait, words))
+    }
+
     // ------------------------------------------------------------ profiles
 
-    /// Does `then` with `group`'s profile: one the grid answered for less
-    /// than 30 seconds ago, or the one it is asked for now.
-    fn with_profile<G: Grid>(&mut self, group: Uuid, then: ForProfile, grid: &mut G, now: Instant) -> Result<Done, String> {
+    /// `group`'s profile: one the grid answered for less than 30 seconds
+    /// ago, or the wait for the one it is asked for now.
+    fn profile_now(&mut self, group: Uuid, grid: &mut dyn Grid, now: Instant) -> Result<ProfileNow, String> {
         if let Some((profile, _)) = self.fresh_profile(group, now) {
-            return self.profiled(profile, then, grid, now);
+            return Ok(ProfileNow::Have(profile));
         }
         self.ask_profile(group, grid, now)?;
-        self.group.for_profile.push((group, then, now + PROFILE_LIMIT));
-        Ok(Done::Parked)
+        let (end, wait) = rt::oneshot();
+        self.group.for_profile.push(ForGroup {
+            group,
+            deadline: now + PROFILE_LIMIT,
+            end,
+        });
+        Ok(ProfileNow::Wait(group, wait))
     }
 
     fn fresh_profile(&self, group: Uuid, now: Instant) -> Option<(Profile, Instant)> {
@@ -467,7 +552,7 @@ impl Commands {
 
     /// Asks the grid for `group`'s profile unless it was asked a moment
     /// ago and has not answered: a simulator drops a repeated question.
-    fn ask_profile<G: Grid>(&mut self, group: Uuid, grid: &mut G, now: Instant) -> Result<(), String> {
+    fn ask_profile<G: Grid + ?Sized>(&mut self, group: Uuid, grid: &mut G, now: Instant) -> Result<(), String> {
         let waiting = self
             .group
             .asked
@@ -480,23 +565,19 @@ impl Commands {
         Ok(())
     }
 
-    /// What waited for a profile, with the profile.
-    fn profiled<G: Grid>(&mut self, profile: Profile, then: ForProfile, grid: &mut G, now: Instant) -> Result<Done, String> {
-        match then {
-            ForProfile::Info { origin, reply } => {
-                if self.named(profile.founder) || profile.founder.is_nil() {
-                    return Ok(Done::Answer(Some(self.info_text(&profile))));
-                }
-                self.group.infos.push(InfoWait {
-                    profile,
-                    origin,
-                    reply,
-                    deadline: now + FOUNDER_LIMIT,
-                });
-                Ok(Done::Parked)
-            }
-            ForProfile::Join { origin, via, pay, reply } => self.join(&profile, origin, via, pay, &reply, grid, now),
+    /// `group info` with the profile: the answer, or the wait for the
+    /// founder's name, with the profile.
+    fn info(&mut self, profile: Profile, now: Instant) -> Next<(rt::Receiver<Founder>, Profile)> {
+        if self.named(profile.founder) || profile.founder.is_nil() {
+            return Next::Answer(Some(self.info_text(&profile)));
         }
+        let (end, wait) = rt::oneshot();
+        self.group.infos.push(Naming {
+            founder: profile.founder,
+            deadline: now + FOUNDER_LIMIT,
+            end,
+        });
+        Next::Go((wait, profile))
     }
 
     /// The text of `group info`, with the founder's name as far as known.
@@ -509,7 +590,9 @@ impl Commands {
         groups::info_text(profile, &founder, member)
     }
 
-    /// The grid answered for a group's profile.
+    /// The grid answered for a group's profile: the commands that waited
+    /// for it go on, one at a time, then the invitations into the group
+    /// are decided where they can be.
     pub fn group_profile<G: Grid>(&mut self, profile: Profile, mut grid: Option<&mut G>, now: Instant) {
         let id = profile.id;
         self.group.asked.remove(&id);
@@ -524,38 +607,52 @@ impl Commands {
         }
         let (ready, waiting) = std::mem::take(&mut self.group.for_profile)
             .into_iter()
-            .partition(|(group, _, _)| *group == id);
+            .partition(|wait| wait.group == id);
         self.group.for_profile = waiting;
-        for (_, then, _) in ready {
-            let (origin, reply, command) = match &then {
-                ForProfile::Info { origin, reply } => (*origin, reply.clone(), "group info"),
-                ForProfile::Join { origin, reply, .. } => (*origin, reply.clone(), "group join"),
-            };
-            self.origin = origin;
-            let done = match grid.as_deref_mut() {
-                Some(grid) => self.profiled(profile.clone(), then, grid, now),
-                None => Err(NOT_CONNECTED.to_string()),
-            };
-            self.origin = Origin::Operator;
-            finish(origin, command, done, &reply);
+        for wait in ready {
+            let _ = wait.end.send(Profiled::Came(profile.clone()));
+            self.run(grid.as_deref_mut(), now);
         }
         self.invitations_due(grid, now);
     }
 
     // --------------------------------------------------------------- joins
 
-    /// `group join` with the group's profile: refused, sent, or paid for.
+    /// The step of a `group join` before the profile: the list asked for
+    /// again where the avatar is in the group by a list the command did
+    /// not wait for, as the grid may have ejected the avatar without
+    /// saying so; refused where it is in it by one it waited for;
+    /// otherwise the profile.
+    fn join_begun(
+        &mut self,
+        group: Uuid,
+        waited: bool,
+        grid: &mut dyn Grid,
+        now: Instant,
+    ) -> Result<Next<Result<ProfileNow, rt::Receiver<Listed>>>, String> {
+        if let Some(member) = self.group.groups.get(group) {
+            if waited {
+                return Err(format!("the avatar is in {} already", member.words()));
+            }
+            crate::debug!("asking the grid whether the avatar is still in {}", member.words());
+            self.group.refresh = Some(now);
+            return Ok(Next::Go(Err(self.wait_for_list(now))));
+        }
+        Ok(Next::Go(Ok(self.profile_now(group, grid, now)?)))
+    }
+
+    /// `group join` of `origin` through `via` with the group's profile:
+    /// refused, sent, or paid for.
     #[allow(clippy::too_many_arguments)]
-    fn join<G: Grid>(
+    fn join(
         &mut self,
         profile: &Profile,
         origin: Origin,
         via: Interface,
         pay: Option<u32>,
-        reply: &Sender<Response>,
-        grid: &mut G,
+        grid: &mut dyn Grid,
         now: Instant,
-    ) -> Result<Done, String> {
+    ) -> Result<JoinSent, String> {
         let words = format!("\"{}\" <{}>", profile.name, profile.id);
         if self.group.groups.get(profile.id).is_some() {
             return Err(format!("the avatar is in {words} already"));
@@ -574,29 +671,36 @@ impl Commands {
                 }
                 Some(_) => {}
             }
-            self.origin = origin;
-            self.pay_fee(fee, profile.id, &profile.name, FeeFor::Join, via, grid, now)?;
+            self.pay_fee(fee, profile.id, &profile.name, FeeFor::Join, origin, via, grid, now)?;
         } else {
             grid.join_group(profile.id, now)?;
             if !origin.quiet() {
                 self.tell(format!("{}: group join {words}: sent", origin.tag()));
             }
         }
-        self.group.joining.push(Joining {
-            group: profile.id,
+        let words = JoinWords {
             words,
-            reply: Some(reply.clone()),
-            origin,
-            via,
             command: "group join",
             inviter: None,
             fee: (fee > 0).then_some(fee),
+            via,
+        };
+        Ok(self.joining(profile.id, words, now))
+    }
+
+    /// The entry of a join or an acceptance that was sent, and its wait.
+    fn joining(&mut self, group: Uuid, words: JoinWords, now: Instant) -> JoinSent {
+        let (end, wait) = rt::oneshot();
+        self.group.joining.push(Joining {
+            group,
+            fee: words.fee.is_some(),
             report: Report::Pending,
             granted: false,
             refused: false,
             deadline: now + JOIN_LIMIT,
+            end,
         });
-        Ok(Done::Parked)
+        JoinSent { wait, words }
     }
 
     /// The grid answered a `JoinGroupRequest`. Success does not answer the
@@ -630,91 +734,114 @@ impl Commands {
     }
 
     /// The avatar is in these groups: the joins and acceptances into them
-    /// are confirmed.
-    fn confirm_joins(&mut self, groups: &[Uuid], now: Instant) {
+    /// are confirmed, one at a time.
+    fn confirm_joins(&mut self, groups: &[Uuid], mut grid: Option<&mut dyn Grid>, now: Instant) {
         let (done, waiting) = std::mem::take(&mut self.group.joining)
             .into_iter()
             .partition(|join| groups.contains(&join.group));
         self.group.joining = waiting;
         for join in done {
             self.settle_group(join.group, true, now);
-            if join.refused {
-                let mut answer = format!(
-                    "the avatar is in {} already: the grid refused the join, and lists the group",
-                    join.words
-                );
-                if let Some(fee) = join.fee {
-                    answer.push_str(&format!("; the fee of L${fee} was not paid"));
-                }
-                self.join_ended(join, Ok(answer));
-                continue;
-            }
-            let mut answer = format!("joined {}", join.words);
-            if let Some(inviter) = &join.inviter {
-                answer.push_str(&format!(", invited by {inviter}"));
-            }
-            if let Some(fee) = join.fee {
-                match join.report {
-                    Report::Paid(balance) => answer.push_str(&format!("; paid L${fee}, the balance is L${balance}")),
-                    Report::Pending => {
-                        answer.push_str(&format!("; the fee of L${fee} counts as paid, as the grid has not reported it yet"))
-                    }
-                }
-            }
-            self.join_ended(join, Ok(answer));
+            let _ = join.end.send(JoinEnd::In {
+                refused: join.refused,
+                report: join.report,
+            });
+            self.drive(again(&mut grid), Some(now));
         }
     }
 
-    /// A join or an acceptance came to an end: logged and answered.
-    fn join_ended(&mut self, join: Joining, result: Result<String, String>) {
+    /// A join or an acceptance of `origin` came to an end: logged and
+    /// answered.
+    fn join_ended(&mut self, origin: Origin, join: &JoinWords, end: JoinEnd, reply: &Sender<Response>) {
+        let words = &join.words;
+        let result = match end {
+            JoinEnd::In { refused: true, .. } => {
+                let mut answer = format!("the avatar is in {words} already: the grid refused the join, and lists the group");
+                if let Some(fee) = join.fee {
+                    answer.push_str(&format!("; the fee of L${fee} was not paid"));
+                }
+                Ok(answer)
+            }
+            JoinEnd::In { report, .. } => {
+                let mut answer = format!("joined {words}");
+                if let Some(inviter) = &join.inviter {
+                    answer.push_str(&format!(", invited by {inviter}"));
+                }
+                if let Some(fee) = join.fee {
+                    match report {
+                        Report::Paid(balance) => answer.push_str(&format!("; paid L${fee}, the balance is L${balance}")),
+                        Report::Pending => {
+                            answer.push_str(&format!("; the fee of L${fee} counts as paid, as the grid has not reported it yet"))
+                        }
+                    }
+                }
+                Ok(answer)
+            }
+            JoinEnd::Refused => Err(format!("the grid refused to let the avatar join {words}")),
+            JoinEnd::FeeFailed(reason) => {
+                let fee = join.fee.unwrap_or(0);
+                Err(format!("the grid refused the fee of L${fee} to join {words}: {reason}"))
+            }
+            JoinEnd::Late { report, granted, refused } => {
+                let limit = JOIN_LIMIT.as_secs();
+                let error = match (join.fee, &report) {
+                    (Some(fee), Report::Paid(_)) => format!(
+                        "the fee of L${fee} was paid, and the grid has not confirmed within {limit} s that the avatar is in {words}"
+                    ),
+                    (Some(fee), Report::Pending) => format!(
+                        "the join was sent, and the grid has not confirmed within {limit} s that the avatar is in {words}; \
+                         the fee of L${fee} counts as paid"
+                    ),
+                    (None, _) => format!("the grid has not confirmed within {limit} s that the avatar is in {words}"),
+                };
+                Err(match (refused, granted) {
+                    (true, _) => format!("the grid refused to let the avatar join {words}, and has not told the avatar's groups since"),
+                    (false, true) => format!("{error}; it accepted the join, and has not listed the group since"),
+                    (false, false) => error,
+                })
+            }
+            JoinEnd::Lost => Err(match join.fee {
+                Some(fee) => format!(
+                    "the join was sent, and the session was lost before the grid confirmed that the avatar is in {words}; \
+                     the fee of L${fee} counts as paid"
+                ),
+                None => format!("the session was lost before the grid confirmed that the avatar is in {words}"),
+            }),
+        };
         let what = match &join.inviter {
-            Some(inviter) => format!("{}: invitation from {inviter} into {}", join.command, join.words),
-            None => format!("{} {}", join.command, join.words),
+            Some(inviter) => format!("{}: invitation from {inviter} into {words}", join.command),
+            None => format!("{} {words}", join.command),
         };
-        let tag = match join.reply {
-            None => "bot".to_string(),
-            Some(_) => match join.fee {
+        if !origin.quiet() {
+            let tag = match join.fee {
                 Some(_) => join.via.to_string(),
-                None => join.origin.tag().to_string(),
-            },
-        };
-        if !join.origin.quiet() || join.reply.is_none() {
+                None => origin.tag().to_string(),
+            };
             match &result {
                 Ok(_) => self.tell(format!("{tag}: {what}: confirmed")),
                 Err(reason) => self.tell(format!("{tag}: {what}: not confirmed: {reason}")),
             }
         }
-        if let Some(reply) = join.reply {
-            let _ = reply.send(match result {
-                Ok(text) => Response::Ok(Some(text)),
-                Err(reason) => Response::Error(reason),
-            });
-        }
+        answer(reply, result);
     }
 
     /// The grid reported a join's fee as made.
     pub(super) fn fee_paid(&mut self, group: Uuid, balance: i64) {
-        for join in self
-            .group
-            .joining
-            .iter_mut()
-            .filter(|join| join.group == group && join.fee.is_some())
-        {
+        for join in self.group.joining.iter_mut().filter(|join| join.group == group && join.fee) {
             join.report = Report::Paid(balance);
         }
     }
 
-    /// The grid reported a join's fee as failed: the join is answered with
-    /// its reason.
+    /// The grid reported a join's fee as failed: the joins that paid it
+    /// are answered with its reason, one at a time.
     pub(super) fn fee_failed(&mut self, group: Uuid, reason: &str) {
         let (failed, waiting) = std::mem::take(&mut self.group.joining)
             .into_iter()
-            .partition(|join| join.group == group && join.fee.is_some());
+            .partition(|join| join.group == group && join.fee);
         self.group.joining = waiting;
         for join in failed {
-            let fee = join.fee.unwrap_or(0);
-            let error = format!("the grid refused the fee of L${fee} to join {}: {reason}", join.words);
-            self.join_ended(join, Err(error));
+            let _ = join.end.send(JoinEnd::FeeFailed(reason.to_string()));
+            self.drive(None, None);
         }
     }
 
@@ -746,38 +873,46 @@ impl Commands {
     }
 
     /// The avatar is no longer in the groups `gone` picks: the leaves from
-    /// them are confirmed.
-    fn confirm_leaves(&mut self, gone: impl Fn(Uuid) -> bool, now: Instant) {
+    /// them are confirmed, one at a time.
+    fn confirm_leaves(&mut self, gone: impl Fn(Uuid) -> bool, mut grid: Option<&mut dyn Grid>, now: Instant) {
         let (done, waiting) = std::mem::take(&mut self.group.leaving)
             .into_iter()
             .partition(|leave| gone(leave.group));
         self.group.leaving = waiting;
         for leave in done {
             self.settle_group(leave.group, false, now);
-            let answer = match leave.refused {
-                true => format!(
-                    "the avatar is not in {} any more: the grid refused the leave, and no longer lists the group",
-                    leave.words
-                ),
-                false => format!("left {}", leave.words),
-            };
-            self.leave_ended(leave, Ok(answer));
+            let _ = leave.end.send(LeaveEnd::Gone { refused: leave.refused });
+            self.drive(again(&mut grid), Some(now));
         }
     }
 
-    /// A `group leave` came to an end: logged and answered.
-    fn leave_ended(&mut self, leave: Leaving, result: Result<String, String>) {
-        if !leave.origin.quiet() {
-            let tag = leave.origin.tag();
+    /// A `group leave` of `origin` came to an end: logged and answered.
+    fn leave_ended(&mut self, origin: Origin, words: &str, end: LeaveEnd, reply: &Sender<Response>) {
+        let result = match end {
+            LeaveEnd::Gone { refused: true } => Ok(format!(
+                "the avatar is not in {words} any more: the grid refused the leave, and no longer lists the group"
+            )),
+            LeaveEnd::Gone { refused: false } => Ok(format!("left {words}")),
+            LeaveEnd::Still => Err(format!("the grid refused to let the avatar leave {words}")),
+            LeaveEnd::Late { refused: true } => Err(format!(
+                "the grid refused to let the avatar leave {words}, and has not told the avatar's groups since"
+            )),
+            LeaveEnd::Late { refused: false } => Err(format!(
+                "the grid has not confirmed within {} s that the avatar left {words}",
+                LEAVE_LIMIT.as_secs()
+            )),
+            LeaveEnd::Lost => Err(format!(
+                "the session was lost before the grid confirmed that the avatar left {words}"
+            )),
+        };
+        if !origin.quiet() {
+            let tag = origin.tag();
             match &result {
-                Ok(_) => self.tell(format!("{tag}: group leave {}: confirmed", leave.words)),
-                Err(reason) => self.tell(format!("{tag}: group leave {}: not confirmed: {reason}", leave.words)),
+                Ok(_) => self.tell(format!("{tag}: group leave {words}: confirmed")),
+                Err(reason) => self.tell(format!("{tag}: group leave {words}: not confirmed: {reason}")),
             }
         }
-        let _ = leave.reply.send(match result {
-            Ok(text) => Response::Ok(Some(text)),
-            Err(reason) => Response::Error(reason),
-        });
+        answer(reply, result);
     }
 
     // ------------------------------------------ lists that come too late
@@ -828,8 +963,12 @@ impl Commands {
 
     // --------------------------------------------- what the grid reports
 
-    /// The grid listed the avatar's groups.
-    pub fn groups_listed<G: Grid>(&mut self, mut list: Vec<Membership>, mut grid: Option<&mut G>, now: Instant) {
+    /// The grid listed the avatar's groups. The waits it ends are ended one
+    /// at a time, the tasks driven with `grid` after each: the joins it
+    /// confirms, the leaves it confirms, the refused joins and the refused
+    /// leaves it bears out, and the commands that waited for it.
+    pub fn groups_listed<G: Grid>(&mut self, mut list: Vec<Membership>, grid: Option<&mut G>, now: Instant) {
+        let mut grid = grid.map(|grid| grid as &mut dyn Grid);
         self.group.settled.retain(|settled| settled.until > now);
         for settled in self.group.settled.clone() {
             let at = list.iter().position(|group| group.id == settled.group);
@@ -865,8 +1004,10 @@ impl Commands {
         }
         for group in &changes.left {
             self.tell(format!("groups: the avatar is no longer in {}", group.words()));
+            // The lines that wait for its session go without an answer.
             self.group.sessions.remove(&group.id);
         }
+        self.drive(again(&mut grid), Some(now));
         // An invitation into a group the avatar is in is of no use.
         for gone in self.requests.forget_invitations(&ids) {
             self.tell(format!("{}: forgotten, the avatar is in the group", gone.describe()));
@@ -875,43 +1016,32 @@ impl Commands {
             Ask::Group { group, .. } => !ids.contains(&group),
             _ => true,
         });
-        self.confirm_joins(&ids, now);
-        self.confirm_leaves(|group| !ids.contains(&group), now);
+        self.confirm_joins(&ids, again(&mut grid), now);
+        self.confirm_leaves(|group| !ids.contains(&group), again(&mut grid), now);
         // What the grid refused and the list bears out.
         let (refused, joining) = std::mem::take(&mut self.group.joining)
             .into_iter()
             .partition(|join| join.refused && !ids.contains(&join.group));
         self.group.joining = joining;
         for join in refused {
-            let error = format!("the grid refused to let the avatar join {}", join.words);
-            self.join_ended(join, Err(error));
+            let _ = join.end.send(JoinEnd::Refused);
+            self.drive(again(&mut grid), Some(now));
         }
         let (refused, leaving) = std::mem::take(&mut self.group.leaving)
             .into_iter()
             .partition(|leave| leave.refused && ids.contains(&leave.group));
         self.group.leaving = leaving;
         for leave in refused {
-            let error = format!("the grid refused to let the avatar leave {}", leave.words);
-            self.leave_ended(leave, Err(error));
+            let _ = leave.end.send(LeaveEnd::Still);
+            self.drive(again(&mut grid), Some(now));
         }
-        // The commands that came too early, or waited for the list.
-        self.group.fresh = true;
+        // The commands that came too early, or waited for the list: each
+        // goes as far as it can, a `group invite` asks for its avatar, a
+        // `group join` for its profile or its join, before the next.
         for early in std::mem::take(&mut self.group.early) {
-            let command = early.request.name();
-            self.origin = early.origin;
-            self.via = early.via;
-            let done = match grid.as_deref_mut() {
-                Some(grid) => self.group_now(early.request, &early.reply, grid, now),
-                None => Err(NOT_CONNECTED.to_string()),
-            };
-            self.origin = Origin::Operator;
-            self.via = Interface::Ctl;
-            finish(early.origin, command, done, &early.reply);
-            // A `group invite` begun here looks for its avatar now, before
-            // the next command does anything.
-            self.run(grid.as_deref_mut(), now);
+            let _ = early.end.send(Listed::There);
+            self.drive(again(&mut grid), Some(now));
         }
-        self.group.fresh = false;
     }
 
     /// The grid says the avatar is no longer in `group`.
@@ -924,11 +1054,15 @@ impl Commands {
             Some(member) => self.tell(format!("groups: the avatar is no longer in {}", member.words())),
             None => crate::debug!("the grid dropped the avatar from the group {group}, which it did not list"),
         }
-        self.group.sessions.remove(&group);
-        self.confirm_leaves(|left| left == group, now);
+        // The lines that wait for its session go without an answer.
+        if self.group.sessions.remove(&group).is_some() {
+            self.drive(None, Some(now));
+        }
+        self.confirm_leaves(|left| left == group, None, now);
     }
 
-    /// The grid says which group is active, nil for none.
+    /// The grid says which group is active, nil for none. The activations
+    /// it confirms are answered one at a time, each with its line.
     pub fn active_group(&mut self, group: Uuid, title: &str, name: &str) {
         let before = self.group.groups.active();
         self.group.groups.set_active(group, title);
@@ -960,15 +1094,18 @@ impl Commands {
                 (Some(_), true) => format!("{words} is the active group now, without a title"),
                 (Some(_), false) => format!("{words} is the active group now, with the title \"{}\"", escape(title)),
             };
-            let _ = wait.reply.send(Response::Ok(Some(answer)));
+            let _ = wait.end.send(Activated::Active(answer));
+            self.drive(None, None);
         }
         if before != active && !told && self.group.groups.known() {
             self.tell(format!("groups: the active group is {words} now"));
         }
     }
 
-    /// The grid's answer to entering a group's chat session.
-    pub fn group_session<G: Grid>(&mut self, group: Uuid, ok: bool, error: &str, grid: Option<&mut G>, now: Instant) {
+    /// The grid's answer to entering a group's chat session: the lines that
+    /// waited for it are said one at a time, the tasks driven with `grid`
+    /// after each, or refused so.
+    pub fn group_session<G: Grid>(&mut self, group: Uuid, ok: bool, error: &str, mut grid: Option<&mut G>, now: Instant) {
         let words = self
             .group
             .groups
@@ -981,31 +1118,30 @@ impl Commands {
         let Some(Chat::Entering { lines, .. }) = entering else {
             return;
         };
-        if !ok {
-            let reason = match error.trim() {
-                "" => "the grid gave no reason".to_string(),
-                reason => reason.to_string(),
-            };
-            self.tell(format!(
-                "groups: the grid did not let the avatar into the chat session of {words}: {reason}"
-            ));
-            for line in lines {
-                let reason = format!("nothing said in {words}: the grid did not let the avatar into its chat session: {reason}");
-                refuse_from(line.origin, "group chat", &line.reply, reason);
+        let end = match ok {
+            true => {
+                self.tell(format!("groups: in the chat session of {words}"));
+                None
             }
-            return;
-        }
-        self.tell(format!("groups: in the chat session of {words}"));
-        self.say_parked(group, lines, grid, now);
-    }
-
-    fn say_parked<G: Grid>(&mut self, group: Uuid, lines: Vec<Line>, mut grid: Option<&mut G>, now: Instant) {
+            false => {
+                let reason = match error.trim() {
+                    "" => "the grid gave no reason".to_string(),
+                    reason => reason.to_string(),
+                };
+                self.tell(format!(
+                    "groups: the grid did not let the avatar into the chat session of {words}: {reason}"
+                ));
+                Some(format!(
+                    "nothing said in {words}: the grid did not let the avatar into its chat session: {reason}"
+                ))
+            }
+        };
         for line in lines {
-            let said = match grid.as_deref_mut() {
-                Some(grid) => self.say_in_group(group, &line.text, line.origin, grid, now),
-                None => Err(NOT_CONNECTED.to_string()),
-            };
-            answer_later(line.origin, "group chat", &line.reply, said.map(Some));
+            let _ = line.send(match &end {
+                None => Session::In,
+                Some(reason) => Session::Refused(reason.clone()),
+            });
+            self.run(grid.as_deref_mut(), now);
         }
     }
 
@@ -1275,16 +1411,19 @@ impl Commands {
         Ok(self.requests.take_invitation(group).expect("named"))
     }
 
-    /// `accept group [WHO] [--pay SUM]`.
-    pub(super) fn accept_group<G: Grid>(
+    /// The step of `accept group [WHO] [--pay SUM]` of `origin` through
+    /// `via`: the invitation taken out, the acceptance or the fee sent,
+    /// the invitation put back where that is refused, and the wait for the
+    /// grid to list the group.
+    fn accept_invitation(
         &mut self,
+        origin: Origin,
+        via: Interface,
         who: Option<&str>,
         pay: Option<u32>,
-        reply: &Sender<Response>,
-        grid: Option<&mut G>,
+        grid: &mut dyn Grid,
         now: Instant,
-    ) -> Result<Done, String> {
-        let grid = grid.ok_or(NOT_CONNECTED)?;
+    ) -> Result<JoinSent, String> {
         grid.present()?;
         let request = self.named_invitation(who)?;
         let Ask::Group { group, id, ref name, .. } = request.ask else {
@@ -1299,7 +1438,7 @@ impl Commands {
                 )),
                 Some(_) => {
                     let name = name.clone().unwrap_or_else(|| group.to_string());
-                    self.pay_fee(fee, group, &name, FeeFor::Accept { id }, self.via, grid, now)
+                    self.pay_fee(fee, group, &name, FeeFor::Accept { id }, origin, via, grid, now)
                 }
             },
             None => grid.answer_invitation(group, id, true, now),
@@ -1309,24 +1448,17 @@ impl Commands {
             self.requests.push(request);
             return Err(reason);
         }
-        if !self.origin.quiet() {
-            self.tell(format!("{}: accept group: {}: sent", self.origin.tag(), request.describe()));
+        if !origin.quiet() {
+            self.tell(format!("{}: accept group: {}: sent", origin.tag(), request.describe()));
         }
-        self.group.joining.push(Joining {
-            group,
+        let words = JoinWords {
             words,
-            reply: Some(reply.clone()),
-            origin: self.origin,
-            via: self.via,
             command: "accept group",
             inviter: Some(request.sender.to_string()),
             fee: request.fee(),
-            report: Report::Pending,
-            granted: false,
-            refused: false,
-            deadline: now + JOIN_LIMIT,
-        });
-        Ok(Done::Parked)
+            via,
+        };
+        Ok(self.joining(group, words, now))
     }
 
     /// `decline group [WHO]`.
@@ -1372,7 +1504,10 @@ impl Commands {
 
     // ----------------------------------------------------------- deadlines
 
-    /// Answers what waited for the grid too long.
+    /// Ends what waited for the grid too long, one wait at a time, the
+    /// tasks driven with `grid` after each: the commands that waited for
+    /// the list, the activations, the profiles, the founders' names, the
+    /// joins, the leaves and the sessions; then the invitations.
     pub fn groups_due<G: Grid>(&mut self, mut grid: Option<&mut G>, now: Instant) {
         let again = self.group.ask_again.is_some_and(|at| now >= at);
         let refresh = self.group.refresh.is_some_and(|at| now >= at);
@@ -1387,101 +1522,57 @@ impl Commands {
                 }
             }
         }
-        for early in std::mem::take(&mut self.group.early) {
-            match now >= early.deadline {
-                false => self.group.early.push(early),
-                true => {
-                    let reason = format!("the grid has not told the avatar's groups within {} s", GROUPS_LIMIT.as_secs());
-                    refuse_from(early.origin, early.request.name(), &early.reply, reason);
-                }
-            }
+        let (late, waiting) = std::mem::take(&mut self.group.early)
+            .into_iter()
+            .partition(|early| now >= early.deadline);
+        self.group.early = waiting;
+        for early in late {
+            let _ = early.end.send(Listed::Late);
+            self.run(grid.as_deref_mut(), now);
         }
-        for wait in std::mem::take(&mut self.group.activating) {
-            match now >= wait.deadline {
-                false => self.group.activating.push(wait),
-                true => {
-                    let reason = format!(
-                        "the grid has not confirmed within {} s that {} is active",
-                        ACTIVATE_LIMIT.as_secs(),
-                        wait.words
-                    );
-                    if !wait.origin.quiet() {
-                        self.tell(format!("{}: group activate {}: not confirmed", wait.origin.tag(), wait.words));
-                    }
-                    let _ = wait.reply.send(Response::Error(reason));
-                }
-            }
+        let (late, waiting) = std::mem::take(&mut self.group.activating)
+            .into_iter()
+            .partition(|wait| now >= wait.deadline);
+        self.group.activating = waiting;
+        for wait in late {
+            let _ = wait.end.send(Activated::Late);
+            self.run(grid.as_deref_mut(), now);
         }
-        for (group, then, deadline) in std::mem::take(&mut self.group.for_profile) {
-            if now < deadline {
-                self.group.for_profile.push((group, then, deadline));
-                continue;
-            }
-            let (origin, reply, command) = match then {
-                ForProfile::Info { origin, reply } => (origin, reply, "group info"),
-                ForProfile::Join { origin, reply, .. } => (origin, reply, "group join"),
-            };
-            let reason = format!(
-                "the grid knows no group {group} or has not answered for it within {} s",
-                PROFILE_LIMIT.as_secs()
-            );
-            refuse_from(origin, command, &reply, reason);
+        let (late, waiting) = std::mem::take(&mut self.group.for_profile)
+            .into_iter()
+            .partition(|wait| now >= wait.deadline);
+        self.group.for_profile = waiting;
+        for wait in late {
+            let _ = wait.end.send(Profiled::Late);
+            self.run(grid.as_deref_mut(), now);
         }
-        for wait in std::mem::take(&mut self.group.infos) {
-            let named = self.owners.contains_key(&wait.profile.founder);
-            if named || now >= wait.deadline {
-                let text = self.info_text(&wait.profile);
-                answer_later(wait.origin, "group info", &wait.reply, Ok(Some(text)));
-            } else {
-                self.group.infos.push(wait);
-            }
+        let (named, waiting) = std::mem::take(&mut self.group.infos)
+            .into_iter()
+            .partition(|wait| self.owners.contains_key(&wait.founder) || now >= wait.deadline);
+        self.group.infos = waiting;
+        for wait in named {
+            let _ = wait.end.send(Founder::Go);
+            self.run(grid.as_deref_mut(), now);
         }
-        for join in std::mem::take(&mut self.group.joining) {
-            if now < join.deadline {
-                self.group.joining.push(join);
-                continue;
-            }
-            let limit = JOIN_LIMIT.as_secs();
-            let error = match (join.fee, &join.report) {
-                (Some(fee), Report::Paid(_)) => format!(
-                    "the fee of L${fee} was paid, and the grid has not confirmed within {limit} s that the avatar is in {}",
-                    join.words
-                ),
-                (Some(fee), Report::Pending) => format!(
-                    "the join was sent, and the grid has not confirmed within {limit} s that the avatar is in {}; \
-                     the fee of L${fee} counts as paid",
-                    join.words
-                ),
-                (None, _) => format!("the grid has not confirmed within {limit} s that the avatar is in {}", join.words),
-            };
-            let error = match (join.refused, join.granted) {
-                (true, _) => format!(
-                    "the grid refused to let the avatar join {}, and has not told the avatar's groups since",
-                    join.words
-                ),
-                (false, true) => format!("{error}; it accepted the join, and has not listed the group since"),
-                (false, false) => error,
-            };
-            self.join_ended(join, Err(error));
+        let (late, waiting) = std::mem::take(&mut self.group.joining)
+            .into_iter()
+            .partition(|join| now >= join.deadline);
+        self.group.joining = waiting;
+        for join in late {
+            let _ = join.end.send(JoinEnd::Late {
+                report: join.report,
+                granted: join.granted,
+                refused: join.refused,
+            });
+            self.run(grid.as_deref_mut(), now);
         }
-        for leave in std::mem::take(&mut self.group.leaving) {
-            match now >= leave.deadline {
-                false => self.group.leaving.push(leave),
-                true => {
-                    let error = match leave.refused {
-                        true => format!(
-                            "the grid refused to let the avatar leave {}, and has not told the avatar's groups since",
-                            leave.words
-                        ),
-                        false => format!(
-                            "the grid has not confirmed within {} s that the avatar left {}",
-                            LEAVE_LIMIT.as_secs(),
-                            leave.words
-                        ),
-                    };
-                    self.leave_ended(leave, Err(error));
-                }
-            }
+        let (late, waiting) = std::mem::take(&mut self.group.leaving)
+            .into_iter()
+            .partition(|leave| now >= leave.deadline);
+        self.group.leaving = waiting;
+        for leave in late {
+            let _ = leave.end.send(LeaveEnd::Late { refused: leave.refused });
+            self.run(grid.as_deref_mut(), now);
         }
         let mut late = Vec::new();
         for (group, chat) in &self.group.sessions {
@@ -1498,16 +1589,14 @@ impl Commands {
                     .groups
                     .get(group)
                     .map_or_else(|| format!("the group {group}"), Membership::words);
+                let limit = SESSION_LIMIT.as_secs();
                 self.tell(format!(
-                    "groups: the grid has not let the avatar into the chat session of {words} within {} s",
-                    SESSION_LIMIT.as_secs()
+                    "groups: the grid has not let the avatar into the chat session of {words} within {limit} s"
                 ));
+                let reason = format!("nothing said in {words}: the grid has not let the avatar into its chat session within {limit} s");
                 for line in lines {
-                    let reason = format!(
-                        "nothing said in {words}: the grid has not let the avatar into its chat session within {} s",
-                        SESSION_LIMIT.as_secs()
-                    );
-                    refuse_from(line.origin, "group chat", &line.reply, reason);
+                    let _ = line.send(Session::Refused(reason.clone()));
+                    self.run(grid.as_deref_mut(), now);
                 }
             }
         }
@@ -1519,7 +1608,7 @@ impl Commands {
         let group = &self.group;
         let early = group.early.iter().map(|early| early.deadline);
         let activating = group.activating.iter().map(|wait| wait.deadline);
-        let profiles = group.for_profile.iter().map(|(_, _, deadline)| *deadline);
+        let profiles = group.for_profile.iter().map(|wait| wait.deadline);
         let infos = group.infos.iter().map(|wait| wait.deadline);
         let joining = group.joining.iter().map(|join| join.deadline);
         let leaving = group.leaving.iter().map(|leave| leave.deadline);
@@ -1541,50 +1630,39 @@ impl Commands {
             .min()
     }
 
-    /// The session is over: whatever waited for the grid fails, and the
-    /// groups are forgotten.
+    /// The session is over: whatever waited for the grid fails, one wait
+    /// at a time with the tasks driven after each, and the groups are
+    /// forgotten.
     pub(super) fn groups_lost(&mut self) {
-        let lost = "the session was lost".to_string();
         for early in std::mem::take(&mut self.group.early) {
-            refuse_from(early.origin, early.request.name(), &early.reply, NOT_CONNECTED.to_string());
+            let _ = early.end.send(Listed::Lost);
+            self.drive(None, None);
         }
         for wait in std::mem::take(&mut self.group.activating) {
-            refuse_from(wait.origin, "group activate", &wait.reply, lost.clone());
+            let _ = wait.end.send(Activated::Lost);
+            self.drive(None, None);
         }
-        for (_, then, _) in std::mem::take(&mut self.group.for_profile) {
-            match then {
-                ForProfile::Info { origin, reply } => refuse_from(origin, "group info", &reply, lost.clone()),
-                ForProfile::Join { origin, reply, .. } => refuse_from(origin, "group join", &reply, lost.clone()),
-            }
+        for wait in std::mem::take(&mut self.group.for_profile) {
+            let _ = wait.end.send(Profiled::Lost);
+            self.drive(None, None);
         }
         for wait in std::mem::take(&mut self.group.infos) {
-            refuse_from(wait.origin, "group info", &wait.reply, lost.clone());
+            let _ = wait.end.send(Founder::Lost);
+            self.drive(None, None);
         }
         for join in std::mem::take(&mut self.group.joining) {
-            let error = match join.fee {
-                Some(fee) => format!(
-                    "the join was sent, and the session was lost before the grid confirmed that the avatar is in {}; \
-                     the fee of L${fee} counts as paid",
-                    join.words
-                ),
-                None => format!(
-                    "the session was lost before the grid confirmed that the avatar is in {}",
-                    join.words
-                ),
-            };
-            self.join_ended(join, Err(error));
+            let _ = join.end.send(JoinEnd::Lost);
+            self.drive(None, None);
         }
         for leave in std::mem::take(&mut self.group.leaving) {
-            let error = format!(
-                "the session was lost before the grid confirmed that the avatar left {}",
-                leave.words
-            );
-            self.leave_ended(leave, Err(error));
+            let _ = leave.end.send(LeaveEnd::Lost);
+            self.drive(None, None);
         }
         for (_, chat) in std::mem::take(&mut self.group.sessions) {
             if let Chat::Entering { lines, .. } = chat {
                 for line in lines {
-                    refuse_from(line.origin, "group chat", &line.reply, lost.clone());
+                    let _ = line.send(Session::Lost);
+                    self.drive(None, None);
                 }
             }
         }
@@ -1602,9 +1680,307 @@ impl Commands {
 #[cfg(test)]
 mod tests;
 
+// ------------------------------------------------------------- the tasks
+
+/// A `group` command of `origin` that came through `via`: the grid, the
+/// region and `group invitations`; the list where the bot has none yet;
+/// then the command.
+pub(super) async fn group(cx: rt::Cx<ForCommands>, origin: Origin, via: Interface, request: GroupRequest, reply: Sender<Response>) {
+    let command = request.name();
+    let invitations = request == GroupRequest::Invitations;
+    let refused = reply.clone();
+    let begun = cx
+        .with(move |lent| {
+            step(lent, origin, command, &refused, |commands, grid, now| {
+                commands.group_begun(grid, invitations, now)
+            })
+        })
+        .await;
+    let Some(list) = begun else { return };
+    let waited = match list {
+        None => false,
+        Some(wait) => {
+            if !list_came(wait, origin, command, &reply).await {
+                return;
+            }
+            true
+        }
+    };
+    match request {
+        GroupRequest::List | GroupRequest::Invitations => {
+            cx.with(move |lent| {
+                step(lent, origin, command, &reply, |commands, _, _| {
+                    let text = match invitations {
+                        true => commands.invitations_text(),
+                        false => Some(commands.group.groups.list_text()).filter(|text| !text.is_empty()),
+                    };
+                    Ok(Next::<()>::Answer(text))
+                })
+            })
+            .await;
+        }
+        GroupRequest::Invite { group, avatar } => {
+            let refused = reply.clone();
+            let found = cx
+                .with(move |lent| {
+                    step(lent, origin, command, &refused, |commands, _, _| {
+                        let group = commands.group.groups.named(&group).map_err(|e| e.to_string())?;
+                        if !group.may_invite() {
+                            return Err(format!("the avatar may not invite into {}", group.words()));
+                        }
+                        Ok(Next::Go((group.id, group.words())))
+                    })
+                })
+                .await;
+            if let Some((id, words)) = found {
+                group_invite(cx, origin, id, words, avatar, reply).await;
+            }
+        }
+        GroupRequest::Activate(given) => activate(&cx, origin, given, reply).await,
+        GroupRequest::Chat { group, text } => chat(&cx, origin, group, text, reply).await,
+        GroupRequest::Info(given) => info(&cx, origin, given, reply).await,
+        GroupRequest::Join { group, pay } => join(&cx, origin, via, group, pay, waited, reply).await,
+        GroupRequest::Leave(given) => leave(&cx, origin, given, reply).await,
+    }
+}
+
+/// Whether the list came for a command of `origin` that waited for it;
+/// one it did not come for is refused, as not connected when the session
+/// was lost.
+async fn list_came(wait: rt::Receiver<Listed>, origin: Origin, command: &str, reply: &Sender<Response>) -> bool {
+    let reason = match wait.await {
+        Some(Listed::There) => return true,
+        Some(Listed::Late) => format!("the grid has not told the avatar's groups within {} s", GROUPS_LIMIT.as_secs()),
+        Some(Listed::Lost) => NOT_CONNECTED.to_string(),
+        None => return false,
+    };
+    refuse_from(origin, command, reply, reason);
+    false
+}
+
 /// `group invite`: the avatar, then the invitation into `group`, named
 /// `words`, whose right to invite into has been checked.
 async fn group_invite(cx: rt::Cx<ForCommands>, origin: Origin, group: Uuid, words: String, to: String, reply: Sender<Response>) {
     let then: WithAvatar = Box::new(move |lent, id, name| lent.commands.invite(origin, lent.grid.as_deref_mut(), group, &words, id, &name));
     named(cx, origin, "group invite", to, reply, then).await;
+}
+
+/// `group activate`: the restriction, the group, the question to the
+/// grid; the wait for the grid to name the active group; the answer.
+async fn activate(cx: &rt::Cx<ForCommands>, origin: Origin, given: String, reply: Sender<Response>) {
+    let command = "group activate";
+    let refused = reply.clone();
+    let asked = cx
+        .with(move |lent| {
+            step(lent, origin, command, &refused, |commands, grid, now| {
+                commands.activate(origin, &given, grid, now).map(Next::Go)
+            })
+        })
+        .await;
+    let Some((wait, words)) = asked else { return };
+    match wait.await {
+        // `active_group` wrote the line.
+        Some(Activated::Active(text)) => answer(&reply, Ok(text)),
+        Some(Activated::Late) => {
+            cx.with(move |lent| {
+                if !origin.quiet() {
+                    lent.commands
+                        .tell(format!("{}: group activate {words}: not confirmed", origin.tag()));
+                }
+                let reason = format!(
+                    "the grid has not confirmed within {} s that {words} is active",
+                    ACTIVATE_LIMIT.as_secs()
+                );
+                answer(&reply, Err(reason));
+            })
+            .await;
+        }
+        Some(Activated::Lost) => refuse_from(origin, command, &reply, "the session was lost".to_string()),
+        None => {}
+    }
+}
+
+/// `group leave`: the group, the question, the line; the wait for the
+/// grid to say the avatar left; the line and the answer.
+async fn leave(cx: &rt::Cx<ForCommands>, origin: Origin, given: String, reply: Sender<Response>) {
+    let refused = reply.clone();
+    let asked = cx
+        .with(move |lent| {
+            step(lent, origin, "group leave", &refused, |commands, grid, now| {
+                commands.leave(origin, &given, grid, now).map(Next::Go)
+            })
+        })
+        .await;
+    let Some((wait, words)) = asked else { return };
+    let Some(end) = wait.await else { return };
+    cx.with(move |lent| lent.commands.leave_ended(origin, &words, end, &reply)).await;
+}
+
+/// `group chat`: the text and the restriction, then the line said; or the
+/// wait for the session and the line said after it. A line whose group
+/// the avatar left meanwhile goes without an answer.
+async fn chat(cx: &rt::Cx<ForCommands>, origin: Origin, group: String, text: String, reply: Sender<Response>) {
+    let command = "group chat";
+    let refused = reply.clone();
+    let parked = cx
+        .with(move |lent| {
+            step(lent, origin, command, &refused, |commands, grid, now| {
+                commands.group_chat(origin, &group, text, grid, now)
+            })
+        })
+        .await;
+    let Some((wait, group, text)) = parked else { return };
+    match wait.await {
+        Some(Session::In) => {
+            cx.with(move |lent| {
+                let said = match lent.grid.as_deref_mut() {
+                    Some(grid) => lent.commands.say_in_group(group, &text, origin, grid, lent.now),
+                    None => Err(NOT_CONNECTED.to_string()),
+                };
+                match said {
+                    Ok(text) => answer(&reply, Ok(text)),
+                    Err(reason) => refuse_from(origin, command, &reply, reason),
+                }
+            })
+            .await;
+        }
+        Some(Session::Refused(reason)) => refuse_from(origin, command, &reply, reason),
+        Some(Session::Lost) => refuse_from(origin, command, &reply, "the session was lost".to_string()),
+        None => {}
+    }
+}
+
+/// The profile a command of `origin` finds or waits for; one that does
+/// not come is refused.
+async fn profile_came(now: ProfileNow, origin: Origin, command: &str, reply: &Sender<Response>) -> Option<Profile> {
+    let (group, wait) = match now {
+        ProfileNow::Have(profile) => return Some(profile),
+        ProfileNow::Wait(group, wait) => (group, wait),
+    };
+    let reason = match wait.await? {
+        Profiled::Came(profile) => return Some(profile),
+        Profiled::Late => format!(
+            "the grid knows no group {group} or has not answered for it within {} s",
+            PROFILE_LIMIT.as_secs()
+        ),
+        Profiled::Lost => "the session was lost".to_string(),
+    };
+    refuse_from(origin, command, reply, reason);
+    None
+}
+
+/// `group info`: the group, its profile, the founder's name where the bot
+/// has to ask for it, the answer.
+async fn info(cx: &rt::Cx<ForCommands>, origin: Origin, given: String, reply: Sender<Response>) {
+    let command = "group info";
+    let refused = reply.clone();
+    let asked = cx
+        .with(move |lent| {
+            step(lent, origin, command, &refused, |commands, grid, now| {
+                let id = commands.group.groups.any(&given).map_err(|e| e.to_string())?;
+                commands.profile_now(id, grid, now).map(Next::Go)
+            })
+        })
+        .await;
+    let Some(asked) = asked else { return };
+    let Some(profile) = profile_came(asked, origin, command, &reply).await else {
+        return;
+    };
+    let refused = reply.clone();
+    let naming = cx
+        .with(move |lent| step(lent, origin, command, &refused, |commands, _, now| Ok(commands.info(profile, now))))
+        .await;
+    let Some((wait, profile)) = naming else { return };
+    match wait.await {
+        Some(Founder::Go) => {
+            cx.with(move |lent| answer(&reply, Ok(lent.commands.info_text(&profile)))).await;
+        }
+        Some(Founder::Lost) => refuse_from(origin, command, &reply, "the session was lost".to_string()),
+        None => {}
+    }
+}
+
+/// `group join`: the list once more where the avatar is in the group by
+/// a list the command did not wait for; the profile; the join or the fee;
+/// the wait for the grid to list the group; the line and the answer.
+async fn join(
+    cx: &rt::Cx<ForCommands>,
+    origin: Origin,
+    via: Interface,
+    group: Uuid,
+    pay: Option<u32>,
+    waited: bool,
+    reply: Sender<Response>,
+) {
+    let command = "group join";
+    let mut waited = waited;
+    let asked = loop {
+        let refused = reply.clone();
+        let begun = cx
+            .with(move |lent| {
+                step(lent, origin, command, &refused, |commands, grid, now| {
+                    commands.join_begun(group, waited, grid, now)
+                })
+            })
+            .await;
+        match begun {
+            None => return,
+            Some(Ok(asked)) => break asked,
+            Some(Err(list)) => {
+                if !list_came(list, origin, command, &reply).await {
+                    return;
+                }
+                waited = true;
+            }
+        }
+    };
+    let Some(profile) = profile_came(asked, origin, command, &reply).await else {
+        return;
+    };
+    let refused = reply.clone();
+    let sent = cx
+        .with(move |lent| {
+            step(lent, origin, command, &refused, |commands, grid, now| {
+                commands.join(&profile, origin, via, pay, grid, now).map(Next::Go)
+            })
+        })
+        .await;
+    if let Some(sent) = sent {
+        join_waits(cx, origin, sent, reply).await;
+    }
+}
+
+/// The end of a join or an acceptance of `origin` that was sent: the wait
+/// for the grid to list the group, then the line and the answer.
+async fn join_waits(cx: &rt::Cx<ForCommands>, origin: Origin, sent: JoinSent, reply: Sender<Response>) {
+    let JoinSent { wait, words } = sent;
+    let Some(end) = wait.await else { return };
+    cx.with(move |lent| lent.commands.join_ended(origin, &words, end, &reply)).await;
+}
+
+/// `accept group [WHO] [--pay SUM]` of `origin` that came through `via`,
+/// named `command`: the invitation, the acceptance or the fee, then the
+/// end of a join.
+pub(super) async fn accept_group(
+    cx: rt::Cx<ForCommands>,
+    origin: Origin,
+    via: Interface,
+    command: &'static str,
+    who: Option<String>,
+    pay: Option<u32>,
+    reply: Sender<Response>,
+) {
+    let refused = reply.clone();
+    let sent = cx
+        .with(move |lent| {
+            step(lent, origin, command, &refused, |commands, grid, now| {
+                commands
+                    .accept_invitation(origin, via, who.as_deref(), pay, grid, now)
+                    .map(Next::Go)
+            })
+        })
+        .await;
+    if let Some(sent) = sent {
+        join_waits(&cx, origin, sent, reply).await;
+    }
 }
