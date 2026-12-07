@@ -3362,3 +3362,83 @@ ended by a lost session before its first look and after one, `profile`
 at the search for its name too, the order in which one look answers and
 one call refuses the four kinds, and what a handler's and the page's
 commands write. Nothing of this has been tried on Second Life.
+
+## The payments and the touch on the runtime
+
+Run on 2026-12-07 after `pay`, `prices`, `payees` and `touch` moved onto
+the runtime of the bot's own (`move-payment-commands`), with the debug
+build on a fresh simulator started on a pipe, the money module enabled
+(`[RIG MONEY]: enabled; every avatar starts with L$1000`). `listen.py 3`
+logged `Rig Owner` and `Rig Alt` in once before the bot did, so that the
+grid knew their names. `ctl` is `rslbot ctl` on the run's own socket. In
+`Target`, rezzed for the run and deleted on the console after it: `Hat
+Vendor` of `Rig Owner` (`payee.py --name "Hat Vendor" --price hide --east
+4 --north 0 100 250`), `Tip Jar` of `Rig Alt` (`payee.py --name "Tip Jar"
+--as alt --east 8 --north 0 1 5 10 20`), the `Payee box` of `payee.py`, a
+plain prim `Bench` (`rezprim.py name="Bench" east=2`), a `Touch box`
+(`rezprim.py name="Touch box" touch east=-2`) for the box of item 37 and
+a `Where box` (`rezprim.py name="Where box" where east=-4`) for the box of
+items 497 and 498. The bot wore the `Relay` of earlier runs on `Chest`.
+
+Items 787 to 795 ran on one bot of this build, with `--verbose`: the
+config `login_url`, `user`, `password`, `region = "Target"`, `position =
+[128.0, 128.0, 25.0]`, `socket = true`, a fresh transactions file,
+`[payments]` with `perms = ["ctl", "handler"]` and `limit = 5000`, and as
+startup script the handlers `paid`, `box` and `late` of [Handlers for
+money](#handlers-for-money); the handlers of items 790 and 791 were made
+with `ctl`.
+
+Items 796 and 797 each ran on two more bots, one of this build and one of
+the commit before the change (`fa27268`, built in a worktree of its own),
+each started fresh, with `perms = ["ctl"]`, no handlers and a fresh
+transactions file. For item 796 `rigmoney set` gave `Sit Bot`, `Rig Alt`
+and `Rig Owner` L$1000 each before each bot started, and the startup
+script was this one (the UUIDs of the vendor and the jar written out):
+
+```toml
+startup = '''
+pay 25 avatar "Rig Alt"
+pay 25 avatar 7e570000-0000-4000-8000-0000000000aa
+prices <Hat Vendor>
+pay 10 object <Tip Jar>
+payees
+touch <Hat Vendor>
+spawn pay 5 avatar rig.alt
+say ready
+'''
+```
+
+| # | Inject | Expected | Result (2026-12-07, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 785 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate move-payment-commands --strict` | All pass; the default build runs the 2657 tests of before and the new ones; no `unsafe` and no new dependency | Pass: 2689 tests pass and 1 is ignored: 126 in `russel-bot`, 1181 in `russel-core` (1149 before; 29 written first against the code as it was, and passing there, 22 in `commands/pay/tests.rs`, 5 in `commands.rs` and 2 in `bot.rs`, and 3 after the move, in `commands/pay/tests.rs`), 779 in `russel-handlers`, 385 in `russel-protocol`, 93 in `russel-web` and 125 in `russel-xmpp`. 108, 117 and 119 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy` (`cargo clippy -p russel-core` alone has the one of `bot.rs` it had before, from the build without the feature `testing`); `Cargo.lock` unchanged |
+| 786 | `git diff` against `fa27268` | No line of a test of before changed in `russel-core`, `russel-handlers`, `russel-web` or `russel-xmpp`; `README.md` and `openspec/specs` untouched | Pass: the test modules gain the new tests at their ends and lose no line; under `crates/` only `bot.rs`, `commands.rs`, `commands/group.rs` (the fee of a group no longer hands its reply to `pay_fee`), `commands/pay.rs` and `commands/pay/tests.rs` changed. The 29 tests written first were later given type aliases for `clippy` and formatted by `cargo fmt`; what they check is unchanged |
+| 787 | Items 285 and 640: `ctl pay 25 avatar rig.alt`, `ctl pay 25 avatar <Rig Alt's UUID>`, `ctl pay 1 avatar Rig Owner` | As those rows | Pass: `paid L$25 to Rig Alt <7e57...a1>; the balance is L$975`, then L$950, then `paid L$1 to Rig Owner <7e57...aa>; the balance is L$949`, the name in two words read as one; for each `ctl: pay ...: sent`, `...: made`, then `handler paid: acting on money:paid` and its line in local chat; no line of `box` |
+| 788 | Items 286 to 288 and 641: `ctl pay 10 object <Tip Jar>`; `ctl pay 120` and `ctl pay 250 object <Hat Vendor>`; `ctl prices` of the vendor and of the jar; `ctl pay 7 object <Payee box>` | As those rows | Pass: `paid L$10 to Tip Jar <...> of Rig Alt <...>` and the jar's `paid L$10 by Sit Bot (...)`; `... does not take L$120: it offers L$100, L$250 and no other amount`, then `paid L$250 to Hat Vendor ... of Rig Owner ...`; the vendor's four lines with `prices: 100, 250`, `other amounts: no`, the jar's with `prices: 1, 5, 10, 20`, `other amounts: yes`; L$7 paid, `handler box: acting on money:paid` and `the box Payee box was paid` |
+| 789 | Items 290 and 291: `ctl pay 10 object <Bench>`, `ctl prices <Bench>`; an object that does not exist; `pay 10 avatar "Sit Bot"`, `"Nobody Here"`, `<Tip Jar>`; `pay 2000 avatar rig.alt` with L$682; `pay 0 ...`, `pay 10.5 ...`, `pay 10 rig.alt`, `pay 10 object "Tip Jar"` | As those rows | Pass, each, with nothing paid: `does not take money` twice; after `scanning for objects within 32 m`, 10.0 s, `... is not known to the bot; it must exist and be within 32 m of the avatar`; `cannot pay itself`; `no avatar named "Nobody Here"`; `no avatar by the UUID ...; an object is paid with \`pay AMOUNT object UUID\``; `the avatar has L$682, less than L$2000`; the two amounts, the two forms and the UUID as `control: bad command: ...` |
+| 790 | Items 294 and 654: `rigmoney silent on`; `ctl pay 15 avatar rig.alt`; then `first` and `second` made for `im:avatar`, paying L$3 and L$4 to `rig.owner`; `listen.py 4 im=1 text=go`; 30 s | As those rows | Pass: status 1 after 15.0 s, `... was sent, but the grid has not confirmed it within 15 s; it counts as paid ...`, `limit: L$4667`, an `unconfirmed` row with an empty balance and 15 counted, `handler late: acting on money:unconfirmed`. Then `pay L$3 ...: sent` at 19:48:54 with `second: acting on im:avatar` beside it; at 19:49:09 `pay L$3 ...: not confirmed`, `pay L$4 ...: sent`, `late` acting, and `handler first: pay 3 avatar rig.owner refused: the payment of L$3 ... was sent, but the grid has not confirmed it within 15 s; ...`; at 19:49:24 the same for L$4 and `second` |
+| 791 | Items 652 and 653: `rigmoney silent off`; `first` and `second` disabled; the handler `jar` for `im:avatar` with the test `$ev.text == box` and the action `pay 5 object <Payee box>`, `listen.py 4 im=1 text=nope`, then `text=box`; `jar` disabled, `first` and `second` made for `money:received` (`first` paying `$ev.party.Avatar` L$3, `second` `rig.owner` L$4); `pay.py 10` | As those rows | Pass: nothing for `nope`; for `box` `handler jar: acting on im:avatar`, `handler: pay L$5 to Payee box <...> of Rig Owner <...>: sent, ...` and `...: made`, the box saying `paid L$5 by Sit Bot (...)`, a row of type 5008. Then both act on the payment; `pay L$3 ...: made`, and only then `pay L$4 ...: sent` and `...: made`; `pay.py` printed `Sit Bot paid you L$3.` and then `L$4.` |
+| 792 | Item 300: `rigmoney silent on`; `ctl pay 9 avatar rig.alt`; two seconds later `ctl quit` | As that row | Pass: status 1 after 2.0 s, `... was sent, but the bot stopped before the grid confirmed it; it counts as paid ...`; `ctl: pay ...: not confirmed: the bot stopped before the grid confirmed it` and `late` acting before `stop requested; logging out`; the `unconfirmed` row |
+| 793 | Items 37, 38, 497 and 498: `ctl touch <Touch box>` twice; `ctl touch` with a UUID that does not exist; `ctl touch <Where box>`, `... --face 2 --at 0.5,0.9`, `ctl touch --at 0.25,0.75 <Where box>` | As those rows | Pass: status 0 twice, `Touched.` each time; the one `RequestMultipleObjects` of the stay was sent for the scan of item 789, before the touches, and none for them; status 1, `... is not known to the bot; it must exist and be within 32 m of the avatar` (the stay's scan had been made by item 789, so no new one); `Touched face 0 at 50,50.`, `Touched face 2 at 50,90.`, `Touched face 0 at 25,75.` |
+| 794 | Item 247: `ctl attach "Bot gear/Radio"`; `ctl inventory -a`; `ctl touch <the item's UUID>`; `ctl detach <it>`; `ctl touch <it>` again | As that row | Pass: `control: touched f23fce24-...`, the radio's root prim and not the item; then `object 41bf5439-... is not known to the bot` |
+| 795 | With `first` and `second` disabled and the module talking: two `ctl pay`, L$6 to `rig.alt` and L$8 to `rig.owner`, sent at the same moment | One paid; the other refused naming it | Pass: `paid L$6 to Rig Alt <...>; the balance is L$637`; `a payment is under way: L$6 to Rig Alt <7e57...a1>; wait for its answer`, status 1, and `ctl: pay refused: ...` between the first one's `sent` and `made` |
+| 796 | The script above on a bot of this build and on one of the build before | The same lines of the script's commands in the same order; the transactions files the same but for their times | Pass: the same 36 lines of `startup:`, `ctl:`, `control:`, `scanning` and `transaction` on both: the two avatars paid, `scanning for objects within 32 m` for the `prices`, its four fields on one line, the jar paid, `ctl: payees: listed 0`, `control: touched <Hat Vendor>`, `line 7 answered: spawned`, `said on channel 0: ready`, `the script is done`, then the L$5 made. The whole logs differed only in the circuit code and in where `groups: the grid lists 0 groups ...`, which the grid answers in its own time, fell between two lines of the first payment. The five rows the same but for the time |
+| 797 | On a bot of each build, fresh, as its first command `ctl touch <Touch box>`, then the refusals of item 789 | The same answers and the same log lines on both | Pass: the same answers and statuses, and the same 15 lines: `scanning for objects within 32 m`, `control: looking for <Touch box> to touch it`, `control: touched ...`; the refusals as in item 789, but for `pay 2000` (`ctl: pay L$2000 to Rig Alt <...> refused: ...`, as `rig.alt` was searched for first) and the object that does not exist (`ctl: pay refused: ...`, the stay's scan being made by then) |
+
+The rig was left as it was before: the six objects deleted on the
+console, and the Radio back in the inventory. The money module's
+balances are forgotten when the simulator stops.
+
+Not covered on this rig: a search or a name service that does not answer
+(the rig's answers within the second); an object described late or never
+within the look; a simulator that does not say what an object offers (the
+rig answers every `RequestPayPrice`); a session lost while a `pay`, a
+`prices`, a `payees` or a `touch` waits (each is answered before a kick
+can come); a restriction that changes while a `touch` looks; and the fee
+of a group, which this change leaves as it is. All of these but the fee
+are unit-tested: each wait of the three payment commands and of `touch`
+ended by each of its ends, a session lost at every wait, a stop, the
+order in which one report, one name, one deadline or one lost session
+answers the commands that wait on it, a `touch` decided by the
+restrictions in force when its object is described, and what a handler's
+and the page's commands write. Nothing of this has been tried on Second
+Life.

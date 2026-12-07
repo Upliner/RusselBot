@@ -7838,6 +7838,44 @@ mod tests {
         }
 
         #[test]
+        fn a_spawned_payment_is_answered_as_the_payment_once_it_waits() {
+            // Scenarios of "Answer of a spawned command" for a payment.
+            let mut bot = paying(&[Interface::Ctl]);
+            let own = bot.grid_mut().own;
+            // Refused in the call that gives it: its refusal.
+            let refused = error(&through(&mut bot, Interface::Ctl, false, &format!("spawn\tpay\t10\tavatar\t{own}")));
+            assert_eq!(refused, "the avatar cannot pay itself");
+            // A name the grid is asked for: `spawned`, and paid once found.
+            let answer = through(&mut bot, Interface::Ctl, false, "spawn\tpay\t10\tavatar\tJane Doe");
+            assert_eq!(answer.try_recv(), Ok(Response::Ok(Some("spawned".to_string()))));
+            let [Call::Find(query, _)] = calls(&mut bot)[..] else {
+                panic!("a lookup")
+            };
+            bot.avatars_found(query, &[(JANE, "Jane Doe".to_string())], Instant::now());
+            assert_eq!(calls(&mut bot), [Call::Pay(JANE, 10, TRANSACTION_GIFT, String::new())]);
+        }
+
+        #[test]
+        fn a_spawned_touch_that_looks_first_touches_when_its_object_is_described() {
+            use russel_protocol::session::{Placement, Thing};
+            let mut bot = paying(&[Interface::Ctl]);
+            let door = Uuid::from_bytes([0x61; 16]);
+            let collar = crate::rlv::Who::Object(Uuid::from_bytes([0xC0; 16]));
+            bot.grid_mut().kept.set(collar, "Collar", "touchattach", None);
+            let answer = through(&mut bot, Interface::Ctl, false, &format!("spawn\ttouch\t{door}"));
+            assert_eq!(answer.try_recv(), Ok(Response::Ok(Some("spawned".to_string()))));
+            assert_eq!(calls(&mut bot), [Call::LookFor(door)]);
+            let thing = Thing {
+                placement: Placement::InWorld,
+                prims: vec![door],
+                distance: Some(3.0),
+            };
+            bot.grid_mut().things.push((door, thing));
+            bot.looked_for(door, true, Instant::now());
+            assert_eq!(calls(&mut bot), [Call::Touch(door)]);
+        }
+
+        #[test]
         fn paying_over_xmpp_only() {
             let mut bot = paying(&[Interface::Xmpp]);
             pay_jane(&mut bot, Interface::Xmpp);

@@ -553,16 +553,6 @@ const SCAN_POLL: Duration = Duration::from_millis(250);
 /// The most owners' names kept from one scan to the next.
 const MAX_OWNER_NAMES: usize = 10_000;
 
-/// A command that a restriction refuses for an object the simulator has
-/// not described, waiting for it to be: it is then carried out again from
-/// the start, as whoever gave it.
-struct Looking {
-    object: Uuid,
-    origin: Origin,
-    request: Request,
-    reply: Sender<Response>,
-}
-
 /// A request whose answer names a folder of the inventory, while the
 /// grid is being asked which folder that is: an inventory offer that is
 /// being accepted (the folder for what is offered) or declined (the
@@ -805,8 +795,8 @@ enum Restore {
 ///
 /// A command that waits is a task of the runtime (`tasks`), or one that
 /// has not moved yet, parked in a table of its own until what it waits
-/// for comes: `touch`, the payments, the groups, the requests. The entry
-/// points that end a wait drive the tasks.
+/// for comes: the groups, with the fee of a group, and the requests. The
+/// entry points that end a wait drive the tasks.
 pub struct Commands {
     /// The channel `//` stands for.
     last_channel: i32,
@@ -865,20 +855,25 @@ pub struct Commands {
     /// `tplm`, which wait for their jobs in `jobs`, `attach` and `wear` of
     /// an object for it to show in `attaching`, `detach` for its objects
     /// to go in `detaching`, and `tplm` for its teleport in `teleport`;
-    /// and the commands that look at what the bot is told bit by bit,
+    /// the commands that look at what the bot is told bit by bit,
     /// `scan`, `scan avatars`, `friends` and `profile`, which wait for
     /// their turns in `scanning`, `avatar_scans`, `friend_lists` and
-    /// `profiles`.
+    /// `profiles`; `touch`, which waits for its object to be described in
+    /// `looking` and for the touch the simulator connection holds in
+    /// `touches`; and `pay`, `prices` and `payees`, which wait in the
+    /// places of `money`.
     tasks: Vec<Task>,
     mailbox: rt::Mailbox<ForCommands>,
     /// The tasks are being driven: a call that would drive them in the
     /// middle of that leaves them to the drive under way.
     driving: bool,
-    /// `touch` commands waiting for their object to turn up.
-    touches: Vec<(Uuid, Sender<Response>)>,
-    /// `touch` commands waiting for their object to be described before
-    /// the restrictions decide them.
-    looking: Vec<Looking>,
+    /// The `touch` commands that wait as tasks for the touch the
+    /// simulator connection holds until it knows their object, in the
+    /// order they began to wait.
+    touches: Vec<(Uuid, rt::Sender<TouchEnd>)>,
+    /// The `touch` commands that wait as tasks for their object to be
+    /// described before the restrictions decide them, likewise.
+    looking: Vec<(Uuid, rt::Sender<Looked>)>,
     /// The object scans, the `scan avatars` and the `friends` that wait
     /// as tasks for their next turn to look, each table in the order its
     /// commands began to wait.
@@ -924,8 +919,8 @@ pub struct Commands {
     /// Items whose `attach` was answered as not carried out in this
     /// session: one that arrives after all still gets its link.
     gave_up: Vec<Item>,
-    /// Payments: the settings, the limit, the balance, and the `pay`,
-    /// `prices` and `payees` commands that wait.
+    /// Payments: the settings, the limit, the balance, and the places
+    /// where the `pay`, `prices` and `payees` commands wait.
     money: pay::Money,
     /// The avatar's groups and what waits for the grid about them.
     group: group::GroupState,
@@ -1190,7 +1185,7 @@ impl Commands {
                 Request::SendTp { to, message } => check_length(&message, MAX_OFFER_TEXT)
                     .map(|()| self.begin_task(sendtp(self.mailbox.cx(), origin, to, message, reply.clone()))),
                 Request::Tplm(landmark) => Ok(self.begin_task(tplm(self.mailbox.cx(), origin, landmark, reply.clone()))),
-                Request::Touch(object, click) => self.touch(&object, click, &reply, grid.as_deref_mut(), now),
+                Request::Touch(object, click) => Ok(self.begin_task(touch(self.mailbox.cx(), origin, object, click, reply.clone()))),
                 Request::Scan(args) => Ok(self.begin_task(scan(self.mailbox.cx(), origin, args, reply.clone()))),
                 Request::Friends => Ok(self.begin_task(friends(self.mailbox.cx(), origin, reply.clone()))),
                 Request::Profile(avatar) => Ok(self.begin_task(profile(self.mailbox.cx(), origin, avatar, reply.clone()))),
@@ -1483,14 +1478,17 @@ impl Commands {
         Ok(())
     }
 
-    fn touch<G: Grid>(
+    /// A round trip of `touch` of `origin`: the object, the restriction,
+    /// and the look where the restriction needs one; then the touch, or
+    /// the wait for it where the simulator connection holds it.
+    fn start_touch(
         &mut self,
+        origin: Origin,
         object: &str,
         click: Click,
-        reply: &Sender<Response>,
-        grid: Option<&mut G>,
+        grid: Option<&mut (dyn Grid + '_)>,
         now: Instant,
-    ) -> Result<Done, String> {
+    ) -> Result<TouchStart, String> {
         let given = Uuid::parse_str(object.trim()).map_err(|_| format!("\"{}\" is not an object's UUID", object.trim()))?;
         let grid = grid.ok_or(NOT_CONNECTED)?;
         // Where no object has this UUID, an inventory item that is attached
@@ -1499,30 +1497,37 @@ impl Commands {
             Placement::Unknown => grid.attachment_prims(given).first().copied().unwrap_or(given),
             _ => given,
         };
-        let check = self.limits(&*grid).touch_on(&grid.thing(object));
+        let check = origin.limits(grid.restrictions()).touch_on(&grid.thing(object));
         match check {
             Check::Allowed => {}
-            Check::Refused(refusal) => return Err(self.refused(refusal)),
+            Check::Refused(refusal) => return Err(origin.refused(refusal)),
             // Not the session's own wait, which would touch the object as
             // soon as it is described, whatever it turns out to be.
             Check::LookFirst(why) => match grid.look_for(object, now)? {
-                Look::Waiting => return Ok(self.look(object, Request::Touch(object.to_string(), click), why, reply)),
+                Look::Waiting => {
+                    let why = why.map(|refusal| format!(": {}", refusal.short())).unwrap_or_default();
+                    crate::info!("{}: touch: looking for {object} first{why}", origin.tag());
+                    let (looked, wait) = rt::oneshot();
+                    self.looking.push((object, looked));
+                    return Ok(TouchStart::Look(object, wait));
+                }
                 Look::GaveUp => return Err(grid.unknown_object(object)),
                 Look::Known => {
-                    let allowed = self.limits(&*grid).touch(&grid.thing(object));
-                    allowed.map_err(|refusal| self.refused(refusal))?;
+                    let allowed = origin.limits(grid.restrictions()).touch(&grid.thing(object));
+                    allowed.map_err(|refusal| origin.refused(refusal))?;
                 }
             },
         }
         match grid.touch(object, click, now)? {
             Touch::Sent => {
                 crate::info!("control: touched {object}");
-                Ok(Done::Answer(None))
+                Ok(TouchStart::Sent)
             }
             Touch::Waiting => {
                 crate::info!("control: looking for {object} to touch it");
-                self.touches.push((object, reply.clone()));
-                Ok(Done::Parked)
+                let (end, wait) = rt::oneshot();
+                self.touches.push((object, end));
+                Ok(TouchStart::Held(wait))
             }
         }
     }
@@ -1892,23 +1897,8 @@ impl Commands {
         }
     }
 
-    /// Parks the `touch` that is being carried out until `object` has
-    /// been looked for.
-    fn look(&mut self, object: Uuid, request: Request, why: Option<Refusal>, reply: &Sender<Response>) -> Done {
-        let tag = self.origin.tag();
-        let why = why.map(|refusal| format!(": {}", refusal.short())).unwrap_or_default();
-        crate::info!("{tag}: {}: looking for {object} first{why}", request.name());
-        self.looking.push(Looking {
-            object,
-            origin: self.origin,
-            request,
-            reply: reply.clone(),
-        });
-        Done::Parked
-    }
-
     /// The simulator has described `object`: the commands that waited for
-    /// it are carried out again, by the restrictions in force now.
+    /// it go on, decided by the restrictions in force now.
     pub fn described<G: Grid>(&mut self, object: Uuid, mut grid: Option<&mut G>, now: Instant) {
         self.look_again(object, grid.as_deref_mut(), now);
         self.money_looked(object, grid.as_deref_mut(), now);
@@ -1976,16 +1966,17 @@ impl Commands {
         self.driving = false;
     }
 
+    /// Ends the waits of the `touch` commands that look for `object`, one
+    /// at a time and in the order they began to wait, each driven with
+    /// `grid` before the next.
     fn look_again<G: Grid>(&mut self, object: Uuid, mut grid: Option<&mut G>, now: Instant) {
         let (found, looking) = std::mem::take(&mut self.looking)
             .into_iter()
-            .partition(|looking| looking.object == object);
+            .partition(|(wanted, _)| *wanted == object);
         self.looking = looking;
-        for Looking {
-            origin, request, reply, ..
-        } in found
-        {
-            self.handle_from(origin, request, reply, grid.as_deref_mut(), now);
+        for (_, looked) in found {
+            let _ = looked.send(Looked::Again);
+            self.run(grid.as_deref_mut(), now);
         }
     }
 
@@ -2931,16 +2922,15 @@ impl Commands {
         self.sit_slot.send(SitEnd::Lost);
         self.teleport.send(TeleportEnd::Lost);
         self.drive(None, None);
-        for (_, reply) in std::mem::take(&mut self.touches) {
-            refuse(CONTROL, "touch", &reply, "the session was lost".to_string());
+        // Refused here, one at a time, the touches the simulator
+        // connection held before those that looked, as ever.
+        for (_, end) in std::mem::take(&mut self.touches) {
+            let _ = end.send(TouchEnd::Lost);
+            self.drive(None, None);
         }
-        for looking in std::mem::take(&mut self.looking) {
-            refuse(
-                looking.origin.tag(),
-                looking.request.name(),
-                &looking.reply,
-                "the session was lost".to_string(),
-            );
+        for (_, looked) in std::mem::take(&mut self.looking) {
+            let _ = looked.send(Looked::Lost);
+            self.drive(None, None);
         }
         for (_, looked) in std::mem::take(&mut self.sit_looks) {
             let _ = looked.send(Looked::Lost);
@@ -3041,24 +3031,24 @@ impl Commands {
 
     /// A touch that waited for its object went out.
     pub fn touched(&mut self, object: Uuid) {
-        let (done, touches) = std::mem::take(&mut self.touches)
-            .into_iter()
-            .partition(|(wanted, _)| *wanted == object);
-        self.touches = touches;
-        for (_, reply) in done {
-            crate::info!("control: touched {object}");
-            let _ = reply.send(Response::Ok(None));
-        }
+        self.end_touches(object, || TouchEnd::Touched(object));
     }
 
     /// A touch gave up waiting for its object.
     pub fn touch_failed(&mut self, object: Uuid, reason: &str) {
-        let (failed, touches) = std::mem::take(&mut self.touches)
+        self.end_touches(object, || TouchEnd::Failed(reason.to_string()));
+    }
+
+    /// Ends the waits of the touches of `object` the simulator connection
+    /// held, one at a time and in the order they began to wait.
+    fn end_touches(&mut self, object: Uuid, end: impl Fn() -> TouchEnd) {
+        let (ended, touches) = std::mem::take(&mut self.touches)
             .into_iter()
             .partition(|(wanted, _)| *wanted == object);
         self.touches = touches;
-        for (_, reply) in failed {
-            refuse(CONTROL, "touch", &reply, reason.to_string());
+        for (_, sender) in ended {
+            let _ = sender.send(end());
+            self.drive(None, None);
         }
     }
 
@@ -3990,6 +3980,70 @@ async fn sit(cx: rt::Cx<ForCommands>, origin: Origin, target: String, reply: Sen
             None => return,
         };
         return refuse_from(origin, "sit", &reply, reason);
+    }
+}
+
+/// How far a round trip of `touch` got.
+enum TouchStart {
+    /// Touched: answered.
+    Sent,
+    /// The object is looked for first.
+    Look(Uuid, rt::Receiver<Looked>),
+    /// The simulator connection holds the touch until it knows the
+    /// object: the end of that comes here.
+    Held(rt::Receiver<TouchEnd>),
+}
+
+/// How a touch the simulator connection held ended.
+enum TouchEnd {
+    Touched(Uuid),
+    /// It gave up on the object, for this reason.
+    Failed(String),
+    /// The session is gone.
+    Lost,
+}
+
+/// `touch`: the object, the restriction, and the look where the
+/// restriction needs one; after the look the same again, by the
+/// restrictions in force then; then the touch, and the wait for it where
+/// the simulator connection holds it.
+async fn touch(cx: rt::Cx<ForCommands>, origin: Origin, object: String, click: Click, reply: Sender<Response>) {
+    let mut given = object;
+    loop {
+        let object = given.clone();
+        let started = cx
+            .with(move |lent| {
+                lent.commands
+                    .start_touch(origin, &object, click, lent.grid.as_deref_mut(), lent.now)
+            })
+            .await;
+        let end = match started {
+            Err(reason) => return refuse_from(origin, "touch", &reply, reason),
+            Ok(TouchStart::Sent) => {
+                let _ = reply.send(Response::Ok(None));
+                return;
+            }
+            Ok(TouchStart::Look(object, looked)) => match looked.await {
+                Some(Looked::Again) => {
+                    given = object.to_string();
+                    continue;
+                }
+                Some(Looked::Lost) => return refuse(origin.tag(), "touch", &reply, "the session was lost".to_string()),
+                None => return,
+            },
+            Ok(TouchStart::Held(end)) => end.await,
+        };
+        // Once the simulator connection holds it, a touch is `control`'s.
+        match end {
+            Some(TouchEnd::Touched(object)) => {
+                crate::info!("control: touched {object}");
+                let _ = reply.send(Response::Ok(None));
+            }
+            Some(TouchEnd::Failed(reason)) => refuse(CONTROL, "touch", &reply, reason),
+            Some(TouchEnd::Lost) => refuse(CONTROL, "touch", &reply, "the session was lost".to_string()),
+            None => {}
+        }
+        return;
     }
 }
 
@@ -6430,6 +6484,192 @@ mod tests {
         let mut rig = Rig::new();
         rig.grid.touch = Err("object is not known to the bot".to_string());
         assert!(error(&rig.command(Request::Touch(other_object().to_string(), Click::default()))).contains("not known"));
+    }
+
+    impl Rig {
+        /// `touch` as a command of a handler held to every restriction.
+        fn handler_touch(&mut self, object: Uuid) -> Receiver<Response> {
+            let (reply, answer) = mpsc::channel();
+            let request = Request::Touch(object.to_string(), Click::default());
+            let origin = Origin::Handler(crate::handler::Standing::Held);
+            self.commands.handle_from(origin, request, reply, Some(&mut self.grid), self.now);
+            answer
+        }
+    }
+
+    #[test]
+    fn a_touch_is_written_three_ways() {
+        let (door, hat, ghost) = (
+            Uuid::from_bytes([0x61; 16]),
+            Uuid::from_bytes([0x62; 16]),
+            Uuid::from_bytes([0x63; 16]),
+        );
+        let mut rig = Rig::new();
+        take_refusals();
+        // A handler's, refused in the call that gave it: no line.
+        rig.described(door, Placement::InWorld, 1.0);
+        rig.hold(&["touchworld"]);
+        assert!(error(&rig.handler_touch(door)).starts_with("touchworld, held by "));
+        assert_eq!(take_refusals(), [] as [String; 0]);
+        // Refused after its look: no line either.
+        rig.lift_all();
+        rig.hold(&["touchattach"]);
+        let answer = rig.handler_touch(hat);
+        assert_eq!(rig.calls(), [Call::LookFor(hat)]);
+        rig.now_described(hat, Placement::WornBy(jane()), 2.0);
+        assert!(error(&answer).starts_with("touchattach, held by "));
+        assert_eq!(take_refusals(), [] as [String; 0]);
+        // The session lost while it looks: its giver's line.
+        let answer = rig.handler_touch(ghost);
+        rig.commands.session_lost();
+        assert_eq!(error(&answer), "the session was lost");
+        assert_eq!(take_refusals(), ["handler: touch refused: the session was lost"]);
+        // Held by the simulator connection: written as `control`.
+        rig.lift_all();
+        rig.grid.touch = Ok(Touch::Waiting);
+        let answer = rig.handler_touch(door);
+        rig.commands.touched(door);
+        assert_eq!(answer.try_recv(), Ok(Response::Ok(None)));
+        assert_eq!(take_refusals(), [] as [String; 0]);
+        let answer = rig.handler_touch(door);
+        rig.commands.touch_failed(door, "object is not known to the bot");
+        error(&answer);
+        assert_eq!(take_refusals(), ["control: touch refused: object is not known to the bot"]);
+        let answer = rig.handler_touch(door);
+        rig.commands.session_lost();
+        error(&answer);
+        assert_eq!(take_refusals(), ["control: touch refused: the session was lost"]);
+        // The operator's refusals are its own lines.
+        let answer = rig.command(Request::Touch("nothing".into(), Click::default()));
+        error(&answer);
+        assert_eq!(take_refusals(), ["control: touch refused: \"nothing\" is not an object's UUID"]);
+        assert_eq!(rig.commands.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_touch_that_looks_is_decided_by_the_restrictions_in_force_when_it_is_described() {
+        let (door, gate) = (Uuid::from_bytes([0x61; 16]), Uuid::from_bytes([0x62; 16]));
+        let aimed = Click { face: 3, at: [0.1, 0.2] };
+        let mut rig = Rig::new();
+        rig.hold(&["touchattach"]);
+        let answer = rig.command(Request::Touch(door.to_string(), aimed));
+        assert_eq!(rig.calls(), [Call::LookFor(door)]);
+        // A restriction that holds what is in the world comes into force.
+        rig.lift_all();
+        rig.hold(&["touchworld"]);
+        rig.now_described(door, Placement::InWorld, 3.0);
+        held_back(&answer, "touchworld");
+        assert_eq!(rig.calls(), []);
+        // One lifted meanwhile: touched, where it was aimed.
+        rig.lift_all();
+        rig.hold(&["touchattach"]);
+        let answer = rig.command(Request::Touch(gate.to_string(), aimed));
+        rig.lift_all();
+        rig.calls();
+        rig.now_described(gate, Placement::InWorld, 3.0);
+        assert_eq!(answer.try_recv(), Ok(Response::Ok(None)));
+        assert_eq!(rig.calls(), [Call::Touch(gate)]);
+        assert_eq!(rig.grid.clicks, [aimed]);
+        // A look that ends without a description: refused as an unknown
+        // object is.
+        let ghost = Uuid::from_bytes([0x63; 16]);
+        rig.hold(&["touchattach"]);
+        let answer = rig.command(Request::Touch(ghost.to_string(), aimed));
+        rig.never_described(ghost);
+        not_known(&answer, ghost);
+        assert_eq!(rig.commands.next_deadline(), None);
+    }
+
+    #[test]
+    fn two_touches_that_look_for_one_object_go_in_the_order_they_were_given() {
+        let door = Uuid::from_bytes([0x61; 16]);
+        let (first, second) = (Click { face: 1, at: [0.1, 0.1] }, Click { face: 2, at: [0.2, 0.2] });
+        let mut rig = Rig::new();
+        rig.hold(&["touchattach"]);
+        let (reply, answers) = mpsc::channel();
+        for click in [first, second] {
+            let request = Request::Touch(door.to_string(), click);
+            rig.commands.handle(request, reply.clone(), Some(&mut rig.grid), rig.now);
+        }
+        assert_eq!(rig.calls(), [Call::LookFor(door), Call::LookFor(door)]);
+        rig.now_described(door, Placement::InWorld, 3.0);
+        assert_eq!(rig.calls(), [Call::Touch(door), Call::Touch(door)]);
+        assert_eq!(rig.grid.clicks, [first, second]);
+        assert_eq!(answers.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn a_touch_a_payment_a_prices_and_a_sit_that_look_for_one_object_go_on_in_that_order() {
+        use crate::payments::{Interface, Ledger, PaymentsConfig};
+        let thing = Uuid::from_bytes([0x61; 16]);
+        let mut rig = Rig::new();
+        let config = PaymentsConfig {
+            limit: None,
+            renew: None,
+            perms: [true; 4],
+            whitelist: None,
+            blacklist: Vec::new(),
+            unlimited: Vec::new(),
+        };
+        rig.commands.set_payments(Some(config.clone()), Ledger::from_config(&config));
+        rig.hold(&["touchattach", "sittp:20"]);
+        // Given last first.
+        let sit = rig.command(Request::Sit(thing.to_string()));
+        let (reply, prices) = mpsc::channel();
+        let request = Request::Prices(thing.to_string());
+        rig.commands
+            .money_command(Origin::Operator, Interface::Ctl, request, reply, Some(&mut rig.grid), rig.now);
+        let (reply, pay) = mpsc::channel();
+        let request = Request::Pay {
+            amount: 10,
+            payee: crate::control::PayTo::Object(thing),
+            description: None,
+        };
+        rig.commands
+            .money_command(Origin::Operator, Interface::Ctl, request, reply, Some(&mut rig.grid), rig.now);
+        let touch = rig.command(Request::Touch(thing.to_string(), Click::default()));
+        assert_eq!(rig.calls(), [(); 4].map(|()| Call::LookFor(thing)));
+        rig.grid.money.push((thing, thing, true));
+        rig.now_described(thing, Placement::InWorld, 3.0);
+        assert_eq!(
+            rig.calls(),
+            [
+                Call::Touch(thing),
+                Call::PayPrice(thing),
+                Call::OwnerOf(thing),
+                Call::PayPrice(thing),
+                Call::OwnerOf(thing),
+                Call::Sit(thing),
+            ]
+        );
+        assert_eq!(touch.try_recv(), Ok(Response::Ok(None)));
+        not_answered(&pay);
+        not_answered(&prices);
+        not_answered(&sit);
+    }
+
+    #[test]
+    fn touches_the_simulator_connection_holds_end_each_for_its_own_object() {
+        let (door, gate) = (Uuid::from_bytes([0x61; 16]), Uuid::from_bytes([0x62; 16]));
+        let mut rig = Rig::new();
+        rig.grid.touch = Ok(Touch::Waiting);
+        let touch = |rig: &mut Rig, object: Uuid| rig.command(Request::Touch(object.to_string(), Click::default()));
+        let (one, two, three) = (touch(&mut rig, door), touch(&mut rig, gate), touch(&mut rig, door));
+        rig.commands.touched(door);
+        assert_eq!(one.try_recv(), Ok(Response::Ok(None)));
+        assert_eq!(three.try_recv(), Ok(Response::Ok(None)));
+        not_answered(&two);
+        rig.commands.touched(door);
+        not_answered(&two);
+        rig.commands.touch_failed(gate, "object is not known to the bot");
+        assert_eq!(error(&two), "object is not known to the bot");
+        let (four, five) = (touch(&mut rig, door), touch(&mut rig, gate));
+        rig.commands.touch_failed(door, "gone");
+        assert_eq!(error(&four), "gone");
+        not_answered(&five);
+        rig.commands.session_lost();
+        assert_eq!(error(&five), "the session was lost");
+        assert_eq!(rig.commands.next_deadline(), None);
     }
 
     // ------------------------------------------------------- the inventory

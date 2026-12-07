@@ -575,7 +575,7 @@ impl Commands {
                 Some(_) => {}
             }
             self.origin = origin;
-            self.pay_fee(fee, profile.id, &profile.name, FeeFor::Join, via, reply, grid, now)?;
+            self.pay_fee(fee, profile.id, &profile.name, FeeFor::Join, via, grid, now)?;
         } else {
             grid.join_group(profile.id, now)?;
             if !origin.quiet() {
@@ -1299,7 +1299,7 @@ impl Commands {
                 )),
                 Some(_) => {
                     let name = name.clone().unwrap_or_else(|| group.to_string());
-                    self.pay_fee(fee, group, &name, FeeFor::Accept { id }, self.via, reply, grid, now)
+                    self.pay_fee(fee, group, &name, FeeFor::Accept { id }, self.via, grid, now)
                 }
             },
             None => grid.answer_invitation(group, id, true, now),

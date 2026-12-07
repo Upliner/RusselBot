@@ -1194,3 +1194,1239 @@ fn nothing_to_pay_is_refused_by_the_command() {
     assert_eq!(rig.calls(), []);
     assert_eq!(rig.commands.take_name_lookups(), Vec::<Uuid>::new());
 }
+
+// ------------------------------------------- each wait and how it ends
+//
+// What a payment command waits for, one wait at a time, and each way
+// the wait can end: the answer, the line of the operator log, the
+// record, what is left of the limit, what the grid was asked, and that
+// nothing is left waiting.
+
+impl Rig {
+    /// Nothing waits any more: the main loop has nothing to wake for.
+    fn settled(&self) {
+        assert_eq!(self.commands.next_deadline(), None);
+    }
+
+    /// A `prices` of `object` as a command of the operator.
+    fn prices_of(&mut self, object: Uuid) -> Receiver<Response> {
+        prices(self, object)
+    }
+
+    /// `payees` as a command of the operator.
+    fn payees(&mut self) -> Receiver<Response> {
+        self.run(Interface::Ctl, Request::Payees)
+    }
+}
+
+/// One way a wait ends, by its name: what makes it end, and the refusal
+/// it gives; `EndAt` is given the object or the query too.
+type End = (&'static str, fn(&mut Rig), String);
+type EndAt = (&'static str, fn(&mut Rig, Uuid), String);
+/// One way a payment sent goes unconfirmed, and why.
+type Unconfirmed = (&'static str, fn(&mut Rig), &'static str);
+
+/// The same for a `prices`, with whether its object is known at once.
+type PricesEnd = (&'static str, bool, fn(&mut Rig, Uuid), String);
+
+/// The line of a command refused after it waited.
+fn refused_line(what: &str, reason: &str) -> String {
+    format!("ctl: {what} refused: {reason}")
+}
+
+#[test]
+fn the_search_for_a_payees_name_and_its_ends() {
+    // Found.
+    let mut rig = Rig::new(config());
+    let answer = rig.pay_avatar(10, "Jane Doe");
+    let query = find(&mut rig);
+    rig.found(query, &[(jane(), "Jane Doe".into())]);
+    assert_eq!(rig.calls(), [Call::Pay(jane(), 10, TRANSACTION_GIFT, String::new())]);
+    assert_eq!(rig.left(), "L$990");
+    rig.confirm(jane(), 10, 990);
+    assert!(ok(&answer).contains(&format!("Jane Doe <{}>", jane())));
+    let who = format!("Jane Doe <{}>", jane());
+    let told = rig.commands.take_told();
+    assert!(told[0].starts_with(&format!("ctl: pay L$10 to {who}: sent")), "{told:?}");
+    assert_eq!(told[1], format!("ctl: pay L$10 to {who}: made, balance L$990"));
+    assert_eq!(rig.commands.take_records()[0].kind, Kind::Paid);
+    rig.settled();
+
+    // Nobody, failed, not answered, the session lost, the bot stopped:
+    // each refused, nothing paid, nothing recorded.
+    let ends: [EndAt; 5] = [
+        (
+            "nobody",
+            |rig, query| rig.found(query, &[]),
+            "the grid knows no avatar named \"Jane Doe\"".to_string(),
+        ),
+        (
+            "failed",
+            |rig, query| rig.commands.lookup_failed(query, "the search broke"),
+            "the lookup of \"Jane Doe\" failed: the search broke".to_string(),
+        ),
+        (
+            "not answered",
+            |rig, _| {
+                rig.wait(LOOKUP_LIMIT - Duration::from_millis(1));
+                assert!(rig.commands.take_told().is_empty());
+                rig.wait(Duration::from_millis(1));
+            },
+            format!(
+                "the grid did not answer the lookup of \"Jane Doe\" within {} s",
+                LOOKUP_LIMIT.as_secs()
+            ),
+        ),
+        ("lost", |rig, _| rig.commands.session_lost(), NOT_CONNECTED.to_string()),
+        ("stopped", |rig, _| rig.commands.money_stop(), "the bot is stopping".to_string()),
+    ];
+    for (how, end, reason) in ends {
+        let mut rig = Rig::new(config());
+        let answer = rig.pay_avatar(10, "Jane Doe");
+        let query = find(&mut rig);
+        waiting(&answer);
+        end(&mut rig, query);
+        assert_eq!(error(&answer), reason, "{how}");
+        assert_eq!(
+            rig.commands.take_told(),
+            [refused_line("pay L$10 to \"Jane Doe\"", &reason)],
+            "{how}"
+        );
+        assert_eq!(rig.calls(), [], "{how}");
+        assert_eq!(rig.commands.take_records(), [], "{how}");
+        assert_eq!(rig.left(), "L$1000", "{how}");
+        rig.settled();
+        // The answer of the search that comes after all is nobody's.
+        rig.found(query, &[(jane(), "Jane Doe".into())]);
+        rig.pass();
+        assert_eq!(rig.calls(), [], "{how}");
+    }
+}
+
+#[test]
+fn the_grids_word_on_a_payee_given_by_uuid_and_its_ends() {
+    // Named: covered by `by_uuid_the_answer_names_her`; here the rest.
+    let ends: [End; 4] = [
+        (
+            "no avatar",
+            |rig| rig.named(&[], &[john()]),
+            format!(
+                "the grid knows no avatar by the UUID {}; an object is paid with `pay AMOUNT object UUID`",
+                john()
+            ),
+        ),
+        (
+            "failed",
+            |rig| rig.commands.names_failed(&[john()], Some(&mut rig.grid), rig.now),
+            format!("the grid could not say whether {} is an avatar; try again", john()),
+        ),
+        (
+            "not said",
+            |rig| rig.wait(NAME_LIMIT),
+            format!(
+                "the grid has not said within {} s whether it knows an avatar {}",
+                NAME_LIMIT.as_secs(),
+                john()
+            ),
+        ),
+        ("lost", |rig| rig.commands.session_lost(), NOT_CONNECTED.to_string()),
+    ];
+    for (how, end, reason) in ends {
+        let mut rig = Rig::new(config());
+        let answer = rig.pay_avatar(10, &john().to_string());
+        assert_eq!(rig.commands.take_name_lookups(), [john()], "{how}");
+        waiting(&answer);
+        end(&mut rig);
+        assert_eq!(error(&answer), reason, "{how}");
+        assert_eq!(
+            rig.commands.take_told(),
+            [refused_line(&format!("pay L$10 to {}", john()), &reason)],
+            "{how}"
+        );
+        assert_eq!(rig.calls(), [], "{how}");
+        assert_eq!(rig.commands.take_records(), [], "{how}");
+        assert_eq!(rig.left(), "L$1000", "{how}");
+        rig.settled();
+    }
+}
+
+#[test]
+fn the_description_of_an_object_and_its_ends() {
+    let late = id(0xED);
+    // Takes money: asked what it offers and whose it is.
+    let mut rig = Rig::new(config());
+    let answer = rig.pay(10, PayTo::Object(late));
+    assert_eq!(rig.calls(), [Call::LookFor(late)]);
+    rig.grid.money.push((late, late, true));
+    rig.commands.described(late, Some(&mut rig.grid), rig.now);
+    assert_eq!(rig.calls(), [Call::PayPrice(late), Call::OwnerOf(late)]);
+    waiting(&answer);
+    assert_eq!(rig.commands.money_deadline(), Some(rig.now + OFFER_LIMIT));
+
+    let unknown = format!("the object {late} is not known to the bot");
+    let ends: [EndAt; 4] = [
+        (
+            "takes none",
+            |rig, late| {
+                rig.grid.money.push((late, late, false));
+                rig.commands.described(late, Some(&mut rig.grid), rig.now);
+            },
+            format!("the object {late} does not take money"),
+        ),
+        (
+            "never described",
+            |rig, late| rig.commands.not_described(late, Some(&mut rig.grid), rig.now),
+            format!("object {late} is not known to the bot"),
+        ),
+        (
+            "not ended in time",
+            |rig, _| {
+                rig.wait(OFFER_LIMIT + Duration::from_secs(1) - Duration::from_millis(1));
+                assert!(rig.commands.take_told().is_empty());
+                rig.wait(Duration::from_millis(1));
+            },
+            unknown,
+        ),
+        ("lost", |rig, _| rig.commands.session_lost(), NOT_CONNECTED.to_string()),
+    ];
+    for (how, end, reason) in ends {
+        let mut rig = Rig::new(config());
+        let answer = rig.pay(10, PayTo::Object(late));
+        assert_eq!(rig.calls(), [Call::LookFor(late)], "{how}");
+        end(&mut rig, late);
+        assert_eq!(error(&answer), reason, "{how}");
+        assert_eq!(
+            rig.commands.take_told(),
+            [refused_line(&format!("pay L$10 to the object {late}"), &reason)],
+            "{how}"
+        );
+        assert_eq!(rig.calls(), [], "{how}");
+        assert_eq!(rig.left(), "L$1000", "{how}");
+        rig.settled();
+    }
+}
+
+#[test]
+fn what_an_object_offers_and_whose_it_is_and_its_ends() {
+    // The offer first, or the owner first: either way paid once both and
+    // the owner's name are in.
+    for offer_first in [true, false] {
+        let mut rig = Rig::new(config());
+        let answer = rig.pay(10, PayTo::Object(jar()));
+        rig.calls();
+        let price = |rig: &mut Rig| rig.commands.pay_price(jar(), -2, &[-2; 4], Some(&mut rig.grid), rig.now);
+        let owner = |rig: &mut Rig| {
+            rig.commands
+                .pay_owner(jar(), jane(), Uuid::nil(), Some("Tip Jar"), Some(&mut rig.grid), rig.now)
+        };
+        match offer_first {
+            true => price(&mut rig),
+            false => owner(&mut rig),
+        }
+        assert_eq!(rig.commands.take_name_lookups(), Vec::<Uuid>::new());
+        waiting(&answer);
+        match offer_first {
+            true => owner(&mut rig),
+            false => price(&mut rig),
+        }
+        assert_eq!(rig.commands.take_name_lookups(), [jane()]);
+        rig.named(&[(jane(), names("Jane Doe", ""))], &[]);
+        assert_eq!(rig.calls(), [Call::Pay(jar(), 10, TRANSACTION_PAY_OBJECT, "Tip Jar".into())]);
+        waiting(&answer);
+    }
+    // Not said in time: the words name what had come by then.
+    let reason = format!(
+        "the simulator did not say within {} s what the object {} offers and whose it is",
+        OFFER_LIMIT.as_secs(),
+        jar()
+    );
+    let mut rig = Rig::new(config());
+    let answer = rig.pay(10, PayTo::Object(jar()));
+    rig.commands
+        .pay_owner(jar(), jane(), Uuid::nil(), Some("Tip Jar"), Some(&mut rig.grid), rig.now);
+    rig.wait(OFFER_LIMIT);
+    assert_eq!(error(&answer), reason);
+    assert_eq!(
+        rig.commands.take_told(),
+        [refused_line(&format!("pay L$10 to Tip Jar <{}> of {}", jar(), jane()), &reason)]
+    );
+    assert_eq!(rig.left(), "L$1000");
+    rig.settled();
+    // The session lost.
+    let mut rig = Rig::new(config());
+    let answer = rig.pay(10, PayTo::Object(jar()));
+    rig.commands.pay_price(jar(), -2, &[-2; 4], Some(&mut rig.grid), rig.now);
+    rig.commands.session_lost();
+    assert_eq!(error(&answer), NOT_CONNECTED);
+    assert_eq!(
+        rig.commands.take_told(),
+        [refused_line(&format!("pay L$10 to the object {}", jar()), NOT_CONNECTED)]
+    );
+    rig.settled();
+}
+
+#[test]
+fn the_name_of_an_objects_owner_and_its_ends() {
+    // Given.
+    let mut rig = Rig::new(config());
+    let answer = rig.pay(10, PayTo::Object(jar()));
+    rig.calls();
+    rig.describe(jar(), -2, &[-2; 4], jane(), "Tip Jar");
+    rig.named(&[(jane(), names("Jane Doe", ""))], &[]);
+    assert_eq!(rig.calls(), [Call::Pay(jar(), 10, TRANSACTION_PAY_OBJECT, "Tip Jar".into())]);
+    let info = TransactionInfo {
+        kind: TRANSACTION_PAY_OBJECT,
+        ..gift(rig.grid.own, jane(), 10)
+    };
+    rig.report(990, true, "You paid Tip Jar.", Some(info));
+    assert!(ok(&answer).contains(&format!("Tip Jar <{}> of Jane Doe <{}>", jar(), jane())));
+    assert_eq!(rig.commands.take_records()[0].avatar_name, "Jane Doe");
+    rig.settled();
+    // Failed, or not given in time: paid without it where no list needs it.
+    for failed in [true, false] {
+        let mut rig = Rig::new(config());
+        let answer = rig.pay(10, PayTo::Object(jar()));
+        rig.calls();
+        rig.describe(jar(), -2, &[-2; 4], jane(), "Tip Jar");
+        assert_eq!(rig.commands.take_name_lookups(), [jane()]);
+        match failed {
+            true => rig.commands.names_failed(&[jane()], Some(&mut rig.grid), rig.now),
+            false => {
+                rig.wait(NAME_LIMIT - Duration::from_millis(1));
+                assert_eq!(rig.calls(), []);
+                rig.wait(Duration::from_millis(1));
+            }
+        }
+        assert_eq!(rig.calls(), [Call::Pay(jar(), 10, TRANSACTION_PAY_OBJECT, "Tip Jar".into())]);
+        let told = rig.commands.take_told();
+        assert!(
+            told[0].starts_with(&format!("ctl: pay L$10 to Tip Jar <{}> of {}: sent", jar(), jane())),
+            "{told:?}"
+        );
+        assert_eq!(rig.left(), "L$990");
+        rig.wait(CONFIRM_LIMIT);
+        error(&answer);
+        let record = &rig.commands.take_records()[0];
+        assert_eq!((record.kind, record.avatar_name.as_str()), (Kind::Unconfirmed, ""));
+        rig.settled();
+    }
+    // A list needs it: refused, and nothing counts.
+    let mut rig = Rig::new(PaymentsConfig {
+        whitelist: Some(vec![entry("Jane Doe")]),
+        ..config()
+    });
+    let answer = rig.pay(10, PayTo::Object(jar()));
+    rig.calls();
+    rig.describe(jar(), -2, &[-2; 4], jane(), "Tip Jar");
+    rig.commands.names_failed(&[jane()], Some(&mut rig.grid), rig.now);
+    let reason = error(&answer);
+    assert!(reason.contains("could not be checked"), "{reason}");
+    assert_eq!(
+        rig.commands.take_told(),
+        [refused_line(&format!("pay L$10 to Tip Jar <{}> of {}", jar(), jane()), &reason)]
+    );
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.left(), "L$1000");
+    rig.settled();
+}
+
+#[test]
+fn a_payment_sent_and_its_ends() {
+    let who = format!("Jane Doe <{}>", jane());
+    // Made.
+    let mut rig = Rig::new(config());
+    let answer = rig.paid_jane(10);
+    assert_eq!(rig.commands.money_deadline(), Some(rig.now + CONFIRM_LIMIT));
+    rig.commands.take_told();
+    rig.confirm(jane(), 10, 990);
+    assert_eq!(ok(&answer), format!("paid L$10 to {who}; the balance is L$990"));
+    assert_eq!(rig.commands.take_told(), [format!("ctl: pay L$10 to {who}: made, balance L$990")]);
+    let record = &rig.commands.take_records()[0];
+    assert_eq!((record.kind, record.counted), (Kind::Paid, 10));
+    assert_eq!(rig.left(), "L$990");
+    rig.settled();
+    // Refused by the grid.
+    let mut rig = Rig::new(config());
+    let answer = rig.paid_jane(10);
+    rig.commands.take_told();
+    rig.report(1000, false, "", Some(gift(rig.grid.own, jane(), 10)));
+    assert_eq!(
+        error(&answer),
+        format!("the grid refused the payment of L$10 to {who}: the grid gave no reason")
+    );
+    assert_eq!(
+        rig.commands.take_told(),
+        [format!("ctl: pay L$10 to {who}: failed: the grid gave no reason")]
+    );
+    assert_eq!(rig.commands.take_records()[0].kind, Kind::Failed);
+    assert_eq!(rig.left(), "L$1000");
+    rig.settled();
+    // Not reported in time, the session lost, the bot stopped: answered
+    // as not confirmed, recorded so, and counted.
+    let ends: [Unconfirmed; 3] = [
+        (
+            "not reported",
+            |rig| rig.wait(CONFIRM_LIMIT),
+            "the grid has not confirmed it within 15 s",
+        ),
+        (
+            "lost",
+            |rig| rig.commands.session_lost(),
+            "the session was lost before the grid confirmed it",
+        ),
+        (
+            "stopped",
+            |rig| rig.commands.money_stop(),
+            "the bot stopped before the grid confirmed it",
+        ),
+    ];
+    for (how, end, why) in ends {
+        let mut rig = Rig::new(config());
+        let answer = rig.paid_jane(10);
+        rig.commands.take_told();
+        end(&mut rig);
+        assert_eq!(
+            error(&answer),
+            format!(
+                "the payment of L$10 to {who} was sent, but {why}; it counts as paid. \
+                 Check the balance with `status` before paying again"
+            ),
+            "{how}"
+        );
+        assert_eq!(
+            rig.commands.take_told(),
+            [format!("ctl: pay L$10 to {who}: not confirmed: {why}")],
+            "{how}"
+        );
+        let record = &rig.commands.take_records()[0];
+        assert_eq!((record.kind, record.counted), (Kind::Unconfirmed, 10), "{how}");
+        assert_eq!(rig.left(), "L$990", "{how}");
+        assert_eq!(rig.calls(), [], "{how}");
+        rig.settled();
+    }
+}
+
+#[test]
+fn prices_at_each_wait_and_its_ends() {
+    let late = id(0xED);
+    // Known at once and named: answered once the owner's name is in.
+    let mut rig = Rig::new(config());
+    let answer = rig.prices_of(jar());
+    assert_eq!(rig.calls(), [Call::PayPrice(jar()), Call::OwnerOf(jar())]);
+    rig.describe(jar(), -2, &[-2; 4], jane(), "Tip Jar");
+    waiting(&answer);
+    rig.named(&[(jane(), names("Jane Doe", ""))], &[]);
+    assert!(ok(&answer).contains("owner: Jane Doe"));
+    assert_eq!(
+        rig.commands.take_told(),
+        [format!("ctl: prices of Tip Jar <{}> of Jane Doe <{}>", jar(), jane())]
+    );
+    rig.settled();
+    // The owner's name failed: answered with the UUID.
+    let mut rig = Rig::new(config());
+    let answer = rig.prices_of(jar());
+    rig.describe(jar(), -2, &[-2; 4], jane(), "Tip Jar");
+    rig.commands.names_failed(&[jane()], Some(&mut rig.grid), rig.now);
+    assert!(ok(&answer).contains(&format!("owner: {}", jane())));
+    rig.settled();
+    // Looked for, then described as taking money.
+    let mut rig = Rig::new(config());
+    let answer = rig.prices_of(late);
+    assert_eq!(rig.calls(), [Call::LookFor(late)]);
+    rig.grid.money.push((late, late, true));
+    rig.commands.described(late, Some(&mut rig.grid), rig.now);
+    assert_eq!(rig.calls(), [Call::PayPrice(late), Call::OwnerOf(late)]);
+    waiting(&answer);
+
+    // The ends of the look and of the question.
+    let ends: [PricesEnd; 6] = [
+        (
+            "takes none",
+            false,
+            |rig, late| {
+                rig.grid.money.push((late, late, false));
+                rig.commands.described(late, Some(&mut rig.grid), rig.now);
+            },
+            format!("the object {late} does not take money"),
+        ),
+        (
+            "never described",
+            false,
+            |rig, late| rig.commands.not_described(late, Some(&mut rig.grid), rig.now),
+            format!("object {late} is not known to the bot"),
+        ),
+        (
+            "look not ended",
+            false,
+            |rig, _| rig.wait(OFFER_LIMIT + Duration::from_secs(1)),
+            format!("the object {late} is not known to the bot"),
+        ),
+        (
+            "lost while looking",
+            false,
+            |rig, _| rig.commands.session_lost(),
+            NOT_CONNECTED.to_string(),
+        ),
+        (
+            "not said",
+            true,
+            |rig, _| rig.wait(OFFER_LIMIT),
+            format!(
+                "the simulator did not say within {} s what the object {late} offers and whose it is",
+                OFFER_LIMIT.as_secs()
+            ),
+        ),
+        (
+            "lost while asking",
+            true,
+            |rig, _| rig.commands.session_lost(),
+            NOT_CONNECTED.to_string(),
+        ),
+    ];
+    for (how, known, end, reason) in ends {
+        let mut rig = Rig::new(config());
+        if known {
+            rig.grid.money.push((late, late, true));
+        }
+        let answer = rig.prices_of(late);
+        rig.calls();
+        end(&mut rig, late);
+        assert_eq!(error(&answer), reason, "{how}");
+        assert_eq!(
+            rig.commands.take_told(),
+            [refused_line(&format!("prices of the object {late}"), &reason)],
+            "{how}"
+        );
+        assert_eq!(rig.calls(), [], "{how}");
+        rig.settled();
+    }
+}
+
+#[test]
+fn payees_at_their_wait_and_its_ends() {
+    let lists = || PaymentsConfig {
+        whitelist: Some(vec![Entry::Id(jane()), Entry::Id(john())]),
+        ..config()
+    };
+    // Nothing missing: answered in the call that gave it.
+    let mut rig = Rig::new(lists());
+    rig.knows(&[(jane(), "Jane Doe"), (john(), "John Roe")]);
+    let answer = rig.payees();
+    assert_eq!(
+        ok(&answer),
+        format!("{}\tJane Doe\twhitelist\n{}\tJohn Roe\twhitelist", jane(), john())
+    );
+    assert_eq!(rig.commands.take_told(), ["ctl: payees: listed 2"]);
+    rig.settled();
+    // The names in, some of them failed.
+    let mut rig = Rig::new(lists());
+    let answer = rig.payees();
+    assert_eq!(rig.commands.take_name_lookups(), [jane(), john()]);
+    rig.named(&[(jane(), names("Jane Doe", ""))], &[]);
+    waiting(&answer);
+    rig.commands.names_failed(&[john()], Some(&mut rig.grid), rig.now);
+    assert_eq!(ok(&answer), format!("{}\tJane Doe\twhitelist", jane()));
+    assert_eq!(rig.commands.take_told(), ["ctl: payees: listed 1"]);
+    rig.settled();
+    // Not in within the time.
+    let mut rig = Rig::new(lists());
+    let answer = rig.payees();
+    rig.wait(NAME_LIMIT - Duration::from_millis(1));
+    waiting(&answer);
+    rig.wait(Duration::from_millis(1));
+    assert_eq!(ok(&answer), "");
+    assert_eq!(rig.commands.take_told(), ["ctl: payees: listed 0"]);
+    rig.settled();
+    // The session lost.
+    let mut rig = Rig::new(lists());
+    let answer = rig.payees();
+    rig.commands.session_lost();
+    assert_eq!(error(&answer), NOT_CONNECTED);
+    assert_eq!(rig.commands.take_told(), [format!("ctl: payees refused: {NOT_CONNECTED}")]);
+    rig.settled();
+}
+
+// ---------------------------------------- the pass a command goes on in
+
+#[test]
+fn a_name_another_command_found_first_is_taken_in_the_next_pass() {
+    let mut rig = Rig::new(config());
+    let answer = rig.pay_avatar(10, "Jane Doe");
+    let ours = find(&mut rig);
+    // An `im` to her searches too, and its search is answered first.
+    let (reply, _im) = mpsc::channel();
+    let im = Request::Im {
+        to: "Jane Doe".into(),
+        text: "hi".into(),
+        kind: ImType::Default,
+    };
+    rig.commands.handle(im, reply, Some(&mut rig.grid), rig.now);
+    let theirs = find(&mut rig);
+    assert_ne!(ours, theirs);
+    rig.found(theirs, &[(jane(), "Jane Doe".into())]);
+    assert_eq!(rig.calls(), [Call::Im(jane(), "hi".into())]);
+    waiting(&answer);
+    // In the next pass.
+    rig.pass();
+    assert_eq!(rig.calls(), [Call::Pay(jane(), 10, TRANSACTION_GIFT, String::new())]);
+    // The answer to its own search is nobody's now.
+    rig.found(ours, &[]);
+    waiting(&answer);
+    assert_eq!(rig.calls(), []);
+    rig.confirm(jane(), 10, 990);
+    ok(&answer);
+    rig.settled();
+}
+
+#[test]
+fn an_object_known_without_the_look_ending_is_taken_in_the_next_pass() {
+    let late = id(0xED);
+    let mut rig = Rig::new(config());
+    let paying = rig.pay(10, PayTo::Object(late));
+    let asking = rig.prices_of(late);
+    assert_eq!(rig.calls(), [Call::LookFor(late), Call::LookFor(late)]);
+    // The bot comes to know it, and nobody says the look has ended.
+    rig.grid.money.push((late, late, true));
+    waiting(&paying);
+    waiting(&asking);
+    assert_eq!(rig.calls(), []);
+    rig.pass();
+    assert_eq!(
+        rig.calls(),
+        [Call::PayPrice(late), Call::OwnerOf(late), Call::PayPrice(late), Call::OwnerOf(late)]
+    );
+}
+
+#[test]
+fn a_pass_without_a_grid_refuses_what_waits_and_keeps_what_was_sent() {
+    let late = id(0xED);
+    // A payment sent, a `prices` that looks.
+    let mut rig = Rig::new(config());
+    let sent = rig.paid_jane(10);
+    let asking = rig.prices_of(late);
+    rig.commands.take_told();
+    rig.commands.money_due::<FakeGrid>(None, rig.now);
+    assert_eq!(error(&asking), NOT_CONNECTED);
+    assert_eq!(
+        rig.commands.take_told(),
+        [refused_line(&format!("prices of the object {late}"), NOT_CONNECTED)]
+    );
+    waiting(&sent);
+    rig.confirm(jane(), 10, 990);
+    ok(&sent);
+    rig.commands.take_told();
+    // A payment that waits for the grid's word on its payee.
+    let answer = rig.pay_avatar(10, &john().to_string());
+    rig.commands.money_due::<FakeGrid>(None, rig.now);
+    assert_eq!(error(&answer), NOT_CONNECTED);
+    assert_eq!(
+        rig.commands.take_told(),
+        [refused_line(&format!("pay L$10 to {}", john()), NOT_CONNECTED)]
+    );
+    rig.settled();
+}
+
+// ------------------------------------------------- the order of one call
+
+/// A `prices` of the tip jar, then a payment to it, a handler's payment
+/// that waits, and a `payees` that waits for John's name; all their
+/// answers come on one channel, in the order they are given.
+struct Four {
+    rig: Rig,
+    answers: Receiver<Response>,
+}
+
+fn four(jane_known: bool) -> Four {
+    let mut rig = Rig::new(PaymentsConfig {
+        unlimited: vec![Entry::Id(john())],
+        ..config()
+    });
+    if jane_known {
+        rig.knows(&[(jane(), "Jane Doe")]);
+    }
+    let (reply, answers) = mpsc::channel();
+    rig.commands.money_command(
+        Origin::Operator,
+        Interface::Ctl,
+        Request::Prices(jar().to_string()),
+        reply.clone(),
+        Some(&mut rig.grid),
+        rig.now,
+    );
+    let pay = Request::Pay {
+        amount: 10,
+        payee: PayTo::Object(jar()),
+        description: None,
+    };
+    rig.commands
+        .money_command(Origin::Operator, Interface::Ctl, pay, reply.clone(), Some(&mut rig.grid), rig.now);
+    let tip = Request::Pay {
+        amount: 5,
+        payee: PayTo::Avatar(id(0x73).to_string()),
+        description: None,
+    };
+    rig.commands
+        .money_command(handler(), Interface::Handler, tip, reply.clone(), Some(&mut rig.grid), rig.now);
+    rig.commands.money_command(
+        Origin::Operator,
+        Interface::Ctl,
+        Request::Payees,
+        reply,
+        Some(&mut rig.grid),
+        rig.now,
+    );
+    assert_eq!(
+        rig.calls(),
+        [
+            Call::PayPrice(jar()),
+            Call::OwnerOf(jar()),
+            Call::PayPrice(jar()),
+            Call::OwnerOf(jar())
+        ]
+    );
+    assert_eq!(rig.commands.take_name_lookups(), [john()]);
+    rig.commands.pay_price(jar(), -2, &[-2; 4], Some(&mut rig.grid), rig.now);
+    assert!(rig.commands.take_told().is_empty());
+    Four { rig, answers }
+}
+
+impl Four {
+    fn answers(&self) -> Vec<Response> {
+        self.answers.try_iter().collect()
+    }
+}
+
+#[test]
+fn one_report_of_the_owner_answers_in_the_order_of_the_sweep() {
+    let mut four = four(true);
+    let rig = &mut four.rig;
+    rig.commands
+        .pay_owner(jar(), jane(), Uuid::nil(), Some("Tip Jar"), Some(&mut rig.grid), rig.now);
+    let words = format!("Tip Jar <{}> of Jane Doe <{}>", jar(), jane());
+    let told = rig.commands.take_told();
+    assert_eq!(told.len(), 2, "{told:?}");
+    // The payment first, though the `prices` was given before it.
+    assert!(told[0].starts_with(&format!("ctl: pay L$10 to {words}: sent")), "{told:?}");
+    assert_eq!(told[1], format!("ctl: prices of {words}"));
+    assert_eq!(rig.calls(), [Call::Pay(jar(), 10, TRANSACTION_PAY_OBJECT, "Tip Jar".into())]);
+    let answers = four.answers();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    assert!(matches!(&answers[0], Response::Ok(Some(text)) if text.starts_with("object: Tip Jar")));
+}
+
+#[test]
+fn one_answer_of_the_name_service_answers_in_the_order_of_the_sweep() {
+    let mut four = four(false);
+    let rig = &mut four.rig;
+    rig.commands
+        .pay_owner(jar(), jane(), Uuid::nil(), Some("Tip Jar"), Some(&mut rig.grid), rig.now);
+    assert!(rig.commands.take_told().is_empty());
+    assert_eq!(rig.commands.take_name_lookups(), [jane()]);
+    rig.named(&[(jane(), names("Jane Doe", "")), (john(), names("John Roe", ""))], &[]);
+    let words = format!("Tip Jar <{}> of Jane Doe <{}>", jar(), jane());
+    let told = rig.commands.take_told();
+    assert_eq!(told.len(), 3, "{told:?}");
+    assert!(told[0].starts_with(&format!("ctl: pay L$10 to {words}: sent")), "{told:?}");
+    assert_eq!(told[1], format!("ctl: prices of {words}"));
+    assert_eq!(told[2], "ctl: payees: listed 1");
+    let answers = four.answers();
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    assert!(matches!(&answers[0], Response::Ok(Some(text)) if text.starts_with("object: Tip Jar")));
+    assert_eq!(answers[1], Response::Ok(Some(format!("{}\tJohn Roe\tunlimited", john()))));
+}
+
+#[test]
+fn a_pass_in_which_the_time_of_all_is_up_answers_in_the_order_of_the_sweep() {
+    let mut four = four(false);
+    let rig = &mut four.rig;
+    rig.wait(OFFER_LIMIT);
+    let reason = format!(
+        "the simulator did not say within {} s what the object {} offers and whose it is",
+        OFFER_LIMIT.as_secs(),
+        jar()
+    );
+    let words = format!("the object {}", jar());
+    assert_eq!(
+        rig.commands.take_told(),
+        [
+            refused_line(&format!("pay L$10 to {words}"), &reason),
+            refused_line(&format!("prices of {words}"), &reason),
+            "ctl: payees: listed 0".to_string(),
+        ]
+    );
+    // The handler's payment had its turn in that pass.
+    assert_eq!(rig.commands.take_name_lookups(), [id(0x73)]);
+    assert_eq!(
+        four.answers(),
+        [Response::Error(reason.clone()), Response::Error(reason), Response::Ok(None)]
+    );
+}
+
+#[test]
+fn a_lost_session_answers_in_the_order_of_the_sweep() {
+    let mut four = four(false);
+    let rig = &mut four.rig;
+    rig.commands.session_lost();
+    let words = format!("the object {}", jar());
+    assert_eq!(
+        rig.commands.take_told(),
+        [
+            refused_line(&format!("pay L$10 to {words}"), NOT_CONNECTED),
+            refused_line(&format!("prices of {words}"), NOT_CONNECTED),
+            format!("ctl: payees refused: {NOT_CONNECTED}"),
+        ]
+    );
+    let lost = Response::Error(NOT_CONNECTED.to_string());
+    assert_eq!(four.answers(), [lost.clone(), lost.clone(), lost.clone(), lost]);
+    four.rig.pass();
+    assert_eq!(four.rig.calls(), []);
+    four.rig.settled();
+}
+
+// ------------------------------------- what a second payment is told
+
+fn under_way(amount: u32, words: &str) -> String {
+    format!("a payment is under way: L${amount} to {words}; wait for its answer")
+}
+
+#[test]
+fn a_second_payment_is_told_of_the_first_as_far_as_it_is_known() {
+    let second = |rig: &mut Rig| error(&rig.pay_avatar(1, "John Roe"));
+    // The name as given.
+    let mut rig = Rig::new(config());
+    rig.pay_avatar(10, "jane.doe");
+    assert_eq!(second(&mut rig), under_way(10, "\"jane.doe\""));
+    // The avatar with its UUID.
+    let mut rig = Rig::new(config());
+    rig.pay_avatar(10, &jane().to_string());
+    assert_eq!(second(&mut rig), under_way(10, &jane().to_string()));
+    rig.named(&[(jane(), names("Jane Doe", ""))], &[]);
+    assert_eq!(second(&mut rig), under_way(10, &format!("Jane Doe <{}>", jane())));
+    // The object, looked for and asked about.
+    let late = id(0xED);
+    let mut rig = Rig::new(config());
+    rig.pay(10, PayTo::Object(late));
+    assert_eq!(second(&mut rig), under_way(10, &format!("the object {late}")));
+    let mut rig = Rig::new(config());
+    rig.pay(10, PayTo::Object(jar()));
+    assert_eq!(second(&mut rig), under_way(10, &format!("the object {}", jar())));
+    rig.commands.pay_price(jar(), -2, &[-2; 4], Some(&mut rig.grid), rig.now);
+    assert_eq!(second(&mut rig), under_way(10, &format!("the object {}", jar())));
+    // With its name and its owner, once the simulator said them.
+    rig.commands
+        .pay_owner(jar(), jane(), Uuid::nil(), Some("Tip Jar"), Some(&mut rig.grid), rig.now);
+    let owner = format!("Tip Jar <{}> of {}", jar(), jane());
+    assert_eq!(second(&mut rig), under_way(10, &owner));
+    rig.named(&[(jane(), names("Jane Doe", ""))], &[]);
+    let named = format!("Tip Jar <{}> of Jane Doe <{}>", jar(), jane());
+    assert_eq!(second(&mut rig), under_way(10, &named));
+    assert_eq!(rig.calls().len(), 3);
+}
+
+#[test]
+fn between_a_report_and_the_next_pass_the_handlers_payment_is_named() {
+    let mut rig = Rig::new(config());
+    let first = rig.paid_jane(10);
+    let tips = rig.handler_pays(5, &john().to_string());
+    rig.confirm(jane(), 10, 990);
+    ok(&first);
+    assert_eq!(error(&rig.pay_avatar(1, "Ann Other")), under_way(5, &format!("\"{}\"", john())));
+    rig.pass();
+    // Its turn has come: it is the one under way now.
+    assert_eq!(error(&rig.pay_avatar(1, "Ann Other")), under_way(5, &john().to_string()));
+    waiting(&tips);
+}
+
+#[test]
+fn handlers_payments_whose_turn_comes_without_a_region_are_refused_one_after_the_other() {
+    let mut rig = Rig::new(config());
+    let first = rig.paid_jane(10);
+    let one = rig.handler_pays(5, &john().to_string());
+    let two = rig.handler_pays(6, &id(0x73).to_string());
+    rig.confirm(jane(), 10, 990);
+    ok(&first);
+    rig.commands.take_name_lookups();
+    rig.grid.offline = true;
+    rig.pass();
+    assert_eq!(error(&one), NOT_CONNECTED);
+    assert_eq!(error(&two), NOT_CONNECTED);
+    assert!(rig.commands.take_told().iter().all(|line| !line.contains("refused")));
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.commands.take_name_lookups(), Vec::<Uuid>::new());
+    rig.settled();
+}
+
+// ------------------------------------------ the lines of the operator log
+
+#[test]
+fn a_refusal_in_the_call_that_gave_it_and_one_after_a_wait_are_written_apart() {
+    let mut rig = Rig::new(config());
+    let own = rig.grid.own;
+    let reason = "the avatar cannot pay itself";
+    // By its UUID: refused at once.
+    assert_eq!(error(&rig.pay_avatar(10, &own.to_string())), reason);
+    assert_eq!(rig.commands.take_told(), [format!("ctl: pay refused: {reason}")]);
+    // By its name, searched for first.
+    let answer = rig.pay_avatar(10, "Sit Bot");
+    let query = find(&mut rig);
+    rig.found(query, &[(own, "Sit Bot".into())]);
+    assert_eq!(error(&answer), reason);
+    assert_eq!(
+        rig.commands.take_told(),
+        [format!("ctl: pay L$10 to Sit Bot <{own}> refused: {reason}")]
+    );
+    // A `prices` of what takes no money: known at once, and after a look.
+    let bench = id(0xBE);
+    rig.grid.money.push((bench, bench, false));
+    let reason = format!("the object {bench} does not take money");
+    assert_eq!(error(&rig.prices_of(bench)), reason);
+    assert_eq!(rig.commands.take_told(), [format!("ctl: prices refused: {reason}")]);
+    let late = id(0xED);
+    let answer = rig.prices_of(late);
+    rig.grid.money.push((late, late, false));
+    rig.commands.described(late, Some(&mut rig.grid), rig.now);
+    let reason = format!("the object {late} does not take money");
+    assert_eq!(error(&answer), reason);
+    assert_eq!(
+        rig.commands.take_told(),
+        [format!("ctl: prices of the object {late} refused: {reason}")]
+    );
+}
+
+#[test]
+fn a_handlers_payment_and_the_pages_payees_write_no_refusal() {
+    let mut rig = Rig::new(config());
+    let own = rig.grid.own;
+    error(&rig.handler_pays(10, &own.to_string()));
+    let answer = rig.handler_pays(10, "Sit Bot");
+    let query = find(&mut rig);
+    rig.found(query, &[(own, "Sit Bot".into())]);
+    error(&answer);
+    let mut rig = Rig::new(PaymentsConfig {
+        whitelist: Some(vec![Entry::Id(john())]),
+        ..config()
+    });
+    let (reply, answer) = mpsc::channel();
+    rig.commands
+        .money_command(Origin::Page, Interface::Web, Request::Payees, reply, Some(&mut rig.grid), rig.now);
+    rig.commands.session_lost();
+    assert_eq!(error(&answer), NOT_CONNECTED);
+    assert_eq!(rig.commands.take_told(), Vec::<String>::new());
+}
+
+// ------------------------------------------ whose command it is, across waits
+
+#[test]
+fn a_payment_stays_whose_it_is_across_its_waits() {
+    use crate::events::SentBy;
+    let mut rig = Rig::new(config());
+    let operator = |rig: &mut Rig| {
+        // A command of the operator at each wait: a `prices` refused at once.
+        error(&rig.run(Interface::Ctl, Request::Prices("nothing".into())));
+    };
+    // A handler's, by UUID.
+    let answer = rig.handler_pays(10, &jane().to_string());
+    operator(&mut rig);
+    rig.named(&[(jane(), names("Jane Doe", ""))], &[]);
+    operator(&mut rig);
+    rig.confirm(jane(), 10, 990);
+    ok(&answer);
+    rig.calls();
+    // One that came through `xmpp`, by name.
+    let (reply, answer) = mpsc::channel();
+    let request = Request::Pay {
+        amount: 20,
+        payee: PayTo::Avatar("John Roe".into()),
+        description: None,
+    };
+    rig.commands
+        .money_command(Origin::Operator, Interface::Xmpp, request, reply, Some(&mut rig.grid), rig.now);
+    operator(&mut rig);
+    let query = find(&mut rig);
+    rig.found(query, &[(john(), "John Roe".into())]);
+    operator(&mut rig);
+    rig.confirm(john(), 20, 970);
+    ok(&answer);
+    let told: Vec<String> = rig
+        .commands
+        .take_told()
+        .into_iter()
+        .filter(|line| !line.contains("prices"))
+        .collect();
+    let (jane, john) = (format!("Jane Doe <{}>", jane()), format!("John Roe <{}>", john()));
+    assert_eq!(told.len(), 4, "{told:?}");
+    assert!(told[0].starts_with(&format!("handler: pay L$10 to {jane}: sent")), "{told:?}");
+    assert_eq!(told[1], format!("handler: pay L$10 to {jane}: made, balance L$990"));
+    assert!(told[2].starts_with(&format!("xmpp: pay L$20 to {john}: sent")), "{told:?}");
+    assert_eq!(told[3], format!("xmpp: pay L$20 to {john}: made, balance L$970"));
+    let by: Vec<Option<SentBy>> = rig.commands.take_transactions().into_iter().map(|(_, by)| by).collect();
+    assert_eq!(by, [Some(SentBy::Handler), Some(SentBy::Operator)]);
+}
+
+#[test]
+fn a_description_is_held_back_by_the_restrictions_in_force_when_it_is_sent() {
+    // Held when it is sent, not when it was given.
+    let mut rig = Rig::new(config());
+    let request = Request::Pay {
+        amount: 5,
+        payee: PayTo::Avatar(jane().to_string()),
+        description: Some("for the hat".into()),
+    };
+    let answer = rig.run(Interface::Ctl, request.clone());
+    hold(&mut rig, "sendim", None);
+    rig.named(&[(jane(), names("Jane Doe", ""))], &[]);
+    assert_eq!(rig.calls(), [Call::Pay(jane(), 5, TRANSACTION_GIFT, String::new())]);
+    rig.confirm(jane(), 5, 995);
+    assert!(ok(&answer).starts_with(DESCRIPTION_BLOCKED));
+    // Lifted by then: sent.
+    let mut rig = Rig::new(config());
+    hold(&mut rig, "sendim", None);
+    let answer = rig.run(Interface::Ctl, request);
+    rig.grid.kept.reset();
+    rig.named(&[(jane(), names("Jane Doe", ""))], &[]);
+    assert_eq!(rig.calls(), [Call::Pay(jane(), 5, TRANSACTION_GIFT, "for the hat".into())]);
+    rig.confirm(jane(), 5, 995);
+    assert!(ok(&answer).starts_with("paid"));
+}
+
+// ------------------------------- every command at every wait, at the end
+
+/// The stages a payment waits at, one rig each.
+#[derive(Debug, Clone, Copy)]
+enum Stage {
+    Search,
+    Naming,
+    Description,
+    Offer,
+    OwnerName,
+    Sent,
+}
+
+/// What the rig of a stage has under way: the operator's payment at the
+/// stage, a handler's payment that waits its turn, a `prices` at the same
+/// stage where it has one, a `payees` that waits for a name, a `touch`
+/// that looks and one the simulator connection holds.
+struct UnderWay {
+    rig: Rig,
+    pay: Receiver<Response>,
+    held: Receiver<Response>,
+    prices: Option<Receiver<Response>>,
+    payees: Receiver<Response>,
+    looking: Receiver<Response>,
+    touching: Receiver<Response>,
+}
+
+fn under_way_at(stage: Stage) -> UnderWay {
+    use russel_protocol::session::{Placement, Thing};
+    let late = id(0xED);
+    let mut rig = Rig::new(PaymentsConfig {
+        unlimited: vec![Entry::Id(id(0x74))],
+        ..config()
+    });
+    let pay = match stage {
+        Stage::Search => rig.pay_avatar(10, "Jane Doe"),
+        Stage::Naming => rig.pay_avatar(10, &jane().to_string()),
+        Stage::Description => rig.pay(10, PayTo::Object(late)),
+        Stage::Offer => rig.pay(10, PayTo::Object(jar())),
+        Stage::OwnerName => {
+            let answer = rig.pay(10, PayTo::Object(jar()));
+            rig.describe(jar(), -2, &[-2; 4], jane(), "Tip Jar");
+            answer
+        }
+        Stage::Sent => rig.paid_jane(10),
+    };
+    let prices = match stage {
+        Stage::Description => Some(rig.prices_of(late)),
+        Stage::Offer => Some(rig.prices_of(vendor())),
+        Stage::OwnerName => {
+            let answer = rig.prices_of(vendor());
+            rig.describe(vendor(), -1, &[100, -1, -1, -1], john(), "Hat Vendor");
+            Some(answer)
+        }
+        _ => None,
+    };
+    let held = rig.handler_pays(5, &john().to_string());
+    let payees = rig.payees();
+    // A collar holds `touchattach`: an object the simulator has not
+    // described is looked for first; the door is in the world.
+    hold(&mut rig, "touchattach", None);
+    let door = id(0xD0);
+    let thing = Thing {
+        placement: Placement::InWorld,
+        prims: vec![door],
+        distance: Some(1.0),
+    };
+    rig.grid.things.push((door, thing));
+    rig.grid.touch = Ok(Touch::Waiting);
+    let touch = |rig: &mut Rig, object: Uuid| {
+        let (reply, answer) = mpsc::channel();
+        let request = Request::Touch(object.to_string(), Click::default());
+        rig.commands.handle(request, reply, Some(&mut rig.grid), rig.now);
+        answer
+    };
+    let looking = touch(&mut rig, id(0xD1));
+    let touching = touch(&mut rig, door);
+    for answer in [&pay, &held, &payees, &looking, &touching].into_iter().chain(prices.as_ref()) {
+        waiting(answer);
+    }
+    rig.calls();
+    rig.commands.take_told();
+    UnderWay {
+        rig,
+        pay,
+        held,
+        prices,
+        payees,
+        looking,
+        touching,
+    }
+}
+
+/// Answered exactly once, and nothing more to come.
+fn answered_once(answer: &Receiver<Response>, what: &str) -> Response {
+    let first = answer.try_recv().unwrap_or_else(|e| panic!("{what}: no answer: {e:?}"));
+    assert_eq!(answer.try_recv(), Err(mpsc::TryRecvError::Disconnected), "{what}");
+    first
+}
+
+const STAGES: [Stage; 6] = [
+    Stage::Search,
+    Stage::Naming,
+    Stage::Description,
+    Stage::Offer,
+    Stage::OwnerName,
+    Stage::Sent,
+];
+
+#[test]
+fn a_lost_session_answers_every_command_at_every_wait_once() {
+    for stage in STAGES {
+        let what = format!("{stage:?}");
+        let mut under = under_way_at(stage);
+        under.rig.commands.session_lost();
+        let lost = Response::Error(NOT_CONNECTED.to_string());
+        match stage {
+            Stage::Sent => assert!(
+                matches!(answered_once(&under.pay, &what), Response::Error(reason) if reason.contains("session was lost")),
+                "{what}"
+            ),
+            _ => assert_eq!(answered_once(&under.pay, &what), lost, "{what}"),
+        }
+        assert_eq!(answered_once(&under.held, &what), lost, "{what}");
+        if let Some(prices) = &under.prices {
+            assert_eq!(answered_once(prices, &what), lost, "{what}");
+        }
+        assert_eq!(answered_once(&under.payees, &what), lost, "{what}");
+        let gone = Response::Error("the session was lost".to_string());
+        assert_eq!(answered_once(&under.looking, &what), gone, "{what}");
+        assert_eq!(answered_once(&under.touching, &what), gone, "{what}");
+        assert!(under.rig.commands.tasks.is_empty(), "{what}");
+        assert_eq!(under.rig.commands.next_deadline(), None, "{what}");
+        under.rig.pass();
+        assert_eq!(under.rig.calls(), [], "{what}");
+    }
+}
+
+#[test]
+fn a_stop_answers_the_payment_drops_the_handlers_and_the_logout_the_rest() {
+    for stage in STAGES {
+        let what = format!("{stage:?}");
+        let mut under = under_way_at(stage);
+        under.rig.commands.money_stop();
+        // The handler's payment that waited is dropped unanswered.
+        assert_eq!(under.held.try_recv(), Err(mpsc::TryRecvError::Disconnected), "{what}");
+        match answered_once(&under.pay, &what) {
+            Response::Error(reason) if matches!(stage, Stage::Sent) => {
+                assert!(reason.contains("bot stopped before"), "{what}: {reason}")
+            }
+            other => assert_eq!(other, Response::Error("the bot is stopping".to_string()), "{what}"),
+        }
+        // The rest waits for the end of the session the logout brings.
+        for answer in [&under.payees, &under.looking, &under.touching]
+            .into_iter()
+            .chain(under.prices.as_ref())
+        {
+            waiting(answer);
+        }
+        under.rig.commands.session_lost();
+        if let Some(prices) = &under.prices {
+            answered_once(prices, &what);
+        }
+        for answer in [&under.payees, &under.looking, &under.touching] {
+            answered_once(answer, &what);
+        }
+        assert!(under.rig.commands.tasks.is_empty(), "{what}");
+        assert_eq!(under.rig.commands.next_deadline(), None, "{what}");
+    }
+}
+
+#[test]
+fn commands_answered_last_first_get_each_their_own_answer() {
+    use russel_protocol::session::{Placement, Thing};
+    let late = id(0xED);
+    let mut rig = Rig::new(PaymentsConfig {
+        unlimited: vec![Entry::Id(john())],
+        ..config()
+    });
+    hold(&mut rig, "touchattach", None);
+    let pay = rig.pay(10, PayTo::Object(late));
+    let prices = rig.prices_of(late);
+    let payees = rig.payees();
+    let (reply, touch) = mpsc::channel();
+    rig.commands.handle(
+        Request::Touch(late.to_string(), Click::default()),
+        reply,
+        Some(&mut rig.grid),
+        rig.now,
+    );
+    assert_eq!(rig.calls(), [Call::LookFor(late), Call::LookFor(late), Call::LookFor(late)]);
+    assert_eq!(rig.commands.take_name_lookups(), [john()]);
+    // The name service first, for what was given third.
+    rig.named(&[(john(), names("John Roe", ""))], &[]);
+    assert_eq!(
+        answered_once(&payees, "payees"),
+        Response::Ok(Some(format!("{}\tJohn Roe\tunlimited", john())))
+    );
+    // Then the simulator describes the object: the touch first.
+    rig.grid.money.push((late, late, true));
+    let thing = Thing {
+        placement: Placement::InWorld,
+        prims: vec![late],
+        distance: Some(1.0),
+    };
+    rig.grid.things.push((late, thing));
+    rig.commands.described(late, Some(&mut rig.grid), rig.now);
+    assert_eq!(answered_once(&touch, "touch"), Response::Ok(None));
+    assert_eq!(
+        rig.calls(),
+        [
+            Call::Touch(late),
+            Call::PayPrice(late),
+            Call::OwnerOf(late),
+            Call::PayPrice(late),
+            Call::OwnerOf(late)
+        ]
+    );
+    // Whose it is, then what it offers, then the owner's name.
+    rig.commands
+        .pay_owner(late, jane(), Uuid::nil(), Some("Box"), Some(&mut rig.grid), rig.now);
+    rig.commands.pay_price(late, -2, &[-2; 4], Some(&mut rig.grid), rig.now);
+    rig.named(&[(jane(), names("Jane Doe", ""))], &[]);
+    let Response::Ok(Some(text)) = answered_once(&prices, "prices") else {
+        panic!("prices answered")
+    };
+    assert!(text.starts_with("object: Box\nowner: Jane Doe"), "{text}");
+    waiting(&pay);
+    assert_eq!(rig.calls(), [Call::Pay(late, 10, TRANSACTION_PAY_OBJECT, "Box".into())]);
+    let info = TransactionInfo {
+        kind: TRANSACTION_PAY_OBJECT,
+        ..gift(rig.grid.own, jane(), 10)
+    };
+    rig.report(990, true, "You paid Box.", Some(info));
+    let Response::Ok(Some(text)) = answered_once(&pay, "pay") else {
+        panic!("pay answered")
+    };
+    assert!(text.starts_with(&format!("paid L$10 to Box <{late}> of Jane Doe")), "{text}");
+    assert!(rig.commands.tasks.is_empty());
+    assert_eq!(rig.commands.next_deadline(), None);
+}
