@@ -46,8 +46,11 @@ filter, tests joined with `and` and `or`, and rebuilt the short form of
 type. The change `add-scripted-commands` has built `tplm`, `requesttp`,
 `sendtp`, `touch`, `addfriend`, `group invite`, `attach`, `wear`,
 `detach`, `anim` and `sound` in an action, with the `attachment` events
-of an action's outfit held back from the scripted handlers. Everything
-else here is design, for later changes.
+of an action's outfit held back from the scripted handlers. The change
+`add-async-runtime` has built `sleep` in an action, with a written
+duration or a value of the type `duration`, and `spawn` in front of a
+command of an action, whose events stay held back until it has ended.
+Everything else here is design, for later changes.
 
 Built:
 

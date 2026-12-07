@@ -15,6 +15,7 @@ use crate::persist::Location;
 use crate::profile::Profile;
 use crate::reconciler::same_region;
 use crate::rlv::{Check, Limits, Refusal, Restrictions, Sitting, Who};
+use crate::rt::{self, Task};
 use crate::scan::{self, Query, Sighting};
 use russel_protocol::inventory::{self, Clothes, Entry, Failed, Item, ListArgs, Outcome, Removal, What};
 use russel_protocol::names::Names;
@@ -34,6 +35,10 @@ mod pay;
 pub mod testing;
 
 pub use pay::{descriptions_blocked, TRANSACTION_GROUP_JOIN};
+
+/// The answer to a `sleep` sent as a command.
+pub const SLEEP_WHERE: &str = "`sleep` is a command of the startup script and of the action of a handler only; \
+     sent as a command, it lets no time pass";
 
 /// How long the grid has to answer a name lookup.
 pub const LOOKUP_LIMIT: Duration = Duration::from_secs(10);
@@ -853,14 +858,25 @@ pub struct Commands {
     befriending: HashMap<u64, Befriending>,
     /// Avatars whose names `undecided` requests wait for, not asked yet.
     wanted_names: Vec<Uuid>,
-    /// The `sit` command waiting for the simulator's verdict.
-    pending_sit: Option<(Sender<Response>, Origin)>,
-    /// The `tp` or `accept tp` command waiting for the teleport to end.
-    pending_teleport: Option<(Sender<Response>, Origin)>,
+    /// The `sit` command waiting for the simulator's verdict, and whose
+    /// it is.
+    sit_slot: rt::Slot<SitEnd, Origin>,
+    /// The `tp`, `tplm` or `accept tp` command, or the teleport of RLV,
+    /// waiting for the teleport to end, and whose it is.
+    teleport: rt::Slot<TeleportEnd, Origin>,
+    /// `sit` commands waiting for their object to be looked for.
+    sit_looks: Vec<(Uuid, rt::Sender<Looked>)>,
+    /// The commands that wait as tasks of the runtime: `tp` and `sit`,
+    /// and what waits for the end of a teleport.
+    tasks: Vec<Task>,
+    mailbox: rt::Mailbox<ForCommands>,
+    /// The tasks are being driven: a call that would drive them in the
+    /// middle of that leaves them to the drive under way.
+    driving: bool,
     /// `touch` commands waiting for their object to turn up.
     touches: Vec<(Uuid, Sender<Response>)>,
-    /// `sit` and `touch` commands waiting for their object to be described
-    /// before the restrictions decide them.
+    /// `touch` commands waiting for their object to be described before
+    /// the restrictions decide them.
     looking: Vec<Looking>,
     /// `scan` commands waiting for the simulator, and when they are next
     /// looked at.
@@ -1006,8 +1022,12 @@ impl Commands {
             filing: HashMap::new(),
             befriending: HashMap::new(),
             wanted_names: Vec::new(),
-            pending_sit: None,
-            pending_teleport: None,
+            sit_slot: rt::Slot::default(),
+            teleport: rt::Slot::default(),
+            sit_looks: Vec::new(),
+            tasks: Vec::new(),
+            mailbox: rt::Mailbox::new(),
+            driving: false,
             touches: Vec::new(),
             looking: Vec::new(),
             scanning: Vec::new(),
@@ -1118,19 +1138,19 @@ impl Commands {
         via: crate::payments::Interface,
         request: Request,
         reply: Sender<Response>,
-        grid: Option<&mut G>,
+        mut grid: Option<&mut G>,
         now: Instant,
     ) -> Option<SentIm> {
         self.origin = origin;
         self.via = via;
         let command = request.name();
         let done = match request {
-            Request::Say(message) => self.say(&message, grid, now),
-            Request::Shout(message) => self.say_plainly(0, SHOUT, &message, grid, now),
-            Request::Whisper(message) => self.say_plainly(0, WHISPER, &message, grid, now),
+            Request::Say(message) => self.say(&message, grid.as_deref_mut(), now),
+            Request::Shout(message) => self.say_plainly(0, SHOUT, &message, grid.as_deref_mut(), now),
+            Request::Whisper(message) => self.say_plainly(0, WHISPER, &message, grid.as_deref_mut(), now),
             // An action's chat: it neither uses nor changes the channel
             // that `//` stands for.
-            Request::Chat { channel, volume, text } => self.say_plainly(channel, volume, &text, grid, now),
+            Request::Chat { channel, volume, text } => self.say_plainly(channel, volume, &text, grid.as_deref_mut(), now),
             Request::Im { to, text, kind } => {
                 // What `default` stands for is the origin's to say.
                 let auto = match kind {
@@ -1138,35 +1158,44 @@ impl Commands {
                     ImType::Regular => false,
                     ImType::Autoresponse => true,
                 };
-                check_text(&text).and_then(|()| self.with_avatar(&to, After::Im(text, auto), &reply, grid, now))
+                check_text(&text).and_then(|()| self.with_avatar(&to, After::Im(text, auto), &reply, grid.as_deref_mut(), now))
             }
-            Request::Stand => self.stand(grid, now),
-            Request::Sit(target) => self.sit(&target, &reply, grid, now),
-            Request::Tp(args) => self.tp(&args, &reply, grid, now),
-            Request::AskTp { to, message } => {
-                check_length(&message, MAX_TEXT).and_then(|()| self.with_avatar(&to, After::RequestTp(message), &reply, grid, now))
+            Request::Stand => self.stand(grid.as_deref_mut(), now),
+            // A command that has moved onto the runtime is a task, which
+            // the drive below starts.
+            Request::Sit(target) => {
+                let task = sit(self.mailbox.cx(), origin, target, reply.clone());
+                self.tasks.push(Task::new(task));
+                Ok(Done::Parked)
             }
-            Request::Accept { kind, who, pay } if kind == "group" => self.accept_group(who.as_deref(), pay, &reply, grid, now),
-            Request::Accept { kind, who, .. } => self.accept_command(&kind, who.as_deref(), &reply, grid, now),
-            Request::Decline { kind, who } if kind == "group" => self.decline_group(who.as_deref(), grid, now),
-            Request::Decline { kind, who } => self.decline_command(&kind, who.as_deref(), &reply, grid, now),
-            Request::AddFriend { to, message } => {
-                check_length(&message, MAX_TEXT).and_then(|()| self.with_avatar(&to, After::AddFriend(message), &reply, grid, now))
+            Request::Tp(args) => {
+                let task = tp(self.mailbox.cx(), origin, args, reply.clone());
+                self.tasks.push(Task::new(task));
+                Ok(Done::Parked)
             }
-            Request::Group(request) => self.group_command(request, &reply, grid, now),
-            Request::Dialog(request) => self.dialog_command(request, grid, now),
+            Request::AskTp { to, message } => check_length(&message, MAX_TEXT)
+                .and_then(|()| self.with_avatar(&to, After::RequestTp(message), &reply, grid.as_deref_mut(), now)),
+            Request::Accept { kind, who, pay } if kind == "group" => {
+                self.accept_group(who.as_deref(), pay, &reply, grid.as_deref_mut(), now)
+            }
+            Request::Accept { kind, who, .. } => self.accept_command(&kind, who.as_deref(), &reply, grid.as_deref_mut(), now),
+            Request::Decline { kind, who } if kind == "group" => self.decline_group(who.as_deref(), grid.as_deref_mut(), now),
+            Request::Decline { kind, who } => self.decline_command(&kind, who.as_deref(), &reply, grid.as_deref_mut(), now),
+            Request::AddFriend { to, message } => check_length(&message, MAX_TEXT)
+                .and_then(|()| self.with_avatar(&to, After::AddFriend(message), &reply, grid.as_deref_mut(), now)),
+            Request::Group(request) => self.group_command(request, &reply, grid.as_deref_mut(), now),
+            Request::Dialog(request) => self.dialog_command(request, grid.as_deref_mut(), now),
             Request::Perms(request) => self.perms(request),
-            Request::SendTp { to, message } => {
-                check_length(&message, MAX_OFFER_TEXT).and_then(|()| self.with_avatar(&to, After::SendTp(message), &reply, grid, now))
-            }
+            Request::SendTp { to, message } => check_length(&message, MAX_OFFER_TEXT)
+                .and_then(|()| self.with_avatar(&to, After::SendTp(message), &reply, grid.as_deref_mut(), now)),
             Request::Tplm(landmark) => {
                 let then = Then::Landmark { given: landmark.clone() };
-                self.find(&landmark, then, command, &reply, grid, now)
+                self.find(&landmark, then, command, &reply, grid.as_deref_mut(), now)
             }
-            Request::Touch(object, click) => self.touch(&object, click, &reply, grid, now),
-            Request::Scan(args) => self.scan(&args, &reply, grid, now),
-            Request::Friends => self.friends(&reply, grid, now),
-            Request::Profile(avatar) => self.with_avatar(&avatar, After::Profile, &reply, grid, now),
+            Request::Touch(object, click) => self.touch(&object, click, &reply, grid.as_deref_mut(), now),
+            Request::Scan(args) => self.scan(&args, &reply, grid.as_deref_mut(), now),
+            Request::Friends => self.friends(&reply, grid.as_deref_mut(), now),
+            Request::Profile(avatar) => self.with_avatar(&avatar, After::Profile, &reply, grid.as_deref_mut(), now),
             Request::Persist { .. }
             | Request::Home
             | Request::Status
@@ -1179,28 +1208,31 @@ impl Commands {
             | Request::Pay { .. }
             | Request::Prices(_)
             | Request::Payees => Err("not a command for the grid".to_string()),
-            Request::Inventory(args) => self.inventory(&args, &reply, grid, now),
-            Request::Attach { item, part } => self.find_for_attach(&item, part.as_deref(), &reply, grid, now),
+            Request::Sleep(_) => Err(SLEEP_WHERE.to_string()),
+            Request::Spawn(_) => Err("a spawned command is carried out as the command itself".to_string()),
+            Request::Inventory(args) => self.inventory(&args, &reply, grid.as_deref_mut(), now),
+            Request::Attach { item, part } => self.find_for_attach(&item, part.as_deref(), &reply, grid.as_deref_mut(), now),
             Request::Wear(item) => {
                 let then = Then::Wear { given: item.clone() };
-                self.find(&item, then, command, &reply, grid, now)
+                self.find(&item, then, command, &reply, grid.as_deref_mut(), now)
             }
-            Request::Detach(what) => self.detach(&what, &reply, grid, now),
+            Request::Detach(what) => self.detach(&what, &reply, grid.as_deref_mut(), now),
             Request::Anim { stop, item } => {
                 let then = Then::Anim {
                     given: item.clone(),
                     start: !stop,
                 };
-                self.find(&item, then, command, &reply, grid, now)
+                self.find(&item, then, command, &reply, grid.as_deref_mut(), now)
             }
             Request::Sound(item) => {
                 let then = Then::Sound { given: item.clone() };
-                self.find(&item, then, command, &reply, grid, now)
+                self.find(&item, then, command, &reply, grid.as_deref_mut(), now)
             }
         };
         let sent = finish(origin, command, done, &reply);
         self.origin = Origin::Operator;
         self.via = crate::payments::Interface::Ctl;
+        self.run(grid, now);
         sent
     }
 
@@ -1232,7 +1264,11 @@ impl Commands {
 
     /// The command that is being carried out began a movement.
     fn moved(&mut self, kind: MoveKind, to: Option<Location>, object: Option<Uuid>) {
-        let origin = self.origin;
+        self.moved_by(self.origin, kind, to, object);
+    }
+
+    /// A command of `origin` began a movement.
+    fn moved_by(&mut self, origin: Origin, kind: MoveKind, to: Option<Location>, object: Option<Uuid>) {
         self.moves.push(Move { kind, origin, to, object });
     }
 
@@ -1302,60 +1338,66 @@ impl Commands {
     /// The avatar was told to stand up, by a command here or by the bot: a
     /// `sit` command still waiting for its seat will not get it.
     pub fn stood_up(&mut self) {
-        if let Some((sit, origin)) = self.pending_sit.take() {
-            refuse_from(origin, "sit", &sit, "the avatar was told to stand up".to_string());
-        }
+        self.sit_slot.send(SitEnd::Stood);
+        self.drive(None, None);
     }
 
-    fn sit<G: Grid>(&mut self, target: &str, reply: &Sender<Response>, grid: Option<&mut G>, now: Instant) -> Result<Done, String> {
+    /// The part of `sit` up to its wait: the checks, and the request to
+    /// the simulator. A sit on the ground is answered at once; one on an
+    /// object waits for the simulator's verdict, or first for the object
+    /// to be looked for.
+    fn start_sit(&mut self, origin: Origin, target: &str, grid: Option<&mut (dyn Grid + '_)>, now: Instant) -> Result<SitStart, String> {
         let target = parse_sit(target)?;
         let grid = grid.ok_or(NOT_CONNECTED)?;
         let sitting = grid.sitting();
         let object = match target {
             SitTarget::Ground => {
                 // A forced ground sit is held by `unsit` on an object only.
-                let leaving = match (self.origin, sitting) {
+                let leaving = match (origin, sitting) {
                     (Origin::Rlv(_), Sitting::Ground) => Sitting::No,
                     _ => sitting,
                 };
-                let allowed = self.limits(&*grid).sit_ground(leaving);
-                allowed.map_err(|refusal| self.refused(refusal))?;
+                let allowed = origin.limits(grid.restrictions()).sit_ground(leaving);
+                allowed.map_err(|refusal| origin.refused(refusal))?;
                 grid.sit_ground(now)?;
-                self.moved(MoveKind::Sit, None, None);
-                crate::info!("{}: sitting on the ground", self.origin.tag());
-                return Ok(Done::Answer(None));
+                self.moved_by(origin, MoveKind::Sit, None, None);
+                crate::info!("{}: sitting on the ground", origin.tag());
+                return Ok(SitStart::Ground);
             }
             SitTarget::Object(object) => object,
         };
-        let check = self.limits(&*grid).sit_on(sitting, &grid.thing(object));
+        let check = origin.limits(grid.restrictions()).sit_on(sitting, &grid.thing(object));
         match check {
             Check::Allowed => {}
-            Check::Refused(refusal) => return Err(self.refused(refusal)),
+            Check::Refused(refusal) => return Err(origin.refused(refusal)),
             Check::LookFirst(why) => match grid.look_for(object, now)? {
-                Look::Waiting => return Ok(self.look(object, Request::Sit(object.to_string()), why, reply)),
+                Look::Waiting => {
+                    let why = why.map(|refusal| format!(": {}", refusal.short())).unwrap_or_default();
+                    crate::info!("{}: sit: looking for {object} first{why}", origin.tag());
+                    let (looked, wait) = rt::oneshot();
+                    self.sit_looks.push((object, looked));
+                    return Ok(SitStart::Look(object, wait));
+                }
                 // Decided by what is known now: too far when it was not found.
                 Look::Known | Look::GaveUp => {
-                    let allowed = self.limits(&*grid).sit(sitting, grid.thing(object).distance);
-                    allowed.map_err(|refusal| self.refused(refusal))?;
+                    let allowed = origin.limits(grid.restrictions()).sit(sitting, grid.thing(object).distance);
+                    allowed.map_err(|refusal| origin.refused(refusal))?;
                 }
             },
         }
         grid.sit(object, now)?;
-        self.moved(MoveKind::Sit, None, Some(object));
-        crate::info!("{}: sitting on {object}", self.origin.tag());
-        if let Some((earlier, origin)) = self.pending_sit.replace((reply.clone(), self.origin)) {
-            refuse_from(origin, "sit", &earlier, "superseded by a newer sit command".to_string());
-        }
-        Ok(Done::Parked)
+        self.moved_by(origin, MoveKind::Sit, None, Some(object));
+        crate::info!("{}: sitting on {object}", origin.tag());
+        Ok(SitStart::Sent(self.sit_slot.take(origin, SitEnd::Superseded)))
     }
 
-    /// Whether the restrictions let the command that is being carried
-    /// out teleport the avatar to `position` in `region`. A forced
-    /// teleport is not held by `tplocal`.
-    fn may_teleport<G: Grid>(&self, grid: &G, region: &str, position: Vector3) -> Result<(), String> {
-        let limits = self.limits(grid);
+    /// Whether the restrictions let a command of `origin` teleport the
+    /// avatar to `position` in `region`. A forced teleport is not held by
+    /// `tplocal`.
+    fn may_teleport<G: Grid + ?Sized>(origin: Origin, grid: &G, region: &str, position: Vector3) -> Result<(), String> {
+        let limits = origin.limits(grid.restrictions());
         let sitting = grid.sitting();
-        let allowed = match self.origin {
+        let allowed = match origin {
             Origin::Rlv(_) => limits.forced_teleport(sitting),
             _ => {
                 let here = grid.region().is_some_and(|here| same_region(&here, region));
@@ -1364,10 +1406,18 @@ impl Commands {
                 limits.teleport(sitting, local)
             }
         };
-        allowed.map_err(|refusal| self.refused(refusal))
+        allowed.map_err(|refusal| origin.refused(refusal))
     }
 
-    fn tp<G: Grid>(&mut self, args: &[String], reply: &Sender<Response>, grid: Option<&mut G>, now: Instant) -> Result<Done, String> {
+    /// The part of `tp` up to its wait: the checks, and the request to
+    /// the simulator. Takes the teleport's slot.
+    fn start_tp(
+        &mut self,
+        origin: Origin,
+        args: &[String],
+        grid: Option<&mut (dyn Grid + '_)>,
+        now: Instant,
+    ) -> Result<rt::Receiver<TeleportEnd>, String> {
         let to = parse_tp(args)?;
         let grid = grid.ok_or(NOT_CONNECTED)?;
         let region = match to.region {
@@ -1378,30 +1428,43 @@ impl Commands {
             Some(z) => z,
             None => return Err("the avatar's height is not known; give z".to_string()),
         };
-        self.may_teleport(&*grid, &region, [to.x, to.y, z])?;
+        Commands::may_teleport(origin, &*grid, &region, [to.x, to.y, z])?;
         grid.teleport(&region, [to.x, to.y, z], now)?;
         // To the centimetre, as a placement is printed.
         let [x, y, height] = [to.x, to.y, z].map(crate::persist::coordinate);
-        crate::info!("{}: teleporting to \"{region}\" at {x}, {y}, {height}", self.origin.tag());
+        crate::info!("{}: teleporting to \"{region}\" at {x}, {y}, {height}", origin.tag());
         let to = Location {
             region,
             position: [to.x, to.y, z],
         };
-        self.moved(MoveKind::Tp, Some(to), None);
-        self.park_teleport(reply);
-        Ok(Done::Parked)
+        self.moved_by(origin, MoveKind::Tp, Some(to), None);
+        Ok(self.teleport.take(origin, TeleportEnd::Superseded))
     }
 
-    fn park_teleport(&mut self, reply: &Sender<Response>) {
-        if let Some((earlier, origin)) = self.pending_teleport.replace((reply.clone(), self.origin)) {
-            refuse_from(origin, "tp", &earlier, "superseded by a newer teleport".to_string());
-        }
+    /// A command of `origin` began a teleport: it is answered on `reply`
+    /// when the teleport ends, by a task that waits on the slot.
+    fn wait_teleport(&mut self, origin: Origin, reply: Sender<Response>) {
+        let end = self.teleport.take(origin, TeleportEnd::Superseded);
+        self.tasks.push(Task::new(teleport_ended(end, origin, reply)));
     }
 
     /// A teleport for RLV to a point given in the grid's own coordinates:
     /// `position` in the region with this handle. `ctl tp` has no such
     /// form; it ends as a `tp` does, with nobody waiting for the answer.
     pub fn tp_global<G: Grid>(
+        &mut self,
+        handle: u64,
+        position: Vector3,
+        who: Who,
+        mut grid: Option<&mut G>,
+        now: Instant,
+    ) -> Result<(), String> {
+        let started = self.start_tp_global(handle, position, who, grid.as_deref_mut(), now);
+        self.run(grid, now);
+        started
+    }
+
+    fn start_tp_global<G: Grid>(
         &mut self,
         handle: u64,
         position: Vector3,
@@ -1414,20 +1477,13 @@ impl Commands {
         let allowed = origin.limits(grid.restrictions()).forced_teleport(grid.sitting());
         allowed.map_err(|refusal| refusal.short())?;
         grid.teleport_to(handle, position, now)?;
-        self.moves.push(Move {
-            kind: MoveKind::Tp,
-            origin,
-            to: None,
-            object: None,
-        });
+        self.moved_by(origin, MoveKind::Tp, None, None);
         let [x, y, z] = position;
         let (east, north) = (handle >> 32, handle & 0xffff_ffff);
         crate::info!("rlv: teleporting to {x}, {y}, {z} in the region at {east}, {north}");
         // Nobody reads the answer; the slot says whose teleport is under way.
         let (reply, _) = std::sync::mpsc::channel();
-        self.origin = origin;
-        self.park_teleport(&reply);
-        self.origin = Origin::Operator;
+        self.wait_teleport(origin, reply);
         Ok(())
     }
 
@@ -1825,7 +1881,7 @@ impl Commands {
         }
     }
 
-    /// Parks the command that is being carried out until `object` has
+    /// Parks the `touch` that is being carried out until `object` has
     /// been looked for.
     fn look(&mut self, object: Uuid, request: Request, why: Option<Refusal>, reply: &Sender<Response>) -> Done {
         let tag = self.origin.tag();
@@ -1844,7 +1900,9 @@ impl Commands {
     /// it are carried out again, by the restrictions in force now.
     pub fn described<G: Grid>(&mut self, object: Uuid, mut grid: Option<&mut G>, now: Instant) {
         self.look_again(object, grid.as_deref_mut(), now);
-        self.money_looked(object, grid, now);
+        self.money_looked(object, grid.as_deref_mut(), now);
+        self.looked(object, Looked::Again);
+        self.run(grid, now);
     }
 
     /// The time to look for `object` has passed, or the region or the
@@ -1852,7 +1910,59 @@ impl Commands {
     /// again, and refused as for an object that is not known.
     pub fn not_described<G: Grid>(&mut self, object: Uuid, mut grid: Option<&mut G>, now: Instant) {
         self.look_again(object, grid.as_deref_mut(), now);
-        self.money_looked(object, grid, now);
+        self.money_looked(object, grid.as_deref_mut(), now);
+        self.looked(object, Looked::Again);
+        self.run(grid, now);
+    }
+
+    /// Ends the waits of the `sit` commands that look for `object`.
+    fn looked(&mut self, object: Uuid, how: Looked) {
+        let (found, looking) = std::mem::take(&mut self.sit_looks)
+            .into_iter()
+            .partition(|(wanted, _)| *wanted == object);
+        self.sit_looks = looking;
+        for (_, looked) in found {
+            let _ = looked.send(how);
+        }
+    }
+
+    // ------------------------------------------------------- the tasks
+
+    /// Drives the tasks, lending them `grid`: what a wait that ended let
+    /// go on happens now.
+    fn run<G: Grid>(&mut self, grid: Option<&mut G>, now: Instant) {
+        self.drive(grid.map(|grid| grid as &mut dyn Grid), Some(now));
+    }
+
+    /// `run` with the grid as the tasks are lent it, and with the clock as
+    /// it is when no time is given.
+    fn drive(&mut self, mut grid: Option<&mut dyn Grid>, now: Option<Instant>) {
+        if self.driving {
+            return;
+        }
+        if let Some(now) = now {
+            self.mailbox.set_clock(now);
+        }
+        let mailbox = self.mailbox.clone();
+        self.driving = true;
+        while !self.tasks.is_empty() {
+            let mut tasks = std::mem::take(&mut self.tasks);
+            let mut lent = Lent {
+                commands: self,
+                grid: grid.as_deref_mut().map(|grid| grid as &mut dyn Grid),
+                now: mailbox.now(),
+            };
+            mailbox.drive(&mut tasks, &mut lent);
+            // What was begun meanwhile is driven too.
+            let begun = std::mem::take(&mut self.tasks);
+            let again = !begun.is_empty();
+            tasks.extend(begun);
+            self.tasks = tasks;
+            if !again {
+                break;
+            }
+        }
+        self.driving = false;
     }
 
     fn look_again<G: Grid>(&mut self, object: Uuid, mut grid: Option<&mut G>, now: Instant) {
@@ -2004,7 +2114,13 @@ impl Commands {
 
     /// The inventory worker answered job `id`: the command that waited for
     /// it goes on. An answer nobody waits for any more is ignored.
-    pub fn inventory_answer<G: Grid>(&mut self, id: u64, result: Result<Outcome, Failed>, grid: Option<&mut G>, now: Instant) {
+    pub fn inventory_answer<G: Grid>(&mut self, id: u64, result: Result<Outcome, Failed>, mut grid: Option<&mut G>, now: Instant) {
+        self.inventory_answered(id, result, grid.as_deref_mut(), now);
+        // A `tplm` may have begun its teleport.
+        self.run(grid, now);
+    }
+
+    fn inventory_answered<G: Grid>(&mut self, id: u64, result: Result<Outcome, Failed>, grid: Option<&mut G>, now: Instant) {
         if self.restore == Restore::Reading(id) {
             self.restore_missing(result, grid, now);
             return;
@@ -2231,7 +2347,7 @@ impl Commands {
                 grid.teleport_landmark(landmark, now)?;
                 self.moved(MoveKind::Tp, None, None);
                 crate::info!("{}: teleporting to the landmark {}", self.origin.tag(), item.show());
-                self.park_teleport(reply);
+                self.wait_teleport(self.origin, reply.clone());
                 Ok(Done::Parked)
             }
             (Then::Sound { .. }, Outcome::Found(item)) => {
@@ -2821,6 +2937,7 @@ impl Commands {
                 self.befriended(offer, Err(no_folder(Failed::TimedOut)));
             }
         }
+        self.drive(None, Some(now));
     }
 
     /// The session is gone, and with it any answer the commands waited for
@@ -2832,12 +2949,9 @@ impl Commands {
         for command in std::mem::take(&mut self.waiting) {
             refuse_from(command.origin, command.then.command(), &command.reply, NOT_CONNECTED.to_string());
         }
-        if let Some((reply, origin)) = self.pending_sit.take() {
-            refuse_from(origin, "sit", &reply, "the session was lost".to_string());
-        }
-        if let Some((reply, origin)) = self.pending_teleport.take() {
-            refuse_from(origin, "tp", &reply, "the session was lost".to_string());
-        }
+        self.sit_slot.send(SitEnd::Lost);
+        self.teleport.send(TeleportEnd::Lost);
+        self.drive(None, None);
         for (_, reply) in std::mem::take(&mut self.touches) {
             refuse(CONTROL, "touch", &reply, "the session was lost".to_string());
         }
@@ -2849,6 +2963,10 @@ impl Commands {
                 "the session was lost".to_string(),
             );
         }
+        for (_, looked) in std::mem::take(&mut self.sit_looks) {
+            let _ = looked.send(Looked::Lost);
+        }
+        self.drive(None, None);
         self.fail_jobs("the session was lost");
         self.fail_scans("the session was lost");
         for wait in std::mem::take(&mut self.friend_lists) {
@@ -2897,7 +3015,9 @@ impl Commands {
         let scans = self.scan_poll;
         let money = self.money_deadline();
         let groups = self.groups_deadline();
+        let tasks = self.mailbox.earliest();
         lookups
+            .chain(tasks)
             .chain(groups)
             .chain(jobs)
             .chain(filing)
@@ -2913,33 +3033,31 @@ impl Commands {
 
     /// The avatar is seated on `object`.
     pub fn seated(&mut self, object: Uuid) {
-        if let Some((reply, _)) = self.pending_sit.take() {
-            let _ = reply.send(Response::Ok(Some(format!("seated on {object}"))));
-        }
+        self.sit_slot.send(SitEnd::Seated(object));
+        self.drive(None, None);
     }
 
     /// A sit came to nothing. Returns whose command was waiting for it,
     /// if one was. A handler's is answered and not logged: the handler
     /// says what it makes of it.
     pub fn sit_failed(&mut self, reason: &str) -> Option<Origin> {
-        let (reply, origin) = self.pending_sit.take()?;
-        refuse_from(origin, "sit", &reply, reason.to_string());
-        Some(origin)
+        let origin = self.sit_slot.send(SitEnd::Failed(reason.to_string()));
+        self.drive(None, None);
+        origin
     }
 
     /// A teleport ended with the avatar in `region`.
     pub fn arrived(&mut self, region: &str) {
-        if let Some((reply, _)) = self.pending_teleport.take() {
-            let _ = reply.send(Response::Ok(Some(format!("arrived in {region}"))));
-        }
+        self.teleport.send(TeleportEnd::Arrived(region.to_string()));
+        self.drive(None, None);
     }
 
     /// A teleport came to nothing. Returns whose command was waiting for
     /// it, if one was; a handler's is answered and not logged.
     pub fn teleport_failed(&mut self, reason: &str) -> Option<Origin> {
-        let (reply, origin) = self.pending_teleport.take()?;
-        refuse_from(origin, "tp", &reply, reason.to_string());
-        Some(origin)
+        let origin = self.teleport.send(TeleportEnd::Failed(reason.to_string()));
+        self.drive(None, None);
+        origin
     }
 
     /// A touch that waited for its object went out.
@@ -3135,7 +3253,7 @@ impl Commands {
                 });
                 match reply {
                     Some(reply) => {
-                        self.park_teleport(reply);
+                        self.wait_teleport(self.origin, reply.clone());
                         Ok(Done::Parked)
                     }
                     None => Ok(Done::Answer(None)),
@@ -3785,6 +3903,131 @@ fn check_length(text: &str, limit: usize) -> Result<(), String> {
 
 /// Answers a command that has come to an end, and hands back the instant
 /// message it sent, if it did.
+/// What the tasks of `Commands` are lent: the commands, the grid the
+/// entry point that drives them was given, and the time.
+struct ForCommands;
+
+impl rt::Family for ForCommands {
+    type Lent<'a> = Lent<'a>;
+}
+
+struct Lent<'a> {
+    commands: &'a mut Commands,
+    grid: Option<&'a mut dyn Grid>,
+    now: Instant,
+}
+
+/// How a teleport that a command waits for ended.
+enum TeleportEnd {
+    /// The avatar is in this region.
+    Arrived(String),
+    /// The simulator said why not.
+    Failed(String),
+    /// A newer teleport took the slot.
+    Superseded,
+    /// The session is gone.
+    Lost,
+}
+
+/// How a `sit` on an object that waits for the simulator ended.
+enum SitEnd {
+    Seated(Uuid),
+    Failed(String),
+    /// A newer sit took the slot.
+    Superseded,
+    /// The avatar was told to stand up.
+    Stood,
+    Lost,
+}
+
+/// How the look for the object of a `sit` ended.
+#[derive(Clone, Copy)]
+enum Looked {
+    /// Described, or given up on: the sit is decided again.
+    Again,
+    /// The session is gone.
+    Lost,
+}
+
+/// How far `start_sit` got.
+enum SitStart {
+    /// Sat on the ground: answered.
+    Ground,
+    /// The object is looked for first.
+    Look(Uuid, rt::Receiver<Looked>),
+    /// The simulator was asked: the end of that comes here.
+    Sent(rt::Receiver<SitEnd>),
+}
+
+/// `tp`: the checks and the request, then the wait for the teleport's
+/// end, then the answer.
+async fn tp(cx: rt::Cx<ForCommands>, origin: Origin, args: Vec<String>, reply: Sender<Response>) {
+    let started = cx
+        .with(move |lent| lent.commands.start_tp(origin, &args, lent.grid.as_deref_mut(), lent.now))
+        .await;
+    match started {
+        Ok(end) => teleport_ended(end, origin, reply).await,
+        Err(reason) => refuse_from(origin, "tp", &reply, reason),
+    }
+}
+
+/// Answers a command that began a teleport once it has ended. A wait
+/// that ends unanswered drops the reply.
+async fn teleport_ended(end: rt::Receiver<TeleportEnd>, origin: Origin, reply: Sender<Response>) {
+    let reason = match end.await {
+        Some(TeleportEnd::Arrived(region)) => {
+            let _ = reply.send(Response::Ok(Some(format!("arrived in {region}"))));
+            return;
+        }
+        Some(TeleportEnd::Failed(reason)) => reason,
+        Some(TeleportEnd::Superseded) => "superseded by a newer teleport".to_string(),
+        Some(TeleportEnd::Lost) => "the session was lost".to_string(),
+        None => return,
+    };
+    refuse_from(origin, "tp", &reply, reason);
+}
+
+/// `sit`: the checks, a look for the object where the restrictions want
+/// one and the checks again after it, by the restrictions in force then;
+/// then the request and the wait for the simulator's verdict.
+async fn sit(cx: rt::Cx<ForCommands>, origin: Origin, target: String, reply: Sender<Response>) {
+    let mut target = target;
+    loop {
+        let given = target.clone();
+        let started = cx
+            .with(move |lent| lent.commands.start_sit(origin, &given, lent.grid.as_deref_mut(), lent.now))
+            .await;
+        let end = match started {
+            Err(reason) => return refuse_from(origin, "sit", &reply, reason),
+            Ok(SitStart::Ground) => {
+                let _ = reply.send(Response::Ok(None));
+                return;
+            }
+            Ok(SitStart::Look(object, looked)) => match looked.await {
+                Some(Looked::Again) => {
+                    target = object.to_string();
+                    continue;
+                }
+                Some(Looked::Lost) => return refuse(origin.tag(), "sit", &reply, "the session was lost".to_string()),
+                None => return,
+            },
+            Ok(SitStart::Sent(end)) => end.await,
+        };
+        let reason = match end {
+            Some(SitEnd::Seated(object)) => {
+                let _ = reply.send(Response::Ok(Some(format!("seated on {object}"))));
+                return;
+            }
+            Some(SitEnd::Failed(reason)) => reason,
+            Some(SitEnd::Superseded) => "superseded by a newer sit command".to_string(),
+            Some(SitEnd::Stood) => "the avatar was told to stand up".to_string(),
+            Some(SitEnd::Lost) => "the session was lost".to_string(),
+            None => return,
+        };
+        return refuse_from(origin, "sit", &reply, reason);
+    }
+}
+
 fn finish(origin: Origin, command: &str, done: Result<Done, String>, reply: &Sender<Response>) -> Option<SentIm> {
     match done {
         Ok(Done::Answer(text)) => {
@@ -4590,6 +4833,63 @@ mod tests {
         assert!(rig.commands.teleport_failed("region \"Blue Lagoon\" not found").is_some());
         assert!(error(&answer).contains("not found"));
         assert!(rig.commands.teleport_failed("no answer within 60 s").is_none());
+    }
+
+    #[test]
+    fn a_newer_teleport_supersedes_an_older_one_and_a_lost_session_ends_it() {
+        let mut rig = Rig::new();
+        take_refusals();
+        let first = rig.command(Request::Tp(Rig::words(&["100", "120"])));
+        not_answered(&first);
+        let second = rig.command(Request::Tp(Rig::words(&["128", "128", "25", "Elsewhere"])));
+        assert_eq!(error(&first), "superseded by a newer teleport");
+        assert_eq!(take_refusals(), ["control: tp refused: superseded by a newer teleport"]);
+        not_answered(&second);
+        // A `tplm` takes the place of a `tp` once its landmark is found.
+        let third = rig.command(Request::Tplm("Landmarks/Club entrance".into()));
+        let (id, _) = rig.job();
+        not_answered(&second);
+        rig.answer(id, Ok(Outcome::Found(club())));
+        assert_eq!(error(&second), "superseded by a newer teleport");
+        assert_eq!(take_refusals(), ["control: tp refused: superseded by a newer teleport"]);
+        // The teleport under way is answered when the session is lost.
+        not_answered(&third);
+        rig.commands.session_lost();
+        assert_eq!(error(&third), "the session was lost");
+        assert_eq!(take_refusals(), ["control: tp refused: the session was lost"]);
+        assert!(rig.commands.teleport_failed("no answer within 60 s").is_none());
+    }
+
+    #[test]
+    fn an_operators_tp_and_a_handlers_sit_under_way_at_once_are_each_their_own() {
+        let mut rig = Rig::new();
+        take_refusals();
+        let tp = rig.command(Request::Tp(Rig::words(&["128", "128", "25", "Elsewhere"])));
+        let (reply, sit) = mpsc::channel();
+        let seat = Request::Sit(other_object().to_string());
+        rig.commands.handle_from(HELD, seat, reply, Some(&mut rig.grid), rig.now);
+        let origins: Vec<Origin> = rig.commands.take_moves().iter().map(|began| began.origin).collect();
+        assert_eq!(origins, [Origin::Operator, HELD]);
+        not_answered(&tp);
+        not_answered(&sit);
+        // RLV forcing a teleport meanwhile takes the place of the `tp`, not
+        // that of the sit.
+        let collar = Who::Object(collar());
+        let forced = rig
+            .commands
+            .tp_global(1 << 40, [10.0, 20.0, 30.0], collar, Some(&mut rig.grid), rig.now);
+        assert_eq!(forced, Ok(()));
+        assert_eq!(error(&tp), "superseded by a newer teleport");
+        assert_eq!(take_refusals(), ["control: tp refused: superseded by a newer teleport"]);
+        not_answered(&sit);
+        // The handler's sit is answered and not logged: the handler says
+        // what it makes of it.
+        assert_eq!(rig.commands.sit_failed("no room to sit here"), Some(HELD));
+        assert_eq!(error(&sit), "no room to sit here");
+        assert_eq!(take_refusals(), Vec::<String>::new());
+        // The teleport under way is RLV's.
+        assert_eq!(rig.commands.teleport_failed("no such region"), Some(Origin::Rlv(collar)));
+        assert_eq!(take_refusals(), ["rlv: tp refused: no such region"]);
     }
 
     #[test]
@@ -7111,6 +7411,22 @@ mod tests {
         rig.commands.described(chair, Some(&mut rig.grid), rig.now);
         rig.calls();
         assert_eq!(rig.calls(), []);
+    }
+
+    #[test]
+    fn a_sit_is_decided_by_the_restrictions_in_force_when_its_object_is_described() {
+        let chair = Uuid::from_bytes([0x61; 16]);
+        let mut rig = Rig::new();
+        rig.hold(&["sittp:20"]);
+        let answer = rig.command(Request::Sit(chair.to_string()));
+        not_answered(&answer);
+        assert_eq!(rig.calls(), [Call::LookFor(chair)]);
+        // A restriction that refuses any sit comes into force meanwhile.
+        rig.hold(&["sit"]);
+        rig.now_described(chair, Placement::InWorld, 3.0);
+        held_back(&answer, "sit");
+        assert_eq!(rig.calls(), []);
+        assert!(!rig.commands.take_manual());
     }
 
     #[test]

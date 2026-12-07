@@ -23,6 +23,7 @@ use russel_core::control::{
 use russel_core::events::{self, Event, EventDef, Key, Place, Record, Type, Value};
 use russel_core::handler::{Act, Job, Standing, View};
 use russel_core::perms;
+use russel_core::rt::{self, Task};
 use russel_core::startup;
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
@@ -43,7 +44,7 @@ const MAX_NAME: usize = 32;
 /// The commands an action may use, as an error lists them.
 const ACTION_COMMANDS: &str = "an action may use `im`, `say`, `shout` and `whisper`, `group chat` and `group invite`, \
      `pay`, `tp`, `tplm`, `sit`, `stand` and `home`, `requesttp`, `sendtp` and `addfriend`, `touch`, `attach`, `wear`, \
-     `detach`, `anim play`, `anim stop` and `sound`, `accept $ev` and `decline $ev` in a handler for a request, \
+     `detach`, `anim play`, `anim stop` and `sound`, `sleep`, `accept $ev` and `decline $ev` in a handler for a request, \
      `dialog answer $ev LABEL [INDEX]` and `dialog ignore $ev` in a handler for a dialog, and `handler NAME pause start` \
      and `handler NAME pause reset` on its own family";
 
@@ -686,6 +687,9 @@ enum Command {
     Anim { stop: bool, item: Word },
     /// `sound ITEM`
     Sound(Word),
+    /// `sleep DURATION`: a duration written out, read when the action was
+    /// set, or a value that is a `duration`.
+    Sleep(Word),
 }
 
 /// What a `sit` of an action sits on.
@@ -704,11 +708,15 @@ enum PayWord {
     Object(Word),
 }
 
-/// One command of an action, with whether its refusal ends the action.
+/// One command of an action, with whether its refusal ends the action
+/// and whether its answer is waited for.
 #[derive(Debug, Clone, PartialEq)]
 struct Step {
     /// Marked with `try`: a refusal does not end the action.
     attempt: bool,
+    /// Marked with `spawn`: an answer that does not come at once is not
+    /// waited for.
+    spawned: bool,
     command: Command,
 }
 
@@ -716,6 +724,9 @@ impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.attempt {
             f.write_str("try ")?;
+        }
+        if self.spawned {
+            f.write_str("spawn ")?;
         }
         let words = |words: &[Word]| words.iter().map(Word::to_string).collect::<Vec<_>>().join(" ");
         match &self.command {
@@ -780,6 +791,7 @@ impl fmt::Display for Step {
             Command::Anim { stop: false, item } => write!(f, "anim play {item}"),
             Command::Anim { stop: true, item } => write!(f, "anim stop {item}"),
             Command::Sound(item) => write!(f, "sound {item}"),
+            Command::Sleep(length) => write!(f, "sleep {length}"),
         }
     }
 }
@@ -828,15 +840,19 @@ struct Fired {
     dialog: Option<u64>,
 }
 
-/// The firing a handler is carrying out.
-struct Running {
+/// The firing a handler is carrying out: its event, its pause key, and
+/// the task that goes through its action.
+struct Firing {
     event: Fired,
     /// The values of the pause key for this event.
     keys: Vec<Key>,
-    /// The command of the action that comes next.
-    next: usize,
-    /// The command that has been handed to the bot.
-    flight: Option<Flight>,
+    /// The task; out of here while it is driven.
+    task: Option<Task>,
+    /// While a command handed to the bot waits for its answer: the
+    /// families of events it holds back.
+    flight: Option<&'static [&'static str]>,
+    /// It is in a `sleep`, which `disable` ends.
+    sleeping: bool,
 }
 
 struct Handler {
@@ -862,7 +878,10 @@ struct Handler {
     action: Vec<Step>,
     /// The events whose firings wait their turn.
     waiting: VecDeque<Fired>,
-    running: Option<Running>,
+    firing: Option<Firing>,
+    /// Spawned commands of its actions that went on by themselves, until
+    /// they are answered. They outlive a `disable`.
+    detached: Vec<Flight>,
 }
 
 impl Handler {
@@ -883,7 +902,8 @@ impl Handler {
             rate: None,
             action: Vec::new(),
             waiting: VecDeque::new(),
-            running: None,
+            firing: None,
+            detached: Vec::new(),
         }
     }
 
@@ -1053,6 +1073,99 @@ pub struct Handlers {
     /// A command of an action took, or may take, the avatar off its seat:
     /// the next `sit:stood` is its own and is handed to no handler.
     stood_owed: bool,
+    /// What the tasks of the firings reach the handlers through.
+    mailbox: rt::Mailbox<ForHandlers>,
+    /// The command a firing handed over while it was driven, for `next`
+    /// to give to the bot.
+    handed: Option<Job>,
+}
+
+/// What the task of a firing is lent: the handlers, what the bot shows
+/// them, the time, and which handler the firing is of.
+struct ForHandlers;
+
+impl rt::Family for ForHandlers {
+    type Lent<'a> = Lent<'a>;
+}
+
+struct Lent<'a> {
+    handlers: &'a mut Handlers,
+    view: &'a dyn View,
+    now: Instant,
+    index: usize,
+}
+
+/// How far a command of an action got where it is read.
+// One is made and taken apart at once: nothing is gained by boxing the
+// job to the size of the others.
+#[allow(clippy::large_enum_variant)]
+enum Stepped {
+    /// The firing is over: its action was carried out to its end, a
+    /// command was refused, or it was given up.
+    Over,
+    /// Carried out here; the next command follows.
+    Next,
+    /// To be carried out by the bot, which answers on the flight.
+    Job(Job, Flight),
+    /// A `sleep` of this length.
+    Sleep(Duration),
+}
+
+/// What a firing's task does after a command of its action was read.
+enum Turn {
+    Over,
+    Next,
+    /// Wait for the answer of the command that was handed over; only for
+    /// one that comes at once where it was spawned.
+    Answer(Flight, bool),
+    /// Let this much time pass.
+    Sleep(Duration),
+}
+
+/// The answer that has come on `answer`, as a command of an action reads
+/// it; none while it may still come.
+fn answer_of(answer: &Receiver<Response>) -> Option<Result<(), String>> {
+    match answer.try_recv() {
+        Ok(Response::Ok(_)) => Some(Ok(())),
+        Ok(Response::Error(reason)) => Some(Err(reason)),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => Some(Err("the command got no answer".to_string())),
+    }
+}
+
+/// A firing: each command of the action in turn, read with the values of
+/// its event, carried out here or handed to the bot and its answer
+/// awaited, and settled.
+async fn firing(cx: rt::Cx<ForHandlers>) {
+    let mut at = 0;
+    loop {
+        let turn = cx.with(move |lent| lent.handlers.turn(lent.index, at, lent.view, lent.now)).await;
+        let go_on = match turn {
+            Turn::Over => return,
+            Turn::Next => true,
+            Turn::Answer(flight, false) => {
+                let outcome = rt::ready(|| answer_of(&flight.answer)).await;
+                cx.with(move |lent| lent.handlers.landed(lent.index, at, flight, outcome)).await
+            }
+            // Looked at when the handlers are next asked, which is right
+            // after the bot carried the command out.
+            Turn::Answer(flight, true) => {
+                cx.later().await;
+                match answer_of(&flight.answer) {
+                    Some(outcome) => cx.with(move |lent| lent.handlers.landed(lent.index, at, flight, outcome)).await,
+                    None => cx.with(move |lent| lent.handlers.detach(lent.index, at, flight)).await,
+                }
+            }
+            Turn::Sleep(length) => {
+                cx.sleep(length).await;
+                cx.with(move |lent| lent.handlers.slept(lent.index, at)).await
+            }
+        };
+        if !go_on {
+            return;
+        }
+        at += 1;
+    }
 }
 
 /// Whether the avatar sits on an object, as the bot shows it.
@@ -1232,6 +1345,19 @@ impl Handlers {
             Some((first, rest)) if first == "try" => (true, rest),
             _ => (false, words),
         };
+        let (spawned, words) = match words.split_first() {
+            Some((first, rest)) if first == "spawn" => (true, rest),
+            _ => (false, words),
+        };
+        if spawned {
+            match words.first().map(String::as_str) {
+                None => return Err("`spawn` is followed by no command".to_string()),
+                Some("try") => return Err("`try` comes first: `try spawn COMMAND...`".to_string()),
+                Some("spawn") => return Err("`spawn` stands in front of a command, and that is not `spawn` again".to_string()),
+                Some("sleep") => return Err("a `sleep` is not spawned: it is a wait of the action it is in".to_string()),
+                Some(_) => {}
+            }
+        }
         let texts: Vec<&str> = words.iter().map(String::as_str).collect();
         let values = |words: &[&str]| words.iter().map(|word| Word::read(word)).collect::<Result<Vec<Word>, String>>();
         let command = match texts[..] {
@@ -1409,9 +1535,25 @@ impl Handlers {
                 [item] => Command::Sound(Word::read(item)?),
                 _ => return Err(format!("`sound` takes one item: `sound ITEM`; {ITEM_FORM}")),
             },
+            ["sleep", ref rest @ ..] => match rest {
+                [length] => {
+                    let length = Word::read(length)?;
+                    if let Word::Literal(text) = &length {
+                        parse_duration(text)?;
+                    }
+                    Command::Sleep(length)
+                }
+                _ => {
+                    return Err(format!(
+                        "`sleep` takes one duration: `sleep DURATION`, with DURATION {}, or a value that is a \
+                         `duration`",
+                        autoreply::DURATION_FORM
+                    ))
+                }
+            },
             [other, ..] => return Err(format!("`{other}` is no command for an action; {ACTION_COMMANDS}")),
         };
-        Ok(Step { attempt, command })
+        Ok(Step { attempt, spawned, command })
     }
 
     /// Reads words that are written out, the words of `what`: a value is
@@ -2097,6 +2239,11 @@ impl Handlers {
                         Handlers::fits_item(word, ty(word).map_err(fail)?).map_err(fail)?;
                     }
                 }
+                Command::Sleep(length) => {
+                    if !matches!(length, Word::Literal(_)) {
+                        Handlers::fits(length, ty(length).map_err(fail)?, Type::Duration).map_err(fail)?;
+                    }
+                }
             }
         }
         Ok(checks)
@@ -2438,6 +2585,11 @@ impl Handlers {
         for handler in &mut self.list {
             if handler.name == name || base(&handler.name) == name {
                 handler.waiting.clear();
+                // A firing in its sleep ends at once; one that waits for
+                // an answer ends after it.
+                if handler.firing.as_ref().is_some_and(|firing| firing.sleeping) {
+                    handler.firing = None;
+                }
             }
         }
         format!("handler {name}: disabled")
@@ -2605,16 +2757,18 @@ impl Handlers {
 
     /// Whether an event of this full name is one an action brings about,
     /// which no handler is handed, counted for or logged: while a command
-    /// that moves the avatar waits for its answer, every `teleport`,
-    /// `region` and `sit` event; while one that changes what the avatar
-    /// wears does, every `attachment` event; and the `sit:stood` owed to
+    /// that moves the avatar waits for its answer, or has not ended where
+    /// it was spawned, every `teleport`, `region` and `sit` event; while
+    /// one that changes what the avatar wears does, every `attachment`
+    /// event; and the `sit:stood` owed to
     /// a command that took the avatar off its seat. What the avatar does
     /// otherwise forgets that a `sit:stood` is owed.
     fn holds_back(&mut self, name: &str) -> bool {
         let family = name.split(':').next().unwrap_or(name);
         let holding = |handler: &Handler| {
-            let flight = handler.running.as_ref().and_then(|running| running.flight.as_ref());
-            flight.is_some_and(|flight| flight.holds.contains(&family))
+            let flight = handler.firing.as_ref().and_then(|firing| firing.flight);
+            let detached = handler.detached.iter().map(|flight| flight.holds);
+            flight.into_iter().chain(detached).any(|holds| holds.contains(&family))
         };
         if self.list.iter().any(holding) {
             // A stand-up within the movement is the one that was owed.
@@ -2695,48 +2849,51 @@ impl Handlers {
     /// command the bot is to carry out and answer; `None` when nothing
     /// more can start before an answer or an event comes.
     pub fn next(&mut self, view: &dyn View, now: Instant) -> Option<Job> {
+        self.sweep();
+        self.mailbox.set_clock(now);
         (0..self.list.len()).find_map(|index| self.advance(index, view, now))
     }
 
     /// Whether a command of an action waits for its answer.
     pub fn in_flight(&self) -> bool {
-        let flying = |handler: &Handler| handler.running.as_ref().is_some_and(|running| running.flight.is_some());
+        let flying = |handler: &Handler| handler.firing.as_ref().is_some_and(|firing| firing.flight.is_some());
         self.list.iter().any(flying)
     }
 
     /// Goes on with the handler at `index` as far as it gets without the
-    /// bot.
+    /// bot: begins the firings whose turn it is, and drives the task of
+    /// the one under way until it hands the bot a command or waits.
     fn advance(&mut self, index: usize, view: &dyn View, now: Instant) -> Option<Job> {
         loop {
             let handler = &mut self.list[index];
-            let Some(running) = handler.running.as_mut() else {
+            let Some(firing) = handler.firing.as_mut() else {
                 let event = handler.waiting.pop_front()?;
                 self.begin(index, event, view, now);
                 continue;
             };
-            let Some(flight) = running.flight.as_ref() else {
-                if let Some(job) = self.step(index, view, now) {
-                    return Some(job);
-                }
-                continue;
+            let mut task = firing.task.take();
+            let mailbox = self.mailbox.clone();
+            let mut lent = Lent {
+                handlers: self,
+                view,
+                now,
+                index,
             };
-            let outcome = match flight.answer.try_recv() {
-                Ok(Response::Ok(_)) => Ok(()),
-                Ok(Response::Error(reason)) => Err(reason),
-                Err(TryRecvError::Empty) => return None,
-                Err(TryRecvError::Disconnected) => Err("the command got no answer".to_string()),
-            };
-            let flight = running.flight.take().expect("the command in flight");
-            // A command that was refused or failed took the avatar off
-            // no seat.
-            if outcome.is_err() && flight.unseats {
-                self.stood_owed = false;
+            mailbox.drive_one(&mut task, &mut lent);
+            let handed = self.handed.take();
+            match (self.list[index].firing.as_mut(), task) {
+                (Some(firing), Some(task)) => firing.task = Some(task),
+                // Its task has ended: so has the firing.
+                (Some(_), None) => self.list[index].firing = None,
+                (None, _) => {}
             }
-            if let (Ok(()), Some(answered)) = (&outcome, &flight.answered) {
-                let line = format!("handler {}: {answered}", self.list[index].name);
-                self.log.push(line);
+            if handed.is_some() {
+                return handed;
             }
-            self.settle(index, &flight.described, flight.attempt, outcome);
+            // It waits for an answer.
+            if self.list[index].firing.is_some() {
+                return None;
+            }
         }
     }
 
@@ -2790,27 +2947,123 @@ impl Handlers {
         }
         handler.rate = handler.rate.map(|(start, counted)| (start, counted + 1));
         self.log.push(format!("handler {}: acting on {}", handler.name, event.name));
-        handler.running = Some(Running {
+        let task = Task::new(firing(self.mailbox.cx()));
+        let handler = &mut self.list[index];
+        handler.firing = Some(Firing {
             event,
             keys,
-            next: 0,
+            task: Some(task),
             flight: None,
+            sleeping: false,
         });
     }
 
-    /// The next command of the firing the handler at `index` is carrying
-    /// out: handed to the bot, or carried out here. With no command left
-    /// the action has succeeded and the pause starts.
-    fn step(&mut self, index: usize, view: &dyn View, now: Instant) -> Option<Job> {
+    /// The `at`-th command of the action of the firing at `index`, as
+    /// far as it gets here: one for the bot is put where `next` takes it,
+    /// and the firing waits for its answer.
+    fn turn(&mut self, index: usize, at: usize, view: &dyn View, now: Instant) -> Turn {
+        match self.step(index, at, view, now) {
+            Stepped::Over => Turn::Over,
+            Stepped::Next => Turn::Next,
+            Stepped::Job(job, flight) => {
+                if let Some(firing) = self.list[index].firing.as_mut() {
+                    firing.flight = Some(flight.holds);
+                }
+                self.handed = Some(job);
+                let spawned = self.list[index].action.get(at).is_some_and(|step| step.spawned);
+                Turn::Answer(flight, spawned)
+            }
+            Stepped::Sleep(length) => {
+                if let Some(firing) = self.list[index].firing.as_mut() {
+                    firing.sleeping = true;
+                }
+                Turn::Sleep(length)
+            }
+        }
+    }
+
+    /// The spawned `at`-th command of the firing at `index` was not
+    /// answered at once: it goes on by itself, and the firing with its
+    /// next command. Whether the firing goes on.
+    fn detach(&mut self, index: usize, at: usize, flight: Flight) -> bool {
         let handler = &mut self.list[index];
-        let running = handler.running.as_mut()?;
-        let Some(step) = handler.action.get(running.next).cloned() else {
-            let keys = std::mem::take(&mut running.keys);
-            handler.running = None;
-            handler.start_pause(keys, now);
-            return None;
+        let Some(firing) = handler.firing.as_mut() else {
+            return false;
         };
-        let (event, me) = (running.event.record.clone(), running.event.me.clone());
+        firing.flight = None;
+        let described = flight.described.clone();
+        handler.detached.push(flight);
+        self.settle(index, at, &described, true, Ok(()))
+    }
+
+    /// Looks at the spawned commands that went on by themselves: one that
+    /// has been answered is let go, with the handler's line for it.
+    fn sweep(&mut self) {
+        for index in 0..self.list.len() {
+            let name = self.list[index].name.clone();
+            for flight in std::mem::take(&mut self.list[index].detached) {
+                match answer_of(&flight.answer) {
+                    None => self.list[index].detached.push(flight),
+                    Some(Ok(())) => {
+                        if let Some(answered) = &flight.answered {
+                            self.log.push(format!("handler {name}: {answered}"));
+                        }
+                    }
+                    Some(Err(reason)) => {
+                        // It took the avatar off no seat.
+                        if flight.unseats {
+                            self.stood_owed = false;
+                        }
+                        self.log.push(format!("handler {name}: {} refused: {reason}", flight.described));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The `sleep` that is the `at`-th command of the firing at `index`
+    /// is over; whether the firing goes on. It writes no line.
+    fn slept(&mut self, index: usize, at: usize) -> bool {
+        if let Some(firing) = self.list[index].firing.as_mut() {
+            firing.sleeping = false;
+        }
+        let described = format!("sleep (command {})", at + 1);
+        self.settle(index, at, &described, true, Ok(()))
+    }
+
+    /// The command handed to the bot for the `at`-th command of the
+    /// firing at `index` was answered; whether the firing goes on.
+    fn landed(&mut self, index: usize, at: usize, flight: Flight, outcome: Result<(), String>) -> bool {
+        if let Some(firing) = self.list[index].firing.as_mut() {
+            firing.flight = None;
+        }
+        // A command that was refused or failed took the avatar off no
+        // seat.
+        if outcome.is_err() && flight.unseats {
+            self.stood_owed = false;
+        }
+        if let (Ok(()), Some(answered)) = (&outcome, &flight.answered) {
+            let line = format!("handler {}: {answered}", self.list[index].name);
+            self.log.push(line);
+        }
+        self.settle(index, at, &flight.described, flight.attempt, outcome)
+    }
+
+    /// The `at`-th command of the firing the handler at `index` is
+    /// carrying out: handed to the bot, or carried out here. With no command left
+    /// the action has succeeded and the pause starts.
+    fn step(&mut self, index: usize, at: usize, view: &dyn View, now: Instant) -> Stepped {
+        let handler = &mut self.list[index];
+        let Some(firing) = handler.firing.as_mut() else {
+            return Stepped::Over;
+        };
+        let Some(step) = handler.action.get(at).cloned() else {
+            let keys = std::mem::take(&mut firing.keys);
+            handler.firing = None;
+            handler.start_pause(keys, now);
+            return Stepped::Over;
+        };
+        let (event, me) = (firing.event.record.clone(), firing.event.me.clone());
         let absent = |word: &Word| format!("`{word}` is absent");
         match &step.command {
             Command::Im { kind, to, text } => {
@@ -2837,21 +3090,23 @@ impl Handlers {
                     kind => format!("--type {} ", kind.name()),
                 };
                 let (reply, answer) = mpsc::channel();
-                let running = handler.running.as_mut()?;
-                running.flight = Some(Flight {
+                let flight = Flight {
                     answer,
                     described: format!("im {option}{shown} {text}"),
                     attempt: step.attempt,
                     answered: None,
                     holds: &[],
                     unseats: false,
-                });
-                Some(Job {
-                    handler: handler.name.clone(),
-                    request: Request::Im { to, text, kind: *kind },
-                    reply,
-                    standing: Standing::Held,
-                })
+                };
+                Stepped::Job(
+                    Job {
+                        handler: handler.name.clone(),
+                        request: Request::Im { to, text, kind: *kind },
+                        reply,
+                        standing: Standing::Held,
+                    },
+                    flight,
+                )
             }
             Command::Say {
                 name,
@@ -2875,25 +3130,27 @@ impl Handlers {
                     None => name.to_string(),
                 };
                 let (reply, answer) = mpsc::channel();
-                let running = handler.running.as_mut()?;
-                running.flight = Some(Flight {
+                let flight = Flight {
                     answer,
                     described: format!("{written} {text}"),
                     attempt: step.attempt,
                     answered: None,
                     holds: &[],
                     unseats: false,
-                });
-                Some(Job {
-                    handler: handler.name.clone(),
-                    request: Request::Chat {
-                        channel: *channel,
-                        volume: *volume,
-                        text,
+                };
+                Stepped::Job(
+                    Job {
+                        handler: handler.name.clone(),
+                        request: Request::Chat {
+                            channel: *channel,
+                            volume: *volume,
+                            text,
+                        },
+                        reply,
+                        standing: Standing::Held,
                     },
-                    reply,
-                    standing: Standing::Held,
-                })
+                    flight,
+                )
             }
             Command::GroupChat { group, text } => {
                 // A written group goes as it is, a name or a UUID, and
@@ -2920,21 +3177,23 @@ impl Handlers {
                 }
                 let text = parts.join(" ");
                 let (reply, answer) = mpsc::channel();
-                let running = handler.running.as_mut()?;
-                running.flight = Some(Flight {
+                let flight = Flight {
                     answer,
                     described: format!("group chat {shown} {text}"),
                     attempt: step.attempt,
                     answered: None,
                     holds: &[],
                     unseats: false,
-                });
-                Some(Job {
-                    handler: handler.name.clone(),
-                    request: Request::Group(GroupRequest::Chat { group, text }),
-                    reply,
-                    standing: Standing::Held,
-                })
+                };
+                Stepped::Job(
+                    Job {
+                        handler: handler.name.clone(),
+                        request: Request::Group(GroupRequest::Chat { group, text }),
+                        reply,
+                        standing: Standing::Held,
+                    },
+                    flight,
+                )
             }
             Command::PauseStart { handler: target, keys } => {
                 let values: Vec<Value> = keys.iter().map(|word| word.get(&event, &me, &handler.params)).collect();
@@ -2942,21 +3201,19 @@ impl Handlers {
                     return self.give_up(index, &absent(&keys[place]));
                 }
                 let outcome = self.start_from_action(target, keys, &values, now);
-                self.settle(index, &step.to_string(), step.attempt, outcome);
-                None
+                self.next_or_over(index, at, &step.to_string(), step.attempt, outcome)
             }
             Command::PauseReset { handler: target } => {
                 let outcome = self.find(target).map(|target| {
                     self.pause_reset(target, now);
                 });
-                self.settle(index, &step.to_string(), step.attempt, outcome);
-                None
+                self.next_or_over(index, at, &step.to_string(), step.attempt, outcome)
             }
             Command::Accept(word) | Command::Decline(word) => {
                 // The request is the event itself: what answers it was
                 // kept beside the record when the event fired.
                 let accept = matches!(step.command, Command::Accept(_));
-                let named = match (word, &running.event.request) {
+                let named = match (word, &firing.event.request) {
                     (Word::Ev(path), Some(request)) if path.is_empty() => {
                         Some((request.kind.clone(), request.who.clone(), request.described.clone()))
                     }
@@ -3044,25 +3301,27 @@ impl Handlers {
                 };
                 let description = description.as_ref().map(|_| parts.join(" "));
                 let (reply, answer) = mpsc::channel();
-                let running = handler.running.as_mut()?;
-                running.flight = Some(Flight {
+                let flight = Flight {
                     answer,
                     described,
                     attempt: step.attempt,
                     answered: None,
                     holds: &[],
                     unseats: false,
-                });
-                Some(Job {
-                    handler: handler.name.clone(),
-                    request: Request::Pay {
-                        amount,
-                        payee,
-                        description,
+                };
+                Stepped::Job(
+                    Job {
+                        handler: handler.name.clone(),
+                        request: Request::Pay {
+                            amount,
+                            payee,
+                            description,
+                        },
+                        reply,
+                        standing: Standing::Held,
                     },
-                    reply,
-                    standing: Standing::Held,
-                })
+                    flight,
+                )
             }
             Command::DialogAnswer { dialog, .. } | Command::DialogIgnore(dialog) => {
                 // The dialog by its number in digits, which names no other.
@@ -3105,21 +3364,23 @@ impl Handlers {
                     _ => (DialogRequest::Ignore(which.clone()), format!("dialog ignore {which}")),
                 };
                 let (reply, answer) = mpsc::channel();
-                let running = handler.running.as_mut()?;
-                running.flight = Some(Flight {
+                let flight = Flight {
                     answer,
                     described,
                     attempt: step.attempt,
                     answered: None,
                     holds: &[],
                     unseats: false,
-                });
-                Some(Job {
-                    handler: handler.name.clone(),
-                    request: Request::Dialog(request),
-                    reply,
-                    standing: Standing::Held,
-                })
+                };
+                Stepped::Job(
+                    Job {
+                        handler: handler.name.clone(),
+                        request: Request::Dialog(request),
+                        reply,
+                        standing: Standing::Held,
+                    },
+                    flight,
+                )
             }
             Command::Tp { place, region } => {
                 // The words of the region joined into one name, as the
@@ -3204,6 +3465,17 @@ impl Handlers {
                 holds: &[],
                 unseats: false,
             }),
+            // Carried out by the firing itself: no grid, no restriction.
+            Command::Sleep(length) => match length {
+                Word::Literal(text) => match parse_duration(text) {
+                    Ok(length) => Stepped::Sleep(length),
+                    Err(_) => self.give_up(index, &absent(length)),
+                },
+                word => match word.get(&event, &me, &handler.params) {
+                    Value::Duration(length) => Stepped::Sleep(length),
+                    _ => self.give_up(index, &absent(word)),
+                },
+            },
             command => {
                 let params = &handler.params;
                 let (request, described, holds, unseats) = match Handlers::request(command, &event, &me, params) {
@@ -3333,6 +3605,7 @@ impl Handlers {
                 "`{}` is carried out by itself",
                 Step {
                     attempt: false,
+                    spawned: false,
                     command: other.clone()
                 }
             ),
@@ -3343,20 +3616,19 @@ impl Handlers {
     /// out to the bot, as the handler's: the firing waits for its answer.
     /// One that may take the avatar off the seat it sits on now is owed
     /// the `sit:stood` that follows.
-    fn fly(&mut self, index: usize, request: Request, view: &dyn View, flight: impl FnOnce(Receiver<Response>) -> Flight) -> Option<Job> {
+    fn fly(&mut self, index: usize, request: Request, view: &dyn View, flight: impl FnOnce(Receiver<Response>) -> Flight) -> Stepped {
         let (reply, answer) = mpsc::channel();
         let flight = flight(answer);
         if flight.unseats && seated(view) {
             self.stood_owed = true;
         }
-        let handler = &mut self.list[index];
-        handler.running.as_mut()?.flight = Some(flight);
-        Some(Job {
-            handler: handler.name.clone(),
+        let job = Job {
+            handler: self.list[index].name.clone(),
             request,
             reply,
             standing: Standing::Held,
-        })
+        };
+        Stepped::Job(job, flight)
     }
 
     /// `handler NAME pause start` of an action: the values of an event
@@ -3379,37 +3651,47 @@ impl Handlers {
         Ok(())
     }
 
-    /// A command of the firing was answered. A refusal ends the action
-    /// unless the command is marked with `try`; a handler that was
-    /// disabled meanwhile ends its firing after this command.
-    fn settle(&mut self, index: usize, described: &str, attempt: bool, outcome: Result<(), String>) {
+    /// The `at`-th command of the firing was answered. A refusal ends the
+    /// action unless the command is marked with `try`; a handler that was
+    /// disabled meanwhile ends its firing after this command. Whether the
+    /// firing goes on.
+    fn settle(&mut self, index: usize, at: usize, described: &str, attempt: bool, outcome: Result<(), String>) -> bool {
         let active = self.active(index);
         let handler = &mut self.list[index];
-        let Some(running) = handler.running.as_mut() else {
-            return;
-        };
+        if handler.firing.is_none() {
+            return false;
+        }
         if let Err(reason) = &outcome {
             self.log.push(format!("handler {}: {described} refused: {reason}", handler.name));
         }
         if outcome.is_err() && !attempt {
-            handler.running = None;
-            return;
+            handler.firing = None;
+            return false;
         }
-        running.next += 1;
-        if !active && running.next < handler.action.len() {
-            handler.running = None;
+        if !active && at + 1 < handler.action.len() {
+            handler.firing = None;
+            return false;
+        }
+        true
+    }
+
+    /// `settle` for a command carried out here.
+    fn next_or_over(&mut self, index: usize, at: usize, described: &str, attempt: bool, outcome: Result<(), String>) -> Stepped {
+        match self.settle(index, at, described, attempt, outcome) {
+            true => Stepped::Next,
+            false => Stepped::Over,
         }
     }
 
     /// Gives up the firing the handler at `index` is carrying out: a
     /// value it needs is absent.
-    fn give_up(&mut self, index: usize, why: &str) -> Option<Job> {
+    fn give_up(&mut self, index: usize, why: &str) -> Stepped {
         let handler = &mut self.list[index];
-        if let Some(running) = handler.running.take() {
+        if let Some(firing) = handler.firing.take() {
             self.log
-                .push(format!("handler {}: gave up on {}: {why}", handler.name, running.event.name));
+                .push(format!("handler {}: gave up on {}: {why}", handler.name, firing.event.name));
         }
-        None
+        Stepped::Over
     }
 }
 
@@ -3554,6 +3836,11 @@ impl russel_core::handler::Handler for Handlers {
 
     fn next(&mut self, view: &dyn View, now: Instant) -> Option<Act> {
         Handlers::next(self, view, now).map(Act::Command)
+    }
+
+    /// The end of the earliest sleep of a firing.
+    fn deadline(&self) -> Option<Instant> {
+        self.mailbox.earliest()
     }
 
     fn command(&mut self, request: &Request, _origin: Origin, _view: &dyn View, now: Instant) -> Option<Result<String, String>> {

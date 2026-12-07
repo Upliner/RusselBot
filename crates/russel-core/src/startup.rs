@@ -1,10 +1,10 @@
 //! The startup script: commands from the config that the bot carries out by
 //! itself when it starts. This module reads the script and keeps track of
-//! how far it has got; the main loop carries the commands out.
+//! how far it has got; the bot carries the commands out, the rest of the
+//! script as a task of its own.
 
-use crate::control::{request_line, split, Request, Response, RlvRequest};
+use crate::control::{request_line, split, Request, RlvRequest};
 use std::collections::VecDeque;
-use std::sync::mpsc::{Receiver, TryRecvError};
 
 /// One command of the script.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,9 +89,11 @@ pub fn parse(text: &str) -> Result<Vec<Line>, ScriptError> {
 
 /// Whether a command is a setting command: one that works in every state
 /// of the bot and moves nothing. Those at the head of the script are
-/// carried out before the first login.
+/// carried out before the first login. A `sleep` is none, and `spawn`
+/// leaves a command what it is.
 pub fn is_setting(request: &Request) -> bool {
     match request {
+        Request::Spawn(request) => is_setting(request),
         Request::Perms(_) | Request::Autoreply(_) | Request::Handler(_) | Request::List(_) | Request::Xmpp(_) => true,
         Request::Rlv(rlv) => !matches!(rlv, RlvRequest::Cmd(_)),
         _ => false,
@@ -116,8 +118,6 @@ pub struct Script {
     /// The commands not handed out yet.
     lines: VecDeque<Line>,
     stage: Stage,
-    /// The command whose answer is awaited.
-    flight: Option<(Line, Receiver<Response>)>,
 }
 
 impl Script {
@@ -126,7 +126,6 @@ impl Script {
         Script {
             lines: lines.into(),
             stage,
-            flight: None,
         }
     }
 
@@ -176,10 +175,10 @@ impl Script {
         Some((first, left))
     }
 
-    /// The next command of the running rest, when none is in flight.
-    /// After the last one the script is done.
+    /// The next command of the running rest. After the last one the
+    /// script is done.
     pub fn next_rest(&mut self) -> Option<Line> {
-        if self.stage != Stage::Running || self.flight.is_some() {
+        if self.stage != Stage::Running {
             return None;
         }
         let line = self.lines.pop_front();
@@ -189,30 +188,10 @@ impl Script {
         line
     }
 
-    /// `line` has been handed to the bot; its answer comes on `answer`.
-    pub fn sent(&mut self, line: Line, answer: Receiver<Response>) {
-        self.flight = Some((line, answer));
-    }
-
-    /// The answer of the command in flight, once there is one. A command
-    /// nobody will answer any more counts as refused.
-    pub fn answered(&mut self) -> Option<(Line, Result<Option<String>, String>)> {
-        let (_, answer) = self.flight.as_ref()?;
-        let outcome = match answer.try_recv() {
-            Ok(Response::Ok(text)) => Ok(text),
-            Ok(Response::Error(reason)) => Err(reason),
-            Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => Err("the command got no answer".to_string()),
-        };
-        let (line, _) = self.flight.take()?;
-        Some((line, outcome))
-    }
-
     /// Stops the script where it is. Returns how many commands are left
     /// out.
     pub fn stop(&mut self) -> usize {
         self.stage = Stage::Done;
-        self.flight = None;
         let left = self.lines.len();
         self.lines.clear();
         left
@@ -231,7 +210,6 @@ pub fn commands(count: usize) -> String {
 mod tests {
     use super::*;
     use crate::control::{AutoreplyRequest, PermsRequest, RlvMode};
-    use std::sync::mpsc;
 
     fn requests(text: &str) -> Vec<Request> {
         parse(text).unwrap().into_iter().map(|line| line.request).collect()
@@ -418,6 +396,31 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_sleep_is_read_and_a_wrong_one_refused_with_its_line() {
+        assert_eq!(requests("sleep 5s"), [Request::Sleep(std::time::Duration::from_secs(5))]);
+        // Scenario "Not a duration" of "Sleep command".
+        let error = refused("say one\nsleep soon\nsay two\n");
+        assert_eq!(error.line, 2);
+        assert!(error.reason.contains("`soon` is not a duration"), "{}", error.reason);
+        // Scenario "A sleep" of "What spawn does not take".
+        let error = refused("rlv mode on\nspawn sleep 5s\n");
+        assert_eq!(error.line, 2);
+        assert!(error.reason.contains("a `sleep` is not spawned"), "{}", error.reason);
+    }
+
+    #[test]
+    fn a_sleep_is_no_setting_command_and_spawn_leaves_a_command_what_it_is() {
+        assert!(!is_setting(&requests("sleep 5s")[0]));
+        assert!(is_setting(&requests("spawn rlv mode on")[0]));
+        assert!(!is_setting(&requests("spawn say hi")[0]));
+        // Scenario "A sleep at the head" of "Sleep is no setting command".
+        let mut script = script("rlv mode on\nsleep 5s\nperms autoaccept tp \"Jane Doe\"\n");
+        assert_eq!(head(&mut script), ["rlv mode on"]);
+        assert!(script.release());
+        assert_eq!(script.next_rest().map(|line| line.text).as_deref(), Some("sleep 5s"));
+    }
+
     fn script(text: &str) -> Script {
         Script::new(parse(text).unwrap())
     }
@@ -461,7 +464,7 @@ mod tests {
     }
 
     #[test]
-    fn the_rest_runs_one_command_at_a_time() {
+    fn the_rest_is_handed_out_in_order_once_it_may_run() {
         let mut script = script("say one\nsay two\n");
         // Nothing waits for the placement before the head has been dealt with.
         assert!(!script.waiting() && !script.release());
@@ -470,35 +473,20 @@ mod tests {
         assert_eq!(script.next_rest(), None);
         assert!(script.release());
         assert!(script.running());
-        let first = script.next_rest().unwrap();
-        let (reply, answer) = mpsc::channel();
-        script.sent(first, answer);
-        assert_eq!(script.next_rest(), None);
-        assert_eq!(script.answered(), None);
-        reply.send(Response::Ok(Some("said".into()))).unwrap();
-        let (line, outcome) = script.answered().unwrap();
-        assert_eq!((line.number, outcome), (1, Ok(Some("said".to_string()))));
+        assert_eq!(script.next_rest().map(|line| line.number), Some(1));
         assert_eq!(script.next_rest().map(|line| line.number), Some(2));
+        assert!(script.running());
+        assert_eq!(script.next_rest(), None);
+        assert!(!script.running());
     }
 
     #[test]
-    fn a_refusal_and_a_lost_answer_are_errors() {
+    fn a_stopped_script_says_how_much_it_left_out() {
         let mut script = script("say one\nsay two\nsay three\n");
         script.next_head();
         script.release();
-        let first = script.next_rest().unwrap();
-        let (reply, answer) = mpsc::channel();
-        script.sent(first, answer);
-        reply.send(Response::Error("no".into())).unwrap();
-        assert_eq!(script.answered().unwrap().1, Err("no".to_string()));
-        let second = script.next_rest().unwrap();
-        let (reply, answer) = mpsc::channel();
-        script.sent(second, answer);
-        drop(reply);
-        let (line, outcome) = script.answered().unwrap();
-        assert_eq!(line.number, 2);
-        assert!(outcome.unwrap_err().contains("no answer"));
-        assert_eq!(script.stop(), 1);
+        assert_eq!(script.next_rest().map(|line| line.number), Some(1));
+        assert_eq!(script.stop(), 2);
         assert_eq!(script.next_rest(), None);
         assert!(!script.running());
     }

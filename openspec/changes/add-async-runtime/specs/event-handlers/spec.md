@@ -44,8 +44,9 @@ While a firing sleeps, its handler SHALL carry out no other: further firings SHA
 A command of an action marked with `spawn` SHALL be carried out as the same command without the mark, and the action SHALL NOT wait for an answer that does not come at once: it SHALL go on with its next command, or end as one that was carried out to its end. An answer that comes at once SHALL count as it does without `spawn`: a refusal ends the action unless the command is marked with `try`.
 
 #### Scenario: Not waited for
-- **WHEN** `club` has the action `spawn tp 128 128 25 Club` and `im "Rig Owner" leaving`, and fires
-- **THEN** Rig Owner receives `leaving` before the avatar has arrived in `Club`
+- **WHEN** `radio` has the action `spawn attach "Bot gear/Radio"` and `im "Rig Owner" "putting it on"`, and fires
+- **THEN** Rig Owner receives `putting it on` before the Radio shows on the avatar
+
 
 #### Scenario: Refused at once
 - **WHEN** a collar holds `tploc` and the same action is carried out
@@ -59,12 +60,19 @@ A command of an action marked with `spawn` SHALL be carried out as the same comm
 - **WHEN** an action has the command `spawn say hello`
 - **THEN** it is carried out, answered and logged as `say hello` is
 
+### Requirement: Commands after a spawned teleport
+A command of an action after a spawned teleport SHALL be carried out while the avatar travels, and refused as it is then: one that talks to the grid, an instant message or a line of chat among them, SHALL be refused as between logins until the avatar has arrived.
+
+#### Scenario: Talking while the avatar travels
+- **WHEN** `club` has the action `spawn tp 128 128 25 Club` and `im "Rig Owner" leaving`, and fires
+- **THEN** the `im` is refused as the control socket refuses it between logins, and the action has failed
+
 ### Requirement: A spawned command that ends later
 A spawned command of an action that is refused after the action has gone on SHALL NOT end the action or change whether it succeeded. The operator log SHALL then have the line that "Handlers appear in the operator log" gives a refused command of an action. The command SHALL go on to its end when its handler is disabled meanwhile, and whether or not the handler has begun another firing.
 
 #### Scenario: A teleport that fails later
-- **WHEN** `club` has the action `spawn tp 128 128 25 Nowhere` and `im "Rig Owner" leaving`, and the grid reports that the teleport failed
-- **THEN** Rig Owner has received `leaving`, the action has succeeded and its pause has started, and the operator log has a line with `club`, the `tp` and the grid's reason
+- **WHEN** `club` has the action `spawn tp 128 128 25 Nowhere`, and the grid reports that the teleport failed
+- **THEN** the action has succeeded and its pause has started, and the operator log has a line with `club`, the `tp` and the grid's reason
 
 #### Scenario: Disabled meanwhile
 - **WHEN** `handler club disable` is run while a spawned `tp` of `club` is under way

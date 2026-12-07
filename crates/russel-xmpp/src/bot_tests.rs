@@ -16,7 +16,7 @@ use russel_core::event::Event;
 use russel_core::module::Port;
 use russel_core::msglog::{Channel, Logs};
 use russel_core::payments::Interface;
-use russel_core::{config, rlv};
+use russel_core::{commands, config, rlv};
 use russel_protocol::session::{self, SessionEvent};
 use russel_protocol::{names, udp};
 use std::sync::mpsc::{self, Receiver};
@@ -1082,4 +1082,27 @@ fn xmpp_commands_at_the_head_of_the_startup_script() {
 #[test]
 fn no_xmpp_table_no_gateway() {
     assert!(bot(full()).module_count() == 0);
+}
+
+#[test]
+fn a_sleep_is_refused_at_once_through_the_control_contact() {
+    // Scenario "Through XMPP" of "Where sleep is taken".
+    let mut rig = Rig::connected(true);
+    rig.owner_sends(CONTROL, "sleep 5s");
+    assert_eq!(answer(&mut rig), format!("error: {}", commands::SLEEP_WHERE));
+    assert_eq!(rig.calls(), []);
+}
+
+#[test]
+fn a_spawned_teleport_is_answered_once() {
+    // Scenario "No second message" of "What becomes of a spawned command".
+    let mut rig = Rig::connected(true);
+    rig.owner_sends(CONTROL, "spawn tp 128 128 25 Home");
+    assert_eq!(answer(&mut rig), "spawned");
+    assert_eq!(rig.calls(), [Call::Teleport("Home".into(), [128.0, 128.0, 25.0])]);
+    assert_eq!(rig.bot.module::<Gateway>().waiting(), 0);
+    rig.bot.commands_mut().arrived("Home");
+    rig.bot.pass_changes();
+    rig.bot.turn_modules();
+    assert_eq!(rig.quiet(), "");
 }

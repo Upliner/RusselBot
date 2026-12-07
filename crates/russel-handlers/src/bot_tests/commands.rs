@@ -9,7 +9,7 @@
 
 use super::movement::{arrive, chair, lines, mode, refusals, seat, seated_with, teleported, to_jane};
 use super::{acted, jane_id, janes, teleport_offer};
-use russel_core::bot::testing::{asked, collar, hear, inventory_answered, says, serve};
+use russel_core::bot::testing::{asked, collar, hear, hear_at, inventory_answered, says, serve};
 use russel_core::bot::Bot;
 use russel_core::commands::testing::{Call, FakeGrid};
 use russel_core::config::testing::{full, rlv_on, script, PERSIST_CFG};
@@ -523,4 +523,203 @@ fn the_readmes_join_and_lift_answer_the_trusted() {
     hear(&mut bot, super::johns("invite me"));
     hear(&mut bot, super::johns("take me"));
     assert_eq!(asked(&mut bot), []);
+}
+
+// ------------------------------------------------------------- sleep
+
+/// `greet` answers an avatar's message with `hello`, after `sleep`.
+fn greeting_late(sleep: &str, more: &[&str]) -> Vec<String> {
+    let action = format!("handler greet action \"sleep {sleep}\nim $ev.sender hello\"");
+    let mut lines = vec!["handler greet event im:avatar".to_string()];
+    lines.extend(more.iter().map(|line| line.to_string()));
+    lines.extend([action, "handler greet enable".to_string()]);
+    lines
+}
+
+fn johns(text: &str) -> SessionEvent {
+    super::im_from(Uuid::from_bytes([0x2b; 16]), "John Roe", text)
+}
+
+/// The handlers are served `millis` after `start`.
+fn served_at(bot: &mut Bot, start: Instant, millis: u64) {
+    serve(bot, start + std::time::Duration::from_millis(millis));
+}
+
+#[test]
+fn an_answer_a_moment_after_the_message() {
+    // Scenario "A moment before the answer" of "Sleep in an action",
+    // with the handler of the README: a pause with the sender as its key.
+    let lines = readme("handler greet event im:avatar\nhandler greet pause period 1m\n");
+    assert_eq!(lines.len(), 8, "{lines:?}");
+    let (mut bot, _got) = holding(full(), &lines, &[]);
+    let start = Instant::now();
+    hear_at(&mut bot, janes("hi"), start);
+    served_at(&mut bot, start, 0);
+    assert_eq!(super::answers(&mut bot), []);
+    served_at(&mut bot, start, 2999);
+    assert_eq!(super::answers(&mut bot), []);
+    served_at(&mut bot, start, 3000);
+    assert_eq!(super::answers(&mut bot), [(jane_id(), "hello".to_string())]);
+    assert_eq!(written(&mut bot), ["handler greet: acting on im:avatar"]);
+    // Her next message falls in her pause.
+    hear_at(&mut bot, janes("again"), start + std::time::Duration::from_secs(4));
+    served_at(&mut bot, start, 8000);
+    assert_eq!(super::answers(&mut bot), []);
+}
+
+#[test]
+fn firings_wait_their_turn_behind_a_sleep() {
+    // Scenario "Firings wait behind a sleep" of "A sleeping firing".
+    let (mut bot, _got) = holding(full(), &greeting_late("10s", &[]), &[]);
+    let start = Instant::now();
+    hear_at(&mut bot, janes("hi"), start);
+    hear_at(&mut bot, johns("hi"), start);
+    served_at(&mut bot, start, 9999);
+    assert_eq!(super::answers(&mut bot), []);
+    served_at(&mut bot, start, 10_000);
+    assert_eq!(super::answers(&mut bot), [(jane_id(), "hello".to_string())]);
+    served_at(&mut bot, start, 19_999);
+    assert_eq!(super::answers(&mut bot), []);
+    served_at(&mut bot, start, 20_000);
+    assert_eq!(super::answers(&mut bot), [(Uuid::from_bytes([0x2b; 16]), "hello".to_string())]);
+}
+
+#[test]
+fn a_firing_kicked_in_its_sleep_is_refused_after_it() {
+    // Scenario "Kicked in a sleep" of "A sleeping firing".
+    let more = ["handler greet pause period 1m"];
+    let (mut bot, _got) = holding(full(), &greeting_late("10s", &more), &[]);
+    let start = Instant::now();
+    hear_at(&mut bot, janes("hi"), start);
+    served_at(&mut bot, start, 0);
+    written(&mut bot);
+    hear_at(
+        &mut bot,
+        SessionEvent::Lost("kicked".to_string()),
+        start + std::time::Duration::from_secs(5),
+    );
+    bot.grid_mut().offline = true;
+    served_at(&mut bot, start, 10_000);
+    assert_eq!(super::answers(&mut bot), []);
+    let lines = written(&mut bot);
+    let refused = format!(
+        "handler greet: im Jane Doe <{}> hello refused: {}",
+        jane_id(),
+        russel_protocol::session::NOT_CONNECTED
+    );
+    assert!(lines.contains(&refused), "{lines:?}");
+    // The action failed: no pause starts.
+    assert!(russel_core::bot::testing::ok(&mut bot, "handler\tgreet\tshow").contains("running: 0\n"));
+}
+
+#[test]
+fn a_sleep_keeps_the_mode() {
+    // Scenario "Mode kept" of "A sleep needs no grid".
+    let (mut bot, _got) = holding(full(), &greeting_late("5s", &[]), &[]);
+    let start = Instant::now();
+    hear_at(&mut bot, janes("hi"), start);
+    served_at(&mut bot, start, 0);
+    assert_eq!(mode(&mut bot), "holding");
+    served_at(&mut bot, start, 5000);
+    assert_eq!(super::answers(&mut bot), [(jane_id(), "hello".to_string())]);
+    assert_eq!(mode(&mut bot), "holding");
+}
+
+// ------------------------------------------------------------- spawn
+
+/// `club` teleports with `spawn`, and tells Jane it is leaving where
+/// `leaving` says so.
+fn spawned_club(region: &str, leaving: bool) -> Vec<String> {
+    let action = match leaving {
+        true => format!("handler club action \"spawn tp 128 128 25 {region}\nim $ev.sender leaving\""),
+        false => format!("handler club action spawn tp 128 128 25 {region}"),
+    };
+    [
+        "handler club event im:avatar",
+        &action,
+        "handler club pause period 1m",
+        "handler club enable",
+    ]
+    .map(str::to_string)
+    .to_vec()
+}
+
+#[test]
+fn the_readmes_radio_answers_before_the_radio_shows() {
+    // Scenario "Not waited for" of "Spawn in an action".
+    let lines = readme("handler radio event im:avatar\n");
+    assert_eq!(lines.len(), 7, "{lines:?}");
+    let (mut bot, _got) = seated_with(full(), &lines);
+    let radio = item(0xd1, "Radio", inventory::ASSET_OBJECT, 0);
+    hear(&mut bot, janes("radio"));
+    // The answer went out while the Radio is still looked up.
+    assert_eq!(to_jane(&asked(&mut bot)), ["putting it on"]);
+    inventory(&mut bot, Ok(Outcome::Found(radio.clone())));
+    assert_eq!(asked(&mut bot), [Call::Attach(radio.clone(), 0)]);
+    attached(&mut bot, radio.id, 5);
+    assert_eq!(written(&mut bot), ["handler radio: acting on im:avatar"]);
+}
+
+#[test]
+fn a_spawned_teleport_of_an_action_refused_at_once() {
+    // Scenario "Refused at once" of "Spawn in an action".
+    let (mut bot, _got) = seated_with(rlv_on(), &spawned_club("Club", true));
+    says(&mut bot, &collar(), "@tploc=n");
+    hear(&mut bot, janes("go club"));
+    assert_eq!(to_jane(&asked(&mut bot)), [] as [String; 0]);
+    let lines = refusals(&mut bot);
+    let [line] = &lines[..] else { panic!("{lines:?}") };
+    assert!(
+        line.starts_with("handler club: tp 128 128 25 Club refused: ") && line.contains("tploc"),
+        "{line}"
+    );
+    // The action failed: no pause.
+    assert!(russel_core::bot::testing::ok(&mut bot, "handler\tclub\tshow").contains("running: 0\n"));
+}
+
+#[test]
+fn a_spawned_teleport_of_an_action_that_fails_later() {
+    // Scenario "A teleport that fails later" of "A spawned command that
+    // ends later".
+    let (mut bot, _got) = seated_with(full(), &spawned_club("Nowhere", false));
+    hear(&mut bot, janes("go club"));
+    assert!(asked(&mut bot).contains(&teleported_to("Nowhere")));
+    let reason = "the region \"Nowhere\" was not found";
+    hear(&mut bot, SessionEvent::TeleportFailed(reason.to_string()));
+    assert_eq!(
+        refusals(&mut bot),
+        [format!("handler club: tp 128 128 25 Nowhere refused: {reason}")]
+    );
+    // The action succeeded, and its pause runs.
+    assert!(russel_core::bot::testing::ok(&mut bot, "handler\tclub\tshow").contains("running: 1\n"));
+}
+
+#[test]
+fn the_arrival_of_a_spawned_teleport_is_no_scripted_handlers() {
+    // Scenario "The arrival of a spawned teleport" of "Events of a spawned
+    // command", with a handler written in Rust that is handed it all.
+    let log = [
+        "handler log event region:entered",
+        "handler log action im 1a1a1a1a-1a1a-1a1a-1a1a-1a1a1a1a1a1a $ev.region",
+        "handler log enable",
+    ];
+    let mut script = spawned_club("Club", false);
+    script.extend(log.map(str::to_string));
+    let (mut bot, got) = seated_with(full(), &script);
+    hear(&mut bot, janes("go club"));
+    assert!(asked(&mut bot).contains(&teleported_to("Club")));
+    assert_eq!(acted(&mut bot), ["club on im:avatar"]);
+    teleported(&mut bot, "Club");
+    assert_eq!(to_jane(&asked(&mut bot)), [] as [String; 0]);
+    assert_eq!(acted(&mut bot), [] as [String; 0]);
+    assert_eq!(handed(&got), ["region:left", "region:entered", "sit:stood"]);
+    // The operator's teleport after it is handed on.
+    russel_core::bot::testing::send(&mut bot, "tp\t128\t128\t25\tTarget");
+    asked(&mut bot);
+    teleported(&mut bot, "Target");
+    assert_eq!(to_jane(&asked(&mut bot)), ["Target"]);
+}
+
+fn teleported_to(region: &str) -> Call {
+    Call::Teleport(region.to_string(), [128.0, 128.0, 25.0])
 }

@@ -21,12 +21,12 @@ A `sleep` SHALL NOT be a setting command (see "Setting commands run before the f
 A command of the script with `spawn` in front (see `command-timing`) SHALL be a setting command when the command behind it is one. A command of the rest that is answered with `spawned` SHALL count as answered: the next command SHALL start at once, and a refusal of the spawned command that comes later SHALL NOT stop the script.
 
 #### Scenario: Not waited for
-- **WHEN** the rest is `spawn tp 128 128 25 Home` and `say leaving`
-- **THEN** the avatar says `leaving` before it has arrived in `Home`
+- **WHEN** the rest is `spawn attach "Bot gear/Radio"` and `say ready`
+- **THEN** the avatar says `ready` before the Radio shows on it
 
 #### Scenario: Refused later
-- **WHEN** the rest is `spawn tp 128 128 25 Nowhere` and `say hello`, and the grid reports that the teleport failed
-- **THEN** the avatar has said `hello`, and the operator log has the line of the refused `tp`
+- **WHEN** the rest is `spawn tp 128 128 25 Nowhere`, `sleep 10s` and `say hello`, and the grid reports at once that the teleport failed
+- **THEN** the avatar says `hello` ten seconds later, and the operator log has the line of the refused `tp`
 
 #### Scenario: Refused at once
 - **WHEN** the rest is `spawn sit chair` and `say hello`

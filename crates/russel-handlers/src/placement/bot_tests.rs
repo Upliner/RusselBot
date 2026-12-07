@@ -277,6 +277,20 @@ fn persist_while_disconnected_takes_values_that_need_no_simulator() {
 }
 
 #[test]
+fn a_spawned_teleport_is_carried_out_as_itself() {
+    // Scenario "Carried out as itself" of "Spawn prefix": the bot holds a
+    // seat in `Target`, and the teleport puts it in manual mode.
+    let mut bot = in_place(full());
+    ok(&mut bot, "persist\tcur\tcur");
+    asked(&mut bot);
+    assert!(ok(&mut bot, "status").ends_with("mode: holding"));
+    assert_eq!(ok(&mut bot, "spawn\ttp\t128\t128\t25\tHome"), "spawned");
+    assert_eq!(asked(&mut bot), [Call::Teleport("Home".into(), [128.0, 128.0, 25.0])]);
+    assert!(bot.is_manual());
+    assert!(ok(&mut bot, "status").ends_with("mode: manual"));
+}
+
+#[test]
 fn persist_of_current_values_is_refused_while_disconnected() {
     let mut bot = started(full());
     command(&mut bot, "stand");

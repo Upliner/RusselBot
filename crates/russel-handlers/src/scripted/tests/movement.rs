@@ -599,3 +599,128 @@ fn a_message_a_payment_or_an_answer_in_flight_holds_nothing_back() {
         assert_eq!(rig.handlers.next(&rig.sight, rig.now).map(|job| job.handler), None);
     }
 }
+
+// -------------------------------------------------- a spawned movement
+
+/// `club` teleports with `spawn` and tells Jane it is leaving.
+fn leaving(first: &str) -> Rig {
+    let mut rig = Rig::new();
+    rig.sight.state = Some(standing_at("Target", 25.0));
+    rig.moving_on(
+        "club",
+        "im:avatar",
+        &[
+            &format!("action \"{first} tp 128 128 25 Club\nim jane.doe leaving\""),
+            "pause period 1m",
+        ],
+    );
+    rig
+}
+
+#[test]
+fn a_spawned_teleport_lets_the_action_go_on() {
+    // Scenario "Succeeded with a command under way" of "Carrying out an
+    // action". The stand-in answers the message at once; a session
+    // refuses it while the avatar travels ("Commands after a spawned
+    // teleport"), which is the bot's to say and not the handlers'.
+    let mut rig = leaving("spawn");
+    rig.fire(&janes("go club"));
+    assert_eq!(rig.movements(), [moved("club", tp_to("128 128 25 Club"))]);
+    assert_eq!(rig.sent(), [pair("club", "leaving")]);
+    // The action succeeded before the arrival: its pause runs.
+    assert!(rig.ok("club show").contains("running: 1\n"));
+    rig.answered_move(Ok("arrived in Club"));
+    assert_eq!(rig.log(), ["handler club: acting on im:avatar"]);
+    // The one command of an action, spawned.
+    let mut rig = Rig::new();
+    rig.sight.state = Some(standing_at("Target", 25.0));
+    rig.moving_on("hop", "im:avatar", &["action spawn tp 128 128 25 Club", "pause period 1m"]);
+    rig.fire(&janes("go"));
+    assert!(rig.ok("hop show").contains("running: 1\n"));
+}
+
+#[test]
+fn a_spawned_teleport_refused_at_once_ends_the_action_unless_tried() {
+    // Scenarios "Refused at once" and "Refused at once under try" of
+    // "Spawn in an action".
+    for (first, sent) in [("spawn", false), ("try spawn", true)] {
+        let mut rig = leaving(first);
+        rig.handlers.fire(&janes("go club"), &rig.sight);
+        let job = rig.handlers.next(&rig.sight, rig.now).expect("the tp is given");
+        assert_eq!(job.request, tp_to("128 128 25 Club"));
+        let refusal = "refused by RLV: tploc, held by Collar";
+        job.reply.send(Response::Error(refusal.to_string())).unwrap();
+        rig.carry_out();
+        let leaving = match sent {
+            true => vec![pair("club", "leaving")],
+            false => vec![],
+        };
+        assert_eq!(rig.sent(), leaving, "{first}");
+        let log = rig.log();
+        assert_eq!(log[1], format!("handler club: tp 128 128 25 Club refused: {refusal}"), "{first}");
+        let running = if sent { "running: 1\n" } else { "running: 0\n" };
+        assert!(rig.ok("club show").contains(running), "{first}");
+    }
+}
+
+#[test]
+fn a_spawned_teleport_that_fails_later_is_in_the_log_only() {
+    // Scenarios "A teleport that fails later" and "Disabled meanwhile"
+    // of "A spawned command that ends later".
+    let mut rig = leaving("spawn");
+    rig.fire(&janes("go club"));
+    assert_eq!(rig.sent(), [pair("club", "leaving")]);
+    rig.log();
+    rig.ok("club disable");
+    rig.answered_move(Err("region \"Club\" not found"));
+    assert_eq!(rig.log(), ["handler club: tp 128 128 25 Club refused: region \"Club\" not found"]);
+    // The action succeeded all the same.
+    assert!(rig.ok("club show").contains("running: 1\n"));
+}
+
+#[test]
+fn the_next_firing_does_not_wait_for_a_spawned_teleport() {
+    // Scenario "The next firing" of "A spawned command that ends later".
+    let mut rig = leaving("spawn");
+    rig.ok("club pause period 0");
+    rig.fire(&janes("go club"));
+    rig.fire(&johns("go club too"));
+    assert_eq!(rig.sent(), [pair("club", "leaving"), pair("club", "leaving")]);
+    assert_eq!(rig.movements().len(), 2);
+}
+
+#[test]
+fn the_arrival_of_a_spawned_teleport_is_held_back_until_it_ends() {
+    // Scenario "The arrival of a spawned teleport" of "Events of a
+    // spawned command".
+    let mut rig = Rig::new();
+    rig.sight.state = Some(standing_at("Target", 25.0));
+    rig.moving_on("club", "im:avatar", &["action spawn tp 128 128 25 Club"]);
+    rig.moving_on("log", "region:entered", &["action im jane.doe $ev.region"]);
+    rig.fire(&janes("go club"));
+    assert!(rig.handlers.list[0].firing.is_none(), "its action has ended");
+    rig.fire(&left());
+    rig.answer_move(Ok("arrived in Club"));
+    rig.fire(&entered("Club"));
+    assert_eq!(rig.sent(), []);
+    // The operator's teleport, after it: handed on.
+    rig.fire(&entered("Target"));
+    assert_eq!(rig.sent(), [pair("log", "Target")]);
+}
+
+#[test]
+fn a_spawned_teleport_off_a_seat_owes_the_stand_up() {
+    // Scenario "Taken off its seat" of "Events of a spawned command".
+    let mut rig = Rig::new();
+    rig.sight.state = Some(on_bench("Target"));
+    rig.moving_on("club", "im:avatar", &["action spawn tp 128 128 25 Club"]);
+    rig.logging("stood", "sit:stood");
+    rig.fire(&janes("go club"));
+    assert!(rig.handlers.list[0].firing.is_none(), "its action has ended");
+    rig.fire(&stood());
+    rig.answered_move(Ok("arrived in Club"));
+    assert_eq!(rig.sent(), []);
+    // The next stand-up is handed on.
+    rig.fire(&stood());
+    assert_eq!(rig.sent(), [pair("stood", "sit:stood")]);
+}

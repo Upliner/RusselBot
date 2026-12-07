@@ -3086,3 +3086,89 @@ simulator. The run left the `Builders` group of the bot (in memory, gone
 with the simulator), the new asker boxes in `Target` in place of the old
 ones, and `Bot gear/` stocked anew; the Radio was taken off at the end.
 Nothing of this has been tried on Second Life.
+
+## Sleep and spawn
+
+Run on 2026-12-07 after the startup script, the firings of the scripted
+handlers and `tp` and `sit` moved onto a runtime of the bot's own, and
+`sleep` and `spawn` came with it (`add-async-runtime`), with the debug
+build on a fresh simulator started on a pipe; `Rig Owner` and `Rig Alt`
+logged in once with `listen.py` before the bot did. The bot did not hold
+a seat: the config had `login_url`, `user`, `password`, `region =
+"Target"`, `position = [128.0, 128.0, 25.0]`, `socket = true` and this
+startup script (with `persist = "cfg"` and the `Seat` as `sit`, the
+script's own `sit` on the seat the avatar was already on got no
+confirmation and was refused after 15 s, as a `sit` without this change
+is):
+
+```toml
+startup = '''
+handler hop event im:avatar
+handler hop filter add $ev.text == hop
+handler hop action tp 128 128 25 Home
+handler hop enable
+handler arrived event region:entered
+handler arrived action im "Rig Owner" entered $ev.region
+handler arrived enable
+handler greet event im:avatar
+handler greet filter add $ev.text == hi
+handler greet pause period 10s
+handler greet pause key $ev.sender
+handler greet action "
+  sleep 3s
+  im $ev.sender hello
+"
+handler greet enable
+handler slow event im:avatar
+handler slow filter add $ev.text == slow
+handler slow action "
+  sleep 1m
+  im $ev.sender late
+"
+handler slow enable
+handler club event im:avatar
+handler club filter add $ev.text == club
+handler club action "
+  spawn tp 128 128 25 Home
+  im $ev.sender leaving
+"
+handler club enable
+sit d26dc640-c1fa-4b34-9e63-ba9a0c38c3d9
+sleep 5s
+touch 0100a463-8a08-4313-813a-68442728325c
+'''
+```
+
+The second run (items 745 and 746) had the README's `radio` handler, and
+as the rest `sleep 10s`, `detach "Bot gear/Radio"`, `spawn attach "Bot
+gear/Radio"` and `say ready`: without the sleep, the `detach` came before
+the simulator had shown what the avatar wears after the login, and was
+refused as `is not attached`.
+
+| # | Inject | Expected | Result (2026-12-07, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 731 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-async-runtime --strict` | All pass; the default build runs the 2524 tests of before and the new ones; no `unsafe` and no new dependency | Pass: 2597 tests pass and 1 is ignored: 126 in `russel-bot`, 1089 in `russel-core` (1050 before), 779 in `russel-handlers` (750), 385 in `russel-protocol`, 93 in `russel-web` (90) and 125 in `russel-xmpp` (123). No test body of before changed, but for two unit tests of `startup.rs` that drove `Script::sent` and `answered`, which are gone, rewritten. 108, 117 and 119 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy`; `Cargo.lock` unchanged |
+| 732 | `ctl tp 128 128 25 Home`, then `ctl tp 128 128 25 Target` | Each answers on arrival | Pass: `arrived in Home` after 1 s, `arrived in Target` after 4 s; `arrived` spoke for both arrivals |
+| 733 | `ctl sit` on the `Seat` | Answers once seated | Pass: `seated on d26dc640-...` within 1 s |
+| 734 | `ctl stand`, then two `ctl sit` on the `Seat` 50 ms apart | The first is refused as superseded, the second answers | Pass: `rslbot: superseded by a newer sit command` (status 1) and `control: sit refused: superseded by a newer sit command`; the second `seated on d26dc640-...` |
+| 735 | `Rig Owner` sends `hop` | `hop` teleports the avatar to `Home`; `arrived` is silent for that arrival | Pass: `handler hop: acting on im:avatar`, `handler: teleporting to "Home"`, `connected, in region "Home"`, and no `acting on` of `arrived`; `listen.py` got no message; `mode: manual` |
+| 736 | The startup script's rest: `sit` the `Seat`, `sleep 5s`, `touch` the `Asker box` | The touch five seconds after the sit; the script ends with the lines it had | Pass: `line 31 answered: seated on ...` at 08:18:56, `line 32: sleep 5s`, `line 32 done` and `control: touched 0100a463-...` at 08:19:01, then `the script is done`; the box said `touched by Sit Bot`. The lines of the head (`line N: ...`, `line N answered: ...`) and of the rest are those of item 210 |
+| 737 | `ctl sleep 5s` | Refused at once | Pass: status 1 within 5 ms, `` rslbot: `sleep` is a command of the startup script and of the action of a handler only; sent as a command, it lets no time pass ``, and `control: sleep refused: ...` in the log |
+| 738 | `ctl spawn tp 128 128 25 Home` | `spawned` at once; the avatar arrives | Pass: `spawned` (status 0) within 4 ms; `region: Home` once the teleport had ended, some seconds later |
+| 739 | In `Home`: `ctl spawn tp 128 128 25 Nowhere` | `spawned`; the log has the refusal | Pass: `spawned`, and in the same second `control: tp refused: region "Nowhere" not found` and `teleport failed: region "Nowhere" not found`. A first try, sent while the teleport of item 738 was still under way, was refused at once: `the avatar is not connected to a region` |
+| 740 | `ctl spawn say hello`, then `ctl say hello` | The same answer | Pass: both `ok` with no text, and a `control: said on channel 0: hello` each |
+| 741 | `ctl spawn tp 128 128 25 Target`, and `ctl say leaving` and `ctl im "Rig Owner" leaving` right after it | The `say` and the `im` refused while the avatar travels | Pass: `spawned`, then `the avatar is not connected to a region` for both; `region: Target` 4 s later |
+| 742 | `Rig Owner` sends `hi`; 20 s later `Rig Owner` and `Rig Alt` send `hi` in the same second | `hello` 3 s after the message; to the two 3 s and 6 s after theirs | Pass: `hi` at 08:20:56 and `hello` at 08:20:59; `hi` of both at 08:21:19, `hello` to `Rig Owner` at 08:21:22 and to `Rig Alt` at 08:21:25 (`handler greet: acting on im:avatar` at 08:21:19 and 08:21:22); both helpers printed the automatic answer |
+| 743 | `Rig Owner` sends `slow`; 6 s later `ctl handler slow disable`; 70 s | Nothing is sent | Pass: `handler slow: acting on im:avatar` at 08:21:42, `control: handler slow: disabled` at 08:21:48, and no `late` in the log or at `listen.py` |
+| 744 | `Rig Owner` sends `club` | The avatar teleports to `Home`, `arrived` is silent for that arrival, and the `im` after the `spawn tp` is refused while the avatar travels | Pass: `handler club: acting on im:avatar`, `handler: teleporting to "Home"`, then in the same second `handler club: im Rig Owner <7e570000-...> leaving refused: the avatar is not connected to a region`; `connected, in region "Home"` 1 s later and no `acting on` of `arrived`. The run first expected `leaving` before the arrival: the session refuses chat and instant messages while a teleport is under way, which the stand-in of the tests does not model. The specs and the README now say so, and spawn an `attach` before a message (items 745 and 746) |
+| 745 | The second run's rest: `sleep 10s`, `detach "Bot gear/Radio"`, `spawn attach "Bot gear/Radio"`, `say ready` | `ready` is said before the Radio shows | Pass: `line 10 answered: spawned`, `control: said on channel 0: ready`, `the script is done`, and only then `control: attaching "Radio" ...` and `is attached to Left Hand`, all at 08:30:38 |
+| 746 | `ctl detach "Bot gear/Radio"`; `Rig Owner` sends `radio` (the README's handler) | `putting it on` before the Radio shows | Pass: `handler radio: acting on im:avatar`, `im [im_auto] Rig Owner (Rig Owner): putting it on`, then `control: attaching "Radio" ...` and `is attached to Left Hand`; `listen.py` printed the answer and the attachment |
+
+Not covered on this rig: a `sleep` over a lost session and a login, and
+`quit` during a script's `sleep` (unit-tested with `now` set by hand); a
+spawned command of a handler that is refused later other than a
+teleport; `spawn` through the web interface and the XMPP gateway, which
+hand the line on as `ctl` does (tested through a bot with both); a
+spawned `sit`. A sit on the seat the avatar already sits on gets no
+confirmation from this simulator, with or without this change. Nothing of
+this has been tried on Second Life.

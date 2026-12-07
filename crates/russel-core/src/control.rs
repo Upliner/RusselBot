@@ -2,6 +2,7 @@
 //! command per connection, and the `ctl` subcommand that sends one. The
 //! socket threads only pass requests to the main loop and write its answers.
 
+use crate::autoreply::{parse_duration, DURATION_FORM};
 use crate::event::Event;
 use russel_protocol::escape::{escape, unescape};
 use russel_protocol::udp::messages::Click;
@@ -120,6 +121,7 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl xmpp objects local | channel | separate
        rslbot ctl xmpp status
        rslbot ctl quit
+       rslbot ctl spawn COMMAND...
 
 Sends a command to a running bot that has `socket = true` in its config.
 `say` speaks in local chat; MESSAGE is read as a viewer's chat bar reads it,
@@ -368,6 +370,12 @@ objects go: `local` among the local chat, `channel` to the one contact
 all but `groups` on and the mode `local`. None of it is saved; the config's
 startup script sets it at every start.
 
+`spawn` in front of any of these commands carries it out as it is carried
+out without `spawn`, and does not wait for its end: a command that is
+answered at once, because it waits for nothing from the grid, is answered
+as it is without `spawn`; any other is answered `spawned` and goes on by
+itself, and a refusal that comes later is in the operator log only.
+
 The same commands, without `rslbot ctl` in front, are the lines of the
 config's startup script (`startup`), which the bot carries out when it
 starts. The socket address is taken from the environment variable
@@ -486,6 +494,12 @@ pub enum Request {
     List(ListRequest),
     Xmpp(XmppRequest),
     Quit,
+    /// `sleep DURATION`: a wait of the startup script or of an action,
+    /// which is no command of an interface.
+    Sleep(Duration),
+    /// `spawn COMMAND...`: the command, carried out without its answer
+    /// being waited for.
+    Spawn(Box<Request>),
 }
 
 impl Request {
@@ -528,6 +542,8 @@ impl Request {
             Request::Payees => "payees",
             Request::Rlv(_) => "rlv",
             Request::Quit => "quit",
+            Request::Sleep(_) => "sleep",
+            Request::Spawn(_) => "spawn",
             Request::Inventory(_) => "inventory",
             Request::Attach { .. } => "attach",
             Request::Wear(_) => "wear",
@@ -1328,7 +1344,11 @@ impl Request {
     /// Reads a request line as a client sent it.
     pub fn decode(line: &[u8]) -> Result<Request, String> {
         let line = std::str::from_utf8(line).map_err(|_| "the command is not valid UTF-8".to_string())?;
-        let mut fields = decode_line(line);
+        Request::from_fields(decode_line(line))
+    }
+
+    /// Reads a request from its fields: the command, then its arguments.
+    fn from_fields(mut fields: Vec<String>) -> Result<Request, String> {
         let command = fields.remove(0);
         let given = fields.len();
         let plural = |count: usize| if count == 1 { "" } else { "s" };
@@ -1776,6 +1796,17 @@ impl Request {
             "home" => arguments(0).map(|()| Request::Home),
             "status" => arguments(0).map(|()| Request::Status),
             "quit" => arguments(0).map(|()| Request::Quit),
+            "sleep" => {
+                let form = || format!("`sleep` takes one duration: {DURATION_FORM}, such as `5s` or `1h30m`");
+                let [duration] = <[String; 1]>::try_from(fields).map_err(|_| form())?;
+                parse_duration(&duration).map(Request::Sleep)
+            }
+            "spawn" => match fields.first().map(String::as_str) {
+                None => Err("`spawn` stands in front of a command: `spawn COMMAND...`".to_string()),
+                Some("spawn") => Err("`spawn` stands in front of a command, and that is not `spawn` again".to_string()),
+                Some("sleep") => Err("a `sleep` is not spawned: it is a wait of the startup script or of an action".to_string()),
+                Some(_) => Request::from_fields(fields).map(|request| Request::Spawn(Box::new(request))),
+            },
             "" => Err("no command given".to_string()),
             other => Err(format!("unknown command `{other}`")),
         }
@@ -1805,8 +1836,17 @@ impl Response {
 /// The request line for `ctl`'s arguments. The message words of `say` and
 /// `im` become one argument; the bot judges everything else.
 pub fn request_line(args: &[String]) -> String {
+    encode_line(&request_fields(args).iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// The fields of `request_line`; `spawn` in front is a field of its own.
+fn request_fields(args: &[String]) -> Vec<String> {
     let mut fields: Vec<String> = Vec::new();
     match args.first().map(String::as_str) {
+        Some("spawn") if args.len() > 1 => {
+            fields.push(args[0].clone());
+            fields.extend(request_fields(&args[1..]));
+        }
         Some("say") if args.len() > 1 => fields.extend([args[0].clone(), args[1..].join(" ")]),
         Some("im") => {
             // `--type TYPE` in front of the avatar is no word of the
@@ -1825,7 +1865,7 @@ pub fn request_line(args: &[String]) -> String {
         }
         _ => fields.extend(args.iter().cloned()),
     }
-    encode_line(&fields.iter().map(String::as_str).collect::<Vec<_>>())
+    fields
 }
 
 /// The answer to `help` where commands are typed as lines, at the XMPP
@@ -2131,6 +2171,7 @@ pub fn client(args: &[String], address: Result<String, String>, out: &mut dyn Wr
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::autoreply;
 
     #[test]
     fn names_are_read_exactly() {
@@ -3046,6 +3087,90 @@ mod tests {
         assert_eq!(Response::Error("no".into()).encode(), "error\tno\n");
         assert!(Response::decode("maybe\n").is_err());
         assert!(Response::decode("error\n").is_err());
+    }
+
+    /// What `rslbot ctl` with these arguments has the bot read.
+    fn from_ctl(args: &[&str]) -> Result<Request, String> {
+        Request::decode(request_line(&strings(args)).as_bytes())
+    }
+
+    #[test]
+    fn sleep_takes_one_duration() {
+        // Scenario "Not a duration" of "Sleep command", and the other forms
+        // that are refused.
+        for (args, wanted) in [
+            (&["sleep"][..], "`sleep` takes one duration"),
+            (&["sleep", "5s", "10s"], "`sleep` takes one duration"),
+            (&["sleep", "5", "s"], "`sleep` takes one duration"),
+            (&["sleep", "soon"], "`soon` is not a duration"),
+            (&["sleep", "5 s"], "`5 s` is not a duration"),
+            (&["sleep", "366d"], "longer than 365 days"),
+        ] {
+            let error = from_ctl(args).unwrap_err();
+            assert!(error.contains(wanted), "{args:?}: {error}");
+            assert!(error.contains(autoreply::DURATION_FORM), "{args:?}: {error}");
+        }
+        assert_eq!(from_ctl(&["sleep", "0"]), Ok(Request::Sleep(Duration::ZERO)));
+        assert_eq!(from_ctl(&["sleep", "1h30m"]), Ok(Request::Sleep(Duration::from_secs(5400))));
+        // The line `rslbot ctl` sends is the one the command was read from.
+        assert_eq!(request_line(&strings(&["sleep", "1h30m"])), "sleep\t1h30m\n");
+        assert_eq!(Request::Sleep(Duration::ZERO).name(), "sleep");
+        // No interface takes it as a command: the usage does not list it.
+        assert!(!CTL_USAGE.contains("ctl sleep"));
+        assert!(!help().contains("sleep"));
+    }
+
+    #[test]
+    fn spawn_stands_in_front_of_a_command() {
+        let home = Request::Tp(strings(&["128", "128", "25", "Home"]));
+        assert_eq!(
+            from_ctl(&["spawn", "tp", "128", "128", "25", "Home"]),
+            Ok(Request::Spawn(Box::new(home)))
+        );
+        assert_eq!(
+            request_line(&strings(&["spawn", "tp", "128", "128", "25", "Home"])),
+            "spawn\ttp\t128\t128\t25\tHome\n"
+        );
+        // The words of a message become one argument behind it too.
+        assert_eq!(
+            from_ctl(&["spawn", "say", "hello", "there"]),
+            Ok(Request::Spawn(Box::new(Request::Say("hello there".into()))))
+        );
+        assert_eq!(
+            from_ctl(&["spawn", "im", "Jane Doe", "are", "you there?"]),
+            Ok(Request::Spawn(Box::new(Request::Im {
+                to: "Jane Doe".into(),
+                text: "are you there?".into(),
+                kind: ImType::Default,
+            })))
+        );
+        assert_eq!(request_line(&strings(&["spawn"])), "spawn\n");
+    }
+
+    #[test]
+    fn what_spawn_does_not_take_is_refused_as_without_it() {
+        // Scenario "Nothing to spawn".
+        let error = from_ctl(&["spawn"]).unwrap_err();
+        assert!(error.contains("`spawn` stands in front of a command"), "{error}");
+        // Scenario "A sleep".
+        let error = from_ctl(&["spawn", "sleep", "5s"]).unwrap_err();
+        assert!(error.contains("a `sleep` is not spawned"), "{error}");
+        let error = from_ctl(&["spawn", "spawn", "say", "hi"]).unwrap_err();
+        assert!(error.contains("not `spawn` again"), "{error}");
+        // Scenario "Not in its form": the error the command gets alone.
+        assert_eq!(from_ctl(&["spawn", "tp", "128"]), from_ctl(&["tp", "128"]));
+        assert!(from_ctl(&["tp", "128"]).is_err());
+        assert_eq!(from_ctl(&["spawn", "dance"]), from_ctl(&["dance"]));
+        assert!(from_ctl(&["spawn", "dance"]).unwrap_err().contains("unknown command `dance`"));
+    }
+
+    #[test]
+    fn the_usage_and_help_name_spawn() {
+        assert!(CTL_USAGE.contains("       rslbot ctl spawn COMMAND...\n"));
+        assert!(CTL_USAGE.contains("`spawn` in front of any of these commands"));
+        let help = help();
+        assert!(help.contains("\nspawn COMMAND...\n"), "{help}");
+        assert!(help.contains("answered `spawned`"), "{help}");
     }
 
     #[test]

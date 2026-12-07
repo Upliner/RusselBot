@@ -709,3 +709,48 @@ fn no_web_table_nothing_kept() {
     // With the table, the bot keeps what it records from the start.
     assert_eq!(Rig::new(false).bot.module_count(), 1);
 }
+
+#[test]
+fn a_sleep_on_the_console_is_refused_at_once() {
+    // Scenario "From the console of the page" of "Where sleep is taken".
+    let mut rig = Rig::new(true);
+    let started = Instant::now();
+    let refused = Response::Error(commands::SLEEP_WHERE.to_string()).encode();
+    assert_eq!(rig.console("sleep 5s"), refused);
+    assert_eq!(rig.page("sleep\t5s"), refused);
+    // The next line is carried out without delay.
+    assert_eq!(rig.console("say hi"), "ok\n");
+    assert_eq!(rig.calls(), [Call::Say(0, 1, "hi".into())]);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn a_spawned_teleport_is_answered_spawned() {
+    // A console line `spawn tp 128 128 25 Home`.
+    let mut rig = Rig::new(true);
+    assert_eq!(rig.console("spawn tp 128 128 25 Home"), "ok\tspawned\n");
+    assert_eq!(rig.calls(), [Call::Teleport("Home".into(), [128.0, 128.0, 25.0])]);
+    // The words of a message are one argument behind `spawn` too, and a
+    // command answered at once has its own answer.
+    assert_eq!(rig.console("spawn say hello there"), "ok\n");
+    assert_eq!(rig.calls(), [Call::Say(0, 1, "hello there".into())]);
+    rig.bot.commands_mut().arrived("Home");
+}
+
+#[test]
+fn a_spawned_command_is_not_among_the_waiting() {
+    // Scenario "Not among the waiting" of "What becomes of a spawned
+    // command".
+    let mut rig = Rig::new(true);
+    let waiting: Vec<Receiver<String>> = (1..super::MAX_WAITING)
+        .map(|_| rig.begin("/api/command", "im\tJane Doe\thi", false))
+        .collect();
+    rig.calls();
+    assert_eq!(rig.page("spawn\ttp\t128\t128\t25\tHome"), "ok\tspawned\n");
+    assert_eq!(rig.page("say\thi"), "ok\n");
+    assert_eq!(
+        rig.calls(),
+        [Call::Teleport("Home".into(), [128.0, 128.0, 25.0]), Call::Say(0, 1, "hi".into())]
+    );
+    assert!(waiting.iter().all(|answer| answer.try_recv().is_err()));
+}

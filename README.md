@@ -514,6 +514,21 @@ before the tables (`[xmpp]`) at the end of the file. `startup_file =
   The commands are carried out in order, one at a time: each after the
   answer of the one before, so a `sit` after a `tp` is sent when the avatar
   has arrived.
+* **`sleep DURATION`** lets time pass between two commands: a whole number
+  and a unit for each of `d`, `h`, `m` and `s` that is needed, in that
+  order and without spaces (`5s`, `2m`, `1h30m`), or `0`, at most 365
+  days. It is the script's own: the control socket, the web interface and
+  the XMPP gateway refuse it. It is no setting command, so the head ends in
+  front of it. It needs no session: a kick in the middle neither ends nor
+  lengthens it, and the command after it is carried out, or refused, as it
+  is when it is due. RLV holds no sleep back, and an `rlv mode override`
+  stays for the command after it. `quit` ends a sleep at once.
+* **`spawn COMMAND...`** has a command carried out without its end being
+  waited for (see [Not waiting: spawn](#not-waiting-spawn)): when it is
+  answered `spawned`, the next command starts at once, and a refusal that
+  comes later is in the operator log and does not stop the script. One
+  that is refused at once stops it as without `spawn`. A setting command
+  stays one behind `spawn`.
 * The script is checked before the bot contacts any server. An unknown
   command, a wrong number of arguments, an unclosed quote, and a setting
   command at the head that is refused (`perms autoaccept money all`,
@@ -547,6 +562,28 @@ startup: line 10: persist cur cfg
 startup: line 10 answered: Target/129.33/127.6/26.45 11111111-2222-3333-4444-555555555555
 startup: the script is done
 ```
+
+A rest that sits down, waits five seconds once seated, and then touches a
+button:
+
+```
+sit 09090909-0909-0909-0909-090909090909
+sleep 5s
+touch 0a0a0a0a-0a0a-0a0a-0a0a-0a0a0a0a0a0a
+```
+
+```
+startup: line 1: sit 09090909-0909-0909-0909-090909090909
+startup: line 1 answered: seated on 09090909-0909-0909-0909-090909090909
+startup: line 2: sleep 5s
+startup: line 2 done
+startup: line 3: touch 0a0a0a0a-0a0a-0a0a-0a0a-0a0a0a0a0a0a
+startup: line 3 done
+startup: the script is done
+```
+
+A command of the rest that is spawned is answered `spawned` in the log
+(`startup: line 1 answered: spawned`) when it goes on by itself.
 
 ### Deprecated keys
 
@@ -1095,11 +1132,51 @@ target/release/rslbot ctl rlv cmd @versionnum=5     # an RLV command, by hand
 | `prices UUID` | Print what an object offers to be paid |
 | `payees` | List the avatars the whitelist and the unlimited list name |
 | `quit` | Log out and stop the bot, like Ctrl-C |
+| `spawn COMMAND...` | Carry out the command without waiting for its end: answered as the command is when that comes at once, otherwise `spawned`. See [Not waiting: spawn](#not-waiting-spawn) |
 
 `AVATAR` is one argument: `"First Last"` (quoted), `first.last`, a single
 word (last name `Resident`), or a UUID. A name is looked up on the grid and
 must match an avatar's full name exactly, in any letter case; the bot does
 not guess from partial matches. A UUID is used as it is.
+
+### Not waiting: spawn
+
+`spawn` in front of a command has it carried out as it is without `spawn`:
+as yours, through the interface it came through, held to the same
+[RLV restrictions](#restrictions), and the command an
+[override](#override) lets through. What differs is the answer:
+
+* A command that is answered as soon as it is carried out, because it
+  waits for nothing from the grid, gets that answer, success or error:
+  `spawn say hello` answers as `say hello` does, and `spawn sit ground`
+  between logins with the error `sit ground` gets.
+* Any other is answered `spawned` at once, and goes on by itself. Nobody
+  is answered when it ends. One that is refused later, a teleport to a
+  region that is not there, is in the operator log with the line it gets
+  without `spawn`:
+
+```sh
+rslbot ctl spawn tp 128 128 25 Nowhere     # spawned
+```
+
+```
+control: tp refused: the region "Nowhere" was not found
+```
+
+What `spawn` answers depends on what the bot knows. Once the bot has
+looked up "Jane Doe", `spawn im "Jane Doe" again` is answered as `im`
+is, `sent to Jane Doe <1a1a1a1a-1a1a-1a1a-1a1a-1a1a1a1a1a1a>`;
+`spawn im "John Roe" hi` for a name it has not learned is answered
+`spawned`, and the message goes out once the grid has answered the
+lookup.
+
+A spawned command does not count among the commands of the web interface
+or of the XMPP gateway that wait for their answers. Do not spawn a command
+that the next one needs to have ended: `spawn tp` followed by `sit` sends
+the sit while the teleport is under way. While the avatar travels it does
+not talk: `say` and `im` after a `spawn tp` are refused with `the avatar
+is not connected to a region` until it has arrived. `spawn` takes no `spawn` behind
+it, nor `sleep`, which is the startup script's and an action's.
 
 ### Talking
 
@@ -3712,8 +3789,10 @@ handler greet action "
 The commands are carried out in order, each after the answer of the one
 before. A command that is refused ends the action, which has then failed
 and starts no pause; a command with `try` in front may be refused without
-ending it. A handler carries out one action at a time, and further
-firings wait their turn.
+ending it. A command with `spawn` in front is not waited for, see [Sleep
+and spawn in an action](#sleep-and-spawn-in-an-action); with both, `try`
+comes first: `try spawn tp 128 128 25 Club`. A handler carries out one
+action at a time, and further firings wait their turn.
 
 An action may use:
 
@@ -3729,6 +3808,7 @@ An action may use:
 | `tp X Y [Z] [REGION...]`, `sit OBJECT`, `sit ground`, `stand`, `home` | Moves the avatar as the command of that name does, and waits for where it ends up. See [Movement in an action](#movement-in-an-action) |
 | `tplm`, `requesttp`, `sendtp`, `addfriend`, `group invite`, `touch` | Teleports by a landmark, asks for or offers a teleport, offers friendship, invites into a group, or clicks an object, as the command of that name does. See [More commands in an action](#more-commands-in-an-action) |
 | `attach`, `wear`, `detach`, `anim play`, `anim stop`, `sound` | Changes what the avatar wears, plays or stops an animation, or plays a sound, as the command of that name does. See [More commands in an action](#more-commands-in-an-action) |
+| `sleep DURATION` | Lets the time pass before the next command: written out, `3s` or `1h30m`, or a value of the type `duration`, such as `$params.delay`. See [Sleep and spawn in an action](#sleep-and-spawn-in-an-action) |
 
 Every other command is refused when the action is set, `prices`,
 `payees` and `dialog list` among them, and so are `persist`, `list`,
@@ -4737,6 +4817,75 @@ Cautions:
   line in the log.
 * **A `tplm` keeps its handler busy for up to 60 seconds, and an `attach`
   for up to 30**, and further firings wait their turn.
+
+#### Sleep and spawn in an action
+
+`sleep` lets time pass between two commands of an action. A handler that
+answers an avatar three seconds after its message, and each avatar once a
+minute at most:
+
+```
+handler greet event im:avatar
+handler greet pause period 1m
+handler greet pause key $ev.sender
+handler greet action "
+  sleep 3s
+  im $ev.sender hello
+"
+handler greet enable
+```
+
+The duration is written out, or is a value of the type `duration`:
+`sleep $params.delay` with `handler greet param add delay duration` sleeps
+as long as `delay` says when the firing gets to it. A sleep needs no
+session and no RLV restriction holds it back: a kick in the middle neither
+ends nor lengthens it, and the command after it is carried out, or
+refused, as it is then. It writes no line, and starts no pause.
+
+While a firing sleeps, its handler carries out no other: the firings that
+fire meanwhile wait their turn, as behind any command, and each then
+sleeps in its turn; other handlers go on. `handler NAME disable` and
+`delete` end a sleep at once, and no command of that firing is carried out
+after it; a firing that waits for an answer ends after it, as before.
+
+**A long sleep holds its handler's queue.** Every event that passes the
+filter meanwhile waits behind it, and then sleeps too: two messages in a
+row are answered after three and six seconds. Give a handler that sleeps a
+pause with the sender as its key, as `greet` has, so that the firings that
+waited are turned away when their turn comes, or `disable` it to drop
+what waits.
+
+`spawn` in front of a command has the action go on without waiting for
+an answer that does not come at once:
+
+```
+handler radio event im:avatar
+handler radio filter add $ev.text == radio
+handler radio action "
+  spawn attach \"Bot gear/Radio\"
+  im $ev.sender \"putting it on\"
+"
+handler radio enable
+```
+
+`radio` answers before the Radio shows on the avatar, and its action has
+succeeded, and its pause started, with the attach still under way. An
+answer that comes at once counts as without `spawn`: an attach that RLV
+refuses ends the action, unless it is `try spawn attach ...`. One that is
+refused later ends nothing: the log has the handler's line for it, as
+`handler club: tp 128 128 25 Nowhere refused: ...` for a `spawn tp` to a
+region that is not there. The command goes on to its end when its handler
+is disabled meanwhile, and the handler's next firing does not wait for
+it. What it holds back from the scripted handlers, the events of a
+movement or of what the avatar wears, it holds back until it has ended,
+however far its action has got: a `spawn tp` of one handler keeps a
+`region:entered` handler silent for that arrival.
+
+**Nothing after a spawned teleport talks before the arrival.** While the
+avatar travels, an `im` or a `say` of the action is refused as between
+logins, and the action fails there, unless it is marked with `try`. Do
+not spawn a command that the next one needs to have ended: a `sit` after a
+spawned `tp` is sent while the avatar travels.
 
 #### Handlers in the log
 

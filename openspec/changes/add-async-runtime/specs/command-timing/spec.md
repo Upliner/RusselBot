@@ -130,3 +130,7 @@ Whoever sent a command that was answered with `spawned` SHALL get no further ans
 #### Scenario: Session lost
 - **WHEN** a spawned `tp` is under way and the avatar is kicked
 - **THEN** the operator log has the line a `tp` that was waited for gets when the session is lost
+
+#### Scenario: The avatar on its way
+- **WHEN** `rslbot ctl spawn tp 128 128 25 Home` is run, and `rslbot ctl say hello` right after it
+- **THEN** the `say` is refused as it is between logins: the avatar talks again once it has arrived

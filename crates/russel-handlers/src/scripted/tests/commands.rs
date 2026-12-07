@@ -787,3 +787,319 @@ fn each_flight_holds_back_its_own_families_only() {
     rig.fire(&entered("Club"));
     assert_eq!(rig.sent(), [pair("log", "region:entered")]);
 }
+
+// -------------------------------------------------------------- sleep
+
+/// `greet` for `im:avatar`, with these lines as its action, enabled.
+fn sleeper(lines: &[&str]) -> Rig {
+    let mut rig = Rig::new();
+    rig.made("greet", "im:avatar", &[&format!("action \"{}\"", lines.join("\n"))]);
+    rig
+}
+
+/// When the handlers are to be asked again: the end of the earliest
+/// sleep.
+fn deadline(rig: &Rig) -> Option<Instant> {
+    russel_core::handler::Handler::deadline(&rig.handlers)
+}
+
+/// The handlers are asked again `millis` after `start`.
+fn at(rig: &mut Rig, start: Instant, millis: u64) {
+    rig.now = start + Duration::from_millis(millis);
+    rig.carry_out();
+}
+
+#[test]
+fn a_sleep_lets_its_time_pass_before_the_next_command() {
+    // Scenario "A moment before the answer" of "Sleep in an action".
+    let mut rig = sleeper(&["sleep 3s", "im $ev.sender hello"]);
+    let start = rig.now;
+    assert_eq!(deadline(&rig), None);
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.sent(), []);
+    assert_eq!(deadline(&rig), Some(start + Duration::from_secs(3)));
+    at(&mut rig, start, 2999);
+    assert_eq!(rig.sent(), []);
+    at(&mut rig, start, 3000);
+    assert_eq!(rig.sent(), [pair("greet", "hello")]);
+    assert_eq!(deadline(&rig), None);
+    // A sleep writes no line.
+    assert_eq!(rig.log(), ["handler greet: acting on im:avatar"]);
+}
+
+#[test]
+fn a_sleep_is_written_out_or_a_duration_value() {
+    // Scenarios "A sleep is for an action" of "Commands an action may
+    // use", and "Not a duration", "A value of another type" and "A
+    // duration as a value" of "Sleep in an action".
+    let mut rig = Rig::new();
+    rig.ok("greet event im:avatar");
+    assert_eq!(rig.ok("greet action sleep 3s"), "handler greet: action: sleep 3s");
+    assert!(rig.ok("greet show").ends_with("action:\n  sleep 3s"));
+    let reason = rig.err("greet action sleep soon");
+    assert!(
+        reason.contains("`soon` is not a duration") && reason.contains(autoreply::DURATION_FORM),
+        "{reason}"
+    );
+    assert!(rig.err("greet action sleep").contains("`sleep` takes one duration"));
+    assert!(rig.err("greet action sleep 3s 4s").contains("`sleep` takes one duration"));
+    rig.ok("greet action sleep $ev.text");
+    let reason = rig.err("greet enable");
+    assert!(reason.contains("`string`") && reason.contains("`duration`"), "{reason}");
+    // A parameter of the type `duration`, read at each firing.
+    rig.set(&[
+        "greet param add delay duration",
+        "greet param set delay 10s",
+        "greet action \"sleep $params.delay\nim $ev.sender hello\"",
+        "greet enable",
+    ]);
+    let start = rig.now;
+    rig.fire(&janes("hi"));
+    assert_eq!(deadline(&rig), Some(start + Duration::from_secs(10)));
+    at(&mut rig, start, 10_000);
+    assert_eq!(rig.sent(), [pair("greet", "hello")]);
+    rig.ok("greet param set delay 1m");
+    let start = rig.now;
+    rig.fire(&janes("again"));
+    assert_eq!(deadline(&rig), Some(start + Duration::from_secs(60)));
+    at(&mut rig, start, 59_999);
+    assert_eq!(rig.sent(), []);
+    at(&mut rig, start, 60_000);
+    assert_eq!(rig.sent(), [pair("greet", "hello")]);
+}
+
+#[test]
+fn try_in_front_of_a_sleep_changes_nothing() {
+    let mut rig = sleeper(&["try sleep 3s", "im $ev.sender hello"]);
+    assert!(rig.ok("greet show").ends_with("action:\n  try sleep 3s\n  im $ev.sender hello"));
+    let start = rig.now;
+    rig.fire(&janes("hi"));
+    at(&mut rig, start, 2999);
+    assert_eq!(rig.sent(), []);
+    at(&mut rig, start, 3000);
+    assert_eq!(rig.sent(), [pair("greet", "hello")]);
+}
+
+#[test]
+fn a_sleep_whose_value_is_absent_gives_the_firing_up() {
+    let mut rig = Rig::new();
+    rig.set(&[
+        "greet event im:avatar",
+        "greet param add delay duration",
+        "greet param set delay 10s",
+        "greet action \"sleep $params.delay\nim $ev.sender hello\"",
+        "greet enable",
+    ]);
+    // What no command can do: the value is gone by the time it is read.
+    rig.handlers.list[0].params[0].value = None;
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.sent(), []);
+    assert_eq!(
+        rig.log(),
+        [
+            "handler greet: acting on im:avatar",
+            "handler greet: gave up on im:avatar: `$params.delay` is absent"
+        ]
+    );
+    assert_eq!(deadline(&rig), None);
+}
+
+#[test]
+fn firings_wait_behind_a_sleep_and_other_handlers_do_not() {
+    // Scenarios "Firings wait behind a sleep" and "Other handlers go on"
+    // of "A sleeping firing".
+    let mut rig = sleeper(&["sleep 10s", "im $ev.sender hello"]);
+    rig.made("log", "im:avatar", &["action \"im jane.doe logged\""]);
+    let start = rig.now;
+    rig.fire(&janes("hi"));
+    rig.fire(&johns("hi"));
+    assert_eq!(rig.sent(), [pair("log", "logged"), pair("log", "logged")]);
+    // The earliest sleep is the one under way.
+    assert_eq!(deadline(&rig), Some(start + Duration::from_secs(10)));
+    at(&mut rig, start, 10_000);
+    assert_eq!(rig.done.iter().map(|done| done.1.clone()).collect::<Vec<_>>(), [jane().to_string()]);
+    rig.sent();
+    assert_eq!(deadline(&rig), Some(start + Duration::from_secs(20)));
+    at(&mut rig, start, 19_999);
+    assert_eq!(rig.sent(), []);
+    at(&mut rig, start, 20_000);
+    assert_eq!(rig.done.iter().map(|done| done.1.clone()).collect::<Vec<_>>(), [john().to_string()]);
+}
+
+#[test]
+fn a_command_after_a_sleep_is_carried_out_or_refused_as_it_is_then() {
+    // Scenario "Kicked in a sleep" of "A sleeping firing", with the
+    // stand-in refusing the message as the bot refuses it between logins.
+    let mut rig = sleeper(&["sleep 10s", "im $ev.sender hello", "im $ev.sender again"]);
+    rig.ok("greet pause period 1m");
+    rig.ok("greet disable");
+    rig.ok("greet enable");
+    let start = rig.now;
+    rig.fire(&janes("hi"));
+    rig.log();
+    rig.refused.push("hello");
+    at(&mut rig, start, 10_000);
+    assert_eq!(
+        rig.log(),
+        [format!(
+            "handler greet: im Jane Doe <{}> hello refused: the stand-in refuses it",
+            jane()
+        )]
+    );
+    // The action failed: nothing after it, and no pause.
+    rig.refused.clear();
+    assert_eq!(rig.sent(), [pair("greet", "hello")]);
+    assert!(rig.ok("greet show").contains("running: 0\n"));
+}
+
+#[test]
+fn a_disable_ends_a_sleep_at_once_and_an_enable_starts_afresh() {
+    // Scenarios "Disabled in its sleep" and "Enabled again" of
+    // "Disabling and deleting".
+    let mut rig = sleeper(&["sleep 10m", "im $ev.sender hello"]);
+    rig.ok("greet disable");
+    rig.set(&["greet pause period 1h", "greet pause key $ev.sender", "greet enable"]);
+    let start = rig.now;
+    rig.fire(&janes("hi"));
+    let rate = rig.handlers.list[0].rate;
+    assert_eq!(rate.map(|(_, counted)| counted), Some(1));
+    rig.ok("greet disable");
+    assert_eq!(deadline(&rig), None);
+    at(&mut rig, start, 600_000);
+    assert_eq!(rig.sent(), []);
+    // No pause started, and the rate counts as it did.
+    assert!(rig.ok("greet show").contains("running: 0\n"));
+    assert_eq!(rig.handlers.list[0].rate, rate);
+    // Enabled again, it acts on the next message with a sleep of its own.
+    rig.ok("greet enable");
+    let start = rig.now;
+    rig.fire(&janes("again"));
+    assert_eq!(deadline(&rig), Some(start + Duration::from_secs(600)));
+    at(&mut rig, start, 600_000);
+    assert_eq!(rig.sent(), [pair("greet", "hello")]);
+}
+
+#[test]
+fn a_delete_ends_a_sleep() {
+    // Scenario "Deleted in its sleep" of "Disabling and deleting".
+    let mut rig = sleeper(&["sleep 10s", "im $ev.sender hello"]);
+    let start = rig.now;
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.ok("greet delete"), "handler greet: deleted");
+    assert_eq!(deadline(&rig), None);
+    at(&mut rig, start, 10_000);
+    assert_eq!(rig.sent(), []);
+}
+
+#[test]
+fn a_handler_disabled_while_its_message_is_under_way_ends_after_it() {
+    let mut rig = sleeper(&["im $ev.sender one", "sleep 10s", "im $ev.sender two"]);
+    rig.handlers.fire(&janes("hi"), &rig.sight);
+    let first = rig.handlers.next(&rig.sight, rig.now).unwrap();
+    rig.ok("greet disable");
+    first.reply.send(Response::Ok(None)).unwrap();
+    assert!(rig.handlers.next(&rig.sight, rig.now).is_none());
+    // No sleep begins after it.
+    assert_eq!(deadline(&rig), None);
+    assert!(rig.ok("greet show").contains("running: 0\n"));
+}
+
+// -------------------------------------------------------------- spawn
+
+#[test]
+fn spawn_is_written_after_try_and_shown_as_written() {
+    // Scenarios "Both marks" and "The marks the other way round" of
+    // "Action", and "A sleep that is spawned" of "Sleep in an action".
+    let mut rig = Rig::new();
+    rig.ok("club event im:avatar");
+    assert_eq!(
+        rig.ok("club action try spawn tp 128 128 25 Club"),
+        "handler club: action: try spawn tp 128 128 25 Club"
+    );
+    assert!(rig.ok("club show").ends_with("action:\n  try spawn tp 128 128 25 Club"));
+    assert!(rig.handlers.list[0].action[0].attempt);
+    assert!(rig.handlers.list[0].action[0].spawned);
+    assert!(rig.err("club action spawn try tp 128 128 25 Club").contains("`try` comes first"));
+    assert!(rig.err("club action spawn sleep 5s").contains("a `sleep` is not spawned"));
+    assert!(rig.err("club action spawn").contains("`spawn` is followed by no command"));
+    assert!(rig.err("club action spawn spawn tp 1 2").contains("not `spawn` again"));
+    // What the command is not in its form is refused as without `spawn`.
+    assert_eq!(rig.err("club action spawn tp 128"), rig.err("club action tp 128"));
+}
+
+#[test]
+fn a_spawned_command_answered_at_once_counts_as_without_spawn() {
+    // Scenario "A command that waits for nothing" of "Spawn in an
+    // action": carried out, answered and logged as `say hello` is.
+    let mut rig = Rig::new();
+    rig.made("greet", "im:avatar", &["action \"spawn say hello\nim $ev.sender done\""]);
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.said.len(), 1);
+    assert_eq!(rig.sent(), [pair("greet", "done")]);
+    assert_eq!(rig.log(), ["handler greet: acting on im:avatar"]);
+    // Refused at once: the action ends, unless the command is marked
+    // with `try`.
+    rig.refused.push("hello");
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.sent(), []);
+    assert_eq!(rig.log()[1], "handler greet: say hello refused: the stand-in refuses it");
+    rig.ok("greet disable");
+    rig.ok("greet action \"try spawn say hello\nim $ev.sender done\"");
+    rig.ok("greet enable");
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.sent(), [pair("greet", "done")]);
+}
+
+#[test]
+fn a_spawned_attach_is_not_waited_for() {
+    // Scenario "Not waited for" of "Spawn in an action".
+    let mut rig = Rig::new();
+    let action = "action \"spawn attach \\\"Bot gear/Radio\\\"\nim $ev.sender \\\"putting it on\\\"\"";
+    rig.made("radio", "im:avatar", &[action]);
+    rig.fire(&janes("radio"));
+    assert_eq!(rig.waiting().len(), 1, "the attach goes on");
+    assert_eq!(rig.sent(), [pair("radio", "putting it on")]);
+    rig.reply(Ok("attached"));
+    assert_eq!(rig.log(), ["handler radio: acting on im:avatar"]);
+}
+
+#[test]
+fn a_spawned_attach_holds_its_events_back_until_it_ends() {
+    // Scenario "A spawned attach" of "Events of a spawned command".
+    let mut rig = Rig::new();
+    rig.made("keep", "attachment:detached", &["action spawn attach $ev.item"]);
+    rig.made("worn", "attachment:attached", &["action im \"Rig Owner\" attached"]);
+    rig.fire(&detached(collar_item(), 2));
+    // The action has ended; the attach goes on by itself.
+    assert_eq!(rig.waiting().len(), 1);
+    assert!(rig.handlers.list[0].firing.is_none());
+    rig.fire(&attached(collar_item(), 2));
+    assert_eq!(rig.sent(), []);
+    rig.reply(Ok("attached"));
+    assert_eq!(rig.sent(), []);
+    // Answered: what comes after is handed on.
+    rig.fire(&attached(collar_item(), 2));
+    assert_eq!(rig.sent(), [pair("worn", "attached")]);
+}
+
+#[test]
+fn a_spawned_command_outlives_a_disable_and_goes_with_a_delete() {
+    let mut rig = Rig::new();
+    rig.made("keep", "attachment:detached", &["action spawn attach $ev.item"]);
+    rig.fire(&detached(collar_item(), 2));
+    rig.log();
+    // Disabled meanwhile: its refusal is still the handler's line.
+    rig.ok("keep disable");
+    rig.reply(Err("the grid did not answer"));
+    assert_eq!(
+        rig.log(),
+        [format!("handler keep: attach {} refused: the grid did not answer", collar_item())]
+    );
+    // Deleted meanwhile: nothing of it is left.
+    rig.ok("keep enable");
+    rig.fire(&detached(collar_item(), 2));
+    rig.log();
+    rig.ok("keep delete");
+    rig.reply(Err("the grid did not answer"));
+    assert_eq!(rig.log(), [] as [String; 0]);
+}

@@ -29,6 +29,7 @@ pub mod persist;
 pub mod profile;
 pub mod reconciler;
 pub mod rlv;
+pub mod rt;
 pub mod scan;
 pub mod startup;
 pub mod txlog;

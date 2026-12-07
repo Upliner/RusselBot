@@ -18,6 +18,7 @@ use crate::persist::World;
 use crate::persist::{self, Location, Placement, SitState};
 use crate::reconciler::{self, Decision, Reconciler};
 use crate::rlv::{self, Check, Command, Issuer, Limits, OwnStep, Restrictions, Rlv, Sitting, Step, Verdict};
+use crate::rt::{self, Task};
 use crate::{avatars, dialogs, events, friends, grouplog, profile, scan, startup, txlog};
 use crate::{debug, info};
 use russel_protocol::login::{self, Outcome};
@@ -78,6 +79,11 @@ pub struct Bot {
     manual: bool,
     /// The startup script, and how far it has got.
     script: startup::Script,
+    /// The rest of the startup script while it runs, as a task.
+    script_task: Option<Task>,
+    script_mail: rt::Mailbox<ForBot>,
+    /// A command of the script stopped the bot with this status.
+    script_exit: Option<i32>,
     /// What inventory commands need of the grid.
     inventory: Inventory,
     /// RLV: whether it is on, whether a forced movement is followed, and
@@ -540,6 +546,9 @@ impl Bot {
             placement: Placement::of_config(&config),
             manual: false,
             script: startup::Script::new(config.startup.clone()),
+            script_task: None,
+            script_mail: rt::Mailbox::new(),
+            script_exit: None,
             recorder: Recorder::default(),
             logs,
             name_lookups: names::spawn(Sink::channel(events.clone())),
@@ -601,7 +610,7 @@ impl Bot {
     /// One that is refused is a mistake in the config.
     pub fn startup_head(&mut self, now: Instant) -> Result<(), startup::ScriptError> {
         while let Some(line) = self.script.next_head() {
-            info!("startup: line {}: {}", line.number, escape::escape(&line.text));
+            operator_line(&format!("startup: line {}: {}", line.number, escape::escape(&line.text)));
             let (reply, answer) = mpsc::channel();
             // No setting command stops the bot.
             let _ = self.control(line.request, reply, now);
@@ -618,56 +627,75 @@ impl Bot {
     /// Writes the answer of a startup script command to the log.
     fn script_answered(line: usize, answer: Option<String>) {
         match answer {
-            Some(text) => info!("startup: line {line} answered: {}", text.replace('\n', "; ")),
-            None => info!("startup: line {line} done"),
+            Some(text) => operator_line(&format!("startup: line {line} answered: {}", text.replace('\n', "; "))),
+            None => operator_line(&format!("startup: line {line} done")),
         }
     }
 
     /// Goes on with the rest of the startup script once the avatar has
-    /// been found in place: takes the answer of the command in
-    /// flight, and hands over the next one when there is none. A command
-    /// that is refused ends the script. Returns whether anything happened.
+    /// been found in place: the task that carries it out is polled, and
+    /// is begun when the rest is let run. Returns whether anything
+    /// happened.
     fn startup_rest(&mut self) -> Result<bool, i32> {
-        let mut acted = false;
-        loop {
-            if let Some((line, outcome)) = self.script.answered() {
-                acted = true;
-                match outcome {
-                    Ok(answer) => Bot::script_answered(line.number, answer),
-                    Err(reason) => {
-                        let after = match self.script.stop() {
-                            0 => "it was the last command of the startup script".to_string(),
-                            left => format!(
-                                "the startup script stops here: {} after it will not be carried out",
-                                startup::commands(left)
-                            ),
-                        };
-                        info!("startup: line {} refused: {reason}; {after}", line.number);
-                        return Ok(acted);
-                    }
-                }
+        self.startup_rest_at(Instant::now())
+    }
+
+    /// `startup_rest` at the moment `now`.
+    fn startup_rest_at(&mut self, now: Instant) -> Result<bool, i32> {
+        if self.script_task.is_none() && self.script.running() && !self.stopping {
+            self.script_task = Some(Task::new(script_rest(self.script_mail.cx())));
+        }
+        let mailbox = self.script_mail.clone();
+        mailbox.set_clock(now);
+        let mut task = self.script_task.take();
+        let mut lent = ScriptLent { bot: self, now };
+        let acted = mailbox.drive_one(&mut task, &mut lent);
+        self.script_task = task;
+        match self.script_exit.take() {
+            Some(code) => Err(code),
+            None => Ok(acted),
+        }
+    }
+
+    /// The next command of the running rest, written to the log; none
+    /// when the bot is stopping or the script is done.
+    fn next_script_line(&mut self) -> Option<startup::Line> {
+        if self.stopping {
+            // A `quit` of its own, or the operator's.
+            if self.script.running() {
+                self.script.stop();
             }
-            if self.stopping {
-                // A `quit` of its own, or the operator's.
-                if self.script.running() {
-                    self.script.stop();
-                }
-                return Ok(acted);
+            return None;
+        }
+        let was_running = self.script.running();
+        let Some(line) = self.script.next_rest() else {
+            if was_running && !self.script.running() {
+                operator_line("startup: the script is done");
             }
-            let was_running = self.script.running();
-            let Some(line) = self.script.next_rest() else {
-                if was_running && !self.script.running() {
-                    info!("startup: the script is done");
-                }
-                return Ok(acted);
-            };
-            acted = true;
-            info!("startup: line {}: {}", line.number, escape::escape(&line.text));
-            let (reply, answer) = mpsc::channel();
-            let request = line.request.clone();
-            self.script.sent(line, answer);
-            if let Flow::Exit(code) = self.control(request, reply, Instant::now()) {
-                return Err(code);
+            return None;
+        };
+        operator_line(&format!("startup: line {}: {}", line.number, escape::escape(&line.text)));
+        Some(line)
+    }
+
+    /// A command of the rest has been answered. A refusal ends the
+    /// script; whether it goes on.
+    fn script_line_ended(&mut self, line: usize, outcome: Result<Option<String>, String>) -> bool {
+        match outcome {
+            Ok(answer) => {
+                Bot::script_answered(line, answer);
+                true
+            }
+            Err(reason) => {
+                let after = match self.script.stop() {
+                    0 => "it was the last command of the startup script".to_string(),
+                    left => format!(
+                        "the startup script stops here: {} after it will not be carried out",
+                        startup::commands(left)
+                    ),
+                };
+                operator_line(&format!("startup: line {line} refused: {reason}; {after}"));
+                false
             }
         }
     }
@@ -677,10 +705,10 @@ impl Bot {
     /// has taken over, as with the config's `persist`.
     fn give_up_script(&mut self, why: &str) {
         if let Some((first, left)) = self.script.give_up() {
-            info!(
+            operator_line(&format!(
                 "startup: {why}; {} of the startup script, from line {first} on, will not be carried out",
                 startup::commands(left)
-            );
+            ));
         }
     }
 
@@ -925,12 +953,32 @@ impl Bot {
     /// `via` is the interface it came through, which decides whether it
     /// may pay and what `status` shows.
     fn control_as(&mut self, request: Request, reply: Sender<Response>, own: bool, via: Interface, now: Instant) -> Flow {
-        let flow = self.carry_out(request, reply, own, via, now);
+        let flow = match request {
+            // The command itself is what everything looks at.
+            Request::Spawn(request) => {
+                let (spawned, answer) = mpsc::channel();
+                let flow = self.carry_out(*request, spawned, own, via, now);
+                Bot::spawned(answer, &reply);
+                flow
+            }
+            request => self.carry_out(request, reply, own, via, now),
+        };
         // So is a dialog the command answered or ignored.
         self.fire_dialogs(now);
         // An instant message that went out is an event for the handlers.
         self.service_handlers(now);
         flow
+    }
+
+    /// The answer of a spawned command: its own if it has one by now,
+    /// `spawned` if it goes on by itself. One that will get none gets
+    /// none here either.
+    fn spawned(answer: Receiver<Response>, reply: &Sender<Response>) {
+        let _ = match answer.try_recv() {
+            Ok(response) => reply.send(response),
+            Err(mpsc::TryRecvError::Empty) => reply.send(Response::Ok(Some("spawned".to_string()))),
+            Err(mpsc::TryRecvError::Disconnected) => Ok(()),
+        };
     }
 
     fn carry_out(&mut self, request: Request, reply: Sender<Response>, own: bool, via: Interface, now: Instant) -> Flow {
@@ -950,6 +998,7 @@ impl Bot {
                 | Request::Friends
                 | Request::Profile(_)
                 | Request::Quit
+                | Request::Sleep(_)
                 | Request::Pay { .. }
                 | Request::Prices(_)
                 | Request::Payees
@@ -1562,7 +1611,7 @@ impl Bot {
             }
             events::Event::Placed { .. } => {
                 if self.script.release() {
-                    info!("startup: the avatar is in place; carrying out the rest of the startup script");
+                    operator_line("startup: the avatar is in place; carrying out the rest of the startup script");
                 }
             }
             events::Event::Moved(moved) if moved.by != events::SentBy::Handler => {
@@ -1614,7 +1663,21 @@ impl Bot {
     /// command of an override, which stays in place.
     fn handler_job(&mut self, job: Job, now: Instant) {
         let handler = job.handler.clone();
-        self.carry_out_job(job, now);
+        match job.request {
+            // Carried out as the command itself.
+            Request::Spawn(request) => {
+                let (spawned, answer) = mpsc::channel();
+                let reply = job.reply;
+                let job = Job {
+                    request: *request,
+                    reply: spawned,
+                    ..job
+                };
+                self.carry_out_job(job, now);
+                Bot::spawned(answer, &reply);
+            }
+            _ => self.carry_out_job(job, now),
+        }
         // A command that moves the avatar says so whoever gave it.
         self.fire_moves(Some(&handler), now);
         // A dialog it answered or ignored is an event too.
@@ -2444,6 +2507,7 @@ impl Bot {
             self.recorder.next_deadline(),
             self.commands.next_deadline(),
             self.handlers.deadline(),
+            self.script_mail.earliest(),
         ];
         deadlines.into_iter().flatten().min()
     }
@@ -2482,6 +2546,9 @@ impl Bot {
             return Flow::Exit(EXIT_OK);
         }
         self.stopping = true;
+        // A sleep of the startup script ends with the bot. Its own `quit`
+        // finds the script's task out: it ends the script itself.
+        self.script_task = None;
         // A payment that waits for the grid is answered, and recorded as
         // unconfirmed, while whoever sent it can still be told.
         self.commands.money_stop();
@@ -2933,6 +3000,62 @@ fn run_loop(bot: &mut Bot, incoming: &Receiver<Event>) -> i32 {
             Err(RecvTimeoutError::Timeout) => {}
             // Cannot happen while `bot` holds a sender.
             Err(RecvTimeoutError::Disconnected) => return EXIT_FATAL,
+        }
+    }
+}
+
+/// What the task of the startup script is lent: the bot, and the time.
+struct ForBot;
+
+impl rt::Family for ForBot {
+    type Lent<'a> = ScriptLent<'a>;
+}
+
+struct ScriptLent<'a> {
+    bot: &'a mut Bot,
+    now: Instant,
+}
+
+/// The rest of the startup script: each command in turn, its line in the
+/// log, the command handed to the bot and its answer awaited, or the
+/// time of a `sleep` let pass; a refusal ends it.
+async fn script_rest(cx: rt::Cx<ForBot>) {
+    loop {
+        let Some(line) = cx.with(|lent| lent.bot.next_script_line()).await else {
+            return;
+        };
+        let number = line.number;
+        let outcome = match line.request {
+            Request::Sleep(length) => {
+                cx.sleep(length).await;
+                Ok(None)
+            }
+            request => {
+                let (reply, answer) = mpsc::channel();
+                let exit = cx
+                    .with(move |lent| match lent.bot.control(request, reply, lent.now) {
+                        Flow::Exit(code) => {
+                            lent.bot.script_exit = Some(code);
+                            true
+                        }
+                        Flow::Continue => false,
+                    })
+                    .await;
+                // The bot stops: its answer is taken at the next call.
+                if exit {
+                    cx.later().await;
+                }
+                rt::ready(|| match answer.try_recv() {
+                    Ok(Response::Ok(text)) => Some(Ok(text)),
+                    Ok(Response::Error(reason)) => Some(Err(reason)),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => Some(Err("the command got no answer".to_string())),
+                })
+                .await
+            }
+        };
+        if !cx.with(move |lent| lent.bot.script_line_ended(number, outcome)).await {
+            return;
         }
     }
 }
@@ -4387,6 +4510,375 @@ mod tests {
         raise_placed(&mut bot, &got);
         assert_eq!(bot.startup_rest(), Ok(true));
         assert_eq!(asked(&mut bot), [said("hello")]);
+    }
+
+    // ------------------------------------------------- sleep in the script
+
+    /// The lines of the startup script in the operator log since the last
+    /// look.
+    fn script_lines() -> Vec<String> {
+        commands::take_log()
+            .into_iter()
+            .filter(|line| line.starts_with("startup:"))
+            .collect()
+    }
+
+    #[test]
+    fn the_lines_of_the_script_in_the_log_are_as_before() {
+        commands::take_log();
+        let (mut bot, _got) = in_place(full(), "say one\n# two\nsay two\nsay three\n");
+        assert_eq!(bot.startup_rest(), Ok(true));
+        assert_eq!(
+            script_lines(),
+            [
+                "startup: the avatar is in place; carrying out the rest of the startup script",
+                "startup: line 1: say one",
+                "startup: line 1 done",
+                "startup: line 3: say two",
+                "startup: line 3 done",
+                "startup: line 4: say three",
+                "startup: line 4 done",
+                "startup: the script is done",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_sleep_lets_its_time_pass_between_two_commands() {
+        // Scenarios "Time passes" of "Sleep command" and "In the log" of
+        // "Sleep is no setting command".
+        let (mut bot, _got) = in_place(full(), "say one\n\nsleep 5s\nsay two\n");
+        script_lines();
+        let start = Instant::now();
+        assert_eq!(bot.startup_rest_at(start), Ok(true));
+        assert_eq!(asked(&mut bot), [said("one")]);
+        assert_eq!(
+            script_lines(),
+            ["startup: line 1: say one", "startup: line 1 done", "startup: line 3: sleep 5s"]
+        );
+        // The loop wakes at the end of the sleep.
+        assert_eq!(bot.next_deadline(), Some(start + Duration::from_secs(5)));
+        assert!(bot.script.running());
+        assert_eq!(bot.startup_rest_at(start + Duration::from_millis(4999)), Ok(false));
+        assert!(asked(&mut bot).is_empty());
+        assert_eq!(bot.startup_rest_at(start + Duration::from_secs(5)), Ok(true));
+        assert_eq!(asked(&mut bot), [said("two")]);
+        assert_eq!(
+            script_lines(),
+            [
+                "startup: line 3 done",
+                "startup: line 4: say two",
+                "startup: line 4 done",
+                "startup: the script is done"
+            ]
+        );
+        assert!(script_is_over(&bot));
+        assert_eq!(bot.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_sleep_of_no_time_lets_none_pass() {
+        // Scenario "A sleep of no time".
+        let (mut bot, _got) = in_place(full(), "sleep 0\nsay hello\n");
+        assert_eq!(bot.startup_rest_at(Instant::now()), Ok(true));
+        assert_eq!(asked(&mut bot), [said("hello")]);
+        assert!(script_is_over(&bot));
+    }
+
+    #[test]
+    fn a_sleep_goes_on_over_a_lost_session() {
+        // Scenario "Session lost meanwhile" of "A sleep needs no grid".
+        let (mut bot, got) = in_place(full(), "sleep 30s\nsay back\n");
+        let start = Instant::now();
+        assert_eq!(bot.startup_rest_at(start), Ok(true));
+        bot.drop_session();
+        assert_eq!(bot.startup_rest_at(start + Duration::from_secs(10)), Ok(false));
+        // In a region again ten seconds later: nothing ends the sleep early.
+        raise_placed(&mut bot, &got);
+        assert_eq!(bot.startup_rest_at(start + Duration::from_secs(20)), Ok(false));
+        assert!(asked(&mut bot).is_empty());
+        assert_eq!(bot.startup_rest_at(start + Duration::from_secs(30)), Ok(true));
+        assert_eq!(asked(&mut bot), [said("back")]);
+    }
+
+    #[test]
+    fn a_command_due_after_a_sleep_is_refused_as_it_is_then() {
+        // Scenario "Kicked in a sleep" of "Sleep is no setting command".
+        let (mut bot, _got) = in_place(full(), "sleep 30s\nsay back\nsay never\n");
+        let start = Instant::now();
+        assert_eq!(bot.startup_rest_at(start), Ok(true));
+        bot.drop_session();
+        bot.grid_mut().offline = true;
+        script_lines();
+        assert_eq!(bot.startup_rest_at(start + Duration::from_secs(30)), Ok(true));
+        assert!(asked(&mut bot).is_empty());
+        assert!(script_is_over(&bot));
+        let lines = script_lines();
+        assert_eq!(lines[..2], ["startup: line 1 done", "startup: line 2: say back"]);
+        assert_eq!(
+            lines[2],
+            format!(
+                "startup: line 2 refused: {}; the startup script stops here: 1 command after it will not be carried out",
+                russel_protocol::session::NOT_CONNECTED
+            )
+        );
+    }
+
+    #[test]
+    fn a_sleep_leaves_the_override_in_place() {
+        // Scenario "Override kept".
+        let (mut bot, _got) = in_place(full(), "rlv mode on\nsay hi\nrlv mode override\nsleep 5s\nsay again\n");
+        let start = Instant::now();
+        assert_eq!(bot.startup_rest_at(start), Ok(true));
+        assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: override"));
+        assert_eq!(bot.startup_rest_at(start + Duration::from_secs(5)), Ok(true));
+        assert_eq!(asked(&mut bot), [said("hi"), said("again")]);
+        // The `say` after the sleep was the one it let through.
+        assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: on"));
+    }
+
+    #[test]
+    fn a_sleep_ends_when_the_bot_stops() {
+        // Scenario "Stopping".
+        let (mut bot, _got) = in_place(full(), "sleep 10m\nsay never\n");
+        let start = Instant::now();
+        assert_eq!(bot.startup_rest_at(start), Ok(true));
+        assert_eq!(bot.next_deadline(), Some(start + Duration::from_secs(600)));
+        let (reply, _answer) = mpsc::channel();
+        // Not logged in: the bot exits at once.
+        assert!(matches!(bot.control(Request::Quit, reply, start), Flow::Exit(EXIT_OK)));
+        assert_eq!(bot.next_deadline(), None);
+        assert!(bot.script_task.is_none());
+        assert_eq!(bot.startup_rest_at(start + Duration::from_secs(600)), Ok(false));
+        assert!(asked(&mut bot).is_empty());
+    }
+
+    #[test]
+    fn a_sleep_at_the_head_ends_it() {
+        // Scenario "A sleep at the head" of "Sleep is no setting command".
+        let (mut bot, got) = scripted_with(full(), "rlv mode on\nsleep 5s\nperms autoaccept tp \"Jane Doe\"\n");
+        got.own("perms", Ok("autoaccept tp: Jane Doe"));
+        // RLV is on before the login; the rest waits for the placement.
+        assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: on"));
+        assert!(bot.script.waiting());
+        let start = Instant::now();
+        assert_eq!(bot.startup_rest_at(start), Ok(false));
+        raise_placed(&mut bot, &got);
+        assert_eq!(bot.startup_rest_at(start), Ok(true));
+        assert!(got.asked().is_empty());
+        assert_eq!(bot.startup_rest_at(start + Duration::from_secs(5)), Ok(true));
+        let perms = Request::decode(b"perms\tautoaccept\ttp\tJane Doe").unwrap();
+        assert_eq!(got.asked(), [(perms, commands::Origin::Operator)]);
+        assert!(script_is_over(&bot));
+    }
+
+    #[test]
+    fn a_sleep_between_a_sit_and_a_touch() {
+        // Scenario "A sleep between two commands" of "Commands the script
+        // takes": the script of the README's example.
+        let (seat, button) = (Uuid::from_bytes([9; 16]), Uuid::from_bytes([10; 16]));
+        let text = format!("sit {seat}\nsleep 5s\ntouch {button}\n");
+        let (mut bot, _got) = in_place(full(), &text);
+        script_lines();
+        let start = Instant::now();
+        assert_eq!(bot.startup_rest_at(start), Ok(true));
+        assert_eq!(asked(&mut bot), [commands::testing::Call::Sit(seat)]);
+        // Seated two seconds later.
+        let seated = start + Duration::from_secs(2);
+        bot.commands.seated(seat);
+        assert_eq!(bot.startup_rest_at(seated), Ok(true));
+        assert_eq!(bot.next_deadline(), Some(seated + Duration::from_secs(5)));
+        assert_eq!(bot.startup_rest_at(seated + Duration::from_millis(4999)), Ok(false));
+        assert!(asked(&mut bot).is_empty());
+        assert_eq!(bot.startup_rest_at(seated + Duration::from_secs(5)), Ok(true));
+        assert_eq!(asked(&mut bot), [commands::testing::Call::Touch(button)]);
+        assert_eq!(
+            script_lines(),
+            [
+                format!("startup: line 1: sit {seat}"),
+                format!("startup: line 1 answered: seated on {seat}"),
+                "startup: line 2: sleep 5s".to_string(),
+                "startup: line 2 done".to_string(),
+                format!("startup: line 3: touch {button}"),
+                "startup: line 3 done".to_string(),
+                "startup: the script is done".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_sleep_sent_as_a_command_is_refused_at_once() {
+        // Scenario "From the control socket" of "Where sleep is taken".
+        let (mut bot, got) = in_place(full(), "");
+        commands::take_refusals();
+        let reason = refused(&mut bot, "sleep\t5s");
+        assert_eq!(reason, commands::SLEEP_WHERE);
+        assert!(
+            reason.contains("startup script") && reason.contains("action of a handler"),
+            "{reason}"
+        );
+        assert_eq!(commands::take_refusals(), [format!("control: sleep refused: {reason}")]);
+        assert_eq!(bot.next_deadline(), None);
+        // A handler written in Rust that gives one gets the error at once.
+        got.give("sleep\t5s");
+        assert!(bot.service_handlers(Instant::now()));
+        assert_eq!(got.answers(), [Response::Error(commands::SLEEP_WHERE.to_string())]);
+        assert_eq!(commands::take_refusals(), Vec::<String>::new());
+    }
+
+    // ------------------------------------------------------------- spawn
+
+    #[test]
+    fn a_spawned_teleport_is_answered_spawned_and_ends_by_itself() {
+        // Scenarios "A teleport" of "Answer of a spawned command" and
+        // "Refused later" and "Session lost" of "What becomes of a spawned
+        // command".
+        use commands::testing::Call;
+        let (mut bot, got) = recorded_by(full(), &["moved:tp"]);
+        commands::take_refusals();
+        assert_eq!(ok(&mut bot, "spawn\ttp\t128\t128\t25\tHome"), "spawned");
+        assert_eq!(asked(&mut bot), [Call::Teleport("Home".to_string(), [128.0, 128.0, 25.0])]);
+        // Carried out as the operator's own `tp`.
+        let by: Vec<events::SentBy> = moves(&got).iter().map(|moved| moved.by).collect();
+        assert_eq!(by, [events::SentBy::Operator]);
+        bot.commands.arrived("Home");
+        assert_eq!(commands::take_refusals(), Vec::<String>::new());
+        // Refused later: the log has the line of the refused `tp`.
+        assert_eq!(ok(&mut bot, "spawn\ttp\t128\t128\t25\tNowhere"), "spawned");
+        assert!(bot.commands.teleport_failed("the region \"Nowhere\" was not found").is_some());
+        assert_eq!(
+            commands::take_refusals(),
+            ["control: tp refused: the region \"Nowhere\" was not found"]
+        );
+        // The session lost meanwhile: the line of a `tp` that was waited for.
+        assert_eq!(ok(&mut bot, "spawn\ttp\t128\t128\t25\tHome"), "spawned");
+        bot.drop_session();
+        assert_eq!(commands::take_refusals(), ["control: tp refused: the session was lost"]);
+    }
+
+    #[test]
+    fn a_spawned_command_answered_at_once_has_its_own_answer() {
+        // Scenarios "A command that waits for nothing", "Refused at once"
+        // and "A command that needs no grid" of "Answer of a spawned
+        // command".
+        let (mut bot, _got) = recorded_by(full(), &[]);
+        assert_eq!(command(&mut bot, "spawn\tsay\thello"), command(&mut bot, "say\thello"));
+        assert_eq!(asked(&mut bot), [said("hello"), said("hello")]);
+        assert_eq!(command(&mut bot, "spawn\thandler\tlist"), command(&mut bot, "handler\tlist"));
+        let mut between = bot_with(full(), Vec::new());
+        let reason = refused(&mut between, "spawn\tsit\tground");
+        assert_eq!(reason, refused(&mut between, "sit\tground"));
+        assert_eq!(reason, session::NOT_CONNECTED);
+    }
+
+    #[test]
+    fn a_spawned_im_answers_as_im_once_the_name_is_known() {
+        // Scenarios "A name the bot knows" and "A name the grid is asked
+        // for" of "Answer of a spawned command".
+        use commands::testing::Call;
+        let (mut bot, _got) = recorded_by(full(), &[]);
+        let jane = jane_id();
+        let answer = send(&mut bot, "im\tJane Doe\thi");
+        let [Call::Find(query, _)] = asked(&mut bot)[..] else {
+            panic!("a lookup")
+        };
+        bot.avatars_found(query, &[(jane, "Jane Doe".to_string())], Instant::now());
+        assert_eq!(answer.try_recv(), Ok(Response::Ok(Some(format!("sent to Jane Doe <{jane}>")))));
+        asked(&mut bot);
+        assert_eq!(ok(&mut bot, "spawn\tim\tJane Doe\tagain"), format!("sent to Jane Doe <{jane}>"));
+        assert_eq!(asked(&mut bot), [Call::Im(jane, "again".to_string())]);
+        // A name the bot has not learned: looked up, and the message goes
+        // out once the grid has answered.
+        let john = Uuid::from_bytes([0x4A; 16]);
+        assert_eq!(ok(&mut bot, "spawn\tim\tJohn Roe\thi"), "spawned");
+        let [Call::Find(query, _)] = asked(&mut bot)[..] else {
+            panic!("a lookup")
+        };
+        bot.avatars_found(query, &[(john, "John Roe".to_string())], Instant::now());
+        assert_eq!(asked(&mut bot), [Call::Im(john, "hi".to_string())]);
+    }
+
+    #[test]
+    fn a_spawned_command_is_held_and_exempted_as_itself() {
+        // Scenario "The exempt command" of "Spawn prefix".
+        use commands::testing::Call;
+        let (mut bot, got) = recorded_by(rlv_on(), &[]);
+        says(&mut bot, &collar(), "@tploc=n");
+        assert!(refused(&mut bot, "spawn\ttp\t128\t128\t25\tHome").contains("tploc"));
+        assert_eq!(asked(&mut bot), []);
+        ok(&mut bot, "rlv\tmode\toverride");
+        assert_eq!(ok(&mut bot, "spawn\ttp\t128\t128\t25\tHome"), "spawned");
+        assert_eq!(asked(&mut bot), [Call::Teleport("Home".to_string(), [128.0, 128.0, 25.0])]);
+        assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: on"));
+        // A handler's spawned command is answered `spawned`, and leaves
+        // the override in force where it is.
+        ok(&mut bot, "rlv\tmode\toverride");
+        got.give_as(TP_HOME_SPAWNED, Standing::Exempt);
+        assert!(bot.service_handlers(Instant::now()));
+        assert_eq!(got.answers(), [Response::Ok(Some("spawned".to_string()))]);
+        assert_eq!(asked(&mut bot), [Call::Teleport("Home".to_string(), [128.0, 128.0, 25.0])]);
+        assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: override"));
+    }
+
+    const TP_HOME_SPAWNED: &str = "spawn\ttp\t128\t128\t25\tHome";
+
+    #[test]
+    fn a_spawned_command_of_the_script_lets_the_next_start_at_once() {
+        // Scenario "Not waited for" of "Spawn in the script": the Radio
+        // is still looked up when the avatar says `ready`.
+        let (mut bot, _got) = in_place(full(), "spawn attach \"Bot gear/Radio\"\nsay ready\n");
+        script_lines();
+        assert_eq!(bot.startup_rest(), Ok(true));
+        assert_eq!(asked(&mut bot), [said("ready")]);
+        assert_eq!(bot.grid_mut().jobs.len(), 1);
+        assert!(script_is_over(&bot));
+        assert_eq!(
+            script_lines()[1..],
+            [
+                "startup: line 1 answered: spawned",
+                "startup: line 2: say ready",
+                "startup: line 2 done",
+                "startup: the script is done",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_spawned_command_of_the_script_refused_later_does_not_stop_it() {
+        // Scenario "Refused later" of "Spawn in the script".
+        let (mut bot, _got) = in_place(full(), "spawn tp 128 128 25 Nowhere\nsleep 10s\nsay hello\n");
+        commands::take_refusals();
+        let start = Instant::now();
+        assert_eq!(bot.startup_rest_at(start), Ok(true));
+        assert!(bot.commands.teleport_failed("the region \"Nowhere\" was not found").is_some());
+        assert_eq!(bot.startup_rest_at(start + Duration::from_secs(10)), Ok(true));
+        assert_eq!(asked(&mut bot)[1..], [said("hello")]);
+        assert!(script_is_over(&bot));
+        assert_eq!(
+            commands::take_refusals(),
+            ["control: tp refused: the region \"Nowhere\" was not found"]
+        );
+    }
+
+    #[test]
+    fn a_spawned_command_of_the_script_refused_at_once_stops_it() {
+        // Scenario "Refused at once" of "Spawn in the script".
+        let (mut bot, _got) = in_place(full(), "spawn sit chair\nsay hello\n");
+        script_lines();
+        assert_eq!(bot.startup_rest(), Ok(true));
+        assert!(asked(&mut bot).is_empty());
+        assert!(script_is_over(&bot));
+        let lines = script_lines();
+        assert!(lines[1].starts_with("startup: line 1 refused: \"chair\""), "{lines:?}");
+    }
+
+    #[test]
+    fn a_setting_command_behind_spawn_is_one_of_the_head() {
+        // Scenario "A setting command behind spawn" of "Spawn in the
+        // script": RLV is on before the first login.
+        let (mut bot, _got) = scripted_with(full(), "spawn rlv mode on\nsay hi\n");
+        assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: on"));
+        assert!(bot.script.waiting());
     }
 
     // ------------------------------- instant messages, groups and dialogs
@@ -7266,6 +7758,17 @@ mod tests {
             assert_eq!(calls(&mut bot), []);
             pay_jane(&mut bot, Interface::Ctl);
             assert_eq!(calls(&mut bot), [Call::Pay(JANE, 10, TRANSACTION_GIFT, String::new())]);
+        }
+
+        #[test]
+        fn a_spawned_payment_is_held_to_the_interface_it_came_through() {
+            // Scenario "The interface it came through" of "Spawn prefix".
+            let mut bot = paying(&[Interface::Xmpp]);
+            let alone = error(&through(&mut bot, Interface::Ctl, false, "pay\t10\tavatar\tJane Doe"));
+            let spawned = error(&through(&mut bot, Interface::Ctl, false, "spawn\tpay\t10\tavatar\tJane Doe"));
+            assert_eq!(spawned, alone);
+            assert!(spawned.contains("`ctl`"), "{spawned}");
+            assert_eq!(calls(&mut bot), []);
         }
 
         #[test]
