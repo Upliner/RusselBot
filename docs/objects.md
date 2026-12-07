@@ -108,7 +108,9 @@ Built:
   place and an `int` in the index's, and a written index read as digits.
 - "Lists" and "Lists the bot keeps" as they stand.
 
-Not built: `float`, and so its order; `channel` as the type of a
+Not built: `lazy<T>` (see "Lazy fields"): a field marked `T? ->
+lazy<T>` in the tables below is a `T?` today; `float`, and so its order;
+`channel` as the type of a
 parameter; a `list<T>` as a
 handler parameter or as an argument of a command; the other enums; casts;
 `$me.state` and `$me.online`; `$nearby`; `state` and `online` of an
@@ -140,6 +142,7 @@ shape and says which code it stands for.
 | `channel` | A chat channel, 32 bits with a sign | `0`, `-5` | `i32` in `events::SentChat`, in `Dialog` |
 | an enum | One of a closed set of names; each set is a type with a name of its own (see "Enums") | `say` | the `name()` of a `Kind` enum |
 | `list<T>` | Values of one type, in order | not written; a list with a name is made with `list` (see "Lists") | `Vec<T>` |
+| `lazy<T>` | A `T` the bot may have to look up first (see "Lazy fields"). Not built | not written | |
 | `any` | A value of any type; the default of a handler parameter | | |
 
 ### Enums
@@ -183,6 +186,56 @@ empty are not null.
 Decided: a firing whose action reads an absent field is given up, with
 a line in the operator log that names the handler and the field. It does not
 send an empty argument and does not stop the handler.
+
+Some fields are absent only because nobody has asked the grid yet. Those
+are to become lazy fields, which the next section describes.
+
+### Lazy fields
+
+Decided, and not built: a field whose value the bot may have to look up
+has the type `lazy<T>`. The value is a `T` that the bot has already, or
+can ask the grid for, or cannot get. A `lazy<T>` has four methods, called
+with `()` at the end of a path, as in `$ev.sender.display_name.quick()`:
+
+| Method | Gives | What it does |
+|---|---|---|
+| `quick()` | `T?` | The value when the bot has it already and no lookup is needed, and null otherwise. It never waits |
+| `get()` | `T?` | Makes the lookup first where one is needed, and waits for its answer. Null when the lookup runs out of time or the grid answers with an error; the failed lookup is then written to the log |
+| `must()` | `T` | As `get()`, but where it cannot give a `T` it terminates the handler's firing: the firing is given up, with a line in the operator log, and the handler stays enabled |
+| `ready()` | `bool` | Whether the value is there without a lookup: true exactly where `quick()` gives a value |
+
+A `lazy<T>` is converted to a `T?` wherever one is asked for, by its
+`get()`: `$ev.sender.display_name` in a test, a pause key or a command
+is `$ev.sender.display_name.get()`. A filter waits for it as an action
+does.
+
+Until the type is built, a field that is to become lazy is written `T? ->
+lazy<T>` in the tables of this document: it is a `T?` today, and reads
+as `quick()` will read, the value when the bot knows it already and null
+otherwise. When the change is built the marks become plain `lazy<T>`.
+
+Marked so far, each with the lookup that stands behind it:
+
+| Field | Marked as | The lookup |
+|---|---|---|
+| `Avatar.name` | `string? -> lazy<string>` | The name lookup by UUID (`names::Names`, up to `msglog::NAME_WAIT`). Ready at once where the grid's message carries the name |
+| `Avatar.display_name` | `string? -> lazy<string>` | The same lookup, which gives both names |
+| `Group.name` | `string? -> lazy<string>` | The group's profile (`ask_group_profile`). Ready at once for the avatar's own groups and where the message names the group |
+| `Experience.name` | `string? -> lazy<string>` | The service that names experiences. Ready on a `request:experience` event, which waits for it |
+| `Object.owner` | `Avatar \| Group ? -> lazy<Avatar \| Group>` | The simulator's answer to who owns an object (`request_object_owner`). Ready where the message carries the owner and on a `request` event, which waits for it |
+| `Sender.name` | `string? -> lazy<string>` | As the member's: an avatar's is lazy, an object's and the grid's are there |
+| `Sender.person` | `Avatar? -> lazy<Avatar>` | Follows `Object.owner` for an object; ready at once for an avatar |
+
+A field of a lazy field's value is reached through the conversion:
+`$ev.sender.owner.name` asks for the owner and then for the owner's name.
+
+Not marked, and to be looked at when each is built: `placement` and
+`distance` of an `Object` and `state` of another `Avatar`, which are
+there once the simulator has described the object or the avatar; and the
+lists the bot keeps, `$friends`, `$groups` and `$nearby.avatars`, which
+read as null until the grid has listed them. A field that is absent
+because the grid's message leaves it out, such as `uuid` of an `Object`
+or of an `Item`, is no lazy field: no lookup gives it.
 
 ### Unions and subtypes
 
@@ -339,7 +392,8 @@ action. `uuid` is the one the login gave. `name` is the name the bot logs
 in with, as the config writes it, so it is there before any lookup;
 `$me` is compared by UUID, and only a test on the text of the name sees
 a difference in letter case from the grid's. `display_name` is present
-when the bot has looked its own avatar up. `$me` is null until the first
+when the bot has looked its own avatar up, and is to become lazy as every
+avatar's is (see "Lazy fields"). `$me` is null until the first
 login has succeeded and stays known when a session ends. The bot is
 asked for it once for each event (`handler::View::me`), and the tests,
 the pause key and the action of that event read that one value, as they
@@ -474,8 +528,8 @@ An avatar other than the bot's own, or the bot's own where an event says so.
 | Field | Type | Notes |
 |---|---|---|
 | `uuid` | `uuid` | |
-| `name` | `string?` | The legacy name, `First Last`. Present at once where the grid's message carries it (instant messages, chat, offers), otherwise after a lookup |
-| `display_name` | `string?` | Present only after a name lookup has answered |
+| `name` | `string? -> lazy<string>` | The legacy name, `First Last`. Present at once where the grid's message carries it (instant messages, chat, offers), otherwise after a lookup |
+| `display_name` | `string? -> lazy<string>` | Present only after a name lookup has answered |
 | `state` | `AvatarState?` | Where the avatar is and how it sits. For later changes, but for what the `state` event carries of the bot's own |
 | `online` | `bool?` | Whether the avatar is online, as far as the bot can tell. For later changes |
 
@@ -489,13 +543,14 @@ lower case, `Resident` for a missing last name.
 
 Decided: an event fires at once and does not wait for the name lookup,
 which answers up to five seconds later (`msglog::NAME_WAIT`). So
-`display_name` is null unless the bot knows the name already. A later
-change is to make the field a `lazy<string>`, which can serve a handler
-that waits for the name as well as one that does not.
+`display_name` is null unless the bot knows the name already. The field
+is to become a `lazy<string>` (see "Lazy fields"), which serves a handler
+that waits for the name, with `get()` or `must()`, as well as one that
+does not, with `quick()`.
 
 Decided: the same holds for `name` where the grid's message does not carry
 it, as with the `party` of a transaction. It is null unless the bot knows
-it already, and becomes a `lazy<string>` in that later change.
+it already, and is to become a `lazy<string>` too.
 
 Decided for `state`:
 
@@ -560,7 +615,7 @@ A scripted object: a prim or linkset in the region, or an attachment.
 |---|---|---|
 | `uuid` | `uuid?` | Absent where the grid does not say which object it was: an object's inventory offer, some instant messages of objects |
 | `name` | `string` | |
-| `owner` | `Avatar \| Group ?` | Present only when the simulator has said who owns the object. Local chat does not say whether a group owns it: on a `chat` event the owner is an `Avatar` of the UUID the simulator gives, a group's among them |
+| `owner` | `Avatar \| Group ? -> lazy<Avatar \| Group>` | Present only when the simulator has said who owns the object. Local chat does not say whether a group owns it: on a `chat` event the owner is an `Avatar` of the UUID the simulator gives, a group's among them |
 | `claimed_owner` | `string?` | The owner's name as the request itself gives it, when the simulator has not confirmed it. For the log; it matches nothing |
 | `placement` | `Placement?` | `hud`, `worn`, `worn_by`, `in_world`; absent when the simulator has not described the object |
 | `distance` | `float?` | Metres from the avatar, when the simulator has described the object |
@@ -581,7 +636,7 @@ to trust it by mistake either.
 | Field | Type | Notes |
 |---|---|---|
 | `uuid` | `uuid` | |
-| `name` | `string?` | Present for the avatar's own groups, and for another once the grid has told it |
+| `name` | `string? -> lazy<string>` | Present for the avatar's own groups, and for another once the grid has told it |
 
 In the code: `messages::Membership`, `grouplog::GroupMessage` (`group`,
 `group_name`), `perms::Ask::Group`.
@@ -603,9 +658,9 @@ In the code: `session::Source::System`.
 | Field | Type | Notes |
 |---|---|---|
 | `kind` | `EntityKind` | `avatar`, `object`, `system` |
-| `name` | `string?` | The member's name |
+| `name` | `string? -> lazy<string>` | The member's name |
 | `uuid` | `uuid?` | The member's UUID; absent for `system` |
-| `person` | `Avatar?` | The avatar that answers for the sender: the avatar itself, or the confirmed avatar owner of an object. Absent for a group's object, an object with no confirmed owner, and `system` |
+| `person` | `Avatar? -> lazy<Avatar>` | The avatar that answers for the sender: the avatar itself, or the confirmed avatar owner of an object. Absent for a group's object, an object with no confirmed owner, and `system` |
 
 `person` is what `perms` means by "an avatar stands for its objects too"
 (`perms::Entry::matches`). A filter on `$ev.sender.person` covers a person
@@ -669,7 +724,7 @@ event carries it: `events::Item`, whose `type` is the field `ty`.
 | Field | Type | Notes |
 |---|---|---|
 | `uuid` | `uuid` | |
-| `name` | `string?` | Present once the grid has told it |
+| `name` | `string? -> lazy<string>` | Present once the grid has told it |
 
 In the code: `perms::Experience`, and `events::Experience` as a
 `request:experience` event carries it.
@@ -767,7 +822,7 @@ built by `events::dialog_shown`.
 | `kind` | `TransactionKind` | `paid`, `unconfirmed`, `failed`, `received`, `spent`: the last word of the event's name |
 | `amount` | `amount` | Up to `payments::MAX_AMOUNT`; the one larger sum the grid can report reads as that maximum |
 | `balance` | `int?` | The balance the grid reported with it; null on `unconfirmed` |
-| `party` | `Avatar \| Group ?` | Who paid or was paid: for a payment to an object, its owner. Null where the record names nobody. An avatar's `name` is null unless the bot knows it already (see "Avatar"); a group's unless it is one of the avatar's groups |
+| `party` | `Avatar \| Group ?` | Who paid or was paid: for a payment to an object, its owner. Null where the record names nobody. An avatar's `name` is null unless the bot knows it already (see "Avatar"); a group's unless it is one of the avatar's groups. Both names are to become lazy (see "Lazy fields"); `party` itself is not, since no lookup gives a party the record does not name |
 | `object` | `Object?` | For a payment of the bot to an object only: `paid`, `failed` or `unconfirmed`. Its `owner` is the `party`, and its `claimed_owner` is null |
 | `text` | `string` | The record's text: the grid's line, with the payer's description |
 | `code` | `int` | The grid's number for the kind of transaction, the record's `type` |
@@ -799,8 +854,34 @@ names.
 
 ## Open questions
 
-None is left here, and nothing in this document is only proposed any
-more. Not designed, and said so where it comes up: `remove`, showing and
-deleting a list, and further lists of the bot's own. Casts and
-`lazy<string>` wait for later changes. `docs/events.md` lists what is
-still open there.
+Not designed, and said so where it comes up: `remove`, showing and
+deleting a list, and further lists of the bot's own. Casts wait for a
+later change. `docs/events.md` lists what is still open there.
+
+Decided for `lazy<T>` (see "Lazy fields"):
+
+- **`must()` ends the firing**, not the handler: the firing for that
+  event is given up with a line in the operator log, as one that reads an
+  absent field is, and the handler stays enabled.
+- **A lazy field waits in a filter as everywhere.** A bare lazy field is
+  `get()` in a test too, and all four methods may be called there. A
+  handler's events are filtered in the order they came, each waiting for
+  its lookups.
+- **`ready()` is true only where `quick()` gives a value.** A lookup that
+  has answered that there is no value leaves it false.
+- **A field read without a method waits from then on.** A handler that
+  reads `$ev.sender.display_name` today finds null where the bot does
+  not know the name; with the conversion it is `get()`, and to keep what
+  it does today it writes `quick()`.
+
+- **A lookup has 5 seconds**, the time the message log gives a name
+  (`msglog::NAME_WAIT`); after that it has failed, as it has when the
+  grid answers with an error or there is no session.
+- **A value is looked up once for an event.** What a lookup gave, or
+  that it failed, holds for every later reading of that event, by any
+  handler. A later event may find the value ready.
+
+Decided: `Object.owner` and `Sender.person` are among the lazy fields.
+A test on `$ev.sender.person`, those of the `perms` short form among
+them, asks the simulator where the owner is not known yet; on a
+`request` event, which waits for the owner before it fires, it is ready.

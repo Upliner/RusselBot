@@ -313,7 +313,9 @@ matches something the bot already does for the operator.
    the message arrives, not when its names are settled up to five seconds
    later. `sender.name` is there, since the message carries it;
    `sender.display_name` is null unless the bot knows it already.
-   `docs/objects.md` says what a later change is to do about it.
+   Such a field is to become a `lazy<T>`, which a handler can wait for
+   or read as it is: `docs/objects.md`, "Lazy fields", has the type and
+   marks every field it is planned for as `T? -> lazy<T>`.
 4. **Live only, unless asked.** A message stored while the avatar was
    offline carries `offline = true`. Today's autoreply does not answer one.
 5. **Not the handlers' own doing.** What a handler's action causes fires no
@@ -432,7 +434,7 @@ handler sees it as chat like any other, after RLV has had it.
 
 | Field | Type | Notes |
 |---|---|---|
-| `group` | `Group` | With the name the bot knows for it: absent for a notice of a group the bot does not list. For a conference, were it built, the session's id with no name |
+| `group` | `Group` | With the name the bot knows for it: absent for a notice of a group the bot does not list, and to become lazy (`docs/objects.md`, "Lazy fields"). For a conference, were it built, the session's id with no name |
 | `sender` | `Avatar?` | Absent where a notice does not give the sender's UUID, or a line names nobody |
 | `text` | `string` | |
 | `subject` | `string?` | On `group:notice`: the notice's subject, absent for a notice without one |
@@ -687,7 +689,9 @@ it pays, or a name the bot has looked up before. Its `display_name` is
 there only when the bot has looked it up before. The `name` of a group
 is there only when the group is one of the avatar's groups. The record
 that is written to the transactions file up to five seconds later has
-the names the lookup found.
+the names the lookup found. These names are among the fields
+`docs/objects.md` marks `string? -> lazy<string>`: once that is built, a
+handler that wants the payer's name waits for it with `get()`.
 
 In the code: `SessionEvent::Money`, `txlog::Transaction`, `txlog::Kind`,
 `events::Money`, `events::money`, `Bot::take_transactions`,
@@ -1674,5 +1678,9 @@ Decided to wait for later changes:
   replaced or dropped;
 - `$me.state` and `$me.online`, and `$nearby` (`docs/objects.md`);
 - text compared without regard to case, and patterns;
-- explicit casts, and `lazy<string>` for the names that come after a
-  lookup (`docs/objects.md`).
+- explicit casts;
+- `lazy<T>`, with `quick()`, `get()`, `must()` and `ready()`, for the
+  fields that come after a lookup. `docs/objects.md`, "Lazy fields",
+  has the type, marks the fields as `T? -> lazy<T>`: the names of an
+  `Avatar`, a `Group` and an `Experience`, the `owner` of an `Object`
+  and `name` and `person` of a `Sender`, and lists what is still open.
