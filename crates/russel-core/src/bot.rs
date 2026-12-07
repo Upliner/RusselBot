@@ -4829,6 +4829,42 @@ mod tests {
     }
 
     #[test]
+    fn a_spawned_scan_friends_or_profile_is_refused_at_once_or_answered_spawned() {
+        // The same scenarios for the commands that look at what the bot
+        // is told bit by bit.
+        use commands::testing::Call;
+        let mut offline = bot(full());
+        let mut bot = among_others(&[]);
+        // An argument `scan` does not take: refused before it waits.
+        let reason = refused(&mut bot, "spawn\tscan\t-x");
+        assert_eq!(reason, refused(&mut bot, "scan\t-x"));
+        assert!(reason.contains("`-x`"), "{reason}");
+        // `friends` between logins.
+        assert_eq!(refused(&mut offline, "spawn\tfriends"), session::NOT_CONNECTED);
+        // `scan avatars` and `profile` by a UUID: spawned, and written
+        // once the look answers them.
+        bot.commands.take_told();
+        let jane = Uuid::from_bytes([1; 16]);
+        assert_eq!(ok(&mut bot, "spawn\tscan\tavatars"), "spawned");
+        assert_eq!(ok(&mut bot, &format!("spawn\tprofile\t{jane}")), "spawned");
+        assert_eq!(asked(&mut bot), [Call::Profile(jane)]);
+        assert_eq!(bot.commands.take_told(), [] as [String; 0]);
+        let profile = profile::Profile {
+            id: jane,
+            ..profile::testing::full()
+        };
+        bot.commands.profile_received(profile);
+        bot.scan_objects(Instant::now() + commands::LOOKUP_LIMIT);
+        assert_eq!(
+            bot.commands.take_told(),
+            [
+                "control: scan avatars: 1 listed; 1 without a name after 10 s".to_string(),
+                format!("control: profile of {jane}"),
+            ]
+        );
+    }
+
+    #[test]
     fn a_spawned_command_is_held_and_exempted_as_itself() {
         // Scenario "The exempt command" of "Spawn prefix".
         use commands::testing::Call;

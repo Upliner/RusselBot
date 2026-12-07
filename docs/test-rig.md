@@ -3294,3 +3294,71 @@ of `detach`; and the link in the Current Outfit folder. All of these are
 unit-tested, each way a wait for a job ends for each of the eleven waits,
 and a lost session at every wait of the seven commands. Nothing of this
 has been tried on Second Life.
+
+## The scans, friends and profiles on the runtime
+
+Run on 2026-12-07 after `scan`, `scan avatars`, `friends` and `profile`
+moved onto the runtime of the bot's own (`move-scan-commands`), with the
+debug build on a fresh simulator started on a pipe. `listen.py 5` logged
+`Rig Owner` in once before the bot did, so that the grid knew the name,
+and `friend.py make` made the friendship for items 218 to 236. `ctl` is
+`rslbot ctl` on the run's own socket. The config was `login_url`, `user`,
+`password`, `region = "Target"`, `position = [128.0, 128.0, 25.0]`,
+`socket = true` and a `[web]` table with `listen`, run with `--verbose`
+for items 771 to 781. The region held the prims of the earlier runs:
+thirteen within 32 m of the bot (among them `Vendor` with its child
+`Buy`, `Garden Seat` described `Sit here`, `Bench PH`, `Button`
+described `Teleporter`, `Sofa`, and a `Relay box` of `Sit Bot`'s) and
+`Far lamp` 86 m away; they stand for the bench, the button, the sofa and
+the lamp of the rows. The bot wore the `Relay` of earlier runs on `Chest`.
+
+Item 782 ran on two more bots, one of this build and one of the commit
+before the change (`336eddc`, built in a worktree of its own), each
+started fresh with no handlers and this startup script, while `listen.py
+1500 at=131,128,25` stood beside the bot and the bot and `Rig Owner` were
+friends:
+
+```toml
+startup = '''
+scan 10
+scan avatars
+friends
+profile "Rig Owner"
+spawn scan 96
+say ready
+'''
+```
+
+| # | Inject | Expected | Result (2026-12-07, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 769 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate move-scan-commands --strict` | All pass; the default build runs the 2639 tests of before and the new ones; no `unsafe` and no new dependency | Pass: 2657 tests pass and 1 is ignored: 126 in `russel-bot`, 1149 in `russel-core` (1131 before; 16 written first against the code as it was, and passing there, 15 in `commands.rs` and 1 in `bot.rs`, and 2 after the move), 779 in `russel-handlers`, 385 in `russel-protocol`, 93 in `russel-web` and 125 in `russel-xmpp`. 108, 126 and 126 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy` (`cargo clippy -p russel-core` alone has the one of `bot.rs` it had before, from the build without the feature `testing`); `Cargo.lock` unchanged |
+| 770 | `git diff` against `336eddc` | No line of a test of before changed in `russel-core`, `russel-handlers`, `russel-web` or `russel-xmpp`; `README.md` and `openspec/specs` untouched | Pass with one line, agreed before it was made: `the_six_commands_end_with_the_session_at_each_of_their_waits` counted one task where `addfriend` waits for its folder and `profile` for the grid's answer, the profile then waiting in a table of its own; `profile` is a task to its end now, and the count is 2. What that test checks of the two commands is unchanged. Otherwise the one change inside the test module of `commands.rs` is the block of new tests at its end, `bot.rs` gains one test and loses no line, and nothing else under `crates/` changed. The test modules were also compared after group 2 of the move with their state at the end of the tests written first: the same |
+| 771 | Items 186 to 191: the first `ctl scan` of the stay, `ctl scan` again; `ctl scan 5`, `ctl scan 200`; `ctl touch <lamp>`, `ctl scan`; `ctl scan -n bench`, `--name "garden s"`, `-d tele`; `ctl scan -o "rig owner"`, `-o <Rig Owner's UUID>`, `-o "Nobody Here"` | As those rows | Pass: the first answered after 3.0 s with the thirteen lines, after one `AgentThrottle`, one `ObjectSelect` and one `ObjectDeselect`, and no avatar; the second in 0.01 s; eight lines within 5 m; `scan distance raised to 200 m` and `Far lamp` at 86.0 after 3.0 s; `touched`, and the bare scan lists the lamp; `Bench PH`, `Garden Seat`, `Button`; thirteen lines twice (all but the bot's own `Relay box`), then nothing, status 0 |
+| 772 | Items 194 and 195: `ctl attach "Bot gear/Radio" "left hand"`, `ctl scan -a`, `ctl scan`, `ctl scan -a -c`; `ctl scan -x`, `-n`, `0`, `10 20` | As those rows | Pass: the radio at `0.0` with `attachment` after 2.3 s, the scan waiting for the properties of what was just attached; not listed without `-a`; with `-a -c` its parts `Volume up` and `Case` too. Status 1 for each of the four, naming the argument, `control: scan refused: ...` in the log, and nothing sent but the `AgentUpdate`s |
+| 773 | Item 196: in `Home` 20 s after a teleport there, `ctl scan 96 &` and at once `ctl tp 128 128 25 Target`; `ctl scan` in `Target` | As that row | Pass: `scanning for objects within 32 m`, `scan distance raised to 96 m`, the teleport, then `control: scan refused: the avatar left the region` and status 1; in `Target` `scan: 13 listed within 32 m` |
+| 774 | Item 197: `kick user Sit Bot bye`, then before the next login `ctl scan`, `scan 96 -s`, `friends`, `scan avatars` and `profile <Rig Owner's UUID>`. After the login, `ctl scan`, the first of the stay, and `kick user Sit Bot bye` half a second later | Status 1, `the avatar is not connected to a region`, each; then the waiting scan refused as the session goes | Pass: the five refusals and their five `refused` lines; `control: scan refused: the session was lost` and status 1, 0.5 s after the scan was given, then `session lost: kicked: bye` |
+| 775 | Item 198: `ctl rlv mode on`, `ctl rlv mode override`, `ctl scan`, `ctl rlv status` | The scan is answered; the mode as on the build before | Pass: the thirteen lines, and `rlv: on`. The row's `rlv: override` still is of 2026-11-21: a scan uses the override up since the restrictions on scans came. The build before (`336eddc`) gives `rlv: on` too |
+| 776 | Items 417 to 421: `ctl scan --of <vendor>`; `-t --of`, `--position --of`; `--of <buy>`; `--of chair`, `20 --of`, `scan avatars --of <vendor>`; the Radio on the left hand, `--of` its item, the bot's own UUID, and the item of `Watch`, which is not attached | As those rows | Pass: `<buy> 1.8 scripted,touch,child ... Rig Owner Buy`; that line twice, the second with `128,128,26`; nothing; the three refusals; `Volume up` and `Case` with `attachment,child`; the radio's root prim and the `Relay`; nothing, status 0 |
+| 777 | Items 218 and 219: the login after `friend.py make`; alone in the region `ctl scan avatars`, `ctl friends`, `ctl profile "Rig Owner"` | As those rows | Pass: `the grid lists 1 friend of the avatar`; nothing; `offline`, named (the name was known from the scans' owners); the profile with `online: no`, `friend: yes` and `born: 2026-11-21`, over UDP (`the simulator has no profile service`) |
+| 778 | Items 220 to 223: `listen.py 900 at=131,128,25`; `ctl scan avatars` twice, `ctl friends`; `scan avatars whisper`, `chat`, `shout`, `50`, `2`; `ctl profile "Rig Owner"`, `ctl profile <its UUID>`; `ctl profile Nobody Here` | As those rows | Pass: `3.3 131,128,26 Rig Owner Rig Owner` twice in 0.01 s; `online`; listed by the first four, not by `2`; both profiles with `online: yes`, `friend: yes` in 0.26 s, three `AvatarPropertiesRequest` in all for the three profiles of items 777 and 778; `the grid knows no avatar named "Nobody Here"` with no request |
+| 779 | Item 225: stop `listen.py`; `ctl friends`; `ctl scan avatars` | As that row | Pass: `offline` once `OfflineNotification` came, 58 s after the helper was killed without logging out; gone from `scan avatars` 3 s after that, with the `KillObject` |
+| 780 | Items 227 to 229 and 232: `@shownames=n`, `scan avatars`, `scan 3`, `scan -o "Rig Owner"`; `@shownames:<Rig Owner>=add` and the same three; `@clear`, `@shownearby=n`, `scan avatars chat`; `@clear`, `@showminimap=n`, `scan avatars`; `@clear`, `@shownearby=n,shownames=n`, `rlv mode override`, `scan avatars`, `rlv status`, `scan avatars` | As those rows | Pass: `? 3.3 131,128,26 ? ?`, the objects with `?` owners, `-o` refused naming `shownames`; `Rig Owner` in full in both scans, `-o` still refused; refused naming `shownearby`; `?` as the position, the names kept; listed in full, `rlv: on`, refused naming `shownearby` |
+| 781 | Item 236: `friend.py end`; `ctl friends`; `ctl profile "Rig Owner"` | As that row | Pass: `... ended the friendship with the avatar`; nothing; `friend: no` (and `online: yes`, as in that row) |
+| 782 | The script above on a bot of this build and on one of the build before | The same lines of `control:` and `startup:` in the same order | Pass: the same 20 lines on both: each line given and answered, `control: scan 10: 13 listed within 10 m`, `scan avatars: 1 listed`, `friends: 1 listed, 1 online`, `profile of Rig Owner <...>`, `line 5 answered: spawned`, `said on channel 0: ready`, `the script is done`, and then `control: scan 96: 14 listed within 96 m` |
+| 783 | Once a first `ctl scan` of the stay is answered, `ctl scan`, `ctl scan avatars`, `ctl friends` and `ctl profile "Rig Owner"` sent at the same moment | Each answered with its own answer; one line each in the log | Pass: the thirteen lines, `Rig Owner` at 3.3, `online`, the profile; `control: scan`, `scan avatars`, `friends` and `profile of` once each, all in one second |
+| 784 | The page of the web interface open on its Local chat tab for a minute, then on its IM tab for a minute | The page's own `scan avatars` and `friends` are answered, and the log has no line for them | Pass: ten commands of the page's own on Local chat, answered with `Rig Owner`'s line, and two on IM, answered with the friend `online`; nothing in the log in those two minutes. The page was in a hidden pane of the browser, as a background page |
+
+The rig was left as it was before: the Radio taken off again, and no
+friendship between the bot and `Rig Owner`.
+
+Not covered on this rig: a simulator that does not settle or gives no
+properties within the thirty seconds; a name service that does not
+answer; a grid that does not answer for a profile; a session lost while
+a `scan avatars`, a `friends` or a `profile` waits (the object scan's is
+item 774; the other three are answered at their first look on this rig,
+before a kick can come); and a handler's command of the four, which
+nothing gives today. All of these are unit-tested: each of the four
+ended by a lost session before its first look and after one, `profile`
+at the search for its name too, the order in which one look answers and
+one call refuses the four kinds, and what a handler's and the page's
+commands write. Nothing of this has been tried on Second Life.

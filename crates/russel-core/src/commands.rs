@@ -23,6 +23,7 @@ use russel_protocol::session::{InventoryOffer, Look, Placement, Thing, Touch, AT
 use russel_protocol::udp::messages::Click;
 use russel_protocol::udp::messages::{Vector3, MAX_TEXT};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -506,51 +507,43 @@ pub trait Grid {
     fn take_up_session(&mut self, group: Uuid) -> bool;
 }
 
-/// A `scan` command waiting for the simulator to describe and name the
-/// objects around the avatar.
-struct Scanning {
+/// What an object scan asked for, which its task and its looks share.
+struct ObjectScan {
     query: Query,
     /// How far it lists, in metres.
     distance: f32,
     /// The vision limit it was cut to, when it was.
     cut: Option<f32>,
-    /// Whose command it is: the restrictions it is held to at answer time.
-    origin: Origin,
     /// Its arguments, for the operator log.
     args: String,
-    reply: Sender<Response>,
     /// When it is answered with what is known.
     deadline: Instant,
 }
 
-/// A `scan avatars` command waiting for the simulator's list of the
-/// avatars in the region and for their names.
-struct AvatarScan {
-    /// How far it lists, in metres; everyone in the region when left out.
-    distance: Option<f32>,
-    /// Its arguments, for the operator log.
-    args: String,
-    origin: Origin,
-    reply: Sender<Response>,
-    /// When it is answered with what is known.
-    deadline: Instant,
+/// How the wait of a command that looks at what the bot is told bit by
+/// bit (`scan`, `scan avatars`, `friends`, `profile`) ended.
+enum Turn<T = ()> {
+    /// It is the command's turn to look, with what its entry held.
+    Look(T),
+    /// The command is over, for this reason: the avatar left the region,
+    /// the session was lost, the grid has no profile.
+    Ended(String),
 }
 
-/// A `friends` command waiting for its friends' names.
-struct FriendsWait {
-    origin: Origin,
-    reply: Sender<Response>,
-    deadline: Instant,
+/// Puts a wait for the next turn into `table`, and gives it.
+fn next_turn<T>(table: &mut Vec<rt::Sender<Turn<T>>>) -> rt::Receiver<Turn<T>> {
+    let (end, wait) = rt::oneshot();
+    table.push(end);
+    wait
 }
 
-/// A `profile` command waiting for the grid's answer and the names.
+/// A `profile` that waits as a task for its next turn to look: its
+/// avatar, the profile the grid sent for it meanwhile, and the sender of
+/// its wait.
 struct ProfileWait {
     id: Uuid,
-    /// The name it was resolved by, if it was.
-    name: String,
     profile: Option<Profile>,
-    reply: Sender<Response>,
-    deadline: Instant,
+    end: rt::Sender<Turn<Option<Profile>>>,
 }
 
 /// How long a `scan` waits for the simulator before it lists what it knows.
@@ -812,8 +805,8 @@ enum Restore {
 ///
 /// A command that waits is a task of the runtime (`tasks`), or one that
 /// has not moved yet, parked in a table of its own until what it waits
-/// for comes: the listings, the payments, the groups, the requests. The
-/// entry points that end a wait drive the tasks.
+/// for comes: `touch`, the payments, the groups, the requests. The entry
+/// points that end a wait drive the tasks.
 pub struct Commands {
     /// The channel `//` stands for.
     last_channel: i32,
@@ -866,13 +859,16 @@ pub struct Commands {
     /// The commands that wait as tasks of the runtime: `tp` and `sit`,
     /// and what waits for the end of a teleport; the commands that name
     /// an avatar, `im`, `requesttp`, `sendtp`, `addfriend`, `profile` and
-    /// `group invite`, which wait for it in `lookups`, `addfriend` for its
-    /// folder in `folders` too, and `profile` until it waits in
-    /// `profiles`; and the commands that ask the inventory, `inventory`,
-    /// `attach`, `wear`, `detach`, `anim`, `sound` and `tplm`, which wait
-    /// for their jobs in `jobs`, `attach` and `wear` of an object for it
-    /// to show in `attaching`, `detach` for its objects to go in
-    /// `detaching`, and `tplm` for its teleport in `teleport`.
+    /// `group invite`, which wait for it in `lookups`, and `addfriend` for
+    /// its folder in `folders` too; the commands that ask the inventory,
+    /// `inventory`, `attach`, `wear`, `detach`, `anim`, `sound` and
+    /// `tplm`, which wait for their jobs in `jobs`, `attach` and `wear` of
+    /// an object for it to show in `attaching`, `detach` for its objects
+    /// to go in `detaching`, and `tplm` for its teleport in `teleport`;
+    /// and the commands that look at what the bot is told bit by bit,
+    /// `scan`, `scan avatars`, `friends` and `profile`, which wait for
+    /// their turns in `scanning`, `avatar_scans`, `friend_lists` and
+    /// `profiles`.
     tasks: Vec<Task>,
     mailbox: rt::Mailbox<ForCommands>,
     /// The tasks are being driven: a call that would drive them in the
@@ -883,15 +879,17 @@ pub struct Commands {
     /// `touch` commands waiting for their object to be described before
     /// the restrictions decide them.
     looking: Vec<Looking>,
-    /// `scan` commands waiting for the simulator, and when they are next
-    /// looked at.
-    scanning: Vec<Scanning>,
-    scan_poll: Option<Instant>,
-    /// `scan avatars`, `friends` and `profile` commands waiting; looked at
-    /// with the scans.
-    avatar_scans: Vec<AvatarScan>,
-    friend_lists: Vec<FriendsWait>,
+    /// The object scans, the `scan avatars` and the `friends` that wait
+    /// as tasks for their next turn to look, each table in the order its
+    /// commands began to wait.
+    scanning: Vec<rt::Sender<Turn>>,
+    avatar_scans: Vec<rt::Sender<Turn>>,
+    friend_lists: Vec<rt::Sender<Turn>>,
+    /// The `profile` commands that wait so, with their avatars and the
+    /// profiles that have come for them.
     profiles: Vec<ProfileWait>,
+    /// When the commands that wait for a turn next look.
+    scan_poll: Option<Instant>,
     /// The names of the avatars the listings name: owners of scanned
     /// objects, avatars in the region, friends, profiles. `None` for one
     /// the name service did not name. Kept from listing to listing when
@@ -1193,8 +1191,8 @@ impl Commands {
                     .map(|()| self.begin_task(sendtp(self.mailbox.cx(), origin, to, message, reply.clone()))),
                 Request::Tplm(landmark) => Ok(self.begin_task(tplm(self.mailbox.cx(), origin, landmark, reply.clone()))),
                 Request::Touch(object, click) => self.touch(&object, click, &reply, grid.as_deref_mut(), now),
-                Request::Scan(args) => self.scan(&args, &reply, grid.as_deref_mut(), now),
-                Request::Friends => self.friends(&reply, grid.as_deref_mut(), now),
+                Request::Scan(args) => Ok(self.begin_task(scan(self.mailbox.cx(), origin, args, reply.clone()))),
+                Request::Friends => Ok(self.begin_task(friends(self.mailbox.cx(), origin, reply.clone()))),
                 Request::Profile(avatar) => Ok(self.begin_task(profile(self.mailbox.cx(), origin, avatar, reply.clone()))),
                 Request::Persist { .. }
                 | Request::Home
@@ -1529,17 +1527,22 @@ impl Commands {
         }
     }
 
-    /// `scan`: lists the objects around the avatar once the simulator
-    /// has described and named them (see `scans_due`).
-    fn scan<G: Grid>(&mut self, args: &[String], reply: &Sender<Response>, grid: Option<&mut G>, now: Instant) -> Result<Done, String> {
-        let mut query = match scan::Command::parse(args)? {
-            scan::Command::Objects(query) => query,
-            scan::Command::Avatars(distance) => return self.scan_avatars(distance, args, reply, grid, now),
-        };
+    /// The first round trip of an object scan of `origin` for `query`,
+    /// given as `args`: the grid, the owner filter under hidden names, the
+    /// `--of` of a hidden avatar and of an attached item, the limit of
+    /// what the avatar sees and the distance the simulator is asked to
+    /// describe; then the wait for its first turn, with what it asked for.
+    fn start_object_scan(
+        &mut self,
+        origin: Origin,
+        (mut query, args): (Query, String),
+        grid: Option<&mut (dyn Grid + '_)>,
+        now: Instant,
+    ) -> Result<(ObjectScan, rt::Receiver<Turn>), String> {
         let grid = grid.ok_or(NOT_CONNECTED)?;
-        let limits = self.limits(&*grid);
+        let limits = origin.limits(grid.restrictions());
         if let (Some(_), Some(refusal)) = (&query.owner, limits.names_hidden()) {
-            return Err(self.refused(refusal));
+            return Err(origin.refused(refusal));
         }
         if let Some(of) = query.of {
             let own = grid.own_id();
@@ -1548,7 +1551,7 @@ impl Commands {
             } else if grid.avatars().iter().any(|seen| seen.id == of) {
                 // What a hidden avatar wears would tell where it is.
                 if let Some(refusal) = limits.hidden_by(of) {
-                    return Err(self.refused(refusal));
+                    return Err(origin.refused(refusal));
                 }
             } else if grid.thing(of).placement == Placement::Unknown {
                 // Where no object has this UUID, an inventory item that is
@@ -1567,54 +1570,206 @@ impl Commands {
         };
         let reach = grid.reach(asked, now)?;
         let cut = vision.filter(|vision| query.distance.unwrap_or(reach) > *vision);
-        self.scanning.push(Scanning {
+        let scan = ObjectScan {
             query,
             distance: cut.map_or(reach, |vision| reach.min(vision)),
             cut,
-            origin: self.origin,
-            args: args.join(" "),
-            reply: reply.clone(),
+            args,
             deadline: now + SCAN_LIMIT,
-        });
+        };
         self.scan_poll = Some(now);
-        Ok(Done::Parked)
+        Ok((scan, next_turn(&mut self.scanning)))
     }
 
-    /// `scan avatars`: lists the avatars in the region once the simulator
-    /// has said who is there and they are named (see `scans_due`). It asks
-    /// the simulator nothing.
-    fn scan_avatars<G: Grid>(
+    /// A look of an object scan of `origin`: asks the simulator for the
+    /// properties its listing lacks and the name service for the owners,
+    /// and answers it once the surroundings have settled and all is named,
+    /// or once its time is up, with what is known, by the restrictions in
+    /// force now; or gives the wait for its next turn.
+    fn look_objects(
         &mut self,
-        distance: Option<f32>,
-        args: &[String],
+        origin: Origin,
+        scan: &ObjectScan,
+        grid: Option<&mut (dyn Grid + '_)>,
         reply: &Sender<Response>,
-        grid: Option<&mut G>,
         now: Instant,
-    ) -> Result<Done, String> {
+    ) -> Option<rt::Receiver<Turn>> {
+        let Some(grid) = grid else {
+            refuse(origin.tag(), "scan", reply, NOT_CONNECTED.to_string());
+            return None;
+        };
+        let sightings = grid.sightings();
+        let settled = now >= grid.settled_at();
+        let own = grid.own_id();
+        let reachable: Vec<&Sighting> = sightings.iter().filter(|s| scan.query.reachable(s, scan.distance)).collect();
+        let unnamed: Vec<u32> = reachable.iter().filter(|s| s.properties.is_none()).map(|s| s.local_id).collect();
+        grid.ask_properties(&unnamed, now);
+        let limits = origin.limits(grid.restrictions());
+        let hides = |owner: &Uuid| *owner != own && limits.hides(*owner);
+        let mut nameless = 0;
+        let mut hidden = HashSet::new();
+        for owner in reachable.iter().filter_map(|s| scan.query.owner_wanted(s)) {
+            if hides(&owner) {
+                hidden.insert(owner);
+            } else if !self.named(owner) {
+                nameless += 1;
+            }
+        }
+        let complete = settled && unnamed.is_empty() && nameless == 0;
+        if !complete && now < scan.deadline {
+            return Some(next_turn(&mut self.scanning));
+        }
+        // Owners the name filter left out may be hidden too.
+        let owned = reachable.iter().filter_map(|s| s.properties.as_ref()).map(scan::owner);
+        hidden.extend(owned.filter(|(owner, group)| !group && hides(owner)).map(|(owner, _)| owner));
+        let legacy = self.legacy_names();
+        let listed: Vec<Sighting> = reachable.into_iter().filter(|s| scan.query.matches(s, &legacy)).cloned().collect();
+        let count = listed.len();
+        let short = match complete {
+            true => String::new(),
+            false => format!(
+                "; the simulator did not finish in {} s: {} without properties, {nameless} without an owner's name",
+                SCAN_LIMIT.as_secs(),
+                unnamed.len()
+            ),
+        };
+        let given = if scan.args.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", scan.args)
+        };
+        let cut = match scan.cut {
+            Some(vision) => format!(", cut to {vision} m by camdrawmax"),
+            None => String::new(),
+        };
+        self.tell(format!(
+            "{}: scan{given}: {count} listed within {} m{cut}{short}",
+            origin.tag(),
+            scan.distance
+        ));
+        // The client may have gone away; the scan is done either way.
+        let text = scan::listing_with(listed, &legacy, &hidden, scan.query.position);
+        let _ = reply.send(Response::Ok(text));
+        None
+    }
+
+    /// The first round trip of a `scan avatars` of `origin`: the grid and
+    /// the restriction on who is near; then the wait for its first turn,
+    /// with its deadline.
+    fn start_avatar_scan(
+        &mut self,
+        origin: Origin,
+        grid: Option<&mut (dyn Grid + '_)>,
+        now: Instant,
+    ) -> Result<(Instant, rt::Receiver<Turn>), String> {
         let grid = grid.ok_or(NOT_CONNECTED)?;
         grid.present()?;
-        self.limits(&*grid).nearby().map_err(|refusal| self.refused(refusal))?;
-        self.avatar_scans.push(AvatarScan {
-            distance,
-            args: args.join(" "),
-            origin: self.origin,
-            reply: reply.clone(),
-            deadline: now + LOOKUP_LIMIT,
-        });
+        let nearby = origin.limits(grid.restrictions()).nearby();
+        nearby.map_err(|refusal| origin.refused(refusal))?;
         self.scan_poll = Some(now);
-        Ok(Done::Parked)
+        Ok((now + LOOKUP_LIMIT, next_turn(&mut self.avatar_scans)))
     }
 
-    /// `friends`: lists the avatar's friends once they are named.
-    fn friends<G: Grid>(&mut self, reply: &Sender<Response>, grid: Option<&mut G>, now: Instant) -> Result<Done, String> {
+    /// A look of a `scan avatars` of `origin` that lists as far as
+    /// `distance`, given as `args`: answers it once the simulator has said
+    /// who is in the region and they are named, or once it is `deadline`,
+    /// by the restrictions in force now; or gives the wait for its next
+    /// turn. It is refused as not connected when the avatar has no place.
+    fn look_avatars(
+        &mut self,
+        origin: Origin,
+        grid: Option<&mut (dyn Grid + '_)>,
+        (distance, args): (Option<f32>, &str),
+        deadline: Instant,
+        reply: &Sender<Response>,
+        now: Instant,
+    ) -> Option<rt::Receiver<Turn>> {
+        let Some((grid, from)) = grid.and_then(|grid| grid.position().map(|from| (grid, from))) else {
+            refuse_from(origin, "scan", reply, NOT_CONNECTED.to_string());
+            return None;
+        };
+        let known = grid.avatars_known();
+        let limits = origin.limits(grid.restrictions());
+        let mut listed: Vec<Seen> = grid
+            .avatars()
+            .into_iter()
+            .filter(|seen| distance.is_none_or(|distance| seen.within(from, distance)))
+            .collect();
+        let mut nameless = 0;
+        for seen in &mut listed {
+            seen.hidden = limits.hides(seen.id);
+            if !seen.hidden && !self.named(seen.id) {
+                nameless += 1;
+            }
+        }
+        let complete = known && nameless == 0;
+        if !complete && now < deadline {
+            return Some(next_turn(&mut self.avatar_scans));
+        }
+        let given = match args.is_empty() {
+            true => String::new(),
+            false => format!(" {args}"),
+        };
+        let short = match complete {
+            true => String::new(),
+            false if !known => format!("; the simulator did not list the region's avatars in {} s", LOOKUP_LIMIT.as_secs()),
+            false => format!("; {nameless} without a name after {} s", LOOKUP_LIMIT.as_secs()),
+        };
+        if !origin.quiet() {
+            self.tell(format!("{}: scan{given}: {} listed{short}", origin.tag(), listed.len()));
+        }
+        let text = avatars::listing(&listed, from, &self.owners, limits.minimap());
+        // The client may have gone away; the scan is done either way.
+        let _ = reply.send(Response::Ok(text));
+        None
+    }
+
+    /// The first round trip of `friends`: the grid; then the wait for its
+    /// first turn, with its deadline.
+    fn start_friends(&mut self, grid: Option<&mut (dyn Grid + '_)>, now: Instant) -> Result<(Instant, rt::Receiver<Turn>), String> {
         grid.ok_or(NOT_CONNECTED)?.present()?;
-        self.friend_lists.push(FriendsWait {
-            origin: self.origin,
-            reply: reply.clone(),
-            deadline: now + LOOKUP_LIMIT,
-        });
         self.scan_poll = Some(now);
-        Ok(Done::Parked)
+        Ok((now + LOOKUP_LIMIT, next_turn(&mut self.friend_lists)))
+    }
+
+    /// A look of a `friends` of `origin`: answers it once its friends are
+    /// all named, or once it is `deadline`; or gives the wait for its next
+    /// turn.
+    fn look_friends(
+        &mut self,
+        origin: Origin,
+        grid: Option<&mut (dyn Grid + '_)>,
+        deadline: Instant,
+        reply: &Sender<Response>,
+        now: Instant,
+    ) -> Option<rt::Receiver<Turn>> {
+        let Some(grid) = grid else {
+            refuse_from(origin, "friends", reply, NOT_CONNECTED.to_string());
+            return None;
+        };
+        let friends = grid.friends().clone();
+        let mut nameless = 0;
+        for id in friends.ids() {
+            if !self.named(id) {
+                nameless += 1;
+            }
+        }
+        if nameless > 0 && now < deadline {
+            return Some(next_turn(&mut self.friend_lists));
+        }
+        let short = match nameless {
+            0 => String::new(),
+            _ => format!("; {nameless} without a name after {} s", LOOKUP_LIMIT.as_secs()),
+        };
+        if !origin.quiet() {
+            self.tell(format!(
+                "{CONTROL}: friends: {} listed, {} online{short}",
+                friends.len(),
+                friends.online_count()
+            ));
+        }
+        let _ = reply.send(Response::Ok(crate::friends::listing(&friends, &self.owners)));
+        None
     }
 
     /// Whether the name of `id` is known, or known to be unknown; if not,
@@ -1635,10 +1790,13 @@ impl Commands {
         self.owners.iter().map(|(id, names)| (*id, legacy(names))).collect()
     }
 
-    /// Looks at the `scan` commands that wait: asks the simulator for the
-    /// properties their listings lack and the name service for the owners,
-    /// and answers those whose surroundings have settled and are all named,
-    /// or whose time is up, with what is known.
+    /// The poll of the commands that look at what the bot is told bit by
+    /// bit: when a look is due, gives every `scan`, `scan avatars`,
+    /// `friends` and `profile` that waits its turn, in that order, one at
+    /// a time, and drives the tasks with `grid` after each. A command that
+    /// looks asks for what it lacks, and is answered once it is complete
+    /// or its time is up, or waits for its next turn, a quarter of a
+    /// second later.
     pub fn scans_due<G: Grid>(&mut self, grid: Option<&mut G>, now: Instant) {
         // Without a session `session_lost` has answered them.
         let (Some(grid), Some(at)) = (grid, self.scan_poll) else {
@@ -1647,64 +1805,20 @@ impl Commands {
         if now < at {
             return;
         }
-        let sightings = grid.sightings();
-        let settled = now >= grid.settled_at();
-        let own = grid.own_id();
-        for scan in std::mem::take(&mut self.scanning) {
-            let reachable: Vec<&Sighting> = sightings.iter().filter(|s| scan.query.reachable(s, scan.distance)).collect();
-            let unnamed: Vec<u32> = reachable.iter().filter(|s| s.properties.is_none()).map(|s| s.local_id).collect();
-            grid.ask_properties(&unnamed, now);
-            let limits = scan.origin.limits(grid.restrictions());
-            let hides = |owner: &Uuid| *owner != own && limits.hides(*owner);
-            let mut nameless = 0;
-            let mut hidden = HashSet::new();
-            for owner in reachable.iter().filter_map(|s| scan.query.owner_wanted(s)) {
-                if hides(&owner) {
-                    hidden.insert(owner);
-                } else if !self.named(owner) {
-                    nameless += 1;
-                }
-            }
-            let complete = settled && unnamed.is_empty() && nameless == 0;
-            if !complete && now < scan.deadline {
-                self.scanning.push(scan);
-                continue;
-            }
-            // Owners the name filter left out may be hidden too.
-            let owned = reachable.iter().filter_map(|s| s.properties.as_ref()).map(scan::owner);
-            hidden.extend(owned.filter(|(owner, group)| !group && hides(owner)).map(|(owner, _)| owner));
-            let legacy = self.legacy_names();
-            let listed: Vec<Sighting> = reachable.into_iter().filter(|s| scan.query.matches(s, &legacy)).cloned().collect();
-            let count = listed.len();
-            let short = match complete {
-                true => String::new(),
-                false => format!(
-                    "; the simulator did not finish in {} s: {} without properties, {nameless} without an owner's name",
-                    SCAN_LIMIT.as_secs(),
-                    unnamed.len()
-                ),
-            };
-            let given = if scan.args.is_empty() {
-                String::new()
-            } else {
-                format!(" {}", scan.args)
-            };
-            let cut = match scan.cut {
-                Some(vision) => format!(", cut to {vision} m by camdrawmax"),
-                None => String::new(),
-            };
-            self.tell(format!(
-                "{}: scan{given}: {count} listed within {} m{cut}{short}",
-                scan.origin.tag(),
-                scan.distance
-            ));
-            // The client may have gone away; the scan is done either way.
-            let text = scan::listing_with(listed, &legacy, &hidden, scan.query.position);
-            let _ = scan.reply.send(Response::Ok(text));
+        // The waits for a turn, one at a time: what each command does with
+        // it comes before the next command's.
+        for end in std::mem::take(&mut self.scanning) {
+            self.give_turn(end, (), &mut *grid, now);
         }
-        self.avatar_scans_due(grid, now);
-        self.friends_due(grid, now);
-        self.profiles_due(grid, now);
+        for end in std::mem::take(&mut self.avatar_scans) {
+            self.give_turn(end, (), &mut *grid, now);
+        }
+        for end in std::mem::take(&mut self.friend_lists) {
+            self.give_turn(end, (), &mut *grid, now);
+        }
+        for wait in std::mem::take(&mut self.profiles) {
+            self.give_turn(wait.end, wait.profile, &mut *grid, now);
+        }
         let waiting =
             !self.scanning.is_empty() || !self.avatar_scans.is_empty() || !self.friend_lists.is_empty() || !self.profiles.is_empty();
         self.scan_poll = waiting.then(|| now + SCAN_POLL);
@@ -1714,116 +1828,6 @@ impl Commands {
             self.owners.retain(|_, name| name.is_some());
             if self.owners.len() > MAX_OWNER_NAMES {
                 self.owners.clear();
-            }
-        }
-    }
-
-    /// Answers the `scan avatars` commands whose list and names are there,
-    /// or whose time is up.
-    fn avatar_scans_due<G: Grid>(&mut self, grid: &mut G, now: Instant) {
-        if self.avatar_scans.is_empty() {
-            return;
-        }
-        let Some(from) = grid.position() else {
-            return self.fail_avatar_scans(NOT_CONNECTED);
-        };
-        let known = grid.avatars_known();
-        let everyone = grid.avatars();
-        for scan in std::mem::take(&mut self.avatar_scans) {
-            let limits = scan.origin.limits(grid.restrictions());
-            let mut listed: Vec<Seen> = everyone
-                .iter()
-                .filter(|seen| scan.distance.is_none_or(|distance| seen.within(from, distance)))
-                .cloned()
-                .collect();
-            let mut nameless = 0;
-            for seen in &mut listed {
-                seen.hidden = limits.hides(seen.id);
-                if !seen.hidden && !self.named(seen.id) {
-                    nameless += 1;
-                }
-            }
-            let complete = known && nameless == 0;
-            if !complete && now < scan.deadline {
-                self.avatar_scans.push(scan);
-                continue;
-            }
-            let given = match scan.args.is_empty() {
-                true => String::new(),
-                false => format!(" {}", scan.args),
-            };
-            let short = match complete {
-                true => String::new(),
-                false if !known => format!("; the simulator did not list the region's avatars in {} s", LOOKUP_LIMIT.as_secs()),
-                false => format!("; {nameless} without a name after {} s", LOOKUP_LIMIT.as_secs()),
-            };
-            if !scan.origin.quiet() {
-                self.tell(format!("{}: scan{given}: {} listed{short}", scan.origin.tag(), listed.len()));
-            }
-            let text = avatars::listing(&listed, from, &self.owners, limits.minimap());
-            let _ = scan.reply.send(Response::Ok(text));
-        }
-    }
-
-    /// Answers the `friends` commands whose friends are all named, or
-    /// whose time is up.
-    fn friends_due<G: Grid>(&mut self, grid: &mut G, now: Instant) {
-        if self.friend_lists.is_empty() {
-            return;
-        }
-        let friends = grid.friends().clone();
-        let mut nameless = 0;
-        for id in friends.ids() {
-            if !self.named(id) {
-                nameless += 1;
-            }
-        }
-        for wait in std::mem::take(&mut self.friend_lists) {
-            if nameless > 0 && now < wait.deadline {
-                self.friend_lists.push(wait);
-                continue;
-            }
-            let short = match nameless {
-                0 => String::new(),
-                _ => format!("; {nameless} without a name after {} s", LOOKUP_LIMIT.as_secs()),
-            };
-            if !wait.origin.quiet() {
-                self.tell(format!(
-                    "{CONTROL}: friends: {} listed, {} online{short}",
-                    friends.len(),
-                    friends.online_count()
-                ));
-            }
-            let _ = wait.reply.send(Response::Ok(crate::friends::listing(&friends, &self.owners)));
-        }
-    }
-
-    /// Answers the `profile` commands whose profile has come and whose
-    /// names are known, and those whose time is up.
-    fn profiles_due<G: Grid>(&mut self, grid: &mut G, now: Instant) {
-        for wait in std::mem::take(&mut self.profiles) {
-            let named = self.owners.contains_key(&wait.id);
-            let late = now >= wait.deadline;
-            let who = match self.owners.get(&wait.id) {
-                Some(Some(names)) => whom(wait.id, &names.legacy),
-                _ => whom(wait.id, &wait.name),
-            };
-            match &wait.profile {
-                Some(profile) if named || late => {
-                    let names = self.owners.get(&wait.id).and_then(Option::as_ref);
-                    let friends = grid.friends();
-                    let text = crate::profile::text(profile, names, friends.is_friend(wait.id), friends.sees_online(wait.id));
-                    self.tell(format!("{CONTROL}: profile of {who}"));
-                    let _ = wait.reply.send(Response::Ok(Some(text)));
-                }
-                None if late => {
-                    let reason = format!(
-                        "the grid did not answer for the profile of {who} within {} s",
-                        LOOKUP_LIMIT.as_secs()
-                    );
-                    refuse(CONTROL, "profile", &wait.reply, reason);
-                }
-                _ => self.profiles.push(wait),
             }
         }
     }
@@ -1846,25 +1850,34 @@ impl Commands {
             .partition(|wait| wait.id == id && wait.profile.is_none());
         self.profiles = waiting;
         for wait in failed {
-            refuse(CONTROL, "profile", &wait.reply, reason.to_string());
+            self.end_turn(wait.end, reason);
         }
     }
 
-    /// Answers the `scan avatars` commands that wait with an error.
-    fn fail_avatar_scans(&mut self, reason: &str) {
-        for scan in std::mem::take(&mut self.avatar_scans) {
-            refuse_from(scan.origin, "scan", &scan.reply, reason.to_string());
-        }
+    /// Gives a command that waits for its turn the turn, with what its
+    /// entry held, and lets it look.
+    fn give_turn<T, G: Grid>(&mut self, end: rt::Sender<Turn<T>>, held: T, grid: &mut G, now: Instant) {
+        let _ = end.send(Turn::Look(held));
+        self.run(Some(grid), now);
     }
 
-    /// Answers the `scan` commands that wait with an error.
+    /// Ends the wait of a command that waits for its turn, for `reason`.
+    fn end_turn<T>(&mut self, end: rt::Sender<Turn<T>>, reason: &str) {
+        let _ = end.send(Turn::Ended(reason.to_string()));
+        self.drive(None, None);
+    }
+
+    /// Ends the `scan`, `scan avatars` and `profile` commands that wait,
+    /// with an error, in that order and one at a time.
     fn fail_scans(&mut self, reason: &str) {
-        for scan in std::mem::take(&mut self.scanning) {
-            refuse(scan.origin.tag(), "scan", &scan.reply, reason.to_string());
+        for end in std::mem::take(&mut self.scanning) {
+            self.end_turn(end, reason);
         }
-        self.fail_avatar_scans(reason);
+        for end in std::mem::take(&mut self.avatar_scans) {
+            self.end_turn(end, reason);
+        }
         for wait in std::mem::take(&mut self.profiles) {
-            refuse(CONTROL, "profile", &wait.reply, reason.to_string());
+            self.end_turn(wait.end, reason);
         }
         if self.friend_lists.is_empty() {
             self.scan_poll = None;
@@ -2720,26 +2733,68 @@ impl Commands {
     }
 
     /// `profile` once its avatar is known: asks the grid for the profile
-    /// and the names, and waits with the listings for them.
-    fn profile_of(
+    /// and the name service for the names, and gives the wait for its
+    /// first turn.
+    fn ask_for_profile(
         &mut self,
         grid: Option<&mut (dyn Grid + '_)>,
         id: Uuid,
-        name: String,
-        reply: Sender<Response>,
         now: Instant,
-    ) -> Result<Done, String> {
+    ) -> Result<rt::Receiver<Turn<Option<Profile>>>, String> {
         grid.ok_or(NOT_CONNECTED)?.ask_profile(id, now)?;
         self.named(id);
-        self.profiles.push(ProfileWait {
-            id,
-            name,
-            profile: None,
-            reply,
-            deadline: now + LOOKUP_LIMIT,
-        });
+        let (end, wait) = rt::oneshot();
+        self.profiles.push(ProfileWait { id, profile: None, end });
         self.scan_poll = Some(now);
-        Ok(Done::Parked)
+        Ok(wait)
+    }
+
+    /// A look of a `profile` of the avatar `id`, resolved by `name`, with
+    /// the profile that has come: answers it once the names are known or
+    /// its time is up, refuses it when its time is up without a profile;
+    /// or gives the wait for its next turn, with the profile kept.
+    fn look_profile(
+        &mut self,
+        (id, name): (Uuid, &str),
+        profile: Option<Profile>,
+        grid: Option<&mut (dyn Grid + '_)>,
+        deadline: Instant,
+        reply: &Sender<Response>,
+        now: Instant,
+    ) -> Option<rt::Receiver<Turn<Option<Profile>>>> {
+        let Some(grid) = grid else {
+            refuse(CONTROL, "profile", reply, NOT_CONNECTED.to_string());
+            return None;
+        };
+        let named = self.owners.contains_key(&id);
+        let late = now >= deadline;
+        let who = match self.owners.get(&id) {
+            Some(Some(names)) => whom(id, &names.legacy),
+            _ => whom(id, name),
+        };
+        match profile {
+            Some(profile) if named || late => {
+                let names = self.owners.get(&id).and_then(Option::as_ref);
+                let friends = grid.friends();
+                let text = crate::profile::text(&profile, names, friends.is_friend(id), friends.sees_online(id));
+                self.tell(format!("{CONTROL}: profile of {who}"));
+                let _ = reply.send(Response::Ok(Some(text)));
+                None
+            }
+            None if late => {
+                let reason = format!(
+                    "the grid did not answer for the profile of {who} within {} s",
+                    LOOKUP_LIMIT.as_secs()
+                );
+                refuse(CONTROL, "profile", reply, reason);
+                None
+            }
+            profile => {
+                let (end, wait) = rt::oneshot();
+                self.profiles.push(ProfileWait { id, profile, end });
+                Some(wait)
+            }
+        }
     }
 
     /// `addfriend` once its avatar is known: the checks, and the question
@@ -2893,8 +2948,8 @@ impl Commands {
         self.drive(None, None);
         self.fail_jobs("the session was lost");
         self.fail_scans("the session was lost");
-        for wait in std::mem::take(&mut self.friend_lists) {
-            refuse_from(wait.origin, "friends", &wait.reply, "the session was lost".to_string());
+        for end in std::mem::take(&mut self.friend_lists) {
+            self.end_turn(end, "the session was lost");
         }
         self.scan_poll = None;
         self.owner_lookups.clear();
@@ -4037,12 +4092,146 @@ async fn sendtp(cx: rt::Cx<ForCommands>, origin: Origin, to: String, message: St
     named(cx, origin, "sendtp", to, reply, then).await;
 }
 
-/// `profile`: the avatar, then the question to the grid. The rest waits
-/// with `scan avatars` and `friends`.
+/// `profile`: the avatar; then, in one closure, the question to the grid
+/// and for the names, the deadline counted from that moment, and the
+/// wait; then its turns, each with the profile that has come, until it
+/// has its profile and the names, or its time is up.
 async fn profile(cx: rt::Cx<ForCommands>, origin: Origin, to: String, reply: Sender<Response>) {
-    let waits = reply.clone();
-    let then: WithAvatar = Box::new(move |lent, id, name| lent.commands.profile_of(lent.grid.as_deref_mut(), id, name, waits, lent.now));
-    named(cx, origin, "profile", to, reply, then).await;
+    let found = avatar(&cx, to).await;
+    let refused = reply.clone();
+    let asked = cx
+        .with(move |lent| {
+            let now = lent.now;
+            let asked = found.and_then(|(id, name)| {
+                let wait = lent.commands.ask_for_profile(lent.grid.as_deref_mut(), id, now)?;
+                Ok((id, name, now + LOOKUP_LIMIT, wait))
+            });
+            // Refused as the commands that name an avatar are.
+            asked.map_err(|reason| finish(origin, "profile", Err(reason), &refused)).ok()
+        })
+        .await;
+    let Some((id, name, deadline, wait)) = asked else {
+        return;
+    };
+    let look: LookAt<Option<Profile>> = Box::new(move |lent, profile, reply| {
+        lent.commands
+            .look_profile((id, &name), profile, lent.grid.as_deref_mut(), deadline, reply, lent.now)
+    });
+    // Once its avatar is known, refused as the operator's whoever gave it.
+    let refused = |reply: &Sender<Response>, reason| refuse(CONTROL, "profile", reply, reason);
+    turns(&cx, wait, look, refused, reply).await;
+}
+
+/// What a command that looks does at its turn, with what its entry held:
+/// answers it, or refuses it, or gives the wait for its next turn.
+type LookAt<T> = Box<dyn for<'a, 'b> Fn(&'b mut Lent<'a>, T, &Sender<Response>) -> Option<rt::Receiver<Turn<T>>>>;
+
+/// The turns of a command that looks at what the bot is told bit by bit:
+/// at each, `look` in one closure, so that the line and the answer of a
+/// command come before anything of the next; until a look has answered
+/// it, or its wait is ended otherwise and `refused` refuses it.
+async fn turns<T: 'static>(
+    cx: &rt::Cx<ForCommands>,
+    mut wait: rt::Receiver<Turn<T>>,
+    look: LookAt<T>,
+    refused: impl FnOnce(&Sender<Response>, String),
+    reply: Sender<Response>,
+) {
+    let look = Rc::new(look);
+    loop {
+        match wait.await {
+            Some(Turn::Look(held)) => {
+                let (look, answers) = (look.clone(), reply.clone());
+                match cx.with(move |lent| look(lent, held, &answers)).await {
+                    Some(next) => wait = next,
+                    None => return,
+                }
+            }
+            Some(Turn::Ended(reason)) => return refused(&reply, reason),
+            None => return,
+        }
+    }
+}
+
+/// `friends`: the grid and the deadline; then its turns, until its
+/// friends are all named or its time is up.
+async fn friends(cx: rt::Cx<ForCommands>, origin: Origin, reply: Sender<Response>) {
+    let refused = reply.clone();
+    let started = cx
+        .with(move |lent| {
+            let started = lent.commands.start_friends(lent.grid.as_deref_mut(), lent.now);
+            started.map_err(|reason| refuse_from(origin, "friends", &refused, reason)).ok()
+        })
+        .await;
+    let Some((deadline, wait)) = started else {
+        return;
+    };
+    let look: LookAt<()> = Box::new(move |lent, (), reply| {
+        lent.commands
+            .look_friends(origin, lent.grid.as_deref_mut(), deadline, reply, lent.now)
+    });
+    let refused = move |reply: &Sender<Response>, reason| refuse_from(origin, "friends", reply, reason);
+    turns(&cx, wait, look, refused, reply).await;
+}
+
+/// `scan`: the arguments, read where the task is first polled, since
+/// reading them needs nothing of the bot; then `scan avatars` or the
+/// object scan.
+async fn scan(cx: rt::Cx<ForCommands>, origin: Origin, args: Vec<String>, reply: Sender<Response>) {
+    let given = args.join(" ");
+    match scan::Command::parse(&args) {
+        Ok(scan::Command::Objects(query)) => scan_objects(cx, origin, query, given, reply).await,
+        Ok(scan::Command::Avatars(distance)) => scan_avatars(cx, origin, distance, given, reply).await,
+        Err(reason) => refuse_from(origin, "scan", &reply, reason),
+    }
+}
+
+/// The object scan: what `scan` does before it waits, by whose command it
+/// is, and the deadline; then its turns, until the surroundings have
+/// settled and what it lists is described and named, or its time is up.
+async fn scan_objects(cx: rt::Cx<ForCommands>, origin: Origin, query: Query, args: String, reply: Sender<Response>) {
+    let refused = reply.clone();
+    let started = cx
+        .with(move |lent| {
+            let started = lent
+                .commands
+                .start_object_scan(origin, (query, args), lent.grid.as_deref_mut(), lent.now);
+            started.map_err(|reason| refuse_from(origin, "scan", &refused, reason)).ok()
+        })
+        .await;
+    let Some((asked, wait)) = started else {
+        return;
+    };
+    let look: LookAt<()> = Box::new(move |lent, (), reply| {
+        lent.commands
+            .look_objects(origin, &asked, lent.grid.as_deref_mut(), reply, lent.now)
+    });
+    let refused = move |reply: &Sender<Response>, reason| refuse(origin.tag(), "scan", reply, reason);
+    turns(&cx, wait, look, refused, reply).await;
+}
+
+/// `scan avatars`: the grid, the restriction on who is near and the
+/// deadline; then its turns, until the simulator has said who is in the
+/// region and they are named, or its time is up. It asks the simulator
+/// nothing.
+async fn scan_avatars(cx: rt::Cx<ForCommands>, origin: Origin, distance: Option<f32>, args: String, reply: Sender<Response>) {
+    let refused = reply.clone();
+    let started = cx
+        .with(move |lent| {
+            let started = lent.commands.start_avatar_scan(origin, lent.grid.as_deref_mut(), lent.now);
+            started.map_err(|reason| refuse_from(origin, "scan", &refused, reason)).ok()
+        })
+        .await;
+    let Some((deadline, wait)) = started else {
+        return;
+    };
+    let look: LookAt<()> = Box::new(move |lent, (), reply| {
+        let given = (distance, args.as_str());
+        lent.commands
+            .look_avatars(origin, lent.grid.as_deref_mut(), given, deadline, reply, lent.now)
+    });
+    let refused = move |reply: &Sender<Response>, reason| refuse_from(origin, "scan", reply, reason);
+    turns(&cx, wait, look, refused, reply).await;
 }
 
 /// `addfriend`: the avatar; the checks and the question for the Calling
@@ -10745,7 +10934,7 @@ mod tests {
         let profile = rig.profile(&jane().to_string());
         assert_eq!(rig.calls(), [Call::Profile(jane())]);
         let (folder, _) = rig.job();
-        assert_eq!(rig.commands.tasks.len(), 1, "the profile waits with the listings");
+        assert_eq!(rig.commands.tasks.len(), 2, "the profile waits as a task too");
         rig.commands.session_lost();
         assert_eq!(answered_once(&addfriend), Response::Error("the session was lost".into()));
         assert_eq!(answered_once(&profile), Response::Error("the session was lost".into()));
@@ -11507,6 +11696,674 @@ mod tests {
         assert_eq!(answered_once(sound), Response::Ok(Some(format!("played {}", bell().show()))));
         assert_eq!(answered_once(tplm), Response::Ok(Some("arrived in Blue Lagoon".into())));
         assert!(rig.nothing_waits());
+        assert_eq!(rig.commands.next_deadline(), None);
+    }
+
+    // ------------------------------------- the four commands that look
+
+    impl Rig {
+        /// Among `among_avatars()`, with a bench of Jane's 3 metres away
+        /// and a lamp of John's 10 metres away, and Jane and John for
+        /// friends; nobody named.
+        fn among_everyone() -> Rig {
+            let mut rig = Rig::among_avatars();
+            rig.grid.sightings = vec![seen(2, 10.0, Some(("Lamp", john()))), seen(1, 3.0, Some(("Bench", jane())))];
+            rig.grid.friends = Friends::new(&[(jane(), SEE_ONLINE), (john(), SEE_ONLINE)]);
+            rig
+        }
+
+        /// The same with everyone named.
+        fn among_everyone_named() -> Rig {
+            let mut rig = Rig::among_everyone();
+            rig.name_all();
+            rig.told();
+            rig
+        }
+    }
+
+    /// The answers of the eight commands of `the_eight`, by kind.
+    struct Eight {
+        near: Receiver<Response>,
+        far: Receiver<Response>,
+        avatars: Receiver<Response>,
+        chat: Receiver<Response>,
+        friends: [Receiver<Response>; 2],
+        janes: Receiver<Response>,
+        johns: Receiver<Response>,
+    }
+
+    /// Two object scans, two `scan avatars`, two `friends` and two
+    /// `profile`, given in a mixed order: Jane's profile by her name,
+    /// `scan 5`, `scan avatars` of a sender of RLV commands (so that its
+    /// lines tell from the object scans'), `friends`, John's profile by
+    /// his UUID, `scan 20`, that sender's `scan avatars chat`, `friends`.
+    /// Jane's name is found after all eight were given, and both profiles
+    /// have come.
+    fn the_eight(rig: &mut Rig) -> Eight {
+        let rlv = Origin::Rlv(Who::Object(collar()));
+        let janes = rig.profile("Jane Doe");
+        let query = rig.lookup("jane doe");
+        let near = rig.scan_for(&["5"]);
+        let avatars = rig.command_of(rlv, Request::Scan(vec!["avatars".into()]));
+        let first = rig.friends();
+        let johns = rig.profile(&john().to_string());
+        let far = rig.scan_for(&["20"]);
+        let chat = rig.command_of(rlv, Request::Scan(vec!["avatars".into(), "chat".into()]));
+        let second = rig.friends();
+        rig.found(query, &jane_found());
+        assert_eq!(
+            rig.calls(),
+            [
+                Call::Reach(Some(5.0)),
+                Call::Profile(john()),
+                Call::Reach(Some(20.0)),
+                Call::Profile(jane()),
+            ]
+        );
+        rig.commands.profile_received(janes_profile(true));
+        rig.commands.profile_received(with_id(janes_profile(false), john()));
+        rig.told();
+        take_refusals();
+        Eight {
+            near,
+            far,
+            avatars,
+            chat,
+            friends: [first, second],
+            janes,
+            johns,
+        }
+    }
+
+    #[test]
+    fn one_look_answers_the_four_kinds_in_the_order_of_their_tables() {
+        let mut rig = Rig::among_everyone_named();
+        let eight = the_eight(&mut rig);
+        rig.look();
+        let (jane, john) = (jane(), john());
+        assert_eq!(
+            rig.told(),
+            [
+                "control: scan 5: 1 listed within 5 m".to_string(),
+                "control: scan 20: 2 listed within 20 m".into(),
+                "rlv: scan avatars: 3 listed".into(),
+                "rlv: scan avatars chat: 2 listed".into(),
+                "control: friends: 2 listed, 0 online".into(),
+                "control: friends: 2 listed, 0 online".into(),
+                // John's entered its wait first: Jane's waited for her name.
+                format!("control: profile of John Roe <{john}>"),
+                format!("control: profile of Jane Doe <{jane}>"),
+            ]
+        );
+        assert_eq!(listed(&eight.near), ["Bench"]);
+        assert_eq!(listed(&eight.far), ["Bench", "Lamp"]);
+        assert_eq!(lines(&eight.avatars).len(), 3);
+        assert_eq!(lines(&eight.chat).len(), 2);
+        for friends in &eight.friends {
+            assert_eq!(lines(friends).len(), 2);
+        }
+        assert!(text(&eight.janes).contains("\nname: Jane Doe\n"));
+        assert!(text(&eight.johns).contains("\nname: John Roe\n"));
+        assert_eq!(take_refusals(), [] as [String; 0]);
+        assert_eq!(rig.commands.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_change_of_simulator_and_a_lost_session_refuse_the_four_kinds_in_that_order() {
+        // A change of simulator: the scans and the profiles.
+        let mut rig = Rig::among_everyone_named();
+        let eight = the_eight(&mut rig);
+        rig.commands.simulator_changed();
+        let left = "the avatar left the region";
+        assert_eq!(
+            take_refusals(),
+            [
+                format!("control: scan refused: {left}"),
+                format!("control: scan refused: {left}"),
+                format!("rlv: scan refused: {left}"),
+                format!("rlv: scan refused: {left}"),
+                format!("control: profile refused: {left}"),
+                format!("control: profile refused: {left}"),
+            ]
+        );
+        for answer in [&eight.near, &eight.far, &eight.avatars, &eight.chat, &eight.janes, &eight.johns] {
+            assert_eq!(answered_once(answer), Response::Error(left.into()));
+        }
+        for friends in &eight.friends {
+            assert!(friends.try_recv().is_err(), "a friends outlasts a change of simulator");
+        }
+        assert_eq!(rig.told(), [] as [String; 0]);
+
+        // A lost session: all of them, `friends` last.
+        let mut rig = Rig::among_everyone_named();
+        let eight = the_eight(&mut rig);
+        rig.commands.session_lost();
+        let lost = "the session was lost";
+        assert_eq!(
+            take_refusals(),
+            [
+                format!("control: scan refused: {lost}"),
+                format!("control: scan refused: {lost}"),
+                format!("rlv: scan refused: {lost}"),
+                format!("rlv: scan refused: {lost}"),
+                format!("control: profile refused: {lost}"),
+                format!("control: profile refused: {lost}"),
+                format!("control: friends refused: {lost}"),
+                format!("control: friends refused: {lost}"),
+            ]
+        );
+        let [first, second] = &eight.friends;
+        for answer in [
+            &eight.near,
+            &eight.far,
+            &eight.avatars,
+            &eight.chat,
+            &eight.janes,
+            &eight.johns,
+            first,
+            second,
+        ] {
+            assert_eq!(answered_once(answer), Response::Error(lost.into()));
+        }
+        assert_eq!(rig.told(), [] as [String; 0]);
+        assert_eq!(rig.commands.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_look_is_taken_at_the_poll_with_a_grid_and_by_nothing_else() {
+        let mut rig = Rig::among_everyone_named();
+        let scan = rig.scan_for(&["5"]);
+        let avatars = rig.scan_for(&["avatars"]);
+        let friends = rig.friends();
+        let profile = rig.profile(&jane().to_string());
+        rig.commands.profile_received(janes_profile(true));
+        rig.calls();
+        let due = rig.now;
+        assert_eq!(rig.commands.next_deadline(), Some(due));
+        // Everything is known, and nothing is answered.
+        rig.commands.tick(due);
+        rig.commands.scans_due(None::<&mut FakeGrid>, due);
+        for answer in [&scan, &avatars, &friends, &profile] {
+            assert!(answer.try_recv().is_err());
+        }
+        assert_eq!(rig.told(), [] as [String; 0]);
+        assert_eq!(rig.commands.next_deadline(), Some(due));
+        rig.look();
+        assert_eq!(listed(&scan), ["Bench"]);
+        assert_eq!(lines(&avatars).len(), 3);
+        assert_eq!(lines(&friends).len(), 2);
+        assert!(text(&profile).contains("\nname: Jane Doe\n"));
+        assert_eq!(rig.commands.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_command_given_while_another_waits_has_both_looked_at_at_once() {
+        let mut rig = Rig::among_everyone();
+        let scan = rig.scan_for(&["20"]);
+        rig.look();
+        assert_eq!(rig.lookups(), [jane(), john()]);
+        assert_eq!(rig.commands.next_deadline(), Some(rig.now + SCAN_POLL));
+        rig.named_by_the_grid(&[names_of(jane(), "Jane Doe"), names_of(john(), "John Roe")], &[]);
+        // Less than a quarter of a second after the last look.
+        rig.now += Duration::from_millis(100);
+        let friends = rig.friends();
+        assert_eq!(rig.commands.next_deadline(), Some(rig.now));
+        rig.look();
+        assert_eq!(listed(&scan), ["Bench", "Lamp"]);
+        assert_eq!(lines(&friends).len(), 2);
+        assert_eq!(
+            rig.told(),
+            ["control: scan 20: 2 listed within 20 m", "control: friends: 2 listed, 0 online"]
+        );
+        assert_eq!(rig.commands.next_deadline(), None);
+    }
+
+    #[test]
+    fn the_next_look_is_named_while_a_command_waits_and_none_after() {
+        type Begin = fn(&mut Rig) -> Receiver<Response>;
+        type Complete = fn(&mut Rig);
+        let kinds: [(Begin, Complete); 4] = [
+            (
+                |rig| rig.scan_for(&["5"]),
+                |rig| rig.named_by_the_grid(&[names_of(jane(), "Jane Doe")], &[]),
+            ),
+            (|rig| rig.scan_for(&["avatars", "chat"]), |rig| rig.name_all()),
+            (|rig| rig.friends(), |rig| rig.name_all()),
+            (
+                |rig| rig.profile(&jane().to_string()),
+                |rig| {
+                    rig.name_all();
+                    rig.commands.profile_received(janes_profile(true));
+                },
+            ),
+        ];
+        for (begin, complete) in kinds {
+            let mut rig = Rig::among_everyone();
+            let answer = begin(&mut rig);
+            rig.look();
+            assert!(answer.try_recv().is_err());
+            assert_eq!(rig.commands.next_deadline(), Some(rig.now + SCAN_POLL));
+            rig.now += SCAN_POLL;
+            rig.look();
+            assert_eq!(rig.commands.next_deadline(), Some(rig.now + SCAN_POLL));
+            complete(&mut rig);
+            rig.now += SCAN_POLL;
+            rig.look();
+            assert!(matches!(answer.try_recv(), Ok(Response::Ok(_))));
+            assert_eq!(rig.commands.next_deadline(), None);
+        }
+    }
+
+    #[test]
+    fn a_name_the_service_did_not_give_is_asked_again_once_nothing_waits() {
+        let mut rig = Rig::among_everyone();
+        rig.grid.avatars = vec![avatar(jane(), 105.0, 100.0, Some(25.0))];
+        rig.grid.avatars_known = false;
+        let friends = rig.friends();
+        let avatars = rig.scan_for(&["avatars"]);
+        rig.look();
+        assert_eq!(rig.lookups(), [jane(), john()]);
+        // The service does not know John.
+        rig.named_by_the_grid(&[names_of(jane(), "Jane Doe")], &[john()]);
+        rig.now += SCAN_POLL;
+        rig.look();
+        let johns = |answer: &Receiver<Response>| lines(answer).into_iter().find(|line| line[0] == john().to_string()).unwrap();
+        assert_eq!(johns(&friends)[2], "?");
+        assert!(avatars.try_recv().is_err(), "it waits for the simulator's list");
+        // Not asked again while a command waits.
+        let again = rig.friends();
+        rig.look();
+        assert_eq!(johns(&again)[2], "?");
+        assert_eq!(rig.lookups(), Vec::<Uuid>::new());
+        // Nothing waits after this look.
+        rig.grid.avatars_known = true;
+        rig.now += SCAN_POLL;
+        rig.look();
+        assert_eq!(lines(&avatars).len(), 1);
+        assert_eq!(rig.commands.next_deadline(), None);
+        // The next listing asks for him again.
+        let last = rig.friends();
+        rig.look();
+        assert_eq!(rig.lookups(), [john()]);
+        assert!(last.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_scan_avatars_looked_at_without_a_position_is_refused_and_no_other_command() {
+        let mut rig = Rig::among_everyone_named();
+        let profile = rig.profile(&jane().to_string());
+        rig.commands.profile_received(janes_profile(true));
+        let friends = rig.friends();
+        let avatars = rig.scan_for(&["avatars"]);
+        take_refusals();
+        rig.grid.position = None;
+        rig.look();
+        assert_eq!(answered_once(&avatars), Response::Error(NOT_CONNECTED.into()));
+        assert_eq!(take_refusals(), [format!("control: scan refused: {NOT_CONNECTED}")]);
+        assert_eq!(lines(&friends).len(), 2);
+        assert!(text(&profile).contains("\nname: Jane Doe\n"));
+        assert_eq!(
+            rig.told(),
+            [
+                "control: friends: 2 listed, 0 online".to_string(),
+                format!("control: profile of Jane Doe <{}>", jane())
+            ]
+        );
+        assert_eq!(rig.commands.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_profile_the_grid_has_none_of_is_refused_at_once_unless_it_has_come() {
+        let mut rig = Rig::among_everyone_named();
+        let first = rig.profile(&jane().to_string());
+        rig.commands.profile_received(janes_profile(true));
+        let second = rig.profile(&jane().to_string());
+        let johns = rig.profile(&john().to_string());
+        take_refusals();
+        let reason = format!("the grid knows no avatar {}", jane());
+        rig.commands.profile_failed(jane(), &reason);
+        // In the call that says so, without a look.
+        assert_eq!(answered_once(&second), Response::Error(reason.clone()));
+        assert_eq!(take_refusals(), [format!("control: profile refused: {reason}")]);
+        assert!(first.try_recv().is_err() && johns.try_recv().is_err());
+        rig.look();
+        assert!(text(&first).contains("\nname: Jane Doe\n"));
+        assert!(johns.try_recv().is_err());
+        assert_eq!(rig.told(), [format!("control: profile of Jane Doe <{}>", jane())]);
+    }
+
+    #[test]
+    fn each_of_the_four_ends_with_the_session_before_its_first_look_and_after_one() {
+        type Begin = fn(&mut Rig) -> Receiver<Response>;
+        let lost = "the session was lost";
+        let kinds: [(Begin, &str); 4] = [
+            (|rig| rig.scan_for(&["5"]), "control: scan refused"),
+            (|rig| rig.scan_for(&["avatars"]), "control: scan refused"),
+            (|rig| rig.friends(), "control: friends refused"),
+            (|rig| rig.profile(&jane().to_string()), "control: profile refused"),
+        ];
+        for (begin, line) in kinds {
+            for looked in [false, true] {
+                let mut rig = Rig::among_everyone();
+                let answer = begin(&mut rig);
+                if looked {
+                    rig.look();
+                    assert!(answer.try_recv().is_err());
+                }
+                rig.told();
+                take_refusals();
+                rig.commands.session_lost();
+                assert_eq!(answered_once(&answer), Response::Error(lost.into()));
+                assert_eq!(take_refusals(), [format!("{line}: {lost}")]);
+                assert_eq!(rig.commands.next_deadline(), None);
+                // A name, a profile or a look that comes later is nobody's.
+                rig.name_all();
+                rig.commands.profile_received(janes_profile(true));
+                rig.now += SCAN_POLL;
+                rig.look();
+                assert_eq!((rig.told(), take_refusals()), (vec![], vec![]));
+                assert_eq!(rig.commands.next_deadline(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_handlers_scans_friends_and_profiles_are_written_as_found() {
+        let handler = Origin::Handler(Standing::Held);
+        // An object scan: written as the handler's, answered or refused.
+        let mut rig = Rig::among_everyone_named();
+        let answer = rig.command_of(handler, Request::Scan(vec!["5".into()]));
+        rig.look();
+        assert_eq!(listed(&answer), ["Bench"]);
+        assert_eq!(rig.told(), ["handler: scan 5: 1 listed within 5 m"]);
+        take_refusals();
+        let answer = rig.command_of(handler, Request::Scan(vec![]));
+        rig.commands.simulator_changed();
+        assert_eq!(error(&answer), "the avatar left the region");
+        assert_eq!(take_refusals(), ["handler: scan refused: the avatar left the region"]);
+        let answer = rig.command_of(handler, Request::Scan(vec![]));
+        rig.commands.session_lost();
+        assert_eq!(error(&answer), "the session was lost");
+        assert_eq!(take_refusals(), ["handler: scan refused: the session was lost"]);
+        assert_eq!(rig.told(), [] as [String; 0]);
+
+        // A `scan avatars` and a `friends`, of a handler and of the page:
+        // nothing, however they end.
+        let avatars = || Request::Scan(vec!["avatars".into()]);
+        for origin in [handler, Origin::Page] {
+            let mut rig = Rig::among_everyone_named();
+            let listing = rig.command_of(origin, avatars());
+            let friends = rig.command_of(origin, Request::Friends);
+            rig.look();
+            assert_eq!((lines(&listing).len(), lines(&friends).len()), (3, 2));
+            let leaving = rig.command_of(origin, avatars());
+            let staying = rig.command_of(origin, Request::Friends);
+            rig.commands.simulator_changed();
+            assert_eq!(error(&leaving), "the avatar left the region");
+            let losing = rig.command_of(origin, avatars());
+            rig.commands.session_lost();
+            assert_eq!(error(&staying), "the session was lost");
+            assert_eq!(error(&losing), "the session was lost");
+            rig.grid.offline = true;
+            assert_eq!(error(&rig.command_of(origin, avatars())), NOT_CONNECTED);
+            assert_eq!(error(&rig.command_of(origin, Request::Friends)), NOT_CONNECTED);
+            assert_eq!((rig.told(), take_refusals()), (vec![], vec![]), "{origin:?}");
+        }
+
+        // A `profile`: nothing for a name nobody has, and the operator's
+        // lines once its avatar is known.
+        let mut rig = Rig::among_everyone_named();
+        let who = format!("Jane Doe <{}>", jane());
+        let answer = rig.command_of(handler, Request::Profile("Nobody Here".into()));
+        let query = rig.lookup("nobody here");
+        rig.found(query, &[]);
+        assert!(error(&answer).contains("\"Nobody Here\""));
+        assert_eq!(take_refusals(), [] as [String; 0]);
+        let profile = || Request::Profile(jane().to_string());
+        let answer = rig.command_of(handler, profile());
+        rig.commands.profile_received(janes_profile(true));
+        rig.look();
+        assert!(text(&answer).contains("\nname: Jane Doe\n"));
+        assert_eq!(rig.told(), [format!("control: profile of {who}")]);
+        let answer = rig.command_of(handler, profile());
+        let reason = format!("the grid knows no avatar {}", jane());
+        rig.commands.profile_failed(jane(), &reason);
+        assert_eq!(error(&answer), reason);
+        let answer = rig.command_of(handler, profile());
+        rig.now += LOOKUP_LIMIT;
+        rig.look();
+        let late = format!("the grid did not answer for the profile of {who} within 10 s");
+        assert_eq!(error(&answer), late);
+        let answer = rig.command_of(handler, profile());
+        rig.commands.simulator_changed();
+        assert_eq!(error(&answer), "the avatar left the region");
+        let answer = rig.command_of(handler, profile());
+        rig.commands.session_lost();
+        assert_eq!(error(&answer), "the session was lost");
+        assert_eq!(
+            take_refusals(),
+            [
+                format!("control: profile refused: {reason}"),
+                format!("control: profile refused: {late}"),
+                "control: profile refused: the avatar left the region".to_string(),
+                "control: profile refused: the session was lost".to_string(),
+            ]
+        );
+        assert_eq!(rig.told(), [] as [String; 0]);
+    }
+
+    #[test]
+    fn a_command_stays_whose_it_is_across_its_wait() {
+        let mut rig = Rig::new();
+        rig.grid.sightings = vec![seen(2, 10.0, None), seen(1, 3.0, Some(("Bench", jane())))];
+        rig.hold(&["shownames"]);
+        let operators = rig.scan_for(&["20"]);
+        let exempt = rig.exempt(Request::Scan(vec!["20".into()]));
+        rig.look();
+        // Only the exempt one asks for a name.
+        assert_eq!(rig.lookups(), [jane()]);
+        assert!(operators.try_recv().is_err() && exempt.try_recv().is_err());
+        // An operator's command between two looks.
+        assert_eq!(rig.say("hello").try_recv(), Ok(Response::Ok(None)));
+        rig.name_object(2, "Lamp", jane());
+        rig.named_by_the_grid(&[names_of(jane(), "Jane Doe")], &[]);
+        rig.now += SCAN_POLL;
+        rig.look();
+        let owners =
+            |answer: &Receiver<Response>| -> Vec<Vec<String>> { lines(answer).into_iter().map(|line| line[3..5].to_vec()).collect() };
+        assert_eq!(owners(&operators), [["?", "?"], ["?", "?"]]);
+        let janes = [jane().to_string(), "Jane Doe".to_string()];
+        assert_eq!(owners(&exempt), [janes.clone(), janes]);
+
+        // A restriction that comes while a `scan avatars` waits.
+        let mut rig = Rig::among_avatars();
+        let answer = rig.scan_for(&["avatars", "chat"]);
+        rig.look();
+        assert_eq!(rig.lookups(), [jane(), john()]);
+        rig.hold(&["shownames"]);
+        rig.name_all();
+        rig.now += SCAN_POLL;
+        rig.look();
+        assert_eq!(
+            lines(&answer),
+            [vec!["?", "5.0", "105,100,25", "?", "?"], vec!["?", "15.0", "100,115,25", "?", "?"]]
+        );
+    }
+
+    #[test]
+    fn a_profile_by_a_name_found_late_is_given_up_on_ten_seconds_after_it() {
+        let mut rig = Rig::among_everyone_named();
+        let start = rig.now;
+        let answer = rig.profile("Jane Doe");
+        let query = rig.lookup("jane doe");
+        rig.now = start + Duration::from_secs(4);
+        rig.found(query, &jane_found());
+        assert_eq!(rig.calls(), [Call::Profile(jane())]);
+        rig.now = start + Duration::from_secs(14) - SCAN_POLL;
+        rig.look();
+        assert!(answer.try_recv().is_err());
+        rig.now = start + Duration::from_secs(14);
+        rig.look();
+        assert_eq!(
+            error(&answer),
+            format!("the grid did not answer for the profile of Jane Doe <{}> within 10 s", jane())
+        );
+    }
+
+    #[test]
+    fn a_profile_that_arrives_answers_at_the_next_look_every_command_of_its_avatar() {
+        let mut rig = Rig::among_everyone_named();
+        let first = rig.profile(&jane().to_string());
+        let johns = rig.profile(&john().to_string());
+        let second = rig.profile(&jane().to_string());
+        rig.commands.profile_received(janes_profile(true));
+        assert!(first.try_recv().is_err() && second.try_recv().is_err());
+        assert_eq!(rig.told(), [] as [String; 0]);
+        rig.look();
+        assert!(text(&first).contains("\nname: Jane Doe\n"));
+        assert!(text(&second).contains("\nname: Jane Doe\n"));
+        assert!(johns.try_recv().is_err());
+        let line = format!("control: profile of Jane Doe <{}>", jane());
+        assert_eq!(rig.told(), [line.clone(), line]);
+        assert_eq!(rig.commands.next_deadline(), Some(rig.now + SCAN_POLL));
+    }
+
+    #[test]
+    fn a_profile_that_has_come_is_answered_with_the_names_or_at_its_deadline() {
+        let mut rig = Rig::new();
+        let answer = rig.profile(&jane().to_string());
+        rig.commands.profile_received(janes_profile(true));
+        rig.look();
+        assert!(answer.try_recv().is_err());
+        assert_eq!(rig.lookups(), [jane()]);
+        rig.named_by_the_grid(&[names_of(jane(), "Jane Doe")], &[]);
+        rig.now += SCAN_POLL;
+        rig.look();
+        assert!(text(&answer).contains("\nname: Jane Doe\n"));
+
+        // Without them.
+        let start = rig.now;
+        let answer = rig.profile(&john().to_string());
+        rig.commands.profile_received(with_id(janes_profile(true), john()));
+        rig.look();
+        assert_eq!(rig.lookups(), [john()]);
+        rig.now = start + LOOKUP_LIMIT - SCAN_POLL;
+        rig.look();
+        assert!(answer.try_recv().is_err());
+        rig.now = start + LOOKUP_LIMIT;
+        rig.look();
+        let text = text(&answer);
+        assert!(
+            text.starts_with(&format!("id: {}\nonline: yes\n", john())) && !text.contains("name:"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn one_look_asks_for_what_each_command_lacks_and_for_each_name_once() {
+        let mut rig = Rig::new();
+        rig.grid.sightings = vec![
+            seen(1, 3.0, None),
+            seen(2, 10.0, None),
+            seen(3, 4.0, Some(("Table", jane()))),
+            seen(4, 15.0, Some(("Lamp", john()))),
+        ];
+        let near = rig.scan_for(&["5"]);
+        let far = rig.scan_for(&["20"]);
+        assert_eq!(rig.calls(), [Call::Reach(Some(5.0)), Call::Reach(Some(20.0))]);
+        rig.look();
+        assert_eq!(rig.calls(), [Call::Properties(vec![1]), Call::Properties(vec![1, 2])]);
+        assert_eq!(rig.commands.take_name_lookups(), [jane(), john()]);
+        assert!(near.try_recv().is_err() && far.try_recv().is_err());
+
+        let mut rig = Rig::friends_of(&[(jane(), SEE_ONLINE), (john(), SEE_ONLINE)], &[]);
+        let first = rig.friends();
+        let second = rig.friends();
+        rig.look();
+        assert_eq!(rig.lookups(), [jane(), john()]);
+        rig.name_all();
+        rig.now += SCAN_POLL;
+        rig.look();
+        assert_eq!((lines(&first).len(), lines(&second).len()), (2, 2));
+        assert_eq!(rig.lookups(), Vec::<Uuid>::new());
+    }
+
+    impl Rig {
+        /// No command waits as a task, for a name, or for a turn.
+        fn nothing_looks(&self) -> bool {
+            let commands = &self.commands;
+            self.nothing_waits()
+                && commands.scanning.is_empty()
+                && commands.avatar_scans.is_empty()
+                && commands.friend_lists.is_empty()
+                && commands.profiles.is_empty()
+        }
+
+        /// `scan 5`, `scan avatars`, `friends` and Jane's `profile` by
+        /// `jane`, as given.
+        fn the_four(&mut self, jane: &str) -> [Receiver<Response>; 4] {
+            [
+                self.scan_for(&["5"]),
+                self.scan_for(&["avatars"]),
+                self.friends(),
+                self.profile(jane),
+            ]
+        }
+    }
+
+    #[test]
+    fn the_four_commands_end_with_the_session_at_each_of_their_waits() {
+        let lost = Response::Error("the session was lost".into());
+        // `profile` at the search for its name, the others before their
+        // first look.
+        let mut rig = Rig::among_everyone();
+        let answers = rig.the_four("Jane Doe");
+        assert!(matches!(&rig.calls()[..], [Call::Reach(Some(5.0)), Call::Find(_, name)] if name == "jane doe"));
+        assert_eq!(rig.commands.tasks.len(), 4);
+        rig.commands.session_lost();
+        let [scan, avatars, friends, profile] = &answers;
+        for answer in [scan, avatars, friends] {
+            assert_eq!(answered_once(answer), lost);
+        }
+        assert_eq!(answered_once(profile), Response::Error(NOT_CONNECTED.into()));
+        assert!(rig.nothing_looks());
+        assert_eq!(rig.commands.next_deadline(), None);
+        // Each before its first look, and after one.
+        for looked in [false, true] {
+            let mut rig = Rig::among_everyone();
+            let answers = rig.the_four(&jane().to_string());
+            if looked {
+                rig.look();
+            }
+            assert_eq!(rig.commands.tasks.len(), 4);
+            rig.commands.session_lost();
+            for answer in &answers {
+                assert_eq!(answered_once(answer), lost);
+            }
+            assert!(rig.nothing_looks());
+            assert_eq!(rig.commands.next_deadline(), None);
+        }
+    }
+
+    #[test]
+    fn the_four_commands_wait_through_three_looks_and_one_answers_them() {
+        let mut rig = Rig::among_everyone();
+        let answers = rig.the_four(&jane().to_string());
+        for _ in 0..3 {
+            rig.look();
+            assert!(answers.iter().all(|answer| answer.try_recv().is_err()));
+            assert_eq!(rig.commands.tasks.len(), 4);
+            rig.now += SCAN_POLL;
+        }
+        rig.commands.profile_received(janes_profile(true));
+        rig.name_all();
+        rig.look();
+        let [scan, avatars, friends, profile] = &answers;
+        assert!(matches!(answered_once(scan), Response::Ok(Some(text)) if text.ends_with("\tJane Doe\tBench\t")));
+        assert!(matches!(answered_once(avatars), Response::Ok(Some(text)) if text.lines().count() == 3));
+        assert!(matches!(answered_once(friends), Response::Ok(Some(text)) if text.lines().count() == 2));
+        assert!(matches!(answered_once(profile), Response::Ok(Some(text)) if text.contains("\nname: Jane Doe\n")));
+        assert!(rig.nothing_looks());
         assert_eq!(rig.commands.next_deadline(), None);
     }
 }
