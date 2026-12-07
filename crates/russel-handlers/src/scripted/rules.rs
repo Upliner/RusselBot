@@ -13,7 +13,7 @@
 //! not `all`: the request does not ask for it, RLV grants it, or the
 //! sender is in its lists.
 
-use super::{Entry as Part, Expr, Handlers, Listed, Right, Test, Word};
+use super::{Entry as Part, Expr, Handlers, Is, Listed, Right, Test, Word};
 use russel_core::control::{FilterOp, PermsRequest};
 use russel_core::events::{self, Type, Value};
 use russel_core::perms::{self, Entry, Kind, Rule, Rules};
@@ -178,10 +178,13 @@ fn entry_on_lists(kind: Kind) -> Part {
 }
 
 /// The entry on one list of exceptions: the request's value is not in it.
+/// For a kind an object can ask for, a request with no avatar behind it,
+/// from a group's object or one whose owner the grid has not confirmed,
+/// passes a list of avatars.
 fn entry_on_exceptions(kind: Kind, reads: Reads) -> Part {
     let mut tests = script_front(kind);
     if reads == Reads::Person && from_objects(kind) {
-        tests.push(written("$ev.sender.owner.kind", FilterOp::Eq, "group"));
+        tests.push(test(reads.word(), FilterOp::Is, Right::Is(Is::Null)));
     }
     tests.push(member(reads.word(), FilterOp::NotIn, &list_name(EXCEPT, kind, reads)));
     any_of(tests)

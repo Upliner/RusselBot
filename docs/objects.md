@@ -174,7 +174,11 @@ once the simulator has confirmed it.
 
 Decided: a filter test that reads an absent field does not hold, whatever
 its operator, and nothing is written to the operator log (see
-`docs/events.md`, "Filters").
+`docs/events.md`, "Filters"). The one exception is `is null`: a filter
+asks whether a field reads as null with `$ev.sender.display_name is
+null`, and whether it has a value with `is not null`. `null` is written
+after `is` and nowhere else; a list that holds nothing and a text that is
+empty are not null.
 
 Decided: a firing whose action reads an absent field is given up, with
 a line in the operator log that names the handler and the field. It does not
@@ -188,13 +192,19 @@ without knowing which.
 
 Decided: a field that only some members have reads as null on the others.
 `$ev.sender.owner` is the owner when the sender is an `Object` and null
-otherwise. A field that no member has is refused when the handler is
-checked.
+otherwise, so `$ev.sender.owner is null` holds for an avatar's message. A
+field that no member has is refused when the handler is checked.
 
 Decided: a member's name in a path narrows the union to that member.
 `$ev.sender.Object` is the sender when it is an `Object` and null
 otherwise, and its type is `Object?`. So `$ev.sender.Object.uuid` is a UUID
 only for an object.
+
+Decided: a filter asks which member a value is with `is`: `$ev.sender is
+Object` holds where `$ev.sender.Object is not null` does, and `$ev.sender
+is not Avatar` where `$ev.sender.kind != avatar` does. The type is one of
+`Avatar`, `Object`, `System` and `Group`, and a null value is none of
+them.
 
 An event type is a subtype of every prefix of its name: a `request:tp` is a
 `request`. A member of a union is a subtype of the union: an `Avatar` is a
@@ -425,7 +435,9 @@ Also decided:
 - **A list the bot does not know reads as null.** That is `$groups` after
   a login until the grid has listed the groups (`Groups::known`), and
   both lists while there is no session. A test on such a list does not
-  hold, `not in` included, as with an absent field.
+  hold, `not in` included, as with an absent field. `is null` does not
+  ask it: a list the bot keeps is no value, and `$friends is not null` is
+  refused.
 - **Compared by UUID.** Both lists hold UUIDs, so no name is looked up and
   none is compared.
 - **For filters only.** No command takes a list as an argument yet.

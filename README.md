@@ -768,12 +768,6 @@ Configs written for earlier versions still load, but these things changed:
   The handlers can say less than the rules did, and where they cannot say
   it the request waits. A handler of your own accepts each case again:
 
-  * Once a kind has an exception that is an avatar, a request from an
-    object whose owner the simulator did not confirm waits: the owner
-    nobody confirmed may be the avatar the exception names. List such
-    objects in a list of your own and accept them by it, as `handler
-    known filter add $ev.sender in known`.
-
   * A name no longer matches an invitation whose inviter the grid did not
     find, and once `group` has an exception that is an avatar, such an
     invitation waits. `handler clubs filter add $ev.inviter_name == "Jane
@@ -824,6 +818,33 @@ Configs written for earlier versions still load, but these things changed:
   Handlers you wrote for them, as this section said before
   (`janes-dances`, `rlv-anim`, `anim-only`, `deeded`), may go: a request
   that two handlers accept is accepted once.
+
+* Filters have [tests with `is`](#tests-with-is): `is null` and `is not
+  null`, and `is` with a type. `is` was no operator before, so a filter
+  that worked works unchanged; `null` on the right of any other operator,
+  as in `$ev.sender.owner == null`, is refused by `enable` now, with a
+  pointer to `is null`.
+* For the kinds an object can ask for, the entry of an exception that is
+  an avatar is `$ev.sender.person is null or $ev.sender.person not in
+  except-KIND` now, in place of `$ev.sender.owner.kind == group or ...`.
+  **A request from an object whose owner the grid has not confirmed is
+  accepted again** beside such an exception, under `all` or when a list
+  holds the object, as the rules say and as the bot did before the short
+  form: an exception that is an avatar matches no request with no avatar
+  behind it. The owner nobody confirmed may be the avatar the exception
+  names. To keep such requests waiting, add the test to the kind's
+  handler while it is disabled; it keeps a group's object waiting too, as
+  it has no avatar behind it either:
+
+  ```
+  rslbot ctl handler accept-script disable
+  rslbot ctl handler accept-script filter add $ev.sender.person is not null
+  rslbot ctl handler accept-script enable
+  ```
+
+  A handler you wrote to accept them by a list of your own, as this
+  section said before (`handler known filter add $ev.sender in known`),
+  may go.
 
 * A handler written in Rust that gives `pay` pays now only when
   `payments.perms` lists `"handler"`, whichever interface set it up; it
@@ -2502,10 +2523,17 @@ look an entry up to learn what it is. `all` is the handler without its
 entry on the kind's lists. The exceptions are the same lists named
 `except-...`; while one holds something, the handler has an entry that
 the request is `not in` it, and none for a list that holds nothing. For
-the kinds an object can ask for, that entry on `except-KIND` lets a
-group's object through, since it is no avatar's:
-`$ev.sender.owner.kind == group or $ev.sender.person not in
-except-inventory`.
+the kinds an object can ask for, `inventory`, `experience` and the four
+script permissions, that entry on `except-KIND` lets a request with no
+avatar behind it through, since an avatar on the list matches no such
+request: `$ev.sender.person is null or $ev.sender.person not in
+except-inventory` (see [Tests with is](#tests-with-is)). That is a
+group's object, and an object whose owner the grid has not confirmed.
+`tp`, `tprequest`, `friend` and `group` keep the plain test
+`$ev.sender.person not in except-KIND`: no object asks for those, and an
+invitation whose inviter the bot has not learned has no `person`, so it
+waits beside an exception of `group`, since the rules match an inviter
+by the name the invitation gives.
 
 `accept-script` reads a request permission by permission. For each of
 the four whose rule is not `all` it has an
@@ -2546,7 +2574,7 @@ all` puts it back. With `anim` from everyone and `controls` from Jane
 Doe, her ball's request for both is accepted, and John Roe's waits. An
 exception of a script permission begins the same way, so it keeps its
 sender out of the requests for that permission only:
-`$ev.permissions not contains anim or $ev.sender.owner.kind == group or
+`$ev.permissions not contains anim or $ev.sender.person is null or
 $ev.sender.person not in except-anim`.
 
 ```
@@ -3114,8 +3142,9 @@ bot's own avatar](#the-bots-own-avatar).
 
 A value can be absent: a display name the bot has not learned, the owner
 of an avatar, `$me` before the first login. A test that reads an absent
-value does not hold, whatever
-its operator, and nothing is logged. An action or a pause key that reads
+value does not hold, whatever its operator but `is null`, which holds for
+it and for nothing else (see [Tests with is](#tests-with-is)), and
+nothing is logged. An action or a pause key that reads
 one gives that firing up, with a line in the log that names the value;
 nothing is sent in its place and the handler stays enabled.
 
@@ -3133,6 +3162,7 @@ left, an operator, and a value or a word on its right:
 | `contains`, `starts`, `ends` | A `string` | A `string`, or a word, taken as it is | The text on the right is in the one on the left, at its start, or at its end; see [Tests on text](#tests-on-text) |
 | `not contains`, `not starts`, `not ends` | A `string` | The same | It is not |
 | `contains`, `not contains` | A list of values, such as `$ev.buttons` | A value of the type of its values, or a word, read as that type | One of the values is the right side; with `not`, none is. See [One of a list's values](#one-of-a-lists-values) |
+| `is`, `is not` | Any value | `null`, or one of the types `Avatar`, `Object`, `System` and `Group`, written out | The value is absent, or of that type; with `is not`, it is there, or of another type. See [Tests with is](#tests-with-is) |
 
 The simplest test is one comparison with `==` or `!=`:
 
@@ -3346,7 +3376,8 @@ A membership test may be undecided, and then it does not hold, whether it
 says `in` or `not in`; the handler does not act and nothing is logged:
 
 * The left side is absent: `$ev.sender.person` of an object whose owner
-  the grid has not confirmed.
+  the grid has not confirmed. `is null` lets such a value through: see
+  [Tests with is](#tests-with-is).
 * The list is one the bot does not know: `$groups` from a login until the
   grid has listed the avatar's groups, and both `$friends` and `$groups`
   while the avatar is not connected.
@@ -3390,6 +3421,92 @@ handler scripts filter add $ev.permissions contains attach
 Beside `in` on a list of values: `$ev.permissions in harmless` asks that
 every permission asked for is in the list `harmless`, and
 `$ev.permissions contains attach` that one of them is `attach`.
+
+#### Tests with is
+
+A test on an absent value does not hold, whatever its operator, but
+`is null` (see [Values](#values)). `is null` asks for an absent value on
+purpose, and `is TYPE` asks of which sort a value is:
+
+```
+handler seen filter add $ev.sender.person is null
+handler greet filter add $ev.sender.display_name is not null
+handler seen filter add $ev.sender is Avatar
+handler seen filter add $ev.sender is not Avatar
+handler seen filter add $ev.sender.owner is Group
+```
+
+**`null` is how an absent value is written.** `LEFT is null` holds when
+LEFT is absent, and `LEFT is not null` when it has a value. A value is
+absent where the event does not carry it: a field written `T?` in
+[`docs/objects.md`](docs/objects.md) that has no value, such as the
+`display_name` of an avatar the bot has not looked up; a field of an
+absent value, such as `$ev.sender.owner.uuid` of an avatar, which has no
+owner; a member a union is not, such as `$ev.sender.Object` of an
+avatar's message; the `person` of an object that a group owns or whose
+owner the grid has not confirmed; and `$me` before the first login. A
+list that holds nothing and a text that is empty are not null:
+`$ev.buttons is not null` holds for a text box, and `$ev.answer is not
+null` for a text box answered with nothing.
+
+**`is TYPE` asks which sort of thing a value is**, one of `Avatar`,
+`Object`, `System` and `Group`, written so, with a capital. In a handler
+for `im`, `$ev.sender is Avatar` holds for an avatar's message and for
+no object's or the grid's own, as `$ev.sender.kind == avatar` does, and
+`$ev.sender is not Avatar` for an object's and the grid's. In a handler
+for `money:paid`, `$ev.party is Group` holds for the fee of a group the
+avatar joined. **An absent value is of no type**: `$ev.sender.owner is
+not Avatar` holds for a group's object and not for one whose owner the
+grid has not confirmed, which has no owner at all. Ask that with `is
+null`.
+
+* `null` is written after `is` and `is not` and nowhere else. `enable`
+  refuses `$ev.sender.owner == null` and its like with a pointer to `is
+  null`, and `not` comes after `is`: `$ev.sender.owner not is null` is
+  refused, naming `$ev.sender.owner is not null`.
+* The word after `is` is written out: `$ev.sender is $params.what` is
+  refused, and so is a type of another name, `avatar` or `Robot`.
+* `enable` checks a test with `is` as it checks any: the field has to be
+  one the event has, so `$ev.sender.colour is null` is refused, and
+  `$friends is not null` is refused, since a list the bot keeps is no
+  value. It does not ask whether the field can be absent: `$ev.text is
+  null` is accepted and holds for no message.
+* `enable` refuses a type the value can never be: `$ev.sender is Group` in
+  a handler for `im`, whose sender is an `Avatar`, an `Object` or a
+  `System`, and `$ev.text is Avatar`. A sender an event has narrowed keeps
+  its union, so `$ev.sender is Object` stands in a handler for
+  `im:avatar`, where it holds for no message.
+* `is` is for a filter only. A pause key and an action that read an absent
+  value give the firing up as before; `is not null` in front of them keeps
+  the firing from starting.
+
+An object with no avatar behind it, such as one a group owns, is in no
+list of avatars, and `not in` does not hold for it. This handler lets it
+through on purpose, and keeps out what John Roe owns:
+
+```toml
+startup = '''
+list banned type Avatar
+list banned add "John Roe"
+handler seen event request:inventory
+handler seen filter expression $ev.sender.person is null or $ev.sender.person not in banned
+handler seen action im jane.doe seen
+handler seen enable
+'''
+```
+
+This one answers with the display name, and only where the bot knows it.
+Without the test it would give up every firing for an avatar it has not
+looked up, with a line in the log:
+
+```toml
+startup = '''
+handler greet event im:avatar
+handler greet filter add $ev.sender.display_name is not null
+handler greet action im $ev.sender $ev.sender.display_name
+handler greet enable
+'''
+```
 
 #### Expressions
 
@@ -3445,9 +3562,13 @@ and `filter remove 2` takes the expression away as a whole.
   holds for Jane Doe in `trusted`.
 * **There is no `not`** in front of a test or a bracket. Every operator
   has a form of its own for it, `!=`, `not in`, `not contains`, `>=` for
-  `<`; and `not ( $ev.sender.person in banned )` would hold for an object
-  a group owns, which `$ev.sender.person not in banned` keeps out on
-  purpose.
+  `<`, `is not` for `is`; and `not ( $ev.sender.person in banned )` would
+  hold for an object a group owns, which `$ev.sender.person not in banned`
+  keeps out on purpose. `$ev.sender.person is null or $ev.sender.person
+  not in banned` lets it through, and says so.
+* A test with `is not` has four words, as one with `not in` has:
+  `$ev.sender is not Avatar and $ev.sender.owner is not null` is two
+  tests.
 * An expression stands in a filter only: a pause key and a command of an
   action take values, and `and`, `or` and a bracket are none.
 

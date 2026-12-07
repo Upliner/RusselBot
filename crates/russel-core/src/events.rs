@@ -248,7 +248,7 @@ impl Type {
     }
 
     /// The members of a union.
-    fn members(self) -> &'static [Type] {
+    pub fn members(self) -> &'static [Type] {
         match self {
             Type::Sender => &[Type::Avatar, Type::Object, Type::System],
             Type::Owner => &[Type::Avatar, Type::Group],
@@ -733,6 +733,15 @@ impl EventDef {
             None => Err(format!("{} `{}` event has no field `{first}`", an(self.name), self.name)),
         }
     }
+
+    /// The union the event narrowed the value at `path` from, if it did:
+    /// the `Sender` of `sender` in an `im:avatar` event. None too for a
+    /// path that resolves to nothing.
+    pub fn narrowed_from(&self, path: &[String]) -> Option<Type> {
+        let (first, rest) = path.split_first()?;
+        let field = self.fields.iter().find(|field| field.name == first)?;
+        walk_to(field.ty, field.of, rest).ok()?.1
+    }
 }
 
 /// The type of the value at `path` from a value of the type `from`; an
@@ -745,6 +754,12 @@ pub fn resolve(from: Type, path: &[String]) -> Result<Type, String> {
 /// Walks `path` over the fields of the type `from`. `of` is the union an
 /// event narrowed the value from, whose steps can still be taken.
 fn walk(from: Type, of: Option<Type>, path: &[String]) -> Result<Type, String> {
+    walk_to(from, of, path).map(|(ty, _)| ty)
+}
+
+/// Walks `path` as `walk` does, and gives the type at its end with the
+/// union an event narrowed it from.
+fn walk_to(from: Type, of: Option<Type>, path: &[String]) -> Result<(Type, Option<Type>), String> {
     let mut at = (from, of);
     for step in path {
         let (ty, of) = at;
@@ -766,7 +781,7 @@ fn walk(from: Type, of: Option<Type>, path: &[String]) -> Result<Type, String> {
             }
         };
     }
-    Ok(at.0)
+    Ok(at)
 }
 
 /// `a` or `an` in front of an event's name.

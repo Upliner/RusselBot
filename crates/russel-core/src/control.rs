@@ -101,6 +101,7 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl handler NAME filter add LEFT in | not in LIST
        rslbot ctl handler NAME filter add LEFT < | <= | > | >= RIGHT
        rslbot ctl handler NAME filter add LEFT [not] contains|starts|ends RIGHT
+       rslbot ctl handler NAME filter add LEFT is | is not null|TYPE
        rslbot ctl handler NAME filter remove N
        rslbot ctl handler NAME filter clear
        rslbot ctl handler NAME pause period DURATION
@@ -859,6 +860,10 @@ pub enum FilterOp {
     NotStarts,
     /// `not ends`
     NotEnds,
+    /// `is`: `null` or a type on its right.
+    Is,
+    /// `is not`
+    IsNot,
 }
 
 /// What an operator of a filter test asks of its two sides.
@@ -873,11 +878,13 @@ pub enum OpKind {
     /// `contains`, `starts` and `ends`, alone or after `not`: whether a
     /// text is in another.
     Text,
+    /// `is` and `is not`: whether a value is absent, or of a type.
+    Is,
 }
 
 impl FilterOp {
     /// Every operator, in the order an error lists them.
-    pub const ALL: [FilterOp; 14] = [
+    pub const ALL: [FilterOp; 16] = [
         FilterOp::Eq,
         FilterOp::Ne,
         FilterOp::In,
@@ -892,11 +899,13 @@ impl FilterOp {
         FilterOp::NotContains,
         FilterOp::NotStarts,
         FilterOp::NotEnds,
+        FilterOp::Is,
+        FilterOp::IsNot,
     ];
 
     /// The operators, as an error lists them.
     pub const NAMES: &'static str = "`==`, `!=`, `in`, `not in`, `<`, `<=`, `>`, `>=`, `contains`, `starts`, `ends`, \
-         `not contains`, `not starts` and `not ends`";
+         `not contains`, `not starts`, `not ends`, `is` and `is not`";
 
     /// The operator as it is written: one word, or `not` and one more.
     pub fn name(self) -> &'static str {
@@ -915,6 +924,8 @@ impl FilterOp {
             FilterOp::NotContains => "not contains",
             FilterOp::NotStarts => "not starts",
             FilterOp::NotEnds => "not ends",
+            FilterOp::Is => "is",
+            FilterOp::IsNot => "is not",
         }
     }
 
@@ -927,6 +938,7 @@ impl FilterOp {
             FilterOp::Contains | FilterOp::Starts | FilterOp::Ends | FilterOp::NotContains | FilterOp::NotStarts | FilterOp::NotEnds => {
                 OpKind::Text
             }
+            FilterOp::Is | FilterOp::IsNot => OpKind::Is,
         }
     }
 
@@ -935,9 +947,16 @@ impl FilterOp {
         self.kind() == OpKind::Membership
     }
 
-    /// The operator these words write: one word, or `not` and one more.
+    /// The operator these words write: one word, `not` and one more, or
+    /// `is not`.
     pub fn written(words: &[&str]) -> Option<FilterOp> {
         FilterOp::ALL.into_iter().find(|op| op.name().split(' ').eq(words.iter().copied()))
+    }
+
+    /// What the operator writes where `not is` was written: `not` comes
+    /// after `is`, as in `is not null`.
+    pub fn not_is(left: &str, right: &str) -> String {
+        format!("`not is` is no operator: `not` comes after `is`, as in `{left} is not {right}`")
     }
 }
 
@@ -997,14 +1016,15 @@ pub enum HandlerForm {
 
 /// The forms of `handler`, as an error lists them.
 pub const HANDLER_FORMS: &str = "`handler` takes `list`, or a handler's name and one of `event EVENT`, `action COMMAND...`, \
-     `param add PARAM [TYPE]`, `param set PARAM VALUE...`, `filter add LEFT ==|!=|in|not in|<|<=|>|>=|[not] contains|[not] starts|[not] ends RIGHT`, \
+     `param add PARAM [TYPE]`, `param set PARAM VALUE...`, `filter add LEFT ==|!=|in|not in|<|<=|>|>=|[not] contains|[not] starts|[not] ends|is|is not RIGHT`, \
      `filter expression EXPRESSION...`, `filter remove N`, `filter clear`, `pause period DURATION`, `pause key VALUE...`, `pause start [KEY...]`, `pause reset`, \
      `pause on EVENT [KEY...]`, `rate period DURATION`, `rate limit NUMBER`, `enable`, `disable`, `delete` or `show`";
 
 /// What `handler NAME filter add` takes, as an error says it.
 const FILTER_ADD: &str = "a test with one of the operators `==`, `!=`, `in`, `not in`, `<`, `<=`, `>`, `>=`, `contains`, `starts`, \
-     `ends`, `not contains`, `not starts` and `not ends`: `handler NAME filter add LEFT OP RIGHT`, with a list on the right \
-     of `in` and `not in`: `handler NAME filter add LEFT in LIST`; a value of several words has to be quoted";
+     `ends`, `not contains`, `not starts`, `not ends`, `is` and `is not`: `handler NAME filter add LEFT OP RIGHT`, with a list \
+     on the right of `in` and `not in`: `handler NAME filter add LEFT in LIST`, and `null` or a type on the right of `is` and \
+     `is not`: `handler NAME filter add LEFT is not null`; a value of several words has to be quoted";
 
 /// Reads the arguments of `handler`.
 fn handler_request(mut fields: Vec<String>) -> Result<HandlerRequest, String> {
@@ -1054,6 +1074,7 @@ fn handler_request(mut fields: Vec<String>) -> Result<HandlerRequest, String> {
         ["param", ..] => return takes("param", "`add PARAM [TYPE]` or `set PARAM VALUE...`"),
         // An operator is one word, or `not` and one more: a right side
         // that is the word `not` makes five words, and is no operator.
+        ["filter", "add", left, "not", "is", right] => return Err(FilterOp::not_is(left, right)),
         ["filter", "add", left, ref op @ .., right] => match FilterOp::written(op) {
             Some(op) => HandlerForm::FilterAdd {
                 left: text(left),
@@ -3395,6 +3416,12 @@ mod tests {
             ("handler greet filter add $ev.sender In trusted", FilterOp::NAMES),
             ("handler greet filter add $ev.text == a b", "has to be quoted"),
             ("handler greet filter add $ev.text ==", "LEFT OP RIGHT"),
+            // `not` comes after `is`: scenario "Not before is" of "What a
+            // test with is may read".
+            (
+                "handler greet filter add $ev.sender.owner not is null",
+                "`$ev.sender.owner is not null`",
+            ),
             ("handler greet filter remove", "the number of a test"),
             ("handler greet filter clear all", "no arguments"),
             ("handler greet pause", "`period DURATION`, `key VALUE...`"),
@@ -3468,12 +3495,14 @@ mod tests {
             "not contains",
             "not starts",
             "not ends",
+            "is",
+            "is not",
         ];
         assert_eq!(FilterOp::ALL.map(FilterOp::name), names);
-        let (equal, member, order, text) = (OpKind::Equality, OpKind::Membership, OpKind::Order, OpKind::Text);
+        let (equal, member, order, text, is) = (OpKind::Equality, OpKind::Membership, OpKind::Order, OpKind::Text, OpKind::Is);
         assert_eq!(
             FilterOp::ALL.map(FilterOp::kind),
-            [equal, equal, member, member, order, order, order, order, text, text, text, text, text, text]
+            [equal, equal, member, member, order, order, order, order, text, text, text, text, text, text, is, is]
         );
         for op in FilterOp::ALL {
             assert_eq!(op.membership(), matches!(op, FilterOp::In | FilterOp::NotIn), "{}", op.name());
@@ -3509,6 +3538,7 @@ mod tests {
             ("$ev.text contains not", FilterOp::Contains),
             ("$ev.text == not", FilterOp::Eq),
             ("$ev.sender in not", FilterOp::In),
+            ("$ev.sender is not", FilterOp::Is),
         ] {
             let read = on(
                 "greet",

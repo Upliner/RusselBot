@@ -132,6 +132,15 @@ impl Word {
         }
     }
 
+    /// The union an event narrowed this value from, if it did: the
+    /// `Sender` of `$ev.sender` in a handler for `im:avatar`.
+    fn narrowed_from(&self, event: &EventDef) -> Option<Type> {
+        match self {
+            Word::Ev(path) => event.narrowed_from(path),
+            _ => None,
+        }
+    }
+
     /// The value this stands for at a firing: `event` is the record of
     /// the event and `me` the bot's own avatar as it was when the event
     /// arrived.
@@ -226,6 +235,59 @@ impl fmt::Display for Listed {
     }
 }
 
+/// What the right side of `is` and `is not` takes, as an error says it.
+const IS_SIDE: &str = "`is` takes `null` or a type written out, one of `Avatar`, `Object`, `System` and `Group`";
+
+/// The types `is` and `is not` ask about: the members of a union.
+const IS_TYPES: [Type; 4] = [Type::Avatar, Type::Object, Type::System, Type::Group];
+
+/// The right side of `is` and `is not`: whether a value is absent, or of
+/// which sort it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Is {
+    /// `null`: the value is absent.
+    Null,
+    /// `Avatar`, `Object`, `System` or `Group`.
+    Type(Type),
+}
+
+impl Is {
+    /// Reads the word after `is` or `is not`.
+    fn read(text: &str) -> Result<Is, String> {
+        if text == "null" {
+            return Ok(Is::Null);
+        }
+        if let Some(ty) = IS_TYPES.into_iter().find(|ty| ty.name() == text) {
+            return Ok(Is::Type(ty));
+        }
+        match Word::read(text) {
+            Ok(Word::Literal(_)) => Err(format!("`{text}`: {IS_SIDE}")),
+            _ => Err(format!("`{text}` is a value, and {IS_SIDE}: it compares nothing")),
+        }
+    }
+
+    /// Whether `is` holds for `value`, or with `affirm` false `is not`:
+    /// for an absent value only `is null` does.
+    fn holds(self, affirm: bool, value: &Value) -> bool {
+        match self {
+            Is::Null => value.is_absent() == affirm,
+            Is::Type(ty) => match value {
+                Value::Record(record) => (record.ty == ty) == affirm,
+                _ => false,
+            },
+        }
+    }
+}
+
+impl fmt::Display for Is {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Is::Null => f.write_str("null"),
+            Is::Type(ty) => write!(f, "{ty}"),
+        }
+    }
+}
+
 /// The right side of a test as it was added.
 #[derive(Debug, Clone, PartialEq)]
 enum Right {
@@ -233,6 +295,8 @@ enum Right {
     Word(Word),
     /// Of `in` and `not in`.
     List(Listed),
+    /// Of `is` and `is not`.
+    Is(Is),
 }
 
 /// A test of the filter as it was added.
@@ -245,8 +309,9 @@ struct Test {
 
 impl Test {
     /// Reads a test as `filter add` and an expression take it: a value on
-    /// the left, a list on the right of `in` and `not in`, a word or a
-    /// value on the right of every other operator.
+    /// the left, a list on the right of `in` and `not in`, `null` or a
+    /// type on the right of `is` and `is not`, a word or a value on the
+    /// right of every other operator.
     fn read(left: &str, op: FilterOp, right: &str) -> Result<Test, String> {
         // Every text contains the empty one: such a test would say
         // nothing, and its `not` form would never hold.
@@ -259,9 +324,10 @@ impl Test {
         Ok(Test {
             left: Word::value(left, "the left side of a test")?,
             op,
-            right: match op.membership() {
-                true => Right::List(Listed::read(right)?),
-                false => Right::Word(Word::read(right)?),
+            right: match op.kind() {
+                OpKind::Membership => Right::List(Listed::read(right)?),
+                OpKind::Is => Right::Is(Is::read(right)?),
+                _ => Right::Word(Word::read(right)?),
             },
         })
     }
@@ -281,6 +347,7 @@ impl fmt::Display for Test {
         match &self.right {
             Right::Word(word) => write!(f, "{word}"),
             Right::List(list) => write!(f, "{list}"),
+            Right::Is(is) => write!(f, "{is}"),
         }
     }
 }
@@ -427,8 +494,16 @@ impl Reader<'_> {
         let op = match first.as_str() {
             "not" => {
                 let second = self.word(&[&left, &first])?;
+                if second == "is" {
+                    return Err(FilterOp::not_is(&left, self.peek().unwrap_or("null")));
+                }
                 FilterOp::written(&["not", &second])
                     .ok_or_else(|| format!("`not {second}` is no operator; the operators are {}", FilterOp::NAMES))?
+            }
+            // `is not` has its `not` after `is`.
+            "is" if self.peek() == Some("not") => {
+                self.at += 1;
+                FilterOp::IsNot
             }
             word => FilterOp::written(&[word]).ok_or_else(|| format!("`{word}` is no operator; the operators are {}", FilterOp::NAMES))?,
         };
@@ -492,6 +567,8 @@ enum Against {
     Value(Word),
     /// A list, read when the event arrives.
     List(Listed),
+    /// `null` or a type, after `is` and `is not`.
+    Is(Is),
 }
 
 /// A test as an enabled handler reads it.
@@ -830,7 +907,8 @@ fn decided(op: FilterOp, left: &Value, right: &Value) -> bool {
         FilterOp::NotContains => within(Place::Inside, false),
         FilterOp::NotStarts => within(Place::Start, false),
         FilterOp::NotEnds => within(Place::End, false),
-        FilterOp::In | FilterOp::NotIn => false,
+        // Read against a list, or against `null` or a type.
+        FilterOp::In | FilterOp::NotIn | FilterOp::Is | FilterOp::IsNot => false,
     }
 }
 
@@ -850,6 +928,15 @@ fn among(values: &[Value], value: &Value) -> Option<bool> {
         }
     }
     decided.then_some(false)
+}
+
+/// `a`, `a or b`, `a, b or c`.
+fn or_list(words: &[String]) -> String {
+    match words {
+        [] => String::new(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} or {last}", rest.join(", ")),
+    }
 }
 
 /// `a string`, `an Avatar`: a type with its article and in backticks.
@@ -1770,6 +1857,14 @@ impl Handlers {
                 self.check_member(&test.left, left, list)?;
                 Against::List(list.clone())
             }
+            // Any value may be absent, or not: nothing is asked of its
+            // type. A type has to be one the value can be.
+            Right::Is(Is::Null) => Against::Is(Is::Null),
+            Right::Is(Is::Type(ty)) => {
+                let of = test.left.narrowed_from(handler.event);
+                Handlers::check_is(&test.left, left, of, *ty)?;
+                Against::Is(Is::Type(*ty))
+            }
             Right::Word(right) => {
                 let right_ty = match right {
                     Word::Literal(_) => None,
@@ -1811,8 +1906,15 @@ impl Handlers {
     /// left side is compared with from now on.
     fn check_sides(test: &Test, left: Type, right: Option<Type>) -> Result<Against, String> {
         let Right::Word(word) = &test.right else {
-            unreachable!("a list stands on the right of `in` and `not in` only");
+            unreachable!("a list stands on the right of `in` and `not in` only, and `null` or a type on that of `is`");
         };
+        if *word == Word::Literal("null".to_string()) {
+            return Err(format!(
+                "an absent value is tested with `is null` and `is not null`, as in `{} is null`: `null` stands after \
+                 `is` and `is not` only",
+                test.left
+            ));
+        }
         let op = test.op.name();
         // A value on the right goes in as it is; a word is read as a type.
         let value = || Against::Value(word.clone());
@@ -1836,6 +1938,7 @@ impl Handlers {
         };
         match test.op.kind() {
             OpKind::Membership => unreachable!("a membership test has a list on its right"),
+            OpKind::Is => unreachable!("a test with `is` has `null` or a type on its right"),
             OpKind::Equality => {
                 // A union against a value of one of its members: a
                 // `Sender` equals an `Avatar` when it is that avatar. A
@@ -1914,6 +2017,43 @@ impl Handlers {
                 }
             }
         }
+    }
+
+    /// Checks the type of `is TYPE` against the left side, `word` of the
+    /// type `left`, which an event may have narrowed from the union `of`:
+    /// TYPE is that type, or a member of the union it is or was narrowed
+    /// from.
+    fn check_is(word: &Word, left: Type, of: Option<Type>, ty: Type) -> Result<(), String> {
+        if ty.fits(left) || of.is_some_and(|of| ty.fits(of)) {
+            return Ok(());
+        }
+        let mut can_be: Vec<Type> = Vec::new();
+        for union in [Some(left), of].into_iter().flatten() {
+            let members = match union.union() {
+                true => union.members().to_vec(),
+                false => vec![union],
+            };
+            for member in members {
+                if IS_TYPES.contains(&member) && !can_be.contains(&member) {
+                    can_be.push(member);
+                }
+            }
+        }
+        let names: Vec<String> = can_be.iter().map(|member| a_type(*member)).collect();
+        Err(match names.len() {
+            0 => format!(
+                "`{word}` is {}, which is never {}: `is` asks that of a value that can be an `Avatar`, an `Object`, \
+                 a `System` or a `Group`",
+                a_type(left),
+                a_type(ty)
+            ),
+            _ => format!(
+                "`{word}` is {}, which can be {} and is never {}",
+                a_type(left),
+                or_list(&names),
+                a_type(ty)
+            ),
+        })
     }
 
     /// Checks a membership test: the list exists and has a type other
@@ -2179,6 +2319,8 @@ impl Handlers {
                     Against::Written(value) => value.clone(),
                     Against::Value(word) => word.get(record, me, &handler.params),
                     Against::List(list) => return self.is_member(&left, list, check.op == FilterOp::In, view),
+                    // The one test an absent value can pass, `is null`.
+                    Against::Is(is) => return is.holds(check.op == FilterOp::Is, &left),
                 };
                 decided(check.op, &left, &right)
             }

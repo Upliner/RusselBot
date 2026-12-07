@@ -593,17 +593,16 @@ pub(super) fn table() -> Vec<Case> {
             asked(object(ball(), johns()), script(ball(), CONTROLS)),
             false,
         ),
-        less(
-            case(
-                "an owner that is not confirmed",
-                rules(&[], &[Kind::Anim], &[(Kind::Anim, &["John Roe"])]),
-                asked(
-                    object(ball(), perms::Owner::Unconfirmed("Jane Doe".to_string())),
-                    script(ball(), ANIM),
-                ),
-                true,
+        // Accepted by the handlers since `is null`: an exception that is
+        // an avatar matches no request with no avatar behind it.
+        case(
+            "an owner that is not confirmed",
+            rules(&[], &[Kind::Anim], &[(Kind::Anim, &["John Roe"])]),
+            asked(
+                object(ball(), perms::Owner::Unconfirmed("Jane Doe".to_string())),
+                script(ball(), ANIM),
             ),
-            LESS,
+            true,
         ),
         case(
             "an owner that is not confirmed, and no exception",
@@ -616,7 +615,7 @@ pub(super) fn table() -> Vec<Case> {
         ),
         less(
             case(
-                "an inviter the bot has not learned, once group has an exception that is an avatar",
+                "an inviter the bot has not learned",
                 rules(&[], &[Kind::Group], &[(Kind::Group, &["John Roe"])]),
                 invitation("Jane Doe", None, Some("Builders"), 0),
                 true,

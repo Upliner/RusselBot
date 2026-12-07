@@ -904,11 +904,15 @@ fn no_operator_holds_on_an_absent_side() {
         OpKind::Equality | OpKind::Order => format!("$ev.sent_at {} $ev.time", op.name()),
         OpKind::Membership => format!("$ev.sender.Object {} things", op.name()),
         OpKind::Text => format!("$ev.sender.display_name {} a", op.name()),
+        // A type: `is null` is the one test an absent value passes.
+        OpKind::Is => format!("$ev.sender.Object {} Object", op.name()),
     };
     let absent_right = |op: FilterOp| match op.kind() {
         OpKind::Equality | OpKind::Order => format!("$ev.time {} $ev.sent_at", op.name()),
         OpKind::Membership => format!("$ev.sender.person {} $friends", op.name()),
         OpKind::Text => format!("$ev.text {} $ev.sender.display_name", op.name()),
+        // `is` has no value on its right: a field of an absent value.
+        OpKind::Is => format!("$ev.sender.owner {} Avatar", op.name()),
     };
     let mut tried = 0;
     for op in FilterOp::ALL {
@@ -922,7 +926,7 @@ fn no_operator_holds_on_an_absent_side() {
             tried += 1;
         }
     }
-    assert_eq!(tried, 28);
+    assert_eq!(tried, 32);
     // With both sides there, one of each pair holds.
     for (test, holds) in [
         ("$ev.sent_at == $ev.time", false),

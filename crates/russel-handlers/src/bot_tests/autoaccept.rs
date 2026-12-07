@@ -2043,20 +2043,46 @@ fn where_a_rules_handlers_accept_less() {
     rig.asks(other_ball(), ANIM);
     rig.owned(other_ball(), Uuid::nil(), group());
     assert!(rig.calls().contains(&Call::Grant(other_ball(), script_of(other_ball()), ANIM)));
-    // An owner that is not confirmed waits once an avatar is excepted.
-    rig.asks(ball(), ANIM);
-    rig.calls();
-    rig.now += LOOKUP_LIMIT;
-    rig.decide_late();
+    // An object of the excepted avatar waits.
+    let (johns_ball, unconfirmed, unconfirmed_later) = (
+        Uuid::from_bytes([0xBC; 16]),
+        Uuid::from_bytes([0xBD; 16]),
+        Uuid::from_bytes([0xBE; 16]),
+    );
+    rig.johns_asks(johns_ball, ANIM);
     assert_eq!(rig.calls(), []);
     assert_eq!(rig.waiting().len(), 1);
-    // And without the exception it is accepted.
-    answered(&rig.perms("autoaccept", "anim", &["John Roe"]));
-    rig.asks(other_ball(), ANIM);
+    // An owner that is not confirmed is accepted beside the exception,
+    // which matches no request with no avatar behind it: the entry has
+    // `is null`.
+    let shown = rig.ctl("handler accept-script show");
+    assert!(
+        shown.contains("$ev.permissions not contains anim or $ev.sender.person is null or $ev.sender.person not in except-anim"),
+        "{shown}"
+    );
+    rig.asks(unconfirmed, ANIM);
     rig.calls();
     rig.now += LOOKUP_LIMIT;
     rig.decide_late();
-    assert_eq!(rig.calls(), [Call::Grant(other_ball(), script_of(other_ball()), ANIM)]);
+    assert_eq!(rig.calls(), [Call::Grant(unconfirmed, script_of(unconfirmed), ANIM)]);
+    // And without the exception, as before.
+    answered(&rig.perms("autoaccept", "anim", &["John Roe"]));
+    rig.asks(unconfirmed_later, ANIM);
+    rig.calls();
+    rig.now += LOOKUP_LIMIT;
+    rig.decide_late();
+    assert_eq!(rig.calls(), [Call::Grant(unconfirmed_later, script_of(unconfirmed_later), ANIM)]);
+    // An inviter the bot has not learned waits once `group` has an
+    // avatar as an exception: the rules match the inviter by name.
+    let mut rig = Rig::listed();
+    rig.allow("group", &["all"]);
+    answered(&rig.perms("revoke", "group", &["John Roe"]));
+    rig.invited_into_fishers(1, 0, false);
+    assert_eq!(rig.calls(), []);
+    assert_eq!(rig.waiting().len(), 1);
+    // Found, and no exception, the inviter's invitation is accepted.
+    rig.invited_into_fishers(2, 0, true);
+    assert_eq!(rig.calls(), [Call::Answer(fishers(), invitation(2), true)]);
     // Excepted for another permission: the animations are accepted, the
     // controls wait.
     let mut rig = Rig::new();

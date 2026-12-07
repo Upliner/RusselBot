@@ -1006,6 +1006,8 @@ handler balls filter expression $ev.sender in balls or $ev.sender.person in trus
 | `not contains`, `not starts`, `not ends` | a `string` | the same | It is not |
 | `contains` | a `list<T>` | a literal, or a `$` value of type `T` | One of the left equals the right |
 | `not contains` | a `list<T>` | the same | None of the left equals the right |
+| `is null`, `is not null` | a value of any type | `null`, written | The value is absent, or is there |
+| `is TYPE`, `is not TYPE` | a value that can be `TYPE`: of that type, or of a union that has it, or narrowed from one | `Avatar`, `Object`, `System` or `Group`, written | The value is of that type, or of another; neither for an absent value |
 
 A list on the right is one the operator made with `list`, written by its
 name, or one the bot keeps, written with `$`.
@@ -1054,21 +1056,36 @@ the action hands it on it stays a `string` that no command reads again
   read as a parameter of the left side's type would read it, so
   `$ev.fee == 0` reads an `amount`. A `$` value on the right must have the
   left side's type.
-- **Absent fails closed.** A test that reads an absent field does not hold,
-  whatever its operator, `not in` and `!=` included. The handler does not
-  fire and nothing is written to the operator log, since such events can be
-  frequent. This was stricter than the rules in Rust were: under `perms
-  autoaccept KIND all` with exceptions they accepted an object with no
-  confirmed avatar owner, which `$ev.sender.person not in LIST` does not
-  let through. Since `add-autoaccept-short-form` the rules are such tests.
-  Since `add-filter-expressions` a group's object gets through by
-  `$ev.sender.owner.kind == group or $ev.sender.person not in LIST`. What
-  is left is an object whose owner the grid has not confirmed: it has no
-  `owner` at all, both tests read an absent value, and the request waits
-  once its kind has an exception that is an avatar. Only a test of
-  absence can say "no owner is known" and let it through; that is the
-  safe side of the gap, since the owner nobody confirmed may be the
-  avatar the exception names.
+- **Absent fails closed, but for `is null`.** A test that reads an absent
+  field does not hold, whatever its operator, `not in`, `!=` and `is not
+  TYPE` included. The handler does not fire and nothing is written to the
+  operator log, since such events can be frequent. The one exception is
+  `is null`, which holds for an absent value and for nothing else, and
+  says so where it is written: no other operator changes its meaning.
+  This was stricter than the rules in Rust were: under `perms autoaccept
+  KIND all` with exceptions they accepted an object with no confirmed
+  avatar owner, which `$ev.sender.person not in LIST` does not let
+  through. Since `add-presence-test` the short form writes
+  `$ev.sender.person is null or $ev.sender.person not in LIST`, which
+  lets a group's object and one whose owner the grid has not confirmed
+  through, as the rules did.
+- **`null` and the types are written after `is` only.** `null` is how an
+  absent value is written (`docs/objects.md` says such a field reads as
+  null), and no other operator takes it: `$ev.x == null` is refused by
+  `enable` with a pointer to `is null`, since a `null` that `==` and `in`
+  took would be a second way to let an absent value through. `not` comes
+  after `is`, as SQL has it, so a test with `is not` has four words as one
+  with `not in` has; `not is` is refused naming `is not`. There is no
+  three-valued logic: `is not Avatar` does not hold for an absent value,
+  as `!=` does not.
+- **Checked as other tests are.** `enable` resolves the left side of `is
+  null` and asks nothing of its type: a value that is never absent, such
+  as `$ev.text`, is accepted and the test never holds, since a path
+  through a union can be absent where no field on it is marked so. It
+  refuses a type the value can never be: `$ev.sender is Group` in a
+  handler for `im`, `$ev.text is Avatar`. A sender an event has narrowed
+  keeps its union, so `$ev.sender is Object` in a handler for `im:avatar`
+  is accepted and never holds, as the same test is right in one for `im`.
 - **The filter comes before the pause.** An event the filter turns away
   neither uses a pause nor starts one, and does not count towards the
   rate limit (see "Rate limit").
@@ -1140,10 +1157,12 @@ handler club filter expression $ev.fee == 0 and ( $ev.sender in trusted || $ev.g
   so nothing is lost; and `not ( $ev.sender.person in banned )` would hold
   for a request with no avatar behind it, which `$ev.sender.person not in
   banned` keeps out on purpose. `not` where a test is expected is refused
-  by name.
+  by name. `$ev.sender.person is null or $ev.sender.person not in banned`
+  lets such a request through where that is meant.
 - **Absent fails closed in an expression too.** A test that does not hold
   because its value is absent, or because the list is one the bot does not
-  know, does not hold in the expression either. With no `not` above it,
+  know, does not hold in the expression either; `is null` holds there as
+  it does alone. With no `not` above it,
   `and` and `or` can only leave the outcome to their other parts, so an
   expression holds only where it holds without that test, and there is no
   third value to carry.
@@ -1330,13 +1349,13 @@ the measure the short form's handlers are held to.
 | The rules in Rust | Needs from the event system | In the short form |
 |---|---|---|
 | A rule per kind: nobody, a list, or everyone | No handler; a handler with `filter add $ev.sender.person in LIST`; a handler with no test. Built: a handler is made for an event, not for a kind, so `request:script` takes a test on `$ev.permissions` beside it | Built: no handler; `accept-KIND` with its entry on the kind's lists; `accept-KIND` without it. The script permissions share `accept-script`, which has an entry for each permission whose rule is not `all` |
-| Exceptions to "everyone" | `filter add $ev.sender.person not in LIST`, and for an object `filter expression $ev.sender.owner.kind == group or $ev.sender.person not in LIST`. Built, and stricter for one case: an object whose owner the grid has not confirmed has no `owner`, so neither test holds and the request waits, where the rule accepted it | Built: the lists `except-...` and an entry that the request is `not in` one, while it holds something; in `accept-script` it begins with `$ev.permissions not contains KIND`, so it keeps its sender out of the requests for that permission only. Stricter as the second column says |
+| Exceptions to "everyone" | `filter add $ev.sender.person not in LIST`, and for an object `filter expression $ev.sender.person is null or $ev.sender.person not in LIST`, which lets through a group's object and one whose owner the grid has not confirmed: no avatar is behind them, so no avatar on the list matches them. Built | Built: the lists `except-...` and an entry that the request is `not in` one, while it holds something, with `is null` in front for `inventory`, `experience` and the script permissions; in `accept-script` it begins with `$ev.permissions not contains KIND`, so it keeps its sender out of the requests for that permission only. `group` keeps the plain test, see the inviter's row |
 | An avatar stands for its objects | `$ev.sender.person`. `$ev.sender in LIST` is the avatar itself and no object of it. Built | Built: the test on `accept-KIND` reads `$ev.sender.person` |
 | A UUID stands for an object, an experience or the group of an invitation too | `$ev.sender in LIST`, `$ev.experience in LIST`, `$ev.group in LIST`, joined with `or` in one expression. Built: the lists have the types `Object`, `Experience` and `Group`, so one list cannot hold all three as a rule did | Built: one expression on `accept-KIND` that names every list of the kind, and a UUID in every list of the kind |
 | An unconfirmed owner matches nothing | Rule 2 above; `claimed_owner` is a `string` apart from `owner`; an absent `sender.person` fails closed. Built | Built: no test reads `claimed_owner` |
 | A script that asks for several kinds is accepted only when every kind is | For each permission, `$ev.permissions not contains KIND or ...` with the permission's own tests; `$ev.granted contains KIND` for what RLV grants. Built | Built: `accept-script` with an entry for each script permission whose rule is not `all`, and `$ev.granted contains KIND` in those of `attach` and `controls` |
 | An invitation with a fee is never accepted by itself and waits for `accept group --pay` | `fee`, and either the same rule for a handler's `accept` or a handler's own right to pay (see below). Built as the same rule: `accept $ev` never pays, and `filter add $ev.fee == 0` keeps a handler from trying | Built: `accept-group` has `$ev.fee == 0` |
-| An invitation whose inviter's UUID was not found can still match a rule by the inviter's name | `inviter_name`; `docs/objects.md` leaves `sender` absent then. Built: `$ev.inviter_name` is a `string`, compared letter for letter with `==` or against a list of the type `string`, and not as an avatar's name is | Built, and stricter: the entry reads `$ev.sender.person`, which is absent then, so the invitation waits; and so it does once `group` has an exception that is an avatar |
+| An invitation whose inviter's UUID was not found can still match a rule by the inviter's name | `inviter_name`; `docs/objects.md` leaves `sender` absent then. Built: `$ev.inviter_name` is a `string`, compared letter for letter with `==` or against a list of the type `string`, and not as an avatar's name is | Built, and stricter: the entry reads `$ev.sender.person`, which is absent then, so the invitation waits; and so it does once `group` has an exception that is an avatar, since the rules match an inviter by the name the invitation gives and `is null` would let through one they refuse. This is the gap that is left |
 | What is not accepted waits for the operator | The event fires for a waiting request, and a handler that does not act leaves it waiting. Built | Built: `accept $ev`, and nothing else |
 
 A test runs `stands_for` and the `accept KIND WHO` of the commands
@@ -1349,8 +1368,8 @@ only what a requirement names.
 A matrix of kinds is one handler with an expression for each kind:
 "`anim` from everyone, `attach` from everyone but one avatar" is
 `accept-script` with no entry for `anim` and `$ev.permissions not
-contains attach or $ev.granted contains attach or $ev.sender.owner.kind
-== group or $ev.sender.person not in except-attach`. Without expressions
+contains attach or $ev.granted contains attach or $ev.sender.person is
+null or $ev.sender.person not in except-attach`. Without expressions
 it took a handler for every combination, and the short form of
 `add-autoaccept-short-form` made one, so that an exception of one script
 permission held for all of them.
@@ -1554,13 +1573,23 @@ another permission, an exception of a permission the request does not
 ask for and a group's object beside an avatar exception are accepted
 again as the rules say.
 
+After that, `add-presence-test`, which is built: `is null` and `is not
+null`, the one test that holds for an absent value, and `is` and `is
+not` with `Avatar`, `Object`, `System` or `Group`; `null` written after
+`is` only, and `== null` refused with a pointer to it; `not is` refused.
+The short form's entry on an exception list of avatars for `inventory`,
+`experience` and the script permissions is `$ev.sender.person is null or
+$ev.sender.person not in except-KIND`, so a request from an object whose
+owner the grid has not confirmed is accepted beside an avatar exception
+again. What is left of the gap is an invitation whose inviter the bot
+has not learned, once `group` has an exception that is an avatar.
+
 Decided to wait for later changes:
 
-- a test that a value is present or absent, which closes the last gap
-  of the short form: an object whose owner the grid has not confirmed,
-  once its kind has an exception that is an avatar;
 - `not` over an expression, and an expression in a pause key or an
-  action;
+  action; `null` on the right of any operator but `is`; a test on
+  whether a list or a text is empty; `is` with a scalar type, an enum or
+  an event's name;
 - further events for the `handler` command: `state`, with a rate limit
   of its own, `moved` and `placement` (see "The avatar and its
   session"), and with them `float` and `Location`;

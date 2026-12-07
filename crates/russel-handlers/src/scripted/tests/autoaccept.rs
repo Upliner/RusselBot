@@ -492,6 +492,7 @@ fn a_permission_rlv_grants() {
 
 #[test]
 fn revoked_under_all_and_auto_accepted_again() {
+    // Scenario "Revoked under all" of "Exceptions of a rule".
     let mut rig = Rig::new();
     rig.perms_ok("autoaccept inventory all");
     assert_eq!(
@@ -501,11 +502,16 @@ fn revoked_under_all_and_auto_accepted_again() {
     assert_eq!(rig.elements("except-inventory"), ["john roe"]);
     assert_eq!(
         rig.tests_of("accept-inventory"),
-        ["$ev.sender.owner.kind == group or $ev.sender.person not in except-inventory"]
+        ["$ev.sender.person is null or $ev.sender.person not in except-inventory"]
     );
     assert!(!rig.accepts(asked(avatar(john(), "John Roe"), notecard())));
+    assert!(!rig.accepts(asked(super::measure::vendor(johns()), notecard())));
     assert!(rig.accepts(asked(avatar(jane(), "Jane Doe"), notecard())));
+    // No avatar behind it: a group's object, and one whose owner the
+    // grid has not confirmed.
     assert!(rig.accepts(asked(super::measure::vendor(group_owned()), notecard())));
+    let unconfirmed = russel_core::perms::Owner::Unconfirmed("John Roe".to_string());
+    assert!(rig.accepts(asked(super::measure::vendor(unconfirmed), notecard())));
     assert_eq!(
         rig.perms_ok("autoaccept inventory \"John Roe\""),
         "inventory: John Roe is auto-accepted"
@@ -542,7 +548,7 @@ fn exceptions_of_an_experience() {
     assert_eq!(
         rig.tests_of("accept-experience"),
         [
-            "$ev.sender.owner.kind == group or $ev.sender.person not in except-experience",
+            "$ev.sender.person is null or $ev.sender.person not in except-experience",
             "$ev.sender not in except-experience-objects",
             "$ev.experience not in except-experience-ids"
         ]
@@ -551,7 +557,7 @@ fn exceptions_of_an_experience() {
     rig.perms_ok(&format!("autoaccept experience {OBJECT}"));
     assert_eq!(
         rig.tests_of("accept-experience"),
-        ["$ev.sender.owner.kind == group or $ev.sender.person not in except-experience"]
+        ["$ev.sender.person is null or $ev.sender.person not in except-experience"]
     );
 }
 
@@ -580,18 +586,23 @@ fn one_object_of_a_listed_owner() {
 
 #[test]
 fn an_exception_under_a_script_permission_from_everyone() {
+    // Scenario "An exception under a script permission from everyone" of
+    // "Exceptions of a rule".
     let mut rig = Rig::new();
     rig.perms_ok("autoaccept anim all");
     rig.perms_ok("revoke anim \"John Roe\"");
-    let exception = "$ev.permissions not contains anim or $ev.sender.owner.kind == group or \
+    let exception = "$ev.permissions not contains anim or $ev.sender.person is null or \
                      $ev.sender.person not in except-anim";
     let tests = rig.tests_of("accept-script");
     assert!(tests.contains(&exception.to_string()), "{tests:?}");
     assert!(!tests.iter().any(|test| test.contains("accept-anim")), "{tests:?}");
     assert!(!rig.accepts(asked(object(ball(), johns()), script(ball(), ANIM))));
     assert!(rig.accepts(asked(object(ball(), janes()), script(ball(), ANIM))));
-    // A group's object is no avatar's.
+    // A group's object is no avatar's, nor one whose owner is not
+    // confirmed.
     assert!(rig.accepts(asked(object(ball(), group_owned()), script(ball(), ANIM))));
+    let unconfirmed = russel_core::perms::Owner::Unconfirmed("John Roe".to_string());
+    assert!(rig.accepts(asked(object(ball(), unconfirmed), script(ball(), ANIM))));
     // The rule goes back to a list: the entry on its lists comes back, and
     // the exceptions stay.
     rig.perms_ok("revoke anim all");
@@ -633,7 +644,54 @@ fn an_owner_that_is_not_confirmed() {
     rig.perms_ok("autoaccept anim all");
     assert!(rig.accepts(unconfirmed()));
     rig.perms_ok("revoke anim \"John Roe\"");
+    assert!(rig.accepts(unconfirmed()));
+    // The same for an offer of inventory and an experience.
+    for kind in ["inventory", "experience"] {
+        rig.perms_ok(&format!("autoaccept {kind} all"));
+        rig.perms_ok(&format!("revoke {kind} \"John Roe\""));
+    }
+    let owner = || russel_core::perms::Owner::Unconfirmed("Jane Doe".to_string());
+    assert!(rig.accepts(asked(super::measure::vendor(owner()), notecard())));
+    assert!(rig.accepts(asked(object(ball(), owner()), super::measure::experience(ball(), Some("Realms")))));
+    // The test "Upgrading" gives keeps them waiting, and a group's object
+    // with them; the short form keeps it through its own changes.
+    rig.set(&[
+        "accept-script disable",
+        "accept-script filter add $ev.sender.person is not null",
+        "accept-script enable",
+    ]);
     assert!(!rig.accepts(unconfirmed()));
+    assert!(!rig.accepts(asked(object(ball(), group_owned()), script(ball(), ANIM))));
+    assert!(rig.accepts(asked(object(ball(), janes()), script(ball(), ANIM))));
+    rig.perms_ok("revoke anim \"Ann Lee\"");
+    let tests = rig.tests_of("accept-script");
+    assert!(tests.contains(&"$ev.sender.person is not null".to_string()), "{tests:?}");
+    assert!(!rig.accepts(unconfirmed()));
+}
+
+#[test]
+fn an_invitation_keeps_the_plain_test() {
+    // Scenario "An invitation keeps the plain test" of "Exceptions of a
+    // rule", and "An inviter the bot has not learned" of "Where a rule's
+    // handlers accept less".
+    let mut rig = Rig::new();
+    rig.perms_ok("autoaccept group all");
+    rig.perms_ok("revoke group \"John Roe\"");
+    let tests = rig.tests_of("accept-group");
+    assert_eq!(tests, ["$ev.fee == 0", "$ev.sender.person not in except-group"]);
+    assert!(!tests.iter().any(|test| test.contains("is null")), "{tests:?}");
+    assert!(!rig.accepts(invitation("Jane Doe", None, Some("Builders"), 0)));
+    assert!(rig.accepts(invitation("Jane Doe", Some(jane()), Some("Builders"), 0)));
+    assert!(!rig.accepts(invitation("John Roe", Some(john()), Some("Builders"), 0)));
+    // `tp`, `tprequest` and `friend` keep it too.
+    for kind in ["tp", "tprequest", "friend"] {
+        rig.perms_ok(&format!("autoaccept {kind} all"));
+        rig.perms_ok(&format!("revoke {kind} \"John Roe\""));
+        assert_eq!(
+            rig.tests_of(&format!("accept-{kind}")),
+            [format!("$ev.sender.person not in except-{kind}")]
+        );
+    }
 }
 
 #[test]
@@ -886,6 +944,24 @@ fn the_status_of_rules_written_by_the_short_form_is_that_of_the_rules() {
             }
         }
         assert_eq!(rig.status(), printed(&rules));
+    }
+}
+
+#[test]
+fn an_avatar_excepted_is_read_back_for_every_kind() {
+    // The entry with `is null` is the short form's own: a rule with an
+    // avatar as an exception is read back as it was written, whichever
+    // the kind, under `all` and under a list.
+    for kind in Kind::ALL {
+        for rule in [Rule::All, Rule::List(vec![perms::Entry::parse("Jane Doe").unwrap()])] {
+            let mut rules = Rules::default();
+            rules.set_rule(kind, rule.clone());
+            rules.set_exceptions(kind, vec![perms::Entry::parse("John Roe").unwrap()]);
+            let mut rig = configured(rules.clone());
+            assert_eq!(rig.status(), printed(&rules), "{kind}: {rule:?}");
+            let mut rig = by_commands(&rules);
+            assert_eq!(rig.status(), printed(&rules), "{kind}: {rule:?}");
+        }
     }
 }
 
