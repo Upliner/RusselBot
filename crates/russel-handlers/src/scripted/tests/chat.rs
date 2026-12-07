@@ -374,19 +374,19 @@ fn a_value_is_never_read_for_a_channel() {
 #[test]
 fn an_absent_value_in_a_line_gives_the_firing_up() {
     // The display name is not known yet: nothing is said.
-    let mut rig = speaking("greet", "say Welcome, $ev.sender.display_name");
+    let mut rig = speaking("greet", "say Welcome, $ev.sender.display_name.quick()");
     rig.fire(&jane_said("say", "hi"));
     assert_eq!(rig.spoken(), []);
     assert_eq!(
         rig.log(),
         [
             "handler greet: acting on chat:say",
-            "handler greet: gave up on chat:say: `$ev.sender.display_name` is absent"
+            "handler greet: gave up on chat:say: `$ev.sender.display_name.quick()` is absent"
         ]
     );
     // What comes after it in the action is not carried out either, and
     // the next firing is one of its own.
-    let mut rig = speaking("greet", "\"\nsay $ev.sender.owner.name\nsay never\n\"");
+    let mut rig = speaking("greet", "\"\nsay $ev.sender.owner.name.quick()\nsay never\n\"");
     rig.fire(&jane_said("say", "hi"));
     assert_eq!(rig.spoken(), []);
     let ticker = Source::Object {

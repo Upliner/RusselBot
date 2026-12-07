@@ -21,6 +21,7 @@ use russel_protocol::session::{Message, Source};
 use russel_protocol::surroundings::{Location, Sitting};
 use russel_protocol::udp::messages::Vector3;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -76,6 +77,9 @@ pub enum Type {
     Dialog,
     /// Values of one type, in order.
     List(&'static Type),
+    /// A value the bot may have to look up first: one it has as the
+    /// event fires, one it can ask the grid for, or none.
+    Lazy(&'static Type),
 }
 
 /// One field of a record or of an event.
@@ -127,21 +131,25 @@ const fn narrowed_may(name: &'static str, ty: Type, of: Type) -> Field {
     }
 }
 
-const AVATAR: [Field; 3] = [
-    has("uuid", Type::Uuid),
-    may("name", Type::String),
-    may("display_name", Type::String),
-];
+const LAZY_STRING: Type = Type::Lazy(&Type::String);
+
+const AVATAR: [Field; 3] = [has("uuid", Type::Uuid), may("name", LAZY_STRING), may("display_name", LAZY_STRING)];
 const OBJECT: [Field; 4] = [
     may("uuid", Type::Uuid),
     has("name", Type::String),
-    may("owner", Type::Owner),
+    may("owner", Type::Lazy(&Type::Owner)),
     may("claimed_owner", Type::String),
 ];
-const GROUP: [Field; 2] = [has("uuid", Type::Uuid), may("name", Type::String)];
+const GROUP: [Field; 2] = [has("uuid", Type::Uuid), may("name", LAZY_STRING)];
 const SYSTEM: [Field; 1] = [has("name", Type::String)];
 const ITEM: [Field; 3] = [may("uuid", Type::Uuid), has("name", Type::String), has("type", Type::ItemType)];
-const EXPERIENCE: [Field; 2] = [has("uuid", Type::Uuid), may("name", Type::String)];
+const EXPERIENCE: [Field; 2] = [has("uuid", Type::Uuid), may("name", LAZY_STRING)];
+
+/// The methods of a lazy value, as a path writes them.
+pub const METHODS: [&str; 4] = ["quick()", "get()", "must()", "ready()"];
+
+/// The methods in words, as an error lists them.
+pub const METHOD_NAMES: &str = "`quick()`, `get()`, `must()` and `ready()`";
 
 const ENTITY_KINDS: [&str; 4] = ["avatar", "object", "group", "system"];
 const DIALOG_KINDS: [&str; 2] = ["buttons", "text"];
@@ -214,6 +222,11 @@ impl Type {
             Type::List(Type::RequestKind) => "list<RequestKind>",
             Type::List(Type::String) => "list<string>",
             Type::List(_) => "list",
+            // The only lazy values an event carries.
+            Type::Lazy(Type::String) => "lazy<string>",
+            Type::Lazy(Type::Avatar) => "lazy<Avatar>",
+            Type::Lazy(Type::Owner) => "lazy<Avatar | Group>",
+            Type::Lazy(_) => "lazy",
         }
     }
 
@@ -292,7 +305,16 @@ impl Type {
     pub fn comparable(self) -> bool {
         !matches!(
             self,
-            Type::Any | Type::System | Type::Sender | Type::Owner | Type::Event | Type::Item | Type::Request | Type::Dialog | Type::List(_)
+            Type::Any
+                | Type::System
+                | Type::Sender
+                | Type::Owner
+                | Type::Event
+                | Type::Item
+                | Type::Request
+                | Type::Dialog
+                | Type::List(_)
+                | Type::Lazy(_)
         )
     }
 
@@ -313,6 +335,15 @@ impl Type {
         match self {
             Type::List(of) => Some(*of),
             _ => None,
+        }
+    }
+
+    /// The type a value of this type is read as: the `T` of a
+    /// `lazy<T>`, which a lookup gives, and every other type itself.
+    pub fn read_as(self) -> Type {
+        match self {
+            Type::Lazy(of) => *of,
+            ty => ty,
         }
     }
 }
@@ -709,7 +740,7 @@ pub fn covers(made_for: &str, fired: &str) -> bool {
 fn union_step(union: Type, step: &str) -> Option<Type> {
     match step {
         "kind" => return Some(Type::EntityKind),
-        "person" if union == Type::Sender => return Some(Type::Avatar),
+        "person" if union == Type::Sender => return Some(Type::Lazy(&Type::Avatar)),
         _ => {}
     }
     let members = union.members();
@@ -722,14 +753,25 @@ fn union_step(union: Type, step: &str) -> Option<Type> {
 
 impl EventDef {
     /// The type of the value at `path` in an event of this name; an empty
-    /// path is the event itself. The error names the step that no value
-    /// there has.
+    /// path is the event itself. A lazy field is read as the `T` of its
+    /// `lazy<T>`, with a method after it or without. The error names the
+    /// step that no value there has.
     pub fn resolve(&self, path: &[String]) -> Result<Type, String> {
+        self.declared(path).map(Type::read_as)
+    }
+
+    /// The type of the value at `path` as the table declares it: a path
+    /// that ends on a lazy field, with no method after it, gives
+    /// `lazy<T>`.
+    pub fn declared(&self, path: &[String]) -> Result<Type, String> {
         let Some((first, rest)) = path.split_first() else {
             return Ok(self.ty);
         };
+        if is_method(first) {
+            return Err(no_lazy_field(None, first));
+        }
         match self.fields.iter().find(|field| field.name == first) {
-            Some(field) => walk(field.ty, field.of, rest),
+            Some(field) => walk_to(field.ty, field.of, first, rest).map(|(ty, _)| ty),
             None => Err(format!("{} `{}` event has no field `{first}`", an(self.name), self.name)),
         }
     }
@@ -740,46 +782,95 @@ impl EventDef {
     pub fn narrowed_from(&self, path: &[String]) -> Option<Type> {
         let (first, rest) = path.split_first()?;
         let field = self.fields.iter().find(|field| field.name == first)?;
-        walk_to(field.ty, field.of, rest).ok()?.1
+        walk_to(field.ty, field.of, first, rest).ok()?.1
     }
 }
 
 /// The type of the value at `path` from a value of the type `from`; an
-/// empty path is that value itself. The error names the step that no
-/// value there has.
+/// empty path is that value itself. A lazy field is read as its `T`. The
+/// error names the step that no value there has.
 pub fn resolve(from: Type, path: &[String]) -> Result<Type, String> {
-    walk(from, None, path)
+    let mut at = (from, None);
+    let mut steps = path.iter();
+    let mut last = None;
+    if let Some(first) = steps.next() {
+        if is_method(first) {
+            return Err(no_lazy_field(None, first));
+        }
+        at = step_type(from, None, first)?;
+        last = Some(first.as_str());
+    }
+    let rest: Vec<String> = steps.cloned().collect();
+    match last {
+        Some(name) => walk_to(at.0, at.1, name, &rest).map(|(ty, _)| ty.read_as()),
+        None => Ok(from),
+    }
 }
 
-/// Walks `path` over the fields of the type `from`. `of` is the union an
-/// event narrowed the value from, whose steps can still be taken.
-fn walk(from: Type, of: Option<Type>, path: &[String]) -> Result<Type, String> {
-    walk_to(from, of, path).map(|(ty, _)| ty)
+/// Whether a step of a path is a method of a lazy value: `quick()`,
+/// `get()`, `must()` or `ready()`.
+pub fn is_method(step: &str) -> bool {
+    step.ends_with("()")
 }
 
-/// Walks `path` as `walk` does, and gives the type at its end with the
-/// union an event narrowed it from.
-fn walk_to(from: Type, of: Option<Type>, path: &[String]) -> Result<(Type, Option<Type>), String> {
+/// The error for a method after a field that is not lazy, or at the
+/// start of a path.
+fn no_lazy_field(field: Option<&str>, method: &str) -> String {
+    match field {
+        Some(field) => format!("`{field}` is no lazy field, and `{method}` is a method of a lazy field only"),
+        None => format!("`{method}` follows no field: it is a method of a lazy field only"),
+    }
+}
+
+/// The type one field further from a value of the type `ty`, which an
+/// event may have narrowed from the union `of`, with the union the
+/// field is narrowed from.
+fn step_type(ty: Type, of: Option<Type>, step: &str) -> Result<(Type, Option<Type>), String> {
+    let fields = ty.fields();
+    if let Some(field) = fields.iter().find(|field| field.name == step) {
+        return Ok((field.ty, field.of));
+    }
+    let union = if ty.union() { Some(ty) } else { of };
+    match union.and_then(|union| union_step(union, step)) {
+        Some(found) => Ok((found, None)),
+        None if fields.is_empty() && union.is_none() => Err(format!("{} `{ty}` has no fields, so no `{step}`", article(ty))),
+        None => {
+            let ty = union.unwrap_or(ty);
+            Err(format!("{} `{ty}` has no field `{step}`", article(ty)))
+        }
+    }
+}
+
+/// Walks `path` on from the field `field`, of the type `from`, which an
+/// event may have narrowed from the union `of`, and gives the type at
+/// its end with the union an event narrowed it from. A lazy field is
+/// read as its `T` where a method or a field follows it; at the end of
+/// the path it stays `lazy<T>`. A method follows a lazy field only, and
+/// nothing follows `ready()`.
+fn walk_to(from: Type, of: Option<Type>, field: &str, path: &[String]) -> Result<(Type, Option<Type>), String> {
     let mut at = (from, of);
-    for step in path {
+    let mut field = field.to_string();
+    let mut steps = path.iter().peekable();
+    while let Some(step) = steps.next() {
         let (ty, of) = at;
-        let fields = ty.fields();
-        at = match fields.iter().find(|field| field.name == step) {
-            Some(field) => (field.ty, field.of),
-            None => {
-                let union = if ty.union() { Some(ty) } else { of };
-                match union.and_then(|union| union_step(union, step)) {
-                    Some(found) => (found, None),
-                    None if fields.is_empty() && union.is_none() => {
-                        return Err(format!("{} `{ty}` has no fields, so no `{step}`", article(ty)))
-                    }
-                    None => {
-                        let ty = union.unwrap_or(ty);
-                        return Err(format!("{} `{ty}` has no field `{step}`", article(ty)));
-                    }
+        if is_method(step) {
+            let Type::Lazy(value) = ty else {
+                return Err(no_lazy_field(Some(&field), step));
+            };
+            if step == "ready()" {
+                if let Some(next) = steps.next() {
+                    return Err(format!(
+                        "`ready()` gives a `bool`, which has no `{next}`: nothing follows `ready()`"
+                    ));
                 }
+                return Ok((Type::Bool, None));
             }
-        };
+            at = (*value, None);
+            field = format!("{field}.{step}");
+            continue;
+        }
+        at = step_type(ty.read_as(), of, step)?;
+        field = step.clone();
     }
     Ok(at)
 }
@@ -810,6 +901,12 @@ impl Record {
         found.map_or(&Value::Absent, |(_, value)| value)
     }
 
+    /// What a field is ready with: the value of a field that is not
+    /// lazy, and what a lazy one is ready with.
+    fn ready(&self, name: &str) -> &Value {
+        self.field(name).ready()
+    }
+
     /// The value one step further: a field, or what a union says of its
     /// member. What this record does not have is absent.
     fn step(&self, name: &str) -> Value {
@@ -818,9 +915,18 @@ impl Record {
         }
         match name {
             "kind" => self.ty.kind().map_or(Value::Absent, |kind| Value::Enum(Type::EntityKind, kind)),
+            // What `person` is ready with follows the object's owner, and
+            // so does its lookup.
             "person" => match (self.ty, self.field("owner")) {
-                (Type::Avatar, _) => Value::Record(self.clone()),
-                (Type::Object, Value::Record(owner)) if owner.ty == Type::Avatar => Value::Record(owner.clone()),
+                (Type::Avatar, _) => Value::lazy(Value::Record(self.clone()), None, Pick::Person),
+                // An owner that is ready leaves nothing to look up, even
+                // where it is a group and there is no person.
+                (Type::Object, Value::Lazy(owner)) => match &owner.ready {
+                    Value::Record(avatar) if avatar.ty == Type::Avatar => Value::lazy(Value::Record(avatar.clone()), None, Pick::Person),
+                    Value::Absent => Value::lazy(Value::Absent, owner.lookup, Pick::Person),
+                    _ => Value::lazy(Value::Absent, None, Pick::Person),
+                },
+                (Type::System, _) => Value::lazy(Value::Absent, None, Pick::Person),
                 _ => Value::Absent,
             },
             member if self.ty.kind().is_some() && self.ty.name() == member => Value::Record(self.clone()),
@@ -852,7 +958,113 @@ pub enum Value {
     /// An avatar written by name: the full name in lower case, as
     /// `names::full_name` gives it.
     Name(String),
+    /// A lazy field's value: what it is ready with, and what would be
+    /// looked up.
+    Lazy(Box<Lazy>),
     Absent,
+}
+
+/// What the bot looks up for a lazy value, each with the UUID it asks
+/// about: the names of an avatar, which give its `name` and its
+/// `display_name`; the name of a group, by its profile; the name of an
+/// experience; and who owns an object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Lookup {
+    Names(Uuid),
+    Group(Uuid),
+    Experience(Uuid),
+    Owner(Uuid),
+}
+
+/// What a lookup found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Found {
+    /// The names of an avatar.
+    Names(Names),
+    /// The name of a group or of an experience.
+    Name(String),
+    /// Who owns an object.
+    Owner(Owner),
+}
+
+/// What a lookup came to: what it found, or why it failed.
+pub type Outcome = Result<Found, String>;
+
+/// Which part of what a lookup finds a lazy field is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    /// The legacy name of an avatar.
+    Legacy,
+    DisplayName,
+    /// The name of a group or of an experience.
+    Name,
+    /// The owner of an object.
+    Owner,
+    /// The owner of an object where it is an avatar.
+    Person,
+}
+
+impl Found {
+    /// The part of it a lazy field reads.
+    fn pick(&self, pick: Pick) -> Value {
+        match (self, pick) {
+            (Found::Names(names), Pick::Legacy) => text_or_absent(&names.legacy),
+            (Found::Names(names), Pick::DisplayName) => text_or_absent(&names.display),
+            (Found::Name(name), Pick::Name) => text_or_absent(name),
+            (Found::Owner(owner), Pick::Owner) => owner.value(),
+            (Found::Owner(Owner::Avatar(avatar)), Pick::Person) => avatar.value(),
+            _ => Value::Absent,
+        }
+    }
+}
+
+/// The value of a lazy field.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lazy {
+    /// What the bot has without asking; absent where it has nothing.
+    pub ready: Value,
+    /// What would be looked up; none where no lookup can give the value.
+    pub lookup: Option<Lookup>,
+    pub pick: Pick,
+}
+
+/// What reading a value comes to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Read {
+    Value(Value),
+    /// This lookup has to be made first; `must` where `must()` asked for
+    /// it.
+    Needs {
+        lookup: Lookup,
+        must: bool,
+    },
+    /// `must()` cannot give its value.
+    Must,
+}
+
+impl Lazy {
+    /// Reads the value with `method`, or as `get()` reads it where no
+    /// method is written, after the lookups `outcomes` tells of.
+    fn read(&self, method: Option<&str>, outcomes: &dyn Fn(&Lookup) -> Option<Outcome>) -> Read {
+        let must = method == Some("must()");
+        match method {
+            Some("quick()") => return Read::Value(self.ready.clone()),
+            Some("ready()") => return Read::Value(Value::Bool(!self.ready.is_absent())),
+            _ => {}
+        }
+        let value = match (&self.ready, self.lookup) {
+            (Value::Absent, Some(lookup)) => match outcomes(&lookup) {
+                None => return Read::Needs { lookup, must },
+                Some(Ok(found)) => found.pick(self.pick),
+                Some(Err(_)) => Value::Absent,
+            },
+            (ready, _) => ready.clone(),
+        };
+        match must && value.is_absent() {
+            true => Read::Must,
+            false => Read::Value(value),
+        }
+    }
 }
 
 fn text_or_absent(text: &str) -> Value {
@@ -872,22 +1084,31 @@ impl Value {
             _ => text_or_absent(name),
         };
         let display = known.map_or(Value::Absent, |names| text_or_absent(&names.display));
+        let names = Some(Lookup::Names(uuid));
         Value::Record(Record {
             ty: Type::Avatar,
-            fields: vec![("uuid", Value::Uuid(uuid)), ("name", name), ("display_name", display)],
+            fields: vec![
+                ("uuid", Value::Uuid(uuid)),
+                ("name", Value::lazy(name, names, Pick::Legacy)),
+                ("display_name", Value::lazy(display, names, Pick::DisplayName)),
+            ],
         })
     }
 
+    /// A group, with its name where the bot knows it.
     pub fn group(uuid: Uuid, name: &str) -> Value {
+        let name = Value::lazy(text_or_absent(name), Some(Lookup::Group(uuid)), Pick::Name);
         Value::Record(Record {
             ty: Type::Group,
-            fields: vec![("uuid", Value::Uuid(uuid)), ("name", text_or_absent(name))],
+            fields: vec![("uuid", Value::Uuid(uuid)), ("name", name)],
         })
     }
 
     /// An object. `owner` is an avatar or a group, or absent while the
-    /// grid has not said who owns the object.
+    /// grid has not said who owns the object; it is looked up by the
+    /// object's UUID, and an object without one has no lookup.
     pub fn object(uuid: Option<Uuid>, name: &str, owner: Value, claimed_owner: &str) -> Value {
+        let owner = Value::lazy(owner, uuid.map(Lookup::Owner), Pick::Owner);
         Value::Record(Record {
             ty: Type::Object,
             fields: vec![
@@ -899,6 +1120,21 @@ impl Value {
         })
     }
 
+    /// A lazy value, ready with `ready`, or with nothing where it is
+    /// absent.
+    pub fn lazy(ready: Value, lookup: Option<Lookup>, pick: Pick) -> Value {
+        Value::Lazy(Box::new(Lazy { ready, lookup, pick }))
+    }
+
+    /// What the value is ready with: a lazy value's ready value, and
+    /// every other value itself.
+    pub fn ready(&self) -> &Value {
+        match self {
+            Value::Lazy(lazy) => &lazy.ready,
+            value => value,
+        }
+    }
+
     pub fn system(name: &str) -> Value {
         Value::Record(Record {
             ty: Type::System,
@@ -907,9 +1143,10 @@ impl Value {
     }
 
     pub fn experience(uuid: Uuid, name: &str) -> Value {
+        let name = Value::lazy(text_or_absent(name), Some(Lookup::Experience(uuid)), Pick::Name);
         Value::Record(Record {
             ty: Type::Experience,
-            fields: vec![("uuid", Value::Uuid(uuid)), ("name", text_or_absent(name))],
+            fields: vec![("uuid", Value::Uuid(uuid)), ("name", name)],
         })
     }
 
@@ -932,9 +1169,88 @@ impl Value {
         }
     }
 
-    /// The value at `path` from here.
+    /// The value at `path` from here, with a lazy field read as what it
+    /// is ready with: as `quick()` reads it, and `ready()` as it reads.
     pub fn at(&self, path: &[String]) -> Value {
-        path.iter().fold(self.clone(), |value, step| value.step(step))
+        match self.read(path, &|_| Some(Err(String::new()))) {
+            Read::Value(value) => value,
+            Read::Needs { .. } | Read::Must => Value::Absent,
+        }
+    }
+
+    /// Reads the value at `path` from here. A lazy field is read with the
+    /// method that follows it, or as `get()` reads it where none does:
+    /// what it is ready with, or else what the lookup in `outcomes` gave,
+    /// absent where it failed; where `outcomes` has no outcome for its
+    /// lookup yet, that lookup is needed. A field of an absent value is
+    /// absent.
+    pub fn read(&self, path: &[String], outcomes: &dyn Fn(&Lookup) -> Option<Outcome>) -> Read {
+        let mut value = match self {
+            Value::Lazy(lazy) => match lazy.read(None, outcomes) {
+                Read::Value(value) => value,
+                other => return other,
+            },
+            value => value.clone(),
+        };
+        let mut steps = path.iter().peekable();
+        while let Some(step) = steps.next() {
+            value = value.step(step);
+            if let Value::Lazy(lazy) = &value {
+                let method = steps.next_if(|step| is_method(step));
+                value = match lazy.read(method.map(String::as_str), outcomes) {
+                    Read::Value(value) => value,
+                    other => return other,
+                };
+            }
+        }
+        Read::Value(value)
+    }
+
+    /// The lookups of the lazy values in it that are not ready, through
+    /// its records, its lists and what its lazy values are ready with.
+    pub fn pending(&self) -> Vec<Lookup> {
+        let mut pending = Vec::new();
+        self.gather_pending(&mut pending);
+        pending
+    }
+
+    fn gather_pending(&self, pending: &mut Vec<Lookup>) {
+        match self {
+            Value::Lazy(lazy) => match (&lazy.ready, lazy.lookup) {
+                (Value::Absent, Some(lookup)) if !pending.contains(&lookup) => pending.push(lookup),
+                (ready, _) => ready.gather_pending(pending),
+            },
+            Value::Record(record) => record.fields.iter().for_each(|(_, value)| value.gather_pending(pending)),
+            Value::List(values) => values.iter().for_each(|value| value.gather_pending(pending)),
+            _ => {}
+        }
+    }
+
+    /// An avatar to be compared by its name: with its `name` read as
+    /// `get()` reads it, after the lookups `outcomes` tells of, so that
+    /// it is ready. Where `outcomes` has no outcome for the lookup of the
+    /// names yet, that lookup is needed. Any other value as it is.
+    pub fn named(&self, outcomes: &dyn Fn(&Lookup) -> Option<Outcome>) -> Read {
+        let Value::Record(record) = self else {
+            return Read::Value(self.clone());
+        };
+        let Value::Lazy(name) = record.field("name") else {
+            return Read::Value(self.clone());
+        };
+        if record.ty != Type::Avatar || !name.ready.is_absent() {
+            return Read::Value(self.clone());
+        }
+        let found = match name.read(None, outcomes) {
+            Read::Value(found) => found,
+            other => return other,
+        };
+        let mut record = record.clone();
+        for (field, value) in &mut record.fields {
+            if *field == "name" {
+                *value = Value::lazy(found.clone(), name.lookup, name.pick);
+            }
+        }
+        Read::Value(Value::Record(record))
     }
 
     /// The value as the operator log and `handler show` give it.
@@ -950,10 +1266,11 @@ impl Value {
             Value::Channel(channel) => channel.to_string(),
             Value::Enum(_, name) => name.to_string(),
             Value::Name(name) => name.clone(),
+            Value::Lazy(lazy) => lazy.ready.show(),
             Value::Absent => "(absent)".to_string(),
             Value::List(values) => values.iter().map(Value::show).collect::<Vec<_>>().join(", "),
             Value::Record(record) => {
-                let name = match record.field("name") {
+                let name = match record.ready("name") {
                     Value::Text(name) => name.as_str(),
                     _ => "",
                 };
@@ -976,7 +1293,7 @@ pub fn equal(left: &Value, right: &Value) -> Option<bool> {
     let same = match (left, right) {
         (Value::Absent, _) | (_, Value::Absent) => return None,
         (Value::Record(record), Value::Name(name)) | (Value::Name(name), Value::Record(record)) => {
-            match (record.ty, record.field("name")) {
+            match (record.ty, record.ready("name")) {
                 (Type::Avatar, Value::Text(legacy)) => full_name(legacy).as_deref() == Some(name.as_str()),
                 (Type::Avatar, _) => return None,
                 _ => false,
@@ -1077,6 +1394,7 @@ pub fn key(value: &Value) -> Option<Key> {
             Value::Uuid(uuid) => Key::Uuid(*uuid),
             _ => return None,
         },
+        Value::Lazy(lazy) => return key(&lazy.ready),
         Value::Name(_) | Value::List(_) | Value::Absent => return None,
     })
 }
@@ -1139,9 +1457,15 @@ pub fn read(ty: Type, word: &str) -> Result<Value, String> {
             Ok(uuid) => Ok(Value::experience(uuid, "")),
             Err(_) => Err(not("an experience is written as its UUID")),
         },
-        Type::System | Type::Sender | Type::Owner | Type::Event | Type::Item | Type::Request | Type::Dialog | Type::List(_) => {
-            Err(format!("{} `{ty}` has no written form", article(ty)))
-        }
+        Type::System
+        | Type::Sender
+        | Type::Owner
+        | Type::Event
+        | Type::Item
+        | Type::Request
+        | Type::Dialog
+        | Type::List(_)
+        | Type::Lazy(_) => Err(format!("{} `{ty}` has no written form", article(ty))),
     }
 }
 
@@ -2584,6 +2908,80 @@ pub fn dialog_closed(
     })
 }
 
+/// What the grid told the bot in this session of the values behind lazy
+/// fields, beside the names of avatars, which the message log keeps: who
+/// owns an object, and what a group and an experience are called. A
+/// later event is ready with it.
+#[derive(Debug, Clone, Default)]
+pub struct Told {
+    /// The owner of each object, by the object's UUID.
+    pub owners: HashMap<Uuid, Owner>,
+    pub groups: HashMap<Uuid, String>,
+    pub experiences: HashMap<Uuid, String>,
+}
+
+impl Told {
+    /// Puts into `event` what it leaves out and the bot was told: the
+    /// owner of an object, and the name of a group, from what the grid
+    /// said or from `own`, the avatar's groups with their names, and of
+    /// an experience.
+    pub fn fill(&self, event: &mut Event, own: &[(Uuid, String)]) {
+        let group = |group: &mut Group| {
+            if group.name.is_none() {
+                let named = own.iter().find(|(uuid, _)| *uuid == group.uuid).map(|(_, name)| name);
+                group.name = named.or_else(|| self.groups.get(&group.uuid)).and_then(|name| known_text(name));
+            }
+        };
+        let owner = |owner: &mut Owner| {
+            if let Owner::Group(owner) = owner {
+                group(owner);
+            }
+        };
+        let object = |object: &mut Object| {
+            if let (None, Some(uuid)) = (&object.owner, object.uuid) {
+                object.owner = self.owners.get(&uuid).cloned();
+            }
+            if let Some(found) = &mut object.owner {
+                owner(found);
+            }
+        };
+        let sender = |sender: &mut Sender| {
+            if let Sender::Object(found) = sender {
+                object(found);
+            }
+        };
+        match event {
+            Event::Im(im) => sender(&mut im.sender),
+            Event::Chat(chat) => sender(&mut chat.sender),
+            Event::Group(heard) => group(&mut heard.group),
+            Event::SentGroup(said) => group(&mut said.to),
+            Event::Request(request) => {
+                if let Some(found) = &mut request.sender {
+                    sender(found);
+                }
+                match &mut request.asked {
+                    Asked::Group { group: invited, .. } => group(invited),
+                    Asked::Experience { experience } if experience.name.is_none() => {
+                        experience.name = self.experiences.get(&experience.uuid).cloned();
+                    }
+                    _ => {}
+                }
+            }
+            Event::Money(money) => {
+                if let Some(party) = &mut money.party {
+                    owner(party);
+                }
+                if let Some(paid) = &mut money.object {
+                    object(paid);
+                }
+            }
+            Event::Dialog(shown) => object(&mut shown.object),
+            Event::DialogClosed(closed) => object(&mut closed.dialog.object),
+            _ => {}
+        }
+    }
+}
+
 /// What the tests of events, here and beside the handlers, make events
 /// with.
 #[cfg(any(test, feature = "testing"))]
@@ -3141,13 +3539,17 @@ mod tests {
 
     #[test]
     fn the_members_of_a_union_agree_on_the_fields_they_share() {
+        // The type they are read as: an avatar's `name` is lazy and an
+        // object's is not, and a sender's is lazy as an avatar's is.
         for union in [Type::Sender, Type::Owner] {
             for member in union.members() {
                 for field in member.fields() {
-                    assert_eq!(union_step(union, field.name), Some(field.ty), "{union}.{}", field.name);
+                    let found = union_step(union, field.name).map(Type::read_as);
+                    assert_eq!(found, Some(field.ty.read_as()), "{union}.{}", field.name);
                 }
             }
         }
+        assert_eq!(union_step(Type::Sender, "name"), Some(Type::Lazy(&Type::String)));
     }
 
     // ------------------------------------------------------ written forms
@@ -5887,5 +6289,313 @@ mod tests {
         assert_eq!(at(&known, "avatar.name"), text("Jane Doe"));
         assert_eq!(at(&known, "avatar.display_name"), text("JD"));
         assert_eq!(at(events.last().unwrap(), "text"), text("Region restarting in 5 minutes"));
+    }
+
+    // ------------------------------------------------------- lazy fields
+
+    fn declared(event: &str, at: &str) -> Result<Type, String> {
+        super::event(event).unwrap().declared(&path(at))
+    }
+
+    /// The value at `at` of the event, read after the lookups `outcomes`
+    /// gives.
+    fn read_at(event: &Event, at: &str, outcomes: &[(Lookup, Outcome)]) -> Read {
+        let record = event.record().expect("an event with a record");
+        let found = |lookup: &Lookup| {
+            outcomes
+                .iter()
+                .find(|(asked, _)| asked == lookup)
+                .map(|(_, outcome)| outcome.clone())
+        };
+        Value::Record(record).read(&path(at), &found)
+    }
+
+    fn names(legacy: &str, display: &str) -> Found {
+        Found::Names(Names {
+            legacy: legacy.to_string(),
+            display: display.to_string(),
+        })
+    }
+
+    #[test]
+    fn the_seven_lazy_fields_are_lazy_with_their_type() {
+        let lazy_string = Type::Lazy(&Type::String);
+        assert_eq!(declared("im:avatar", "sender.name"), Ok(lazy_string));
+        assert_eq!(declared("im:avatar", "sender.display_name"), Ok(lazy_string));
+        assert_eq!(declared("request:group", "group.name"), Ok(lazy_string));
+        assert_eq!(declared("request:experience", "experience.name"), Ok(lazy_string));
+        assert_eq!(declared("im:object", "sender.owner"), Ok(Type::Lazy(&Type::Owner)));
+        assert_eq!(declared("im", "sender.name"), Ok(lazy_string));
+        assert_eq!(declared("im", "sender.person"), Ok(Type::Lazy(&Type::Avatar)));
+        assert_eq!(Type::Lazy(&Type::Owner).name(), "lazy<Avatar | Group>");
+        assert_eq!(lazy_string.name(), "lazy<string>");
+        assert_eq!(Type::Lazy(&Type::Avatar).name(), "lazy<Avatar>");
+    }
+
+    #[test]
+    fn no_other_field_is_lazy() {
+        let mut lazy: Vec<String> = Vec::new();
+        for record in [
+            Type::Avatar,
+            Type::Object,
+            Type::Group,
+            Type::System,
+            Type::Item,
+            Type::Experience,
+            Type::Dialog,
+        ] {
+            for field in record.fields().iter().filter(|field| matches!(field.ty, Type::Lazy(_))) {
+                lazy.push(format!("{record}.{}", field.name));
+            }
+        }
+        assert_eq!(
+            lazy,
+            [
+                "Avatar.name",
+                "Avatar.display_name",
+                "Object.owner",
+                "Group.name",
+                "Experience.name"
+            ]
+        );
+        // The fields of the events themselves: none is lazy.
+        for event in &EVENTS {
+            for field in event.fields {
+                assert!(!matches!(field.ty, Type::Lazy(_)), "{}.{}", event.name, field.name);
+            }
+        }
+        // Of a sender, what the union says of it.
+        assert_eq!(union_step(Type::Sender, "name"), Some(Type::Lazy(&Type::String)));
+        assert_eq!(union_step(Type::Sender, "person"), Some(Type::Lazy(&Type::Avatar)));
+        assert_eq!(union_step(Type::Sender, "uuid"), Some(Type::Uuid));
+        assert_eq!(union_step(Type::Sender, "kind"), Some(Type::EntityKind));
+    }
+
+    #[test]
+    fn a_lazy_type_is_no_type_of_a_parameter() {
+        assert!(!Type::PARAMETERS.iter().any(|ty| matches!(ty, Type::Lazy(_))));
+        assert_eq!(Type::parameter("lazy<string>"), None);
+        assert_eq!(Type::parameter("lazy"), None);
+        assert!(read(Type::Lazy(&Type::String), "x").is_err());
+    }
+
+    #[test]
+    fn a_lazy_field_is_read_as_its_value_with_a_method_or_without() {
+        assert_eq!(ty("im:avatar", "sender.display_name"), Ok(Type::String));
+        assert_eq!(ty("im:avatar", "sender.display_name.quick()"), Ok(Type::String));
+        assert_eq!(ty("im:avatar", "sender.display_name.get()"), Ok(Type::String));
+        assert_eq!(ty("im:avatar", "sender.display_name.must()"), Ok(Type::String));
+        assert_eq!(ty("im:avatar", "sender.display_name.ready()"), Ok(Type::Bool));
+        assert_eq!(ty("im:object", "sender.owner.must()"), Ok(Type::Owner));
+        assert_eq!(ty("im:object", "sender.owner.name"), Ok(Type::String));
+        assert_eq!(ty("im:object", "sender.owner.quick().name.get()"), Ok(Type::String));
+        assert_eq!(ty("im", "sender.person.uuid"), Ok(Type::Uuid));
+        assert_eq!(resolve(Type::Avatar, &path("display_name.must()")), Ok(Type::String));
+    }
+
+    #[test]
+    fn a_method_stands_after_a_lazy_field_only() {
+        let error = ty("im", "text.get()").unwrap_err();
+        assert!(error.contains("`text` is no lazy field"), "{error}");
+        let error = ty("im:object", "sender.owner.ready().name").unwrap_err();
+        assert!(error.contains("`ready()` gives a `bool`"), "{error}");
+        let error = ty("im", "get()").unwrap_err();
+        assert!(error.contains("`get()`"), "{error}");
+        let error = ty("im:avatar", "sender.display_name.quick().get()").unwrap_err();
+        assert!(error.contains("no lazy field"), "{error}");
+        let error = resolve(Type::Avatar, &path("uuid.quick()")).unwrap_err();
+        assert!(error.contains("`uuid` is no lazy field"), "{error}");
+    }
+
+    #[test]
+    fn a_name_the_message_carries_is_ready_and_a_display_name_is_not() {
+        let event = janes("hi");
+        assert_eq!(read_at(&event, "sender.name", &[]), Read::Value(text("Jane Doe")));
+        assert_eq!(read_at(&event, "sender.name.ready()", &[]), Read::Value(Value::Bool(true)));
+        assert_eq!(read_at(&event, "sender.display_name.ready()", &[]), Read::Value(Value::Bool(false)));
+        assert_eq!(read_at(&event, "sender.display_name.quick()", &[]), Read::Value(Value::Absent));
+        // Without a method, and with `get()` and `must()`, it is looked up.
+        let needs = |must| Read::Needs {
+            lookup: Lookup::Names(jane()),
+            must,
+        };
+        assert_eq!(read_at(&event, "sender.display_name", &[]), needs(false));
+        assert_eq!(read_at(&event, "sender.display_name.get()", &[]), needs(false));
+        assert_eq!(read_at(&event, "sender.display_name.must()", &[]), needs(true));
+        // As a filter reads it before: what it is ready with.
+        assert_eq!(at(&event, "sender.display_name"), Value::Absent);
+        assert_eq!(at(&event, "sender.name"), text("Jane Doe"));
+    }
+
+    #[test]
+    fn a_lookup_gives_the_value_and_a_failed_one_none() {
+        let event = janes("hi");
+        let answered = [(Lookup::Names(jane()), Ok(names("Jane Doe", "JD")))];
+        assert_eq!(read_at(&event, "sender.display_name", &answered), Read::Value(text("JD")));
+        assert_eq!(read_at(&event, "sender.display_name.must()", &answered), Read::Value(text("JD")));
+        // It was not ready as the event fired, and stays so.
+        assert_eq!(
+            read_at(&event, "sender.display_name.ready()", &answered),
+            Read::Value(Value::Bool(false))
+        );
+        assert_eq!(
+            read_at(&event, "sender.display_name.quick()", &answered),
+            Read::Value(Value::Absent)
+        );
+        let failed = [(Lookup::Names(jane()), Err("no answer".to_string()))];
+        assert_eq!(read_at(&event, "sender.display_name", &failed), Read::Value(Value::Absent));
+        assert_eq!(read_at(&event, "sender.display_name.get()", &failed), Read::Value(Value::Absent));
+        assert_eq!(read_at(&event, "sender.display_name.must()", &failed), Read::Must);
+        assert_eq!(
+            read_at(&event, "sender.display_name.ready()", &failed),
+            Read::Value(Value::Bool(false))
+        );
+        // An empty display name is none.
+        let empty = [(Lookup::Names(jane()), Ok(names("Jane Doe", "")))];
+        assert_eq!(read_at(&event, "sender.display_name", &empty), Read::Value(Value::Absent));
+        assert_eq!(read_at(&event, "sender.display_name.must()", &empty), Read::Must);
+    }
+
+    #[test]
+    fn a_name_the_bot_knows_is_ready() {
+        let known = |id: Uuid| {
+            (id == jane()).then(|| Names {
+                legacy: "Jane Doe".to_string(),
+                display: "JD".to_string(),
+            })
+        };
+        let source = Source::Avatar {
+            id: jane(),
+            name: "Jane Doe".to_string(),
+        };
+        let event = im(&message(source, "hi"), &known, 1);
+        assert_eq!(read_at(&event, "sender.display_name.ready()", &[]), Read::Value(Value::Bool(true)));
+        assert_eq!(read_at(&event, "sender.display_name", &[]), Read::Value(text("JD")));
+        assert_eq!(read_at(&event, "sender.person.display_name.quick()", &[]), Read::Value(text("JD")));
+    }
+
+    #[test]
+    fn an_owner_the_message_leaves_out_is_looked_up_by_the_object() {
+        let event = objects(Some(object_id()), Uuid::nil(), false);
+        let owner = Lookup::Owner(object_id());
+        assert_eq!(read_at(&event, "sender.owner.ready()", &[]), Read::Value(Value::Bool(false)));
+        assert_eq!(read_at(&event, "sender.person.ready()", &[]), Read::Value(Value::Bool(false)));
+        assert_eq!(
+            read_at(&event, "sender.owner", &[]),
+            Read::Needs {
+                lookup: owner,
+                must: false
+            }
+        );
+        assert_eq!(
+            read_at(&event, "sender.person", &[]),
+            Read::Needs {
+                lookup: owner,
+                must: false
+            }
+        );
+        // Through the owner to its name: the owner first, then the name.
+        let jane_owns = Found::Owner(Owner::Avatar(Avatar::new(jane(), "", None)));
+        let owned = [(owner, Ok(jane_owns.clone()))];
+        assert_eq!(
+            read_at(&event, "sender.owner.name", &owned),
+            Read::Needs {
+                lookup: Lookup::Names(jane()),
+                must: false
+            }
+        );
+        let named = [(owner, Ok(jane_owns)), (Lookup::Names(jane()), Ok(names("Jane Doe", "JD")))];
+        assert_eq!(read_at(&event, "sender.owner.name", &named), Read::Value(text("Jane Doe")));
+        assert_eq!(read_at(&event, "sender.person.uuid", &named), Read::Value(Value::Uuid(jane())));
+        assert_eq!(
+            read_at(&event, "sender.owner.Avatar.uuid", &named),
+            Read::Value(Value::Uuid(jane()))
+        );
+        // Read as it is, the owner is absent, and so is its name.
+        assert_eq!(read_at(&event, "sender.owner.quick().name", &named), Read::Value(Value::Absent));
+        // A group that owns it is no person.
+        let group_owns = [(owner, Ok(Found::Owner(Owner::Group(Group::new(builders(), "")))))];
+        assert_eq!(read_at(&event, "sender.person", &group_owns), Read::Value(Value::Absent));
+        assert!(matches!(read_at(&event, "sender.owner", &group_owns), Read::Value(Value::Record(record)) if record.ty == Type::Group));
+        assert_eq!(
+            read_at(&event, "sender.owner.name", &group_owns),
+            Read::Needs {
+                lookup: Lookup::Group(builders()),
+                must: false
+            }
+        );
+    }
+
+    #[test]
+    fn an_object_without_a_uuid_has_no_lookup_for_its_owner() {
+        let event = objects(None, Uuid::nil(), false);
+        assert_eq!(read_at(&event, "sender.owner", &[]), Read::Value(Value::Absent));
+        assert_eq!(read_at(&event, "sender.person", &[]), Read::Value(Value::Absent));
+        assert_eq!(read_at(&event, "sender.owner.must()", &[]), Read::Must);
+        assert_eq!(read_at(&event, "sender.owner.ready()", &[]), Read::Value(Value::Bool(false)));
+    }
+
+    #[test]
+    fn an_owner_the_message_names_is_ready() {
+        let event = objects(Some(object_id()), jane(), false);
+        assert_eq!(read_at(&event, "sender.owner.ready()", &[]), Read::Value(Value::Bool(true)));
+        assert_eq!(read_at(&event, "sender.person.uuid", &[]), Read::Value(Value::Uuid(jane())));
+        assert_eq!(read_at(&event, "sender.person.ready()", &[]), Read::Value(Value::Bool(true)));
+        // An avatar's person is the avatar, and the grid's is none.
+        assert_eq!(read_at(&janes("hi"), "sender.person.ready()", &[]), Read::Value(Value::Bool(true)));
+        let system = im_of_system("hello");
+        assert_eq!(read_at(&system, "sender.person", &[]), Read::Value(Value::Absent));
+    }
+
+    fn im_of_system(text: &str) -> Event {
+        let source = Source::System {
+            name: "Second Life".to_string(),
+        };
+        im(&message(source, text), &nobody, 1)
+    }
+
+    #[test]
+    fn a_request_carries_the_owner_it_waited_for() {
+        let carried = carried(ball_of(janes_owner()), script(0x10, None));
+        let event = Event::Request(carried);
+        assert_eq!(read_at(&event, "sender.owner.ready()", &[]), Read::Value(Value::Bool(true)));
+        assert_eq!(read_at(&event, "sender.person.ready()", &[]), Read::Value(Value::Bool(true)));
+        assert_eq!(read_at(&event, "sender.person.uuid", &[]), Read::Value(Value::Uuid(jane())));
+    }
+
+    #[test]
+    fn a_payer_whose_names_are_not_known_has_a_lazy_name() {
+        let mut paid = paid_by_jane(50);
+        paid.avatar_name = String::new();
+        paid.display_name = String::new();
+        let event = money_of(&paid);
+        assert_eq!(read_at(&event, "party.name.ready()", &[]), Read::Value(Value::Bool(false)));
+        let answered = [(Lookup::Names(jane()), Ok(names("Jane Doe", "JD")))];
+        assert_eq!(read_at(&event, "party.name.get()", &answered), Read::Value(text("Jane Doe")));
+        assert_eq!(read_at(&event, "party.Avatar.display_name", &answered), Read::Value(text("JD")));
+    }
+
+    #[test]
+    fn a_group_and_an_experience_name_are_looked_up_by_their_uuid() {
+        let invited = Event::Request(request(&invitation(Some(jane()), None, 0), &[], &nobody));
+        assert_eq!(
+            read_at(&invited, "group.name", &[]),
+            Read::Needs {
+                lookup: Lookup::Group(builders()),
+                must: false
+            }
+        );
+        let named = [(Lookup::Group(builders()), Ok(Found::Name("Builders".to_string())))];
+        assert_eq!(read_at(&invited, "group.name", &named), Read::Value(text("Builders")));
+        let asked = Event::Request(carried(ball_of(janes_owner()), script(0x10, Some(""))));
+        assert_eq!(
+            read_at(&asked, "experience.name", &[]),
+            Read::Needs {
+                lookup: Lookup::Experience(realms()),
+                must: false
+            }
+        );
+        let asked = Event::Request(carried(ball_of(janes_owner()), script(0x10, Some("Realms"))));
+        assert_eq!(read_at(&asked, "experience.name.ready()", &[]), Read::Value(Value::Bool(true)));
     }
 }

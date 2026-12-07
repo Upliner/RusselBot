@@ -393,7 +393,7 @@ fn a_name_the_bot_knows() {
     let mut rig = Rig::new();
     rig.set(&[
         "greet event im:avatar",
-        "greet filter add $ev.sender.display_name is not null",
+        "greet filter add $ev.sender.display_name.quick() is not null",
         "greet action im $ev.sender $ev.sender.display_name",
         "greet enable",
     ]);
@@ -409,7 +409,7 @@ fn a_name_the_bot_knows() {
 #[test]
 fn a_field_of_an_absent_value_is_null() {
     // Scenario "A field of an absent value" of "Null tests".
-    let mut rig = noticing("im", &["$ev.sender.owner.uuid is null"]);
+    let mut rig = noticing("im", &["$ev.sender.owner.quick().uuid is null"]);
     assert!(rig.notices(&janes("hi")));
     assert!(rig.notices(&grids("maintenance")));
     assert!(rig.notices(&objects(Some(ball()), Uuid::nil(), false)));
@@ -497,15 +497,15 @@ fn which_sort_of_sender() {
     );
     // An object's owner: none for an avatar, the grid, and an object
     // whose owner is not known.
-    assert_eq!(holds("$ev.sender.owner is Avatar"), ["her object"]);
-    assert_eq!(holds("$ev.sender.owner is Group"), ["a group's object"]);
-    assert_eq!(holds("$ev.sender.owner is not Group"), ["her object"]);
+    assert_eq!(holds("$ev.sender.owner.quick() is Avatar"), ["her object"]);
+    assert_eq!(holds("$ev.sender.owner.quick() is Group"), ["a group's object"]);
+    assert_eq!(holds("$ev.sender.owner.quick() is not Group"), ["her object"]);
     // `is null` and `is not null` split every sender in two.
     assert_eq!(
-        holds("$ev.sender.owner is null"),
+        holds("$ev.sender.owner.quick() is null"),
         ["Jane Doe", "an object with no known owner", "the grid"]
     );
-    assert_eq!(holds("$ev.sender.owner is not null"), ["her object", "a group's object"]);
+    assert_eq!(holds("$ev.sender.owner.quick() is not null"), ["her object", "a group's object"]);
 }
 
 #[test]

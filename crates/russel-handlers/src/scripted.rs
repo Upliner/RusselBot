@@ -20,14 +20,16 @@ use russel_core::control::{
     self, AutoreplyRequest, DialogRequest, FilterOp, GroupRequest, HandlerForm, HandlerRequest, ImType, ListRequest, OpKind, PayTo,
     Request, Response,
 };
-use russel_core::events::{self, Event, EventDef, Key, Place, Record, Type, Value};
+use russel_core::events::{self, Event, EventDef, Key, Lookup, Outcome, Place, Read, Record, Type, Value};
 use russel_core::handler::{Act, Job, Standing, View};
 use russel_core::perms;
 use russel_core::rt::{self, Task};
 use russel_core::startup;
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -95,14 +97,27 @@ impl Word {
             None => format!("`{text}` is no value: a value is `$ev`, `$ev.FIELD`, `$params.PARAM`, `$me` or `$me.FIELD`"),
         };
         let named = |step: &str| !step.is_empty() && step.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        // A step of a path: a field, or a method of a lazy field, which
+        // has to be one of the four.
+        let step = |step: &str| match step.strip_suffix("()") {
+            Some(method) if named(method) => match events::METHODS.contains(&step) {
+                true => Ok(()),
+                false => Err(format!(
+                    "`{text}`: `{step}` is no method; the methods of a lazy field are {}",
+                    events::METHOD_NAMES
+                )),
+            },
+            _ if named(step) => Ok(()),
+            _ => Err(no_value()),
+        };
         // A root alone, or a root and a path of fields.
         let rooted = |root: &str| match text.strip_prefix(root)? {
             "" => Some(Ok(Vec::new())),
             rest => {
                 let steps: Vec<&str> = rest.strip_prefix('.')?.split('.').collect();
-                Some(match steps.iter().all(|step| named(step)) {
-                    true => Ok(steps.into_iter().map(str::to_string).collect()),
-                    false => Err(no_value()),
+                Some(match steps.iter().try_for_each(|found| step(found)) {
+                    Ok(()) => Ok(steps.into_iter().map(str::to_string).collect()),
+                    Err(reason) => Err(reason),
                 })
             }
         };
@@ -156,18 +171,85 @@ impl Word {
         }
     }
 
-    /// The value this stands for at a firing: `event` is the record of
-    /// the event and `me` the bot's own avatar as it was when the event
-    /// arrived.
-    fn get(&self, event: &Record, me: &Value, params: &[Param]) -> Value {
+    /// Reads the value this stands for in an event: a value, a lookup
+    /// that has to be made first, or a `must()` that cannot give its
+    /// value.
+    fn value_in(&self, values: &Values, params: &[Param]) -> Read {
+        let outcome = |lookup: &Lookup| values.outcome(lookup);
         match self {
-            Word::Ev(path) => event.at(path),
-            Word::Me(path) => me.at(path),
+            Word::Ev(path) => Value::Record(values.record.clone()).read(path, &outcome),
+            Word::Me(path) => values.me.read(path, &outcome),
             Word::Param(name) => {
                 let param = params.iter().find(|param| param.name == *name);
-                param.and_then(|param| param.value.clone()).unwrap_or(Value::Absent)
+                Read::Value(param.and_then(|param| param.value.clone()).unwrap_or(Value::Absent))
             }
-            Word::Literal(text) => Value::Text(text.clone()),
+            Word::Literal(text) => Read::Value(Value::Text(text.clone())),
+        }
+    }
+
+    /// The value this stands for at a firing, once the lookups it needs
+    /// have been made: where `must()` cannot give its value it is absent,
+    /// and the firing is given up as for any absent value.
+    fn get(&self, values: &Values, params: &[Param]) -> Value {
+        match self.value_in(values, params) {
+            Read::Value(value) => value,
+            Read::Needs { .. } | Read::Must => Value::Absent,
+        }
+    }
+}
+
+/// What the lookups of an event came to, shared by every handler the
+/// event was handed to.
+type Outcomes = Rc<RefCell<HashMap<Lookup, Outcome>>>;
+
+/// What a filter, a pause key and an action read the values of an event
+/// from: its record, the bot's own avatar as it was when the event
+/// arrived, and what the lookups of the event came to.
+#[derive(Clone)]
+struct Values {
+    record: Record,
+    /// Absent before the first login.
+    me: Value,
+    outcomes: Outcomes,
+}
+
+impl Values {
+    fn outcome(&self, lookup: &Lookup) -> Option<Outcome> {
+        self.outcomes.borrow().get(lookup).cloned()
+    }
+
+    /// Keeps what a lookup came to, for every later reading of the
+    /// event, and gives what is kept: what came of it first.
+    fn keep(&self, lookup: Lookup, outcome: Outcome) -> Outcome {
+        self.outcomes.borrow_mut().entry(lookup).or_insert(outcome).clone()
+    }
+}
+
+/// A lookup that a value needs before it can be read: the value as it is
+/// written, for the log, and whether `must()` asked for it.
+#[derive(Debug, Clone, PartialEq)]
+struct Need {
+    lookup: Lookup,
+    word: String,
+    must: bool,
+}
+
+/// What reading a filter comes to: whether it holds, a lookup it needs
+/// first, or a `must()`, written so, that cannot give its value.
+#[derive(Debug, Clone, PartialEq)]
+enum Got<T> {
+    Is(T),
+    Needs(Need),
+    Must(String),
+}
+
+impl<T> Got<T> {
+    /// What it needs, with another value where it is decided.
+    fn map<U>(self, change: impl FnOnce(T) -> U) -> Got<U> {
+        match self {
+            Got::Is(value) => Got::Is(change(value)),
+            Got::Needs(need) => Got::Needs(need),
+            Got::Must(word) => Got::Must(word),
         }
     }
 }
@@ -692,6 +774,56 @@ enum Command {
     Sleep(Word),
 }
 
+impl Command {
+    /// The words it reads, in the order they are written.
+    fn words(&self) -> Vec<&Word> {
+        let mut words: Vec<&Word> = Vec::new();
+        match self {
+            Command::Im { to, text, .. } | Command::ToAvatar { to, text, .. } => {
+                words.push(to);
+                words.extend(text);
+            }
+            Command::Say { text, .. } | Command::Tp { region: text, .. } | Command::Detach(text) => words.extend(text),
+            Command::GroupChat { group, text } => {
+                words.push(group);
+                words.extend(text);
+            }
+            Command::PauseStart { keys, .. } => words.extend(keys),
+            Command::PauseReset { .. } | Command::Stand | Command::Home | Command::Sit(Seat::Ground(_)) => {}
+            Command::Accept(word)
+            | Command::Decline(word)
+            | Command::DialogIgnore(word)
+            | Command::Tplm(word)
+            | Command::Wear(word)
+            | Command::Sound(word)
+            | Command::Sleep(word)
+            | Command::Sit(Seat::Object(word))
+            | Command::Touch { object: word, .. }
+            | Command::Attach { item: word, .. }
+            | Command::Anim { item: word, .. } => words.push(word),
+            Command::Pay { amount, to, description } => {
+                words.push(amount);
+                words.push(match to {
+                    PayWord::Avatar(word) | PayWord::Object(word) => word,
+                });
+                if let Some((_, text)) = description {
+                    words.extend(text);
+                }
+            }
+            Command::DialogAnswer { dialog, label, index } => {
+                words.push(dialog);
+                words.push(label);
+                words.extend(index);
+            }
+            Command::GroupInvite { group, avatar } => {
+                words.push(group);
+                words.push(avatar);
+            }
+        }
+        words
+    }
+}
+
 /// What a `sit` of an action sits on.
 #[derive(Debug, Clone, PartialEq)]
 enum Seat {
@@ -833,9 +965,7 @@ struct Answer {
 /// event the number of the dialog.
 struct Fired {
     name: &'static str,
-    record: Record,
-    /// Absent before the first login.
-    me: Value,
+    values: Values,
     request: Option<Answer>,
     dialog: Option<u64>,
 }
@@ -851,7 +981,7 @@ struct Firing {
     /// While a command handed to the bot waits for its answer: the
     /// families of events it holds back.
     flight: Option<&'static [&'static str]>,
-    /// It is in a `sleep`, which `disable` ends.
+    /// It is in a `sleep`, or waits for a lookup, which `disable` ends.
     sleeping: bool,
 }
 
@@ -878,6 +1008,12 @@ struct Handler {
     action: Vec<Step>,
     /// The events whose firings wait their turn.
     waiting: VecDeque<Fired>,
+    /// The events whose filter waits for a lookup, and those that came
+    /// after them, in the order they came.
+    filtering: VecDeque<Fired>,
+    /// The task that reads the filter for them; out of here while it is
+    /// driven.
+    sifter: Option<Task>,
     firing: Option<Firing>,
     /// Spawned commands of its actions that went on by themselves, until
     /// they are answered. They outlive a `disable`.
@@ -902,6 +1038,8 @@ impl Handler {
             rate: None,
             action: Vec::new(),
             waiting: VecDeque::new(),
+            filtering: VecDeque::new(),
+            sifter: None,
             firing: None,
             detached: Vec::new(),
         }
@@ -1078,6 +1216,13 @@ pub struct Handlers {
     /// The command a firing handed over while it was driven, for `next`
     /// to give to the bot.
     handed: Option<Job>,
+    /// The lookups the filters and the firings wait for, for `next` to
+    /// give to the bot.
+    asked: VecDeque<Lookup>,
+    /// The lookups given to the bot since the handlers last had nothing
+    /// more to do: one that another firing or filter waits for as well
+    /// is given once.
+    given: Vec<Lookup>,
 }
 
 /// What the task of a firing is lent: the handlers, what the bot shows
@@ -1137,8 +1282,13 @@ fn answer_of(answer: &Receiver<Response>) -> Option<Result<(), String>> {
 /// its event, carried out here or handed to the bot and its answer
 /// awaited, and settled.
 async fn firing(cx: rt::Cx<ForHandlers>) {
+    resolve(&cx, None).await;
+    if !cx.with(|lent| lent.handlers.start(lent.index, lent.now)).await {
+        return;
+    }
     let mut at = 0;
     loop {
+        resolve(&cx, Some(at)).await;
         let turn = cx.with(move |lent| lent.handlers.turn(lent.index, at, lent.view, lent.now)).await;
         let go_on = match turn {
             Turn::Over => return,
@@ -1166,6 +1316,69 @@ async fn firing(cx: rt::Cx<ForHandlers>) {
         }
         at += 1;
     }
+}
+
+/// Has the bot look `lookup` up and waits for what came of it.
+async fn looked_up(cx: &rt::Cx<ForHandlers>, lookup: Lookup) -> Outcome {
+    cx.with(move |lent| {
+        let handlers = &mut lent.handlers;
+        if !handlers.given.contains(&lookup) {
+            handlers.given.push(lookup);
+            handlers.asked.push_back(lookup);
+        }
+    })
+    .await;
+    loop {
+        // The bot takes the lookup between this call and the next.
+        cx.later().await;
+        if let Some(outcome) = cx.with(move |lent| lent.view.looked_up(&lookup)).await {
+            return outcome;
+        }
+    }
+}
+
+/// Makes the lookups that the pause key of a firing needs, or the words
+/// of its `at`-th command, one after the other, until each can be read.
+async fn resolve(cx: &rt::Cx<ForHandlers>, at: Option<usize>) {
+    loop {
+        let Some(need) = cx.with(move |lent| lent.handlers.firing_needs(lent.index, at)).await else {
+            return;
+        };
+        cx.with(|lent| lent.handlers.firing_waits(lent.index, true)).await;
+        let outcome = looked_up(cx, need.lookup).await;
+        cx.with(move |lent| {
+            lent.handlers.firing_waits(lent.index, false);
+            lent.handlers.firing_looked(lent.index, need, outcome)
+        })
+        .await;
+    }
+}
+
+/// The filter of a handler for the events that wait to be filtered, in
+/// the order they came: each is read, with the lookups it needs made one
+/// after the other, and handed to the firings or turned away.
+async fn sifting(cx: rt::Cx<ForHandlers>) {
+    loop {
+        match cx.with(|lent| lent.handlers.sift(lent.index, lent.view)).await {
+            Sifted::Empty => return,
+            Sifted::Decided => {}
+            Sifted::Needs(need) => {
+                let outcome = looked_up(&cx, need.lookup).await;
+                cx.with(move |lent| lent.handlers.sift_looked(lent.index, need, outcome)).await;
+            }
+        }
+    }
+}
+
+/// What the filter task came to with the first event that waits to be
+/// filtered.
+enum Sifted {
+    /// No event waits.
+    Empty,
+    /// It was handed to the firings or turned away.
+    Decided,
+    /// It needs this lookup first.
+    Needs(Need),
 }
 
 /// Whether the avatar sits on an object, as the bot shows it.
@@ -2585,8 +2798,10 @@ impl Handlers {
         for handler in &mut self.list {
             if handler.name == name || base(&handler.name) == name {
                 handler.waiting.clear();
-                // A firing in its sleep ends at once; one that waits for
-                // an answer ends after it.
+                handler.filtering.clear();
+                handler.sifter = None;
+                // A firing in its sleep, or waiting for a lookup, ends at
+                // once; one that waits for an answer ends after it.
                 if handler.firing.as_ref().is_some_and(|firing| firing.sleeping) {
                     handler.firing = None;
                 }
@@ -2695,8 +2910,23 @@ impl Handlers {
             return;
         }
         // The bot's own avatar as it is now: every test, pause key and
-        // action of this event reads this one.
+        // action of this event reads this one; and what its lookups come
+        // to, for every handler it is handed to.
         let me = view.me().map_or(Value::Absent, |me| me.value());
+        let outcomes = Outcomes::default();
+        // A request waited for the names and the owner it carries, and
+        // for the name of its experience, before it fired: what did not
+        // come is a lookup that failed for the event, and is not made
+        // again.
+        if let Event::Request(_) = event {
+            for lookup in Value::Record(record.clone()).pending() {
+                if !matches!(lookup, Lookup::Group(_)) {
+                    let why = "the request waited for it and it did not come".to_string();
+                    outcomes.borrow_mut().insert(lookup, Err(why));
+                }
+            }
+        }
+        let values = Values { record, me, outcomes };
         for index in 0..self.list.len() {
             if !self.active(index) {
                 continue;
@@ -2705,54 +2935,202 @@ impl Handlers {
             if !events::covers(handler.event.name, name) {
                 continue;
             }
-            let holds = |reading: &Reading| self.entry_holds(handler, reading, &record, &me, view);
-            if handler.checks.iter().all(holds) {
-                let request = match event {
-                    Event::Request(request) => request.command_words().map(|(kind, who)| Answer {
-                        number: request.number,
-                        kind,
-                        who,
-                        described: request.describe(),
-                    }),
-                    _ => None,
-                };
-                let dialog = match event {
-                    Event::Dialog(shown) => Some(shown.number),
-                    _ => None,
-                };
-                let (record, me) = (record.clone(), me.clone());
-                let fired = Fired {
-                    name,
-                    record,
-                    me,
-                    request,
-                    dialog,
-                };
-                self.list[index].waiting.push_back(fired);
+            let request = match event {
+                Event::Request(request) => request.command_words().map(|(kind, who)| Answer {
+                    number: request.number,
+                    kind,
+                    who,
+                    described: request.describe(),
+                }),
+                _ => None,
+            };
+            let dialog = match event {
+                Event::Dialog(shown) => Some(shown.number),
+                _ => None,
+            };
+            let fired = Fired {
+                name,
+                values: values.clone(),
+                request,
+                dialog,
+            };
+            // Read at once, unless an earlier event waits to be filtered
+            // or this one needs a lookup first.
+            if handler.filtering.is_empty() {
+                match self.filter_holds(index, &fired.values, view) {
+                    Got::Is(true) => {
+                        self.list[index].waiting.push_back(fired);
+                        continue;
+                    }
+                    Got::Is(false) => continue,
+                    Got::Must(word) => {
+                        self.turned_away(index, &fired, &word);
+                        continue;
+                    }
+                    Got::Needs(_) => {}
+                }
+            }
+            let handler = &mut self.list[index];
+            handler.filtering.push_back(fired);
+            if handler.sifter.is_none() {
+                handler.sifter = Some(Task::new(sifting(self.mailbox.cx())));
             }
         }
     }
 
-    /// Whether an entry of the handler's filter holds for this event. A
-    /// test that is not decided does not hold, and with no `not` above
-    /// it, `and` and `or` can only leave the outcome to their other parts:
-    /// an expression holds only where it holds without that test.
-    fn entry_holds(&self, handler: &Handler, reading: &Reading, record: &Record, me: &Value, view: &dyn View) -> bool {
-        match reading {
-            Reading::Test(check) => {
-                let left = check.left.get(record, me, &handler.params);
-                let right = match &check.right {
-                    Against::Written(value) => value.clone(),
-                    Against::Value(word) => word.get(record, me, &handler.params),
-                    Against::List(list) => return self.is_member(&left, list, check.op == FilterOp::In, view),
-                    // The one test an absent value can pass, `is null`.
-                    Against::Is(is) => return is.holds(check.op == FilterOp::Is, &left),
-                };
-                decided(check.op, &left, &right)
+    /// Whether the filter of the handler at `index` holds for an event:
+    /// its entries read in their order, each until its outcome is known.
+    fn filter_holds(&self, index: usize, values: &Values, view: &dyn View) -> Got<bool> {
+        let handler = &self.list[index];
+        for reading in &handler.checks {
+            match self.entry_holds(handler, reading, values, view) {
+                Got::Is(true) => {}
+                other => return other,
             }
-            Reading::All(parts) => parts.iter().all(|part| self.entry_holds(handler, part, record, me, view)),
-            Reading::Any(parts) => parts.iter().any(|part| self.entry_holds(handler, part, record, me, view)),
         }
+        Got::Is(true)
+    }
+
+    /// The line for an event the filter turned away because `must()`
+    /// could not give its value.
+    fn turned_away(&mut self, index: usize, fired: &Fired, word: &str) {
+        let line = format!("handler {}: turned away {}: `{word}` is absent", self.list[index].name, fired.name);
+        self.log.push(line);
+    }
+
+    /// Reads the filter for the first event that waits to be filtered,
+    /// for the filter task.
+    fn sift(&mut self, index: usize, view: &dyn View) -> Sifted {
+        let Some(fired) = self.list[index].filtering.front() else {
+            return Sifted::Empty;
+        };
+        let got = self.filter_holds(index, &fired.values, view);
+        if let Got::Needs(need) = got {
+            return Sifted::Needs(need);
+        }
+        let Some(fired) = self.list[index].filtering.pop_front() else {
+            return Sifted::Empty;
+        };
+        match got {
+            Got::Is(true) => self.list[index].waiting.push_back(fired),
+            Got::Must(word) => self.turned_away(index, &fired, &word),
+            _ => {}
+        }
+        Sifted::Decided
+    }
+
+    /// What a lookup the filter waited for came to: kept with the event,
+    /// and a line where it failed for `get()`.
+    fn sift_looked(&mut self, index: usize, need: Need, outcome: Outcome) {
+        let Some(fired) = self.list[index].filtering.front() else {
+            return;
+        };
+        let kept = fired.values.keep(need.lookup, outcome);
+        self.lookup_line(index, &need, &kept);
+    }
+
+    /// The line for a lookup that failed, where it was made for `get()`
+    /// or for a lazy field read without a method.
+    fn lookup_line(&mut self, index: usize, need: &Need, outcome: &Outcome) {
+        if let (Err(reason), false) = (outcome, need.must) {
+            let line = format!("handler {}: lookup of `{}` failed: {reason}", self.list[index].name, need.word);
+            self.log.push(line);
+        }
+    }
+
+    /// Reads a word for a test: its value, or what it needs first.
+    fn test_word(word: &Word, values: &Values, params: &[Param]) -> Got<Value> {
+        match word.value_in(values, params) {
+            Read::Value(value) => Got::Is(value),
+            Read::Needs { lookup, must } => Got::Needs(Need {
+                lookup,
+                word: word.to_string(),
+                must,
+            }),
+            Read::Must => Got::Must(word.to_string()),
+        }
+    }
+
+    /// An avatar compared by its name, with its name looked up where it
+    /// is not ready: the avatar with its name, or the lookup it needs.
+    fn named(value: &Value, word: &str, values: &Values) -> Got<Value> {
+        match value.named(&|lookup| values.outcome(lookup)) {
+            Read::Value(value) => Got::Is(value),
+            Read::Needs { lookup, .. } => Got::Needs(Need {
+                lookup,
+                word: format!("{word}.name"),
+                must: false,
+            }),
+            Read::Must => Got::Is(value.clone()),
+        }
+    }
+
+    /// Whether an entry of the handler's filter holds for this event, or
+    /// the lookup it needs first. A test that is not decided does not
+    /// hold, and with no `not` above it, `and` and `or` can only leave
+    /// the outcome to their other parts: an expression holds only where
+    /// it holds without that test. The parts are read from left to right,
+    /// and no further than the outcome is known.
+    fn entry_holds(&self, handler: &Handler, reading: &Reading, values: &Values, view: &dyn View) -> Got<bool> {
+        match reading {
+            Reading::Test(check) => self.test_holds(handler, check, values, view),
+            Reading::All(parts) => {
+                for part in parts {
+                    match self.entry_holds(handler, part, values, view) {
+                        Got::Is(true) => {}
+                        other => return other,
+                    }
+                }
+                Got::Is(true)
+            }
+            Reading::Any(parts) => {
+                for part in parts {
+                    match self.entry_holds(handler, part, values, view) {
+                        Got::Is(false) => {}
+                        other => return other,
+                    }
+                }
+                Got::Is(false)
+            }
+        }
+    }
+
+    fn test_holds(&self, handler: &Handler, check: &Check, values: &Values, view: &dyn View) -> Got<bool> {
+        let left = match Handlers::test_word(&check.left, values, &handler.params) {
+            Got::Is(value) => value,
+            Got::Needs(need) => return Got::Needs(need),
+            Got::Must(word) => return Got::Must(word),
+        };
+        let right = match &check.right {
+            Against::Written(value) => value.clone(),
+            Against::Value(word) => match Handlers::test_word(word, values, &handler.params) {
+                Got::Is(value) => value,
+                Got::Needs(need) => return Got::Needs(need),
+                Got::Must(word) => return Got::Must(word),
+            },
+            Against::List(list) => {
+                return self.is_member(&left, &check.left.to_string(), list, check.op == FilterOp::In, values, view);
+            }
+            // The one test an absent value can pass, `is null`.
+            Against::Is(is) => return Got::Is(is.holds(check.op == FilterOp::Is, &left)),
+        };
+        // An avatar compared with one written by name, where its name is
+        // not ready: its name is looked up.
+        if matches!(check.op, FilterOp::Eq | FilterOp::Ne) && events::equal(&left, &right).is_none() {
+            let (left, right) = match (&left, &right, &check.right) {
+                (Value::Record(_), Value::Name(_), _) => match Handlers::named(&left, &check.left.to_string(), values) {
+                    Got::Is(left) => (left, right),
+                    other => return other.map(|_| false),
+                },
+                (Value::Name(_), Value::Record(_), Against::Value(word)) => match Handlers::named(&right, &word.to_string(), values) {
+                    Got::Is(right) => (left, right),
+                    other => return other.map(|_| false),
+                },
+                _ => (left, right),
+            };
+            return Got::Is(decided(check.op, &left, &right));
+        }
+        Got::Is(decided(check.op, &left, &right))
     }
 
     /// Whether an event of this full name is one an action brings about,
@@ -2832,14 +3210,41 @@ impl Handlers {
         }
     }
 
+    /// Whether `value` is in `list`, with the name of an avatar looked
+    /// up where it is compared by name with the avatars the list holds
+    /// and no element was equal by UUID.
+    fn member_named(&self, value: &Value, word: &str, list: &Listed, values: &Values, view: &dyn View) -> Got<Option<bool>> {
+        let member = self.member(value, list, view);
+        if member.is_some() || !matches!(list, Listed::Named(_)) {
+            return Got::Is(member);
+        }
+        match Handlers::named(value, word, values) {
+            Got::Is(named) if named != *value => Got::Is(self.member(&named, list, view)),
+            Got::Is(_) => Got::Is(member),
+            other => other.map(|_| None),
+        }
+    }
+
     /// Whether a membership test holds: `in` when the left side is in
     /// the list, `not in` when it is not, and neither when that is not
     /// decided. Of a list of values on the left, `in` asks that every
     /// one is in the list and `not in` that none is.
-    fn is_member(&self, left: &Value, list: &Listed, within: bool, view: &dyn View) -> bool {
+    fn is_member(&self, left: &Value, word: &str, list: &Listed, within: bool, values: &Values, view: &dyn View) -> Got<bool> {
+        let one = |value: &Value| {
+            self.member_named(value, word, list, values, view)
+                .map(|member| member == Some(within))
+        };
         match left {
-            Value::List(values) => values.iter().all(|value| self.member(value, list, view) == Some(within)),
-            value => self.member(value, list, view) == Some(within),
+            Value::List(elements) => {
+                for value in elements {
+                    match one(value) {
+                        Got::Is(true) => {}
+                        other => return other,
+                    }
+                }
+                Got::Is(true)
+            }
+            value => one(value),
         }
     }
 
@@ -2848,10 +3253,57 @@ impl Handlers {
     /// limit, and carries out what needs no grid. Returns the next
     /// command the bot is to carry out and answer; `None` when nothing
     /// more can start before an answer or an event comes.
-    pub fn next(&mut self, view: &dyn View, now: Instant) -> Option<Job> {
+    pub fn act(&mut self, view: &dyn View, now: Instant) -> Option<Act> {
         self.sweep();
         self.mailbox.set_clock(now);
-        (0..self.list.len()).find_map(|index| self.advance(index, view, now))
+        if let Some(lookup) = self.asked.pop_front() {
+            return Some(Act::Lookup(lookup));
+        }
+        for index in 0..self.list.len() {
+            self.sift_on(index, view, now);
+            if let Some(lookup) = self.asked.pop_front() {
+                return Some(Act::Lookup(lookup));
+            }
+            if let Some(job) = self.advance(index, view, now) {
+                return Some(Act::Command(job));
+            }
+            if let Some(lookup) = self.asked.pop_front() {
+                return Some(Act::Lookup(lookup));
+            }
+        }
+        self.given.clear();
+        None
+    }
+
+    /// `act` for a test that looks for the commands only, where no
+    /// lookup is made.
+    #[cfg(test)]
+    pub(crate) fn next(&mut self, view: &dyn View, now: Instant) -> Option<Job> {
+        match self.act(view, now)? {
+            Act::Command(job) => Some(job),
+            Act::Lookup(lookup) => panic!("the handlers asked for {lookup:?} where a command was looked for"),
+            _ => panic!("the handlers asked for what is no command"),
+        }
+    }
+
+    /// Drives the filter task of the handler at `index`, if it has one.
+    fn sift_on(&mut self, index: usize, view: &dyn View, now: Instant) {
+        let Some(task) = self.list[index].sifter.take() else {
+            return;
+        };
+        let mut task = Some(task);
+        let mailbox = self.mailbox.clone();
+        let mut lent = Lent {
+            handlers: self,
+            view,
+            now,
+            index,
+        };
+        mailbox.drive_one(&mut task, &mut lent);
+        let handler = &mut self.list[index];
+        if handler.sifter.is_none() && !handler.filtering.is_empty() {
+            handler.sifter = task;
+        }
     }
 
     /// Whether a command of an action waits for its answer.
@@ -2868,7 +3320,7 @@ impl Handlers {
             let handler = &mut self.list[index];
             let Some(firing) = handler.firing.as_mut() else {
                 let event = handler.waiting.pop_front()?;
-                self.begin(index, event, view, now);
+                self.begin(index, event, view);
                 continue;
             };
             let mut task = firing.task.take();
@@ -2897,12 +3349,12 @@ impl Handlers {
         }
     }
 
-    /// The turn of a firing has come: the pause, then the rate limit,
-    /// and then the action starts. A firing whose request or dialog no
-    /// longer waits is dropped before any of that, and without a line:
-    /// another handler, the rules or the operator answered it first, or
-    /// a newer dialog took the dialog's place.
-    fn begin(&mut self, index: usize, event: Fired, view: &dyn View, now: Instant) {
+    /// The turn of a firing has come: its task makes the lookups its
+    /// pause key needs, and starts it. A firing whose request or dialog
+    /// no longer waits is dropped before any of that, and without a line:
+    /// another handler, the rules or the operator answered it first, or a
+    /// newer dialog took the dialog's place.
+    fn begin(&mut self, index: usize, event: Fired, view: &dyn View) {
         if !self.active(index) {
             return;
         }
@@ -2912,20 +3364,36 @@ impl Handlers {
         if event.dialog.is_some_and(|dialog| !view.dialog_waits(dialog)) {
             return;
         }
+        let task = Task::new(firing(self.mailbox.cx()));
+        self.list[index].firing = Some(Firing {
+            event,
+            keys: Vec::new(),
+            task: Some(task),
+            flight: None,
+            sleeping: false,
+        });
+    }
+
+    /// The pause key of the firing at `index` can be read: the pause,
+    /// then the rate limit, and then the action starts. Whether it does.
+    fn start(&mut self, index: usize, now: Instant) -> bool {
         let handler = &mut self.list[index];
+        let Some(firing) = handler.firing.as_ref() else {
+            return false;
+        };
         let mut keys = Vec::new();
         for word in &handler.key {
-            match events::key(&word.get(&event.record, &event.me, &handler.params)) {
+            match events::key(&word.get(&firing.event.values, &handler.params)) {
                 Some(key) => keys.push(key),
                 None => {
-                    let line = format!("handler {}: gave up on {}: `{word}` is absent", handler.name, event.name);
+                    let line = format!("handler {}: gave up on {}: `{word}` is absent", handler.name, firing.event.name);
                     self.log.push(line);
-                    return;
+                    return false;
                 }
             }
         }
         if handler.pauses.get(&keys).is_some_and(|start| handler.in_pause(*start, now)) {
-            return;
+            return false;
         }
         let counted = match handler.rate {
             Some((start, counted)) if now.saturating_duration_since(start) < handler.rate_period => counted,
@@ -2938,24 +3406,66 @@ impl Handlers {
             handler.enabled = false;
             handler.limited = true;
             handler.waiting.clear();
+            handler.filtering.clear();
+            handler.sifter = None;
             self.log.push(format!(
                 "handler {0}: disabled by its rate limit of {1}; `handler {0} enable` switches it on again",
                 handler.name,
                 handler.rate_words()
             ));
-            return;
+            return false;
         }
         handler.rate = handler.rate.map(|(start, counted)| (start, counted + 1));
-        self.log.push(format!("handler {}: acting on {}", handler.name, event.name));
-        let task = Task::new(firing(self.mailbox.cx()));
-        let handler = &mut self.list[index];
-        handler.firing = Some(Firing {
-            event,
-            keys,
-            task: Some(task),
-            flight: None,
-            sleeping: false,
-        });
+        let line = format!("handler {}: acting on {}", handler.name, firing.event.name);
+        if let Some(firing) = handler.firing.as_mut() {
+            firing.keys = keys;
+        }
+        self.log.push(line);
+        true
+    }
+
+    /// The first lookup that the pause key of the firing at `index`
+    /// needs, or the words of its `at`-th command; none where every one
+    /// can be read, or where a `must()` cannot give its value, which
+    /// gives the firing up.
+    fn firing_needs(&self, index: usize, at: Option<usize>) -> Option<Need> {
+        let handler = &self.list[index];
+        let firing = handler.firing.as_ref()?;
+        let words: Vec<&Word> = match at {
+            None => handler.key.iter().collect(),
+            Some(at) => handler.action.get(at)?.command.words(),
+        };
+        for word in words {
+            match word.value_in(&firing.event.values, &handler.params) {
+                Read::Needs { lookup, must } => {
+                    return Some(Need {
+                        lookup,
+                        word: word.to_string(),
+                        must,
+                    })
+                }
+                Read::Must => return None,
+                Read::Value(_) => {}
+            }
+        }
+        None
+    }
+
+    /// The firing at `index` waits for a lookup, or no longer does.
+    fn firing_waits(&mut self, index: usize, waits: bool) {
+        if let Some(firing) = self.list[index].firing.as_mut() {
+            firing.sleeping = waits;
+        }
+    }
+
+    /// What a lookup the firing at `index` waited for came to: kept with
+    /// the event, and a line where it failed for `get()`.
+    fn firing_looked(&mut self, index: usize, need: Need, outcome: Outcome) {
+        let Some(firing) = self.list[index].firing.as_ref() else {
+            return;
+        };
+        let kept = firing.event.values.keep(need.lookup, outcome);
+        self.lookup_line(index, &need, &kept);
     }
 
     /// The `at`-th command of the action of the firing at `index`, as
@@ -3063,13 +3573,13 @@ impl Handlers {
             handler.start_pause(keys, now);
             return Stepped::Over;
         };
-        let (event, me) = (firing.event.record.clone(), firing.event.me.clone());
+        let values = firing.event.values.clone();
         let absent = |word: &Word| format!("`{word}` is absent");
         match &step.command {
             Command::Im { kind, to, text } => {
                 let (to, shown) = match to {
                     Word::Literal(word) => (word.clone(), word.clone()),
-                    word => match word.get(&event, &me, &handler.params) {
+                    word => match word.get(&values, &handler.params) {
                         value @ Value::Record(_) => match events::key(&value) {
                             Some(Key::Uuid(uuid)) => (uuid.to_string(), value.show()),
                             _ => return self.give_up(index, &absent(word)),
@@ -3079,7 +3589,7 @@ impl Handlers {
                 };
                 let mut parts = Vec::new();
                 for word in text {
-                    match word.get(&event, &me, &handler.params) {
+                    match word.get(&values, &handler.params) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -3119,7 +3629,7 @@ impl Handlers {
                 // is: nothing of it is read for a channel.
                 let mut parts = Vec::new();
                 for word in text {
-                    match word.get(&event, &me, &handler.params) {
+                    match word.get(&values, &handler.params) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -3158,7 +3668,7 @@ impl Handlers {
                 // names its group by the UUID.
                 let (group, shown) = match group {
                     Word::Literal(word) => (word.clone(), quote(word)),
-                    word => match word.get(&event, &me, &handler.params) {
+                    word => match word.get(&values, &handler.params) {
                         value @ Value::Record(_) => match events::key(&value) {
                             Some(Key::Uuid(uuid)) => (uuid.to_string(), value.show()),
                             _ => return self.give_up(index, &absent(word)),
@@ -3170,7 +3680,7 @@ impl Handlers {
                 // nothing else: none of it is read for a group.
                 let mut parts = Vec::new();
                 for word in text {
-                    match word.get(&event, &me, &handler.params) {
+                    match word.get(&values, &handler.params) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -3196,7 +3706,7 @@ impl Handlers {
                 )
             }
             Command::PauseStart { handler: target, keys } => {
-                let values: Vec<Value> = keys.iter().map(|word| word.get(&event, &me, &handler.params)).collect();
+                let values: Vec<Value> = keys.iter().map(|word| word.get(&values, &handler.params)).collect();
                 if let Some(place) = values.iter().position(Value::is_absent) {
                     return self.give_up(index, &absent(&keys[place]));
                 }
@@ -3257,14 +3767,14 @@ impl Handlers {
                         Ok(amount) => amount,
                         Err(_) => return self.give_up(index, &absent(amount)),
                     },
-                    word => match word.get(&event, &me, &handler.params) {
+                    word => match word.get(&values, &handler.params) {
                         Value::Amount(amount) => amount,
                         _ => return self.give_up(index, &absent(word)),
                     },
                 };
                 // An avatar written out goes as it is, a name or a UUID,
                 // and a value as its UUID; an object by its UUID always.
-                let uuid_of = |word: &Word| match word.get(&event, &me, &handler.params) {
+                let uuid_of = |word: &Word| match word.get(&values, &handler.params) {
                     value @ Value::Record(_) => match value.at(&["uuid".to_string()]) {
                         Value::Uuid(uuid) => Some((uuid, value.show())),
                         _ => None,
@@ -3283,14 +3793,14 @@ impl Handlers {
                     },
                     PayWord::Object(word) => match uuid_of(word) {
                         Some((uuid, shown)) => (PayTo::Object(uuid), format!("object {shown}")),
-                        None if word.get(&event, &me, &handler.params).is_absent() => return self.give_up(index, &absent(word)),
+                        None if word.get(&values, &handler.params).is_absent() => return self.give_up(index, &absent(word)),
                         None => return self.give_up(index, &format!("`{word}` does not say which object it is: it has no UUID")),
                     },
                 };
                 // The words joined into one line, as `pay -d` joins them.
                 let mut parts = Vec::new();
                 for word in description.iter().flat_map(|(_, text)| text) {
-                    match word.get(&event, &me, &handler.params) {
+                    match word.get(&values, &handler.params) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -3325,7 +3835,7 @@ impl Handlers {
             }
             Command::DialogAnswer { dialog, .. } | Command::DialogIgnore(dialog) => {
                 // The dialog by its number in digits, which names no other.
-                let number = match dialog.get(&event, &me, &handler.params) {
+                let number = match dialog.get(&values, &handler.params) {
                     Value::Record(record) if record.ty == Type::Dialog => match record.at(&["number".to_string()]) {
                         Value::Int(number) => number,
                         _ => return self.give_up(index, &absent(dialog)),
@@ -3337,7 +3847,7 @@ impl Handlers {
                     Command::DialogAnswer { label, index: place, .. } => {
                         let label = match label {
                             Word::Literal(text) => text.clone(),
-                            word => match word.get(&event, &me, &handler.params) {
+                            word => match word.get(&values, &handler.params) {
                                 Value::Text(text) => text,
                                 _ => return self.give_up(index, &absent(word)),
                             },
@@ -3345,7 +3855,7 @@ impl Handlers {
                         let place = match place {
                             None => None,
                             Some(Word::Literal(digits)) => Some(digits.clone()),
-                            Some(word) => match word.get(&event, &me, &handler.params) {
+                            Some(word) => match word.get(&values, &handler.params) {
                                 Value::Int(place) => Some(place.to_string()),
                                 _ => return self.give_up(index, &absent(word)),
                             },
@@ -3387,7 +3897,7 @@ impl Handlers {
                 // `tp` command joins them.
                 let mut parts = Vec::new();
                 for word in region {
-                    match word.get(&event, &me, &handler.params) {
+                    match word.get(&values, &handler.params) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -3429,7 +3939,7 @@ impl Handlers {
                 // object's UUID.
                 let (uuid, shown) = match object {
                     Word::Literal(text) => (text.clone(), text.clone()),
-                    word => match word.get(&event, &me, &handler.params) {
+                    word => match word.get(&values, &handler.params) {
                         value @ Value::Record(_) => match value.at(&["uuid".to_string()]) {
                             Value::Uuid(uuid) => (uuid.to_string(), value.show()),
                             _ => {
@@ -3471,14 +3981,14 @@ impl Handlers {
                     Ok(length) => Stepped::Sleep(length),
                     Err(_) => self.give_up(index, &absent(length)),
                 },
-                word => match word.get(&event, &me, &handler.params) {
+                word => match word.get(&values, &handler.params) {
                     Value::Duration(length) => Stepped::Sleep(length),
                     _ => self.give_up(index, &absent(word)),
                 },
             },
             command => {
                 let params = &handler.params;
-                let (request, described, holds, unseats) = match Handlers::request(command, &event, &me, params) {
+                let (request, described, holds, unseats) = match Handlers::request(command, &values, params) {
                     Ok(request) => request,
                     Err(why) => return self.give_up(index, &why),
                 };
@@ -3500,17 +4010,12 @@ impl Handlers {
     /// events it holds back while it waits for its answer, and whether it
     /// may take the avatar off its seat. Err says why the firing is given
     /// up: a value it needs is absent, or does not say which it is.
-    fn request(
-        command: &Command,
-        event: &Record,
-        me: &Value,
-        params: &[Param],
-    ) -> Result<(Request, String, &'static [&'static str], bool), String> {
+    fn request(command: &Command, values: &Values, params: &[Param]) -> Result<(Request, String, &'static [&'static str], bool), String> {
         // A word written out goes as it is, and a value by its UUID.
         let named = |word: &Word, what: &str| -> Result<(String, String), String> {
             match word {
                 Word::Literal(text) => Ok((text.clone(), quote(text))),
-                word => match word.get(event, me, params) {
+                word => match word.get(values, params) {
                     Value::Uuid(uuid) => Ok((uuid.to_string(), uuid.to_string())),
                     value @ Value::Record(_) => match value.at(&["uuid".to_string()]) {
                         Value::Uuid(uuid) => Ok((uuid.to_string(), value.show())),
@@ -3524,7 +4029,7 @@ impl Handlers {
         let joined = |words: &[Word]| -> Result<String, String> {
             let mut parts = Vec::new();
             for word in words {
-                match word.get(event, me, params) {
+                match word.get(values, params) {
                     Value::Text(part) => parts.push(part),
                     _ => return Err(format!("`{word}` is absent")),
                 }
@@ -3835,7 +4340,7 @@ impl russel_core::handler::Handler for Handlers {
     }
 
     fn next(&mut self, view: &dyn View, now: Instant) -> Option<Act> {
-        Handlers::next(self, view, now).map(Act::Command)
+        Handlers::act(self, view, now)
     }
 
     /// The end of the earliest sleep of a firing.

@@ -3573,3 +3573,46 @@ that wait ended by a lost session and by a changed simulator at each of
 their waits; requests answered out of the order they were given; and the
 refusals of one call written kind by kind. Nothing of this has been tried
 on Second Life.
+
+## Lazy fields
+
+Run on 2026-12-07 after the fields a handler may have to look up became
+lazy values (`add-lazy-fields`): a name, an owner, a group's or an
+experience's name, read with `get()` by default, with `quick()` for what
+the bot holds already, with `must()` to give the firing up when the
+lookup fails, and tested with `ready()`. The debug build was used on the
+simulator of earlier runs, started on a pipe, with the two asker boxes
+left in `Target`, `Rig Owner` as the second avatar through `listen.py`,
+`pay.py` and `asker.py`, and `Rig Alt` as a third avatar through
+`listen.py ... as=alt`. `ctl` is `rslbot ctl` on the run's own socket.
+The config is `login_url`, `user`, `password`, `region = "Target"`,
+`position = [128.0, 128.0, 25.0]` and `socket = true`; items 833 and 834
+ran on a bot started fresh with a startup script that made the list and
+the two handlers before the login.
+
+The name service of OpenSim cannot be stopped on its own, so item 832
+stood in for it by stopping the whole simulator with `kill -STOP` for 9
+seconds and resuming it with `kill -CONT`. A lookup that gives no answer
+then is the same to the bot as one the name service does not answer.
+
+| # | Inject | Expected | Result (2026-12-07, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 829 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-lazy-fields --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 2796 tests in the default build (2738 before the change, 58 new, 20 of them in `scripted/tests/lazy.rs` and 7 in `bot_tests/lazy.rs`); the 26 tests of before that read a lazy field as it was ready now say `.quick()`, and the two whose scenario the change rewrote (a failed lookup under `not`, and a name the bot does not know in a request) expect the lookup's line; 108, 126 and 126 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy`; the change is valid |
+| 830 | Handlers `named` (`im:avatar`, `im $ev.sender $ev.sender.display_name`) and `plain` (`im:avatar`, `im $ev.sender plain`), both enabled; `listen.py 8 im=1 text=hello as=alt`, `Rig Alt` not seen by the bot since its start | Both act; `plain` answers at once, `named` once the name has come | Pass: `handler named: acting on im:avatar` and `handler plain: acting on im:avatar` in the same second; the helper gets `plain` first and `Rig Alt` after it; no `lookup of` line |
+| 831 | Handler `quick` (`im:avatar`, `im $ev.sender $ev.sender.display_name.quick()`); `listen.py 9 im=1,5 text=hi` | The first firing is given up at once; the second sends the name | Pass: `handler quick: gave up on im:avatar: \`$ev.sender.display_name.quick()\` is absent` in the second of the first `hi`, nothing sent; four seconds later `im [im_auto] Rig Owner (Rig Owner): Rig Owner` |
+| 832 | Handler `frozen` (`sent:im`, pause key `$ev.to.Avatar.display_name.must()`, pause 1m, `sleep 1s`) on a bot started fresh; the simulator stopped with `kill -STOP`; `ctl im <the UUID of Rig Alt> are you there`; the simulator resumed with `kill -CONT` 9 seconds after it was stopped | The firing is given up 5 seconds after the IM, with its line | Pass: `im [im_out] : are you there` and `handler frozen: gave up on sent:im: \`$ev.to.Avatar.display_name.must()\` is absent` in the same second, 5 seconds after `ctl im`; `ctl im` answered `sent to <...a1>`. A first try with `im:object` and `$ev.sender.owner.display_name.must()` said `Rig Owner`: the message log had looked up the owner's name before the handler read it, so the name was ready, as it should be |
+| 833 | A bot started fresh with `list trusted type Avatar`, `list trusted add "Rig Owner"` and handler `thank` (`money:received`, filter `$ev.party in trusted`, `im $ev.party.Avatar thanks`) in its startup script; `pay.py 5` ten seconds after the login | The handler acts and thanks the payer | Pass: `handler thank: acting on money:received`, `transaction [received] L$5 from Rig Owner (Rig Owner) <...aa>`, and `im [im_auto] Rig Owner (Rig Owner): thanks` in the same second; no `lookup of` line |
+| 834 | On that bot, handler `boxes` (`im:object`, filter `$ev.sender.person in trusted`, `say box of a trusted owner`) from the startup script; `ctl say /78 im hello` | The handler acts on the box's IM, whose owner is in the list | Pass: `handler boxes: acting on im:object`, `im [object] Asker box <...>, owner Rig Owner (Rig Owner): hello`, and the bot says `box of a trusted owner` |
+| 835 | On handler `quick` of item 831, disabled: a test `$ev.sender.owner.quick().name.ready() == false` and the pause key `$ev.sender.person.quick()` added with `ctl handler quick ...`; `ctl handler quick show`; then a command with `$ev.sender.display_name.fetch()` | The test, the key and the action come back with their methods as written; a method that is not one is refused | Pass: `test 1: $ev.sender.owner.quick().name.ready() == false`, the key `$ev.sender.person.quick()`, and the action `im $ev.sender $ev.sender.display_name.quick()`; status 1, `` `fetch()` is no method; the methods of a lazy field are `quick()`, `get()`, `must()` and `ready()` `` |
+| 836 | On the bot of items 833 and 834: `ctl perms autoaccept anim Rig Owner`; `ctl say /78 ask 16`; `ctl say /79 ask 16` | Both requests accepted by the rules as before, with no lookup | Pass: `handler accept-script: permission request (anim) from Asker box <...> of Rig Owner <...aa>: accepted` and the box's `granted: 16`, the same for `Asker box 2`; no `lookup of` line in the whole log. A first try passed `"Rig Owner"` with its quotes through `ctl`, so the rule named `"Rig Owner"` and both requests waited, as they should for that name |
+
+Not covered on this rig: an experience's name, as OpenSim has no
+experiences; a name service that fails on its own while the simulator
+answers everything else; and a group's name looked up for a group the
+bot is not in. Each of these is unit-tested: each of the four lookups
+answered, failed and run out of time, for `get()`, `must()` and a field
+read with no method; one lookup shared by every handler of an event; a
+filter that waits while another handler acts; and a request whose own
+wait for a name or an owner failed, which its handlers read as a failed
+lookup and do not look up again. Nothing of this has been tried on
+Second Life.

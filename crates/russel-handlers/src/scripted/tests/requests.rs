@@ -706,10 +706,18 @@ fn a_name_the_bot_does_not_know_decides_nothing() {
         "others action im $ev.sender.person hello",
         "others enable",
     ]);
-    // An object whose owner the bot knows by UUID and not by name.
+    // An object whose owner the bot knows by UUID and not by name, and
+    // the lookup of the name fails.
+    rig.sight
+        .looked_up
+        .push((events::Lookup::Names(john()), Err(russel_core::lookups::too_late())));
     rig.fire(&objects(Some(ball()), john(), false));
     assert_eq!(rig.count(), 0);
-    assert_eq!(rig.log(), [] as [String; 0]);
+    assert_eq!(rig.asked, [events::Lookup::Names(john())]);
+    assert_eq!(
+        rig.log(),
+        ["handler others: lookup of `$ev.sender.person.name` failed: the grid did not answer within 5s"]
+    );
     // By UUID the test is decided: the owner is not Jane Doe.
     rig.list_ok("banned clear");
     rig.list_ok(&format!("banned add {}", jane()));

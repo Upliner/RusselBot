@@ -8,7 +8,7 @@
 
 use crate::commands::Origin;
 use crate::control::{Request, Response};
-use crate::events::{Avatar, AvatarState, Event};
+use crate::events::{Avatar, AvatarState, Event, Lookup, Outcome};
 use crate::rlv::Who;
 use russel_protocol::surroundings::Location;
 use std::sync::mpsc::Sender;
@@ -51,6 +51,9 @@ pub enum Act {
     Raise(Event),
     /// Look for an object the simulator has not described.
     Look(Uuid),
+    /// Look a value up: what has come of it, the handler learns by
+    /// asking `View::looked_up` when the bot asks it for its next step.
+    Lookup(Lookup),
 }
 
 /// A step a handler means to give as a command, for the bot to say what
@@ -119,6 +122,10 @@ pub trait View {
     /// `None` until a login has succeeded; a session that ends leaves it
     /// known.
     fn me(&self) -> Option<Avatar>;
+    /// What has come of a lookup the handler had the bot make
+    /// (`Act::Lookup`): what it found, or why it failed. `None` while the
+    /// bot is still asking.
+    fn looked_up(&self, lookup: &Lookup) -> Option<Outcome>;
 }
 
 /// A handler of the bot.
@@ -258,6 +265,7 @@ pub mod testing {
         Command(Request, Standing),
         Raise(Event),
         Look(Uuid),
+        Lookup(Lookup),
     }
 
     /// What the bot told the handler when it last called it.
@@ -279,6 +287,8 @@ pub mod testing {
         pub dialogs: Vec<bool>,
         /// The bot's own avatar, as the bot gave it.
         pub me: Option<Avatar>,
+        /// What has come of each lookup the test has it ask about.
+        pub looked_up: Vec<Option<Outcome>>,
     }
 
     #[derive(Default)]
@@ -308,6 +318,8 @@ pub mod testing {
         requests: Vec<u64>,
         /// The dialogs it asks about.
         dialogs: Vec<u64>,
+        /// The lookups it asks about.
+        lookups: Vec<Lookup>,
         seen: Option<Seen>,
         /// How often it was asked for its next step.
         nexts: usize,
@@ -325,6 +337,7 @@ pub mod testing {
                 waits: self.requests.iter().map(|request| view.waits(*request)).collect(),
                 dialogs: self.dialogs.iter().map(|dialog| view.dialog_waits(*dialog)).collect(),
                 me: view.me(),
+                looked_up: self.lookups.iter().map(|lookup| view.looked_up(lookup)).collect(),
             });
         }
     }
@@ -365,6 +378,17 @@ pub mod testing {
         /// The handler has the bot look for this object, likewise.
         pub fn look_for(&self, object: Uuid) {
             self.0.borrow_mut().giving.push_back(Give::Look(object));
+        }
+
+        /// The handler has the bot look this value up, likewise.
+        pub fn look_up(&self, lookup: Lookup) {
+            self.0.borrow_mut().giving.push_back(Give::Lookup(lookup));
+        }
+
+        /// Whenever the bot calls the handler from now on, it asks what
+        /// has come of these lookups.
+        pub fn ask_lookups(&self, lookups: &[Lookup]) {
+            self.0.borrow_mut().lookups = lookups.to_vec();
         }
 
         /// The handler says it is to be asked again at this moment.
@@ -477,6 +501,7 @@ pub mod testing {
                 }
                 Give::Raise(event) => Act::Raise(event),
                 Give::Look(object) => Act::Look(object),
+                Give::Lookup(lookup) => Act::Lookup(lookup),
             })
         }
 
@@ -523,6 +548,9 @@ pub mod testing {
         pub me: Option<Avatar>,
         /// The steps the handler asked about, with their standing.
         pub asked: RefCell<Vec<(Step, Standing)>>,
+        /// What has come of the lookups the test answered; one it has not
+        /// answered is still being asked.
+        pub looked_up: Vec<(Lookup, Outcome)>,
     }
 
     impl View for Sight {
@@ -573,6 +601,11 @@ pub mod testing {
         fn me(&self) -> Option<Avatar> {
             self.me.clone()
         }
+
+        fn looked_up(&self, lookup: &Lookup) -> Option<Outcome> {
+            let found = self.looked_up.iter().find(|(asked, _)| asked == lookup);
+            found.map(|(_, outcome)| outcome.clone())
+        }
     }
 }
 
@@ -597,6 +630,7 @@ mod tests {
             Some(Act::Command(job)) => job,
             Some(Act::Raise(event)) => panic!("raised {event:?}"),
             Some(Act::Look(object)) => panic!("a look for {object}"),
+            Some(Act::Lookup(lookup)) => panic!("a lookup of {lookup:?}"),
             None => panic!("nothing to do"),
         }
     }

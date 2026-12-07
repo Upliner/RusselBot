@@ -50,7 +50,11 @@ of an action's outfit held back from the scripted handlers. The change
 `add-async-runtime` has built `sleep` in an action, with a written
 duration or a value of the type `duration`, and `spawn` in front of a
 command of an action, whose events stay held back until it has ended.
-Everything else here is design, for later changes.
+The change `add-lazy-fields` has built `lazy<T>` and the fields
+`docs/objects.md`, "Lazy fields", names, with `quick()`, `get()`,
+`must()` and `ready()`, the lookups behind them, filters and firings that
+wait for a lookup, and an avatar compared by name with its name looked
+up. Everything else here is design, for later changes.
 
 Built:
 
@@ -129,6 +133,14 @@ Built:
   "`request`: something asks the avatar for an answer"). The family
   `request` stands for them, and a handler made for it reads every field
   of the seven, one that only some of them carry as an optional one.
+- Lazy fields: the names of an `Avatar`, a `Group` and an `Experience`,
+  the `owner` of an `Object` and `name` and `person` of a `Sender`, ready
+  where the event carries the value or the bot has learned it, and
+  otherwise looked up when a handler reads them, each lookup within 5
+  seconds and once for an event. A scripted handler reads them with a
+  method or as `get()`, its filter waiting in the order of its events; a
+  handler written in Rust is handed what they are ready with and can
+  have the bot look one up (`Act::Lookup`, `View::looked_up`).
 - Of "What a handler sees": rules 1, 3, 4 and 5, for these events, and
   rule 2 for the `request` events. Of the
   exceptions to rule 5, `by` of `sent:im` and of `moved`, that `state`
@@ -244,8 +256,9 @@ what "The changes" lists as waiting.
 One thing the built part settles that this document leaves open: an
 avatar written by name is compared with the name the event carries, and
 where the bot does not know that name (the owner of an object, the
-recipient of an `im` to a UUID, until a lookup has answered) the test
-does not hold, whatever its operator.
+recipient of an `im` to a UUID) the name is looked up when no element
+was equal by UUID; where the lookup fails the test does not hold,
+whatever its operator.
 
 Each event is marked:
 
@@ -308,14 +321,18 @@ matches something the bot already does for the operator.
 2. **What the simulator has confirmed.** A `request` fires once the bot
    knows who is behind it or has given up asking, as the auto-accept rules
    wait today (`commands::Undecided`). An owner the request only claims is
-   never in `sender.person`.
+   never in `sender.person`. What it waited for and did not get, the
+   owner, the owner's name or the experience's name, counts as a lookup
+   that failed for the event: no handler asks for it again.
 3. **At once, where nothing has to be confirmed.** `im` and `chat` fire when
    the message arrives, not when its names are settled up to five seconds
-   later. `sender.name` is there, since the message carries it;
-   `sender.display_name` is null unless the bot knows it already.
-   Such a field is to become a `lazy<T>`, which a handler can wait for
-   or read as it is: `docs/objects.md`, "Lazy fields", has the type and
-   marks every field it is planned for as `T? -> lazy<T>`.
+   later. `sender.name` is ready, since the message carries it;
+   `sender.display_name` is ready only where the bot knows it already.
+   Such a field is a `lazy<T>`, which a handler waits for, with `get()`,
+   `must()` or no method, or reads as it is, with `quick()`:
+   `docs/objects.md`, "Lazy fields", has the type and marks every lazy
+   field as `lazy<T>`. The event fires at once all the same; what waits
+   is the filter or the firing that reads the field.
 4. **Live only, unless asked.** A message stored while the avatar was
    offline carries `offline = true`. Today's autoreply does not answer one.
 5. **Not the handlers' own doing.** What a handler's action causes fires no
@@ -367,7 +384,7 @@ matches something the bot already does for the operator.
 
 | Field | Type | Notes |
 |---|---|---|
-| `sender` | `Sender` | Narrowed by the subtype: an `Avatar` on `im:avatar`, an `Object` on `im:object` (its `uuid` may be absent, its `owner` is what the grid names), a `System` on `im:system` |
+| `sender` | `Sender` | Narrowed by the subtype: an `Avatar` on `im:avatar`, an `Object` on `im:object` (its `uuid` may be absent; its `owner` is lazy, ready with the owner the message names and otherwise asked of the simulator), a `System` on `im:system` |
 | `text` | `string` | |
 | `offline` | `bool` | Stored while the avatar was offline |
 | `sent_at` | `time?` | When a stored message was sent |
@@ -434,7 +451,7 @@ handler sees it as chat like any other, after RLV has had it.
 
 | Field | Type | Notes |
 |---|---|---|
-| `group` | `Group` | With the name the bot knows for it: absent for a notice of a group the bot does not list, and to become lazy (`docs/objects.md`, "Lazy fields"). For a conference, were it built, the session's id with no name |
+| `group` | `Group` | With the name the bot knows for it: lazy, and not ready for a notice of a group the bot does not list (`docs/objects.md`, "Lazy fields"). For a conference, were it built, the session's id with no name |
 | `sender` | `Avatar?` | Absent where a notice does not give the sender's UUID, or a line names nobody |
 | `text` | `string` | |
 | `subject` | `string?` | On `group:notice`: the notice's subject, absent for a notice without one |
@@ -683,15 +700,16 @@ Every one of the five events has these fields and `type` and `time`, and
 so does the family `money`. `time` is the record's: when the bot learned
 the outcome.
 
-Names: the `name` of an avatar in `party` is there when the bot knows it
+Names: the `name` of an avatar in `party` is ready when the bot knows it
 as the event fires: the login name a payment of the bot found for whom
 it pays, or a name the bot has looked up before. Its `display_name` is
-there only when the bot has looked it up before. The `name` of a group
-is there only when the group is one of the avatar's groups. The record
+ready only when the bot has looked it up before. The `name` of a group
+is ready only when the group is one of the avatar's groups. The record
 that is written to the transactions file up to five seconds later has
-the names the lookup found. These names are among the fields
-`docs/objects.md` marks `string? -> lazy<string>`: once that is built, a
-handler that wants the payer's name waits for it with `get()`.
+the names the lookup found. These names are lazy (`docs/objects.md`
+marks them `lazy<string>`): a handler that wants the payer's name waits
+for it with `get()`, and `$ev.party in trusted` looks the name up where
+the list holds the payer by name.
 
 In the code: `SessionEvent::Money`, `txlog::Transaction`, `txlog::Kind`,
 `events::Money`, `events::money`, `Bot::take_transactions`,
@@ -754,7 +772,8 @@ an optional field: `region` and `reason` of `session`, `region` of
 of `sit`. `requested` of `sit:seated` is absent for a sit that was not
 the bot's own, such as one a script forced. `point` is the attachment
 point's number, as `attach` takes it. A friend's `avatar` has the UUID,
-and the names only where the bot has looked the avatar up before. None
+and its names are lazy, ready only where the bot has looked the avatar
+up before. None
 of them carries `by`, and `enable` refuses a test on `$ev.by`.
 
 In the code: `events::SessionChange`, `RegionChange`, `TeleportEnded`,
@@ -1679,8 +1698,10 @@ Decided to wait for later changes:
 - `$me.state` and `$me.online`, and `$nearby` (`docs/objects.md`);
 - text compared without regard to case, and patterns;
 - explicit casts;
-- `lazy<T>`, with `quick()`, `get()`, `must()` and `ready()`, for the
-  fields that come after a lookup. `docs/objects.md`, "Lazy fields",
-  has the type, marks the fields as `T? -> lazy<T>`: the names of an
-  `Avatar`, a `Group` and an `Experience`, the `owner` of an `Object`
-  and `name` and `person` of a `Sender`, and lists what is still open.
+- the lists the bot keeps (`$friends`, `$groups`) as lazy values, read
+  as unknown until the grid has listed them; and lazy fields of later
+  events, such as `state` of another avatar and `placement` and
+  `distance` of an object, when an event carries them. `lazy<T>` itself
+  is built (`add-lazy-fields`); `docs/objects.md`, "Lazy fields", lists
+  what is still open, a lazy parameter, casts and a longer or a
+  configured time limit among it.

@@ -181,6 +181,7 @@ impl Rig {
                 }
                 Act::Raise(event) => did.push(raised(&event)),
                 Act::Look(object) => did.push(format!("look {object}")),
+                Act::Lookup(lookup) => panic!("the placement handler looks nothing up: {lookup:?}"),
             }
         }
         panic!("the handler is never done: {did:?}");

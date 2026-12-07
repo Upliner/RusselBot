@@ -223,7 +223,7 @@ fn the_fields_of_a_dialog_are_tests_enable_accepts() {
     assert!(reason.contains("`menu`") && reason.contains("`DialogKind`"), "{reason}");
     // Scenario "A friend's object": the owner of `Vendor` is a friend,
     // and a group is none.
-    let mut rig = watching("dialog", "$ev.object.owner in $friends");
+    let mut rig = watching("dialog", "$ev.object.owner.quick() in $friends");
     rig.sight.friends = Some(vec![dialogs::testing::JANE]);
     assert!(rig.sees_menu(1, &COLOURS));
     let johns = dialogs::Dialog {
@@ -578,7 +578,7 @@ fn an_ignore_names_the_dialog_by_its_number() {
 fn an_absent_label_gives_the_firing_up() {
     // A dialog without its owner's UUID has no owner, so no owner's name.
     let mut rig = Rig::new();
-    rig.handling("named", "dialog:text", &[], "dialog answer $ev $ev.object.owner.name");
+    rig.handling("named", "dialog:text", &[], "dialog answer $ev $ev.object.owner.quick().name");
     let unowned = dialogs::Dialog {
         owner_id: None,
         ..vendors(1, -7700, &[TEXT_BOX])
@@ -589,7 +589,7 @@ fn an_absent_label_gives_the_firing_up() {
         rig.log(),
         [
             "handler named: acting on dialog:text",
-            "handler named: gave up on dialog:text: `$ev.object.owner.name` is absent"
+            "handler named: gave up on dialog:text: `$ev.object.owner.quick().name` is absent"
         ]
     );
     assert_eq!(rig.sight.dialogs, [1]);

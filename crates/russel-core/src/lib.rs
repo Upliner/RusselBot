@@ -21,6 +21,7 @@ pub mod friends;
 pub mod grouplog;
 pub mod groups;
 pub mod handler;
+pub mod lookups;
 pub mod module;
 pub mod msglog;
 pub mod payments;

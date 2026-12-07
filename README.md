@@ -895,6 +895,16 @@ Configs written for earlier versions still load, but these things changed:
   Put what it did into the accepting action, after `accept $ev`, which
   goes on once the avatar has arrived. A handler written in Rust still
   hears it.
+* The names of avatars, groups and experiences, the owner of an object and
+  the `name` and `person` of a sender are [lazy fields](#lazy-fields) now:
+  a handler that reads one waits for the grid to give it. Where
+  `$ev.sender.display_name` read as absent for an avatar the bot had not
+  looked up, it now waits for the name, up to 5 seconds: a test on it can
+  hold where it did not, an action that was given up sends, a failed
+  lookup writes a line, and the handler's later events wait behind the
+  lookup. Write `.quick()` after the field to keep what it did:
+  `$ev.sender.display_name.quick()`. `autoreply` and the handlers of
+  `perms autoaccept` read no such field and are unchanged.
 
 To keep the plain password out of the file:
 
@@ -3174,11 +3184,11 @@ line of chat.
 
 | Type | Fields |
 |---|---|
-| `Avatar` | `uuid`; `name`, the name as `First Last`; `display_name`, present only when the bot has looked the avatar up before |
-| `Object` | `uuid`, absent when the message does not say which object it was; `name`; `owner`, an `Avatar` or a `Group`, present when the message names an owner. Local chat does not say whether a group owns an object, so on a `chat` event the owner is always an `Avatar`: for a group's object, one with the group's UUID, which equals no avatar |
-| `Group` | `uuid`; `name`, when the bot knows it |
+| `Avatar` | `uuid`; `name`, the name as `First Last`, and `display_name`, both [lazy](#lazy-fields) |
+| `Object` | `uuid`, absent when the message does not say which object it was; `name`; `owner`, an `Avatar` or a `Group`, lazy: ready when the message names an owner, and otherwise asked of the simulator. Local chat does not say whether a group owns an object, so on a `chat` event the owner is always an `Avatar`: for a group's object, one with the group's UUID, which equals no avatar |
+| `Group` | `uuid`; `name`, lazy |
 | `System` | `name` |
-| `Sender` | One of `Avatar`, `Object` and `System`: `kind` (`avatar`, `object` or `system`), `name`, `uuid`, and `person`, an `Avatar`: the sender itself, or the avatar that owns the object. A group's object and the grid have no `person` |
+| `Sender` | One of `Avatar`, `Object` and `System`: `kind` (`avatar`, `object` or `system`), `name`, lazy as an avatar's, `uuid`, and `person`, a lazy `Avatar`: the sender itself, or the avatar that owns the object. A group's object and the grid have no `person` |
 
 A field is reached with a path: `$ev.sender.name`, `$ev.sender.owner.uuid`.
 A field that only some senders have, such as `owner`, is absent on the
@@ -3217,13 +3227,109 @@ login on and keeps knowing it when a session ends. A test, a pause key
 and an action read `$me` as it was when their event arrived. See [The
 bot's own avatar](#the-bots-own-avatar).
 
-A value can be absent: a display name the bot has not learned, the owner
-of an avatar, `$me` before the first login. A test that reads an absent
-value does not hold, whatever its operator but `is null`, which holds for
-it and for nothing else (see [Tests with is](#tests-with-is)), and
-nothing is logged. An action or a pause key that reads
-one gives that firing up, with a line in the log that names the value;
-nothing is sent in its place and the handler stays enabled.
+A value can be absent: the owner of an avatar, `$me` before the first
+login, a display name whose lookup failed (see [Lazy
+fields](#lazy-fields)). A test that reads an absent value does not hold,
+whatever its operator but `is null`, which holds for it and for nothing
+else (see [Tests with is](#tests-with-is)), and nothing is logged. An
+action or a pause key that reads one gives that firing up, with a line
+in the log that names the value; nothing is sent in its place and the
+handler stays enabled.
+
+#### Lazy fields
+
+Some fields hold what the grid may not have said yet when an event
+arrives. They are lazy, `lazy<T>` in [`docs/objects.md`](docs/objects.md):
+ready where the message carries the value or the bot has learned it
+before, and otherwise looked up when a handler reads them.
+
+| Field | Looked up |
+|---|---|
+| `name` and `display_name` of an `Avatar` | By the avatar's UUID, with the names the message log looks up |
+| `name` of a `Group` | By the group's profile |
+| `name` of an `Experience` | By the service that names experiences |
+| `owner` of an `Object` | By asking the simulator who owns the object; an object without a UUID has none |
+| `name` and `person` of a `Sender` | As the member's `name`, and as the object's `owner` |
+
+An avatar's message carries its `name`, and chat the owner of an object;
+a `request` waits for the owner and the owner's name before it fires, and
+what did not come counts as a lookup that failed. An instant message of
+an object that names no owner leaves `owner` and `person` to be asked.
+
+A lazy field takes one of four methods, written after it with `()`:
+
+* `quick()` gives the value where the bot has it, and an absent value
+  otherwise. It never waits and never asks the grid.
+* `get()` looks the value up where the bot does not have it, and waits; it
+  gives an absent value where the lookup fails.
+* `must()` does as `get()`, and where it cannot give the value the firing
+  is given up, or the filter turns the event away, with a line in the log.
+* `ready()` gives a `bool`: `true` exactly where `quick()` gives a value.
+
+**A lazy field read without a method is read with `get()`**: in a test, a
+pause key and an action, and where a path goes on through it, so that
+`$ev.sender.owner.name` asks the simulator for the owner and then the
+grid for the owner's name. `$ev.sender.owner.quick().name` takes the
+owner as it is and looks up its name. A method stands after a lazy field
+only: `enable` refuses `$ev.text.get()` and a field after `ready()`, and
+`filter add` refuses a name before `()` that is none of the four. `show`
+gives a path back as it was written.
+
+This handler greets an avatar by its display name, waiting for the name
+where the bot has not looked the avatar up:
+
+```
+handler greet event im:avatar
+handler greet action im $ev.sender $ev.sender.display_name.must()
+handler greet enable
+```
+
+Where the grid does not give the name, nothing is sent and the log says:
+
+```
+handler greet: acting on im:avatar
+handler greet: gave up on im:avatar: `$ev.sender.display_name.must()` is absent
+```
+
+**A lookup has 5 seconds.** One the grid answers with an error or with
+nothing, one it does not answer within 5 seconds, and one made without a
+session have failed: the value reads as absent. For `get()`, and for a
+field read without a method, the log says so, once for each handler that
+waited for it; `quick()` writes nothing:
+
+```
+handler greet: lookup of `$ev.sender.display_name` failed: the grid did not answer within 5s
+```
+
+A value is looked up once for an event: every handler it is handed and
+every later command of an action read what the lookup gave, without a
+wait, and a lookup that failed is not made again for it. A later event
+may find the value ready, as the bot keeps what the grid told it.
+
+**A filter waits for its lookups.** Its entries are read in their order,
+and the parts of an expression from left to right, and no further than
+the outcome is known, so a lookup behind a test that no longer matters is
+not made: `$ev.sender in boxes or $ev.sender.person in trusted` asks
+nothing for an object in `boxes`. An avatar compared with one written by
+name, on the right of `==` and `!=` or in a list that holds one by name,
+has its `name` looked up where no element was equal by UUID. A handler's
+events are filtered in the order they arrived: one that waits holds back
+that handler's later events, and no other handler's. An event turned away
+after a wait is turned away as any other, but where `must()` turned it
+away:
+
+```
+handler greet: turned away im:avatar: `$ev.sender.display_name.must()` is absent
+```
+
+To keep a filter instant, read the field with `quick()`. This one holds
+only where the bot already knows the display name, and is not `JD`; it
+never waits and writes nothing. Write it so for a handler of local chat,
+which hears every stranger nearby:
+
+```
+handler greet filter add $ev.sender.display_name.quick() != JD
+```
 
 #### Filters
 
@@ -3271,12 +3377,13 @@ handler greet:pause filter add $ev.by == operator
   but the bot's own and for every object, and `$ev.sender.owner == $me`
   for an object the bot's avatar owns and for none a group owns. Only that
   way round: `$me == $ev.sender` is refused.
-* A name is compared only where the bot knows it. An avatar's instant
-  message carries its name. An object's message does not carry its
-  owner's, and an `im` to a UUID not the recipient's: the bot knows those
-  names only when it has looked the avatar up before, and until then a
-  test of `$ev.sender.person` or `$ev.to` against a name does not hold,
-  whatever its operator. A UUID on the right always works.
+* An avatar's instant message carries its name. An object's message does
+  not carry its owner's, and an `im` to a UUID not the recipient's: where
+  the bot has not looked the avatar up before, a test of
+  `$ev.sender.person` or `$ev.to` against a name waits for the name to be
+  looked up (see [Lazy fields](#lazy-fields)), and does not hold,
+  whatever its operator, where the lookup fails. A UUID on the right is
+  decided at once.
 
 `show` numbers the tests, and the expressions among them (see
 [Expressions](#expressions)), and `filter remove N` takes the number.
@@ -3351,7 +3458,7 @@ handler help filter add $ev.sender.name starts "Jane "
   none of the six.
 * With an absent text on either side a test does not hold, with `not` or
   without: `$ev.sender.display_name not contains x` does not hold for an
-  avatar whose display name the bot does not know.
+  avatar whose display name the grid did not give.
 
 **A test on text chooses among messages, not among senders.** Anyone who
 can send the avatar an instant message can write `!help`, and a handler
@@ -3459,16 +3566,18 @@ says `in` or `not in`; the handler does not act and nothing is logged:
   grid has listed the avatar's groups, and both `$friends` and `$groups`
   while the avatar is not connected.
 * The list holds an avatar by name, the left side equals no element, and
-  the bot does not know the name of the avatar on the left. With
+  the lookup of the name of the avatar on the left has failed. With
   `John Roe` on the list `banned`,
 
   ```
   handler others filter add $ev.sender.person not in banned
   ```
 
-  does not hold for the message of an object whose owner the bot knows by
-  UUID only: it cannot tell that the owner is not John Roe. List a UUID
-  where that matters; a UUID is always decided.
+  waits for the name of the owner of an object that the bot knows by UUID
+  only, and does not hold where the grid does not give it: the bot cannot
+  tell that the owner is not John Roe. The log has the line of the failed
+  lookup. List a UUID where that matters; a UUID is decided at once, and
+  a list of UUIDs makes no lookup.
 
 #### One of a list's values
 
@@ -3516,8 +3625,9 @@ handler seen filter add $ev.sender.owner is Group
 **`null` is how an absent value is written.** `LEFT is null` holds when
 LEFT is absent, and `LEFT is not null` when it has a value. A value is
 absent where the event does not carry it: a field written `T?` in
-[`docs/objects.md`](docs/objects.md) that has no value, such as the
-`display_name` of an avatar the bot has not looked up; a field of an
+[`docs/objects.md`](docs/objects.md) that has no value; a lazy field whose
+lookup failed, such as the `display_name` of an avatar the grid did not
+name in time, which `is null` waits for; a field of an
 absent value, such as `$ev.sender.owner.uuid` of an avatar, which has no
 owner; a member a union is not, such as `$ev.sender.Object` of an
 avatar's message; the `person` of an object that a group owns or whose
@@ -3534,8 +3644,8 @@ no object's or the grid's own, as `$ev.sender.kind == avatar` does, and
 for `money:paid`, `$ev.party is Group` holds for the fee of a group the
 avatar joined. **An absent value is of no type**: `$ev.sender.owner is
 not Avatar` holds for a group's object and not for one whose owner the
-grid has not confirmed, which has no owner at all. Ask that with `is
-null`.
+simulator does not name when it is asked, which has no owner at all. Ask
+that with `is null`.
 
 * `null` is written after `is` and `is not` and nowhere else. `enable`
   refuses `$ev.sender.owner == null` and its like with a pointer to `is
@@ -3572,14 +3682,14 @@ handler seen enable
 '''
 ```
 
-This one answers with the display name, and only where the bot knows it.
-Without the test it would give up every firing for an avatar it has not
-looked up, with a line in the log:
+This one answers with the display name, and only where the bot knows it
+already: with `quick()` the test never waits, and for an avatar the bot
+has not looked up it does not hold, so no firing is given up:
 
 ```toml
 startup = '''
 handler greet event im:avatar
-handler greet filter add $ev.sender.display_name is not null
+handler greet filter add $ev.sender.display_name.quick() is not null
 handler greet action im $ev.sender $ev.sender.display_name
 handler greet enable
 '''
@@ -4892,7 +5002,9 @@ spawned `tp` is sent while the avatar travels.
 ```
 handler greet: acting on im:avatar
 handler greet: im Jane Doe <11111111-...> hello refused: sendim, held by Collar <...>
-handler greet: gave up on im:avatar: `$ev.sender.display_name` is absent
+handler greet: gave up on im:avatar: `$ev.sender.display_name.must()` is absent
+handler greet: lookup of `$ev.sender.display_name` failed: the grid did not answer within 5s
+handler greet: turned away im:avatar: `$ev.sender.display_name.must()` is absent
 handler greet: disabled by its rate limit of 50 in 1m; `handler greet enable` switches it on again
 handler tp: teleport offer from Jane Doe <11111111-...>: accepted
 handler nofriends: friendship offer from John Roe <22222222-...>: declined
@@ -4937,9 +5049,11 @@ The log has a line for every action a handler starts, for every request
 an action accepted or declined, when the answer has gone out (for a
 teleport offer, when the teleport has ended), for every command of an
 action that is refused, with the values that went into it, for every
-firing given up, and for a handler its rate limit disabled. It has none
-for an event that a filter or a pause turned away, nor for a request that
-no longer waited when the handler's turn came. A request a handler
+firing given up, for a lookup of `get()` that failed (see [Lazy
+fields](#lazy-fields)), and for a handler its rate limit disabled. It has
+none for an event that a filter or a pause turned away, but where
+`must()` in the filter turned it away, nor for a request that no longer
+waited when the handler's turn came. A request a handler
 answered has no line of the bot's own: neither that it waits nor
 `control: accept` or `control: decline`. A line of chat an action says
 has the line your own `say` gets, with `handler` in place of `control`.

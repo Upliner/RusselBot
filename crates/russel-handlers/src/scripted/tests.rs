@@ -53,6 +53,9 @@ struct Rig {
     given: Vec<(String, Request)>,
     /// What the stand-in answers such a command with, when it refuses.
     given_refusal: Option<&'static str>,
+    /// The lookups the handlers asked for, in order; the test answers
+    /// them in `sight.looked_up`.
+    asked: Vec<events::Lookup>,
 }
 
 impl Rig {
@@ -77,6 +80,7 @@ impl Rig {
             hold_accepts: false,
             given: Vec::new(),
             given_refusal: None,
+            asked: Vec::new(),
         }
     }
 
@@ -138,7 +142,15 @@ impl Rig {
 
     /// Carries out what the handlers ask for until nothing more starts.
     fn carry_out(&mut self) {
-        while let Some(job) = self.handlers.next(&self.sight, self.now) {
+        while let Some(act) = self.handlers.act(&self.sight, self.now) {
+            let job = match act {
+                Act::Command(job) => job,
+                Act::Lookup(lookup) => {
+                    self.asked.push(lookup);
+                    continue;
+                }
+                _ => panic!("the handlers asked for what is neither a command nor a lookup"),
+            };
             assert_eq!(job.standing, Standing::Held);
             let (to, text, kind) = match job.request {
                 Request::Im { to, text, kind } => (to, text, kind),
@@ -324,6 +336,7 @@ mod dialogs;
 mod expressions;
 mod group_chat;
 mod is;
+mod lazy;
 mod lists;
 mod measure;
 mod money;
@@ -1484,14 +1497,17 @@ fn handlers_act_in_the_order_they_were_made() {
 
 #[test]
 fn an_absent_value_gives_the_firing_up() {
-    let mut rig = greeting_with(&["greet action im $ev.sender $ev.sender.display_name", "greet pause period 1h"]);
+    let mut rig = greeting_with(&[
+        "greet action im $ev.sender $ev.sender.display_name.quick()",
+        "greet pause period 1h",
+    ]);
     rig.fire(&janes("hi"));
     assert_eq!(rig.count(), 0);
     assert_eq!(
         rig.log(),
         [
             "handler greet: acting on im:avatar",
-            "handler greet: gave up on im:avatar: `$ev.sender.display_name` is absent"
+            "handler greet: gave up on im:avatar: `$ev.sender.display_name.quick()` is absent"
         ]
     );
     assert_eq!(rig.state("greet"), "enabled");

@@ -394,14 +394,14 @@ fn a_value_names_its_group_by_the_uuid_and_the_text_is_no_group() {
 #[test]
 fn an_absent_value_gives_the_firing_up() {
     // The display name of a speaker the bot has not looked up.
-    let mut rig = answering("greet", "group chat $ev.group Welcome, $ev.sender.display_name");
+    let mut rig = answering("greet", "group chat $ev.group Welcome, $ev.sender.display_name.quick()");
     rig.fire(&jane_in_builders("hi"));
     assert_eq!(rig.in_groups(), []);
     assert_eq!(
         rig.log(),
         [
             "handler greet: acting on group:chat",
-            "handler greet: gave up on group:chat: `$ev.sender.display_name` is absent"
+            "handler greet: gave up on group:chat: `$ev.sender.display_name.quick()` is absent"
         ]
     );
     // A line that names nobody has no sender at all.

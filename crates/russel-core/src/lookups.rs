@@ -1,0 +1,191 @@
+//! The lookups the bot makes for its handlers: the values behind lazy
+//! fields (`events::Lookup`), each asked of the grid once however many
+//! handlers wait for it, and each answered, or failed, within
+//! `msglog::NAME_WAIT`. The bot feeds the answers in from what it takes
+//! in anyway: the names of the message log, a group's profile, the name
+//! of an experience, the owner of an object.
+
+use crate::autoreply::format_duration;
+use crate::events::{Lookup, Outcome};
+use crate::msglog::NAME_WAIT;
+use std::collections::HashMap;
+use std::time::Instant;
+
+/// Where a lookup stands.
+#[derive(Debug, Clone, PartialEq)]
+enum Entry {
+    /// The bot asked, and the answer is due by this moment.
+    Asking(Instant),
+    /// It came to this at that moment.
+    Done(Outcome, Instant),
+}
+
+/// The lookups under way, and those that have come to something lately,
+/// which the handlers that waited read.
+#[derive(Debug, Default)]
+pub struct Table {
+    entries: HashMap<Lookup, Entry>,
+}
+
+/// Why a lookup that was not answered in time failed.
+pub fn too_late() -> String {
+    format!("the grid did not answer within {}", format_duration(NAME_WAIT))
+}
+
+impl Table {
+    /// A handler has the bot look `lookup` up. True when the bot is to
+    /// ask the grid now; false when it joins a lookup under way or has
+    /// found the value lately. One that failed is asked again.
+    pub fn ask(&mut self, lookup: Lookup, now: Instant) -> bool {
+        match self.entries.get(&lookup) {
+            Some(Entry::Asking(_)) | Some(Entry::Done(Ok(_), _)) => false,
+            Some(Entry::Done(Err(_), _)) | None => {
+                self.entries.insert(lookup, Entry::Asking(now + NAME_WAIT));
+                true
+            }
+        }
+    }
+
+    /// The lookups it keeps: under way, or answered not long ago.
+    pub fn lookups(&self) -> Vec<Lookup> {
+        self.entries.keys().copied().collect()
+    }
+
+    /// What has come of a lookup: `None` while it is under way, and for
+    /// one nobody asked for.
+    pub fn outcome(&self, lookup: &Lookup) -> Option<Outcome> {
+        match self.entries.get(lookup)? {
+            Entry::Asking(_) => None,
+            Entry::Done(outcome, _) => Some(outcome.clone()),
+        }
+    }
+
+    /// The grid answered `lookup`, or it failed. True when a handler
+    /// waited for it: the handlers are to be asked for their next step.
+    pub fn answer(&mut self, lookup: Lookup, outcome: Outcome, now: Instant) -> bool {
+        match self.entries.get(&lookup) {
+            Some(Entry::Asking(_)) => {
+                self.entries.insert(lookup, Entry::Done(outcome, now));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Every lookup under way fails with `why`, as when the session ends.
+    /// True when any did.
+    pub fn fail_all(&mut self, why: &str, now: Instant) -> bool {
+        let asking: Vec<Lookup> = self.asking().collect();
+        for lookup in &asking {
+            self.entries.insert(*lookup, Entry::Done(Err(why.to_string()), now));
+        }
+        !asking.is_empty()
+    }
+
+    fn asking(&self) -> impl Iterator<Item = Lookup> + '_ {
+        let asking = |(lookup, entry): (&Lookup, &Entry)| matches!(entry, Entry::Asking(_)).then_some(*lookup);
+        self.entries.iter().filter_map(asking)
+    }
+
+    /// The lookups that were not answered in time fail, and those that
+    /// came to something a while ago are forgotten: the handlers that
+    /// waited have read them. True when any failed now.
+    pub fn due(&mut self, now: Instant) -> bool {
+        self.entries.retain(|_, entry| match entry {
+            Entry::Done(_, at) => now.saturating_duration_since(*at) < NAME_WAIT,
+            Entry::Asking(_) => true,
+        });
+        let late: Vec<Lookup> = self
+            .entries
+            .iter()
+            .filter_map(|(lookup, entry)| matches!(entry, Entry::Asking(due) if now >= *due).then_some(*lookup))
+            .collect();
+        for lookup in &late {
+            self.entries.insert(*lookup, Entry::Done(Err(too_late()), now));
+        }
+        !late.is_empty()
+    }
+
+    /// The moment the first lookup under way runs out of time.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        let due = |entry: &Entry| match entry {
+            Entry::Asking(due) => Some(*due),
+            Entry::Done(..) => None,
+        };
+        self.entries.values().filter_map(due).min()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::Found;
+    use std::time::Duration;
+    use uuid::Uuid;
+
+    fn jane() -> Lookup {
+        Lookup::Names(Uuid::from_bytes([0x1a; 16]))
+    }
+
+    fn named() -> Outcome {
+        Ok(Found::Name("Builders".to_string()))
+    }
+
+    #[test]
+    fn a_second_asker_joins_the_lookup_under_way() {
+        let now = Instant::now();
+        let mut table = Table::default();
+        assert!(table.ask(jane(), now));
+        assert!(!table.ask(jane(), now + Duration::from_secs(1)));
+        assert_eq!(table.outcome(&jane()), None);
+        assert_eq!(table.next_deadline(), Some(now + NAME_WAIT));
+        assert!(table.answer(jane(), named(), now + Duration::from_secs(2)));
+        assert_eq!(table.outcome(&jane()), Some(named()));
+        assert_eq!(table.next_deadline(), None);
+        // Found lately: nothing is asked again.
+        assert!(!table.ask(jane(), now + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn a_lookup_not_answered_in_time_fails() {
+        let now = Instant::now();
+        let mut table = Table::default();
+        table.ask(jane(), now);
+        assert!(!table.due(now + NAME_WAIT - Duration::from_millis(1)));
+        assert!(table.due(now + NAME_WAIT));
+        assert_eq!(table.outcome(&jane()), Some(Err(too_late())));
+        assert_eq!(too_late(), "the grid did not answer within 5s");
+        // An answer after that changes nothing, and asking again asks.
+        assert!(!table.answer(jane(), named(), now + NAME_WAIT));
+        assert!(table.ask(jane(), now + NAME_WAIT));
+    }
+
+    #[test]
+    fn an_answer_nobody_waited_for_is_not_kept() {
+        let mut table = Table::default();
+        assert!(!table.answer(jane(), named(), Instant::now()));
+        assert_eq!(table.outcome(&jane()), None);
+    }
+
+    #[test]
+    fn what_came_of_a_lookup_is_forgotten_after_a_while() {
+        let now = Instant::now();
+        let mut table = Table::default();
+        table.ask(jane(), now);
+        table.answer(jane(), named(), now);
+        table.due(now + NAME_WAIT - Duration::from_millis(1));
+        assert_eq!(table.outcome(&jane()), Some(named()));
+        table.due(now + NAME_WAIT);
+        assert_eq!(table.outcome(&jane()), None);
+    }
+
+    #[test]
+    fn every_lookup_under_way_fails_when_the_session_ends() {
+        let now = Instant::now();
+        let mut table = Table::default();
+        table.ask(jane(), now);
+        assert!(table.fail_all("the session was lost", now));
+        assert_eq!(table.outcome(&jane()), Some(Err("the session was lost".to_string())));
+        assert!(!table.fail_all("the session was lost", now));
+    }
+}

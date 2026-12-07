@@ -19,7 +19,7 @@ use crate::persist::{self, Location, Placement, SitState};
 use crate::reconciler::{self, Decision, Reconciler};
 use crate::rlv::{self, Check, Command, Issuer, Limits, OwnStep, Restrictions, Rlv, Sitting, Step, Verdict};
 use crate::rt::{self, Task};
-use crate::{avatars, dialogs, events, friends, grouplog, profile, scan, startup, txlog};
+use crate::{avatars, dialogs, events, friends, grouplog, lookups, profile, scan, startup, txlog};
 use crate::{debug, info};
 use russel_protocol::login::{self, Outcome};
 use russel_protocol::names::{self, Lookup, Search};
@@ -128,6 +128,12 @@ pub struct Bot {
     /// The avatar the last successful login was for: none before the
     /// first one, and kept when a session ends.
     me: Option<Uuid>,
+    /// The lookups the handlers had the bot make (`Act::Lookup`).
+    wanted: lookups::Table,
+    /// What the grid told the bot in this session of the owners of
+    /// objects and the names of groups and experiences: later events are
+    /// ready with it.
+    told: events::Told,
     /// Stands in for a session's view of the world, which tests have none of.
     #[cfg(any(test, feature = "testing"))]
     world: Option<Box<dyn World>>,
@@ -538,6 +544,8 @@ impl Bot {
             sight: None,
             balance_asked: false,
             me: None,
+            wanted: lookups::Table::default(),
+            told: events::Told::default(),
             handlers: Set::new(handlers),
             #[cfg(any(test, feature = "testing"))]
             handler_lines: Vec::new(),
@@ -784,6 +792,10 @@ impl Bot {
         self.inventory.urls = None;
         self.inventory.generation = None;
         self.commands.session_lost();
+        // A lookup a handler waits for gets no answer any more, and what
+        // the grid told of owners and names was of this session.
+        self.wanted.fail_all("the session was lost", Instant::now());
+        self.told = events::Told::default();
         // What the bot knew of the avatar ends with the session, without
         // an event: the next arrival is a login.
         self.logging_in = true;
@@ -1584,7 +1596,10 @@ impl Bot {
     /// handlers go on afterwards.
     fn fire(&mut self, event: &events::Event, now: Instant) {
         self.take_note(event);
-        self.with_handlers(|handlers, bot| handlers.fire(event, bot, now));
+        // It is ready with what the grid told the bot before.
+        let mut event = event.clone();
+        self.told.fill(&mut event, &self.commands.group_names());
+        self.with_handlers(|handlers, bot| handlers.fire(&event, bot, now));
     }
 
     /// What the bot itself does about an event: it keeps what a
@@ -1626,6 +1641,8 @@ impl Bot {
     /// next, a command, an event or a look for an object, until none has
     /// more to ask for. Returns whether anything was done.
     fn service_handlers(&mut self, now: Instant) -> bool {
+        // A lookup that ran out of time has failed, for whoever waits.
+        self.wanted.due(now);
         let mut acted = false;
         loop {
             // A command is out of the handlers while it is carried out:
@@ -1642,7 +1659,88 @@ impl Bot {
                 Act::Command(job) => self.handler_job(job, now),
                 Act::Raise(event) => self.fire(&event, now),
                 Act::Look(object) => self.look_for(object, now),
+                Act::Lookup(lookup) => self.look_up(lookup, now),
             }
+        }
+    }
+
+    /// Whether there is a session to ask the grid through.
+    fn in_session(&self) -> bool {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(grid) = &self.grid {
+            return !grid.offline;
+        }
+        self.session.is_some()
+    }
+
+    /// Looks a value up for a handler (`Act::Lookup`). What the bot knows
+    /// is the answer at once, without the grid; otherwise it asks, unless
+    /// the same lookup is under way, and the answer comes in with what
+    /// the bot takes in anyway. Without a session the lookup fails at
+    /// once. The handler learns what came of it when it asks again.
+    fn look_up(&mut self, lookup: events::Lookup, now: Instant) {
+        use events::{Found, Lookup};
+        if !self.wanted.ask(lookup, now) {
+            return;
+        }
+        if !self.in_session() {
+            self.wanted.answer(lookup, Err("there is no session".to_string()), now);
+            return;
+        }
+        let known = match lookup {
+            Lookup::Names(id) => {
+                let names = self.recorder.known(id, now).or_else(|| self.commands.names_of(id));
+                names.filter(|names| !names.legacy.is_empty()).map(Found::Names)
+            }
+            Lookup::Group(id) => {
+                let own = self
+                    .commands
+                    .group_names()
+                    .into_iter()
+                    .find(|(group, _)| *group == id)
+                    .map(|(_, name)| name);
+                own.or_else(|| self.told.groups.get(&id).cloned()).map(Found::Name)
+            }
+            Lookup::Experience(id) => self.told.experiences.get(&id).cloned().map(Found::Name),
+            Lookup::Owner(object) => self.told.owners.get(&object).cloned().map(Found::Owner),
+        };
+        if let Some(found) = known {
+            self.wanted.answer(lookup, Ok(found), now);
+            return;
+        }
+        let asked = match lookup {
+            // Asked with the names the message log wants.
+            Lookup::Names(id) => {
+                self.recorder.want(id, now);
+                Ok(())
+            }
+            Lookup::Group(id) => on_simulator!(self, |commands, grid| {
+                let _ = commands;
+                grid.map_or(Err(session::NOT_CONNECTED.to_string()), |grid| grid.ask_group_profile(id, now))
+            }),
+            Lookup::Experience(id) => on_simulator!(self, |commands, grid| {
+                let _ = commands;
+                grid.map_or(Err(session::NOT_CONNECTED.to_string()), |grid| grid.ask_experience(id))
+            }),
+            Lookup::Owner(object) => on_simulator!(self, |commands, grid| {
+                let _ = commands;
+                grid.map_or(Err(session::NOT_CONNECTED.to_string()), |grid| grid.object_owner(object, now))
+            }),
+        };
+        if let Err(why) = asked {
+            self.wanted.answer(lookup, Err(why), now);
+        }
+    }
+
+    /// The grid answered lookups a handler may wait for: the handlers go
+    /// on where one did.
+    fn answer_lookups(&mut self, answers: Vec<(events::Lookup, events::Outcome)>, now: Instant) {
+        let mut waited = false;
+        for (lookup, outcome) in answers {
+            waited |= self.wanted.answer(lookup, outcome, now);
+        }
+        if waited {
+            self.service_handlers(now);
         }
     }
 
@@ -1914,30 +2012,43 @@ impl Bot {
     /// The grid named these avatars and does not know those: the message
     /// log and the requests that waited for a name go on.
     pub fn names_resolved(&mut self, found: Vec<(Uuid, names::Names)>, missing: Vec<Uuid>, now: Instant) {
+        let mut answers: Vec<(events::Lookup, events::Outcome)> = Vec::new();
+        for (id, names) in &found {
+            answers.push((events::Lookup::Names(*id), Ok(events::Found::Names(names.clone()))));
+        }
+        for id in &missing {
+            answers.push((events::Lookup::Names(*id), Err(format!("the grid knows no avatar {id}"))));
+        }
         #[cfg(any(test, feature = "testing"))]
         if self.grid.is_some() {
             self.with_grid(|commands, grid| commands.names_resolved(&found, &missing, Some(grid), now));
             self.recorder.names_resolved(found, missing, now);
-            return self.take_arrivals(now);
+            self.take_arrivals(now);
+            return self.answer_lookups(answers, now);
         }
         let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
         self.commands.names_resolved(&found, &missing, live.as_mut(), now);
         self.recorder.names_resolved(found, missing, now);
         self.take_arrivals(now);
+        self.answer_lookups(answers, now);
     }
 
     /// A name lookup came to nothing.
     fn names_failed(&mut self, ids: &[Uuid], now: Instant) {
+        let failed = |id: &Uuid| (events::Lookup::Names(*id), Err("the name lookup failed".to_string()));
+        let answers = ids.iter().map(failed).collect();
         #[cfg(any(test, feature = "testing"))]
         if let Some(grid) = self.grid.as_mut() {
             self.commands.names_failed(ids, Some(grid), now);
             self.recorder.lookup_failed(ids);
-            return self.take_arrivals(now);
+            self.take_arrivals(now);
+            return self.answer_lookups(answers, now);
         }
         let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
         self.commands.names_failed(ids, live.as_mut(), now);
         self.recorder.lookup_failed(ids);
         self.take_arrivals(now);
+        self.answer_lookups(answers, now);
     }
 
     /// Writes every message still waiting for names; for use on the way out.
@@ -2177,6 +2288,17 @@ impl Bot {
                     commands.object_owner(object, owner, group, grid.as_deref_mut(), now);
                     commands.pay_owner(object, owner, group, name.as_deref(), grid, now);
                 });
+                // No owner, or the group itself as the owner: a group, as
+                // the commands read it.
+                let found = match owner.is_nil() || owner == group {
+                    true => events::Owner::Group(events::Group::new(group, "")),
+                    false => {
+                        let known = self.recorder.known(owner, now).or_else(|| self.commands.names_of(owner));
+                        events::Owner::Avatar(events::Avatar::new(owner, "", known.as_ref()))
+                    }
+                };
+                self.told.owners.insert(object, found.clone());
+                self.answer_lookups(vec![(events::Lookup::Owner(object), Ok(events::Found::Owner(found)))], now);
             }
             SessionEvent::PayPrice { object, default, buttons } => {
                 let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
@@ -2371,14 +2493,25 @@ impl Bot {
     /// avatar may read are events for the handlers: the bot answers
     /// none by itself.
     fn group_event(&mut self, event: SessionEvent, now: Instant) {
+        // A group's profile names the group for a handler that waits.
+        let named = match &event {
+            SessionEvent::GroupProfile(profile) => Some((profile.id, profile.name.clone())),
+            _ => None,
+        };
+        if let Some((group, name)) = &named {
+            self.told.groups.insert(*group, name.clone());
+        }
+        let answers = named.map(|(group, name)| (events::Lookup::Group(group), Ok(events::Found::Name(name))));
         #[cfg(any(test, feature = "testing"))]
         if self.grid.is_some() {
             self.with_grid(|commands, grid| Bot::group_event_on(commands, Some(grid), event, now));
-            return self.take_transactions(now);
+            self.take_transactions(now);
+            return self.answer_lookups(answers.into_iter().collect(), now);
         }
         let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
         Bot::group_event_on(&mut self.commands, live.as_mut(), event, now);
         self.take_transactions(now);
+        self.answer_lookups(answers.into_iter().collect(), now);
     }
 
     fn group_event_on<G: Grid>(commands: &mut Commands, grid: Option<&mut G>, event: SessionEvent, now: Instant) {
@@ -2506,6 +2639,7 @@ impl Bot {
             session,
             self.recorder.next_deadline(),
             self.commands.next_deadline(),
+            self.wanted.next_deadline(),
             self.handlers.deadline(),
             self.script_mail.earliest(),
         ];
@@ -2583,6 +2717,14 @@ impl Bot {
             (Event::Net(NetEvent::ExperienceNamed { id, name }), _) => {
                 on_simulator!(self, |commands, grid| commands.experience_named(id, name.as_deref(), grid, now));
                 self.take_arrivals(now);
+                let outcome = match name {
+                    Some(name) => {
+                        self.told.experiences.insert(id, name.clone());
+                        Ok(events::Found::Name(name))
+                    }
+                    None => Err(format!("the grid did not name the experience {id}")),
+                };
+                self.answer_lookups(vec![(events::Lookup::Experience(id), outcome)], now);
             }
             (Event::Net(NetEvent::Profile { result: Ok(profile), .. }), _) => self.commands.profile_received(profile),
             (Event::Net(NetEvent::Profile { id, result: Err(reason) }), _) => self.commands.profile_failed(id, &reason),
@@ -2780,6 +2922,10 @@ impl handler::View for Bot {
             name: Some(name),
             display_name: known.map(|names| names.display).filter(|display| !display.is_empty()),
         })
+    }
+
+    fn looked_up(&self, lookup: &events::Lookup) -> Option<events::Outcome> {
+        self.wanted.outcome(lookup)
     }
 }
 
@@ -3165,6 +3311,18 @@ pub mod testing {
     /// A name lookup came to nothing for these avatars.
     pub fn names_failed(bot: &mut Bot, ids: &[Uuid], now: Instant) {
         bot.names_failed(ids, now);
+    }
+
+    /// The avatars whose names the bot asked the grid for since the last
+    /// look.
+    pub fn name_lookups(bot: &mut Bot) -> Vec<Uuid> {
+        bot.recorder.take_lookups()
+    }
+
+    /// The lookups the handlers asked the bot for that it still keeps:
+    /// those under way and those answered in the last 5 seconds.
+    pub fn handler_lookups(bot: &Bot) -> Vec<crate::events::Lookup> {
+        bot.wanted.lookups()
     }
 
     /// The inventory worker answers the job with this id.
@@ -9590,5 +9748,253 @@ mod tests {
                 [line("simulator alert: There is no suitable surface to sit on")]
             );
         }
+    }
+
+    // ------------------------------------------- lookups for the handlers
+
+    use events::{Found, Lookup};
+
+    fn janes_names() -> names::Names {
+        names::Names {
+            legacy: "Jane Doe".to_string(),
+            display: "JD".to_string(),
+        }
+    }
+
+    /// A bot on a stand-in simulator with a recording handler that has
+    /// the bot look `lookup` up, and asks what came of it whenever the
+    /// bot calls it.
+    fn looking_up(lookup: Lookup, now: Instant) -> (Bot, Recording) {
+        let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+        got.look_up(lookup);
+        got.ask_lookups(&[lookup]);
+        pass(&mut bot, now);
+        (bot, got)
+    }
+
+    #[test]
+    fn a_name_looked_up_for_a_handler_is_told_once_the_grid_answers() {
+        // Scenarios "A name looked up for a handler" and "Still asking"
+        // of "Looking a value up".
+        let now = Instant::now();
+        let (mut bot, got) = looking_up(Lookup::Names(jane_id()), now);
+        assert_eq!(bot.recorder.take_lookups(), [jane_id()]);
+        assert_eq!(got.seen().looked_up, [None]);
+        assert_eq!(bot.next_deadline(), Some(now + msglog::NAME_WAIT));
+        got.nexts();
+        bot.names_resolved(vec![(jane_id(), janes_names())], vec![], now + Duration::from_secs(1));
+        assert!(got.nexts() > 0, "the handler is asked for its next step");
+        assert_eq!(got.seen().looked_up, [Some(Ok(Found::Names(janes_names())))]);
+        assert_eq!(bot.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_lookup_not_answered_in_time_has_failed() {
+        // Scenario "Failed" of "Looking a value up".
+        let now = Instant::now();
+        let (mut bot, got) = looking_up(Lookup::Names(jane_id()), now);
+        got.nexts();
+        pass(&mut bot, now + msglog::NAME_WAIT - Duration::from_millis(1));
+        assert_eq!(got.seen().looked_up, [None]);
+        pass(&mut bot, now + msglog::NAME_WAIT);
+        assert!(got.nexts() > 0);
+        assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late()))]);
+        // An answer after that is the message log's alone.
+        bot.names_resolved(vec![(jane_id(), janes_names())], vec![], now + msglog::NAME_WAIT);
+        assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late()))]);
+    }
+
+    #[test]
+    fn names_the_bot_knows_are_told_without_the_grid() {
+        // Scenario "Known already" of "Looking a value up".
+        let now = Instant::now();
+        let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+        bot.recorder.want(jane_id(), now);
+        bot.recorder.take_lookups();
+        bot.names_resolved(vec![(jane_id(), janes_names())], vec![], now);
+        got.look_up(Lookup::Names(jane_id()));
+        got.ask_lookups(&[Lookup::Names(jane_id())]);
+        pass(&mut bot, now);
+        assert_eq!(bot.recorder.take_lookups(), Vec::<Uuid>::new());
+        assert_eq!(got.seen().looked_up, [Some(Ok(Found::Names(janes_names())))]);
+    }
+
+    #[test]
+    fn a_second_handler_joins_the_lookup_under_way() {
+        // The grid is asked once for a value two handlers wait for.
+        let now = Instant::now();
+        let (first, first_got) = recording("first", &["im:avatar"]);
+        let (second, second_got) = recording("second", &["im:avatar"]);
+        let mut bot = bot_with(full(), vec![first, second]);
+        bot.grid = Some(commands::testing::FakeGrid::default());
+        for got in [&first_got, &second_got] {
+            got.look_up(Lookup::Names(jane_id()));
+            got.ask_lookups(&[Lookup::Names(jane_id())]);
+        }
+        pass(&mut bot, now);
+        assert_eq!(bot.recorder.take_lookups(), [jane_id()]);
+        bot.names_resolved(vec![(jane_id(), janes_names())], vec![], now);
+        for got in [&first_got, &second_got] {
+            assert_eq!(got.seen().looked_up, [Some(Ok(Found::Names(janes_names())))]);
+        }
+    }
+
+    #[test]
+    fn an_avatar_the_grid_does_not_know_has_no_names() {
+        let now = Instant::now();
+        let (mut bot, got) = looking_up(Lookup::Names(jane_id()), now);
+        bot.names_resolved(vec![], vec![jane_id()], now);
+        assert!(matches!(&got.seen().looked_up[..], [Some(Err(_))]));
+        let (mut bot, got) = looking_up(Lookup::Names(jane_id()), now);
+        bot.names_failed(&[jane_id()], now);
+        assert_eq!(got.seen().looked_up, [Some(Err("the name lookup failed".to_string()))]);
+    }
+
+    #[test]
+    fn a_lookup_without_a_session_fails_at_once() {
+        // Scenario "No session" of "Lookups behind a lazy value".
+        let now = Instant::now();
+        let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+        bot.grid_mut().offline = true;
+        got.look_up(Lookup::Names(jane_id()));
+        got.ask_lookups(&[Lookup::Names(jane_id())]);
+        pass(&mut bot, now);
+        assert_eq!(got.seen().looked_up, [Some(Err("there is no session".to_string()))]);
+        assert_eq!(bot.recorder.take_lookups(), Vec::<Uuid>::new());
+    }
+
+    #[test]
+    fn a_group_none_of_the_avatars_is_named_by_its_profile() {
+        // Scenario "A group that is none of the avatar's".
+        use crate::groups::testing::profile;
+        use commands::testing::Call;
+        let now = Instant::now();
+        let club = Uuid::from_bytes([0xC1; 16]);
+        let (mut bot, got) = looking_up(Lookup::Group(club), now);
+        assert_eq!(asked(&mut bot), [Call::GroupProfile(club)]);
+        assert_eq!(got.seen().looked_up, [None]);
+        hear_at(&mut bot, SessionEvent::GroupProfile(profile(club, "Club", 0, false)), now);
+        assert_eq!(got.seen().looked_up, [Some(Ok(Found::Name("Club".to_string())))]);
+    }
+
+    #[test]
+    fn one_of_the_avatars_groups_is_named_at_once() {
+        let now = Instant::now();
+        let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+        let builders = in_builders(&mut bot);
+        asked(&mut bot);
+        got.look_up(Lookup::Group(builders));
+        got.ask_lookups(&[Lookup::Group(builders)]);
+        pass(&mut bot, now);
+        assert_eq!(asked(&mut bot), []);
+        assert_eq!(got.seen().looked_up, [Some(Ok(Found::Name("Builders".to_string())))]);
+    }
+
+    #[test]
+    fn an_experience_is_named_by_the_service_that_names_experiences() {
+        use commands::testing::Call;
+        let now = Instant::now();
+        let realms = Uuid::from_bytes([0xE1; 16]);
+        let (mut bot, got) = looking_up(Lookup::Experience(realms), now);
+        assert_eq!(asked(&mut bot), [Call::Experience(realms)]);
+        experience_named(&mut bot, realms, Some("Realms"));
+        assert_eq!(got.seen().looked_up, [Some(Ok(Found::Name("Realms".to_string())))]);
+        // One the service cannot name has failed.
+        let other = Uuid::from_bytes([0xE2; 16]);
+        got.look_up(Lookup::Experience(other));
+        got.ask_lookups(&[Lookup::Experience(other)]);
+        pass(&mut bot, now);
+        experience_named(&mut bot, other, None);
+        assert!(matches!(&got.seen().looked_up[..], [Some(Err(_))]));
+    }
+
+    #[test]
+    fn an_owner_is_asked_of_the_simulator_and_kept_for_later_events() {
+        // Scenario "A person that is looked up" as the bot answers it, and
+        // what it keeps for the next message of the object.
+        use commands::testing::Call;
+        let now = Instant::now();
+        let ball = Uuid::from_bytes([0xBA; 16]);
+        let (mut bot, got) = looking_up(Lookup::Owner(ball), now);
+        got.want(&["im:object"]);
+        assert_eq!(asked(&mut bot), [Call::OwnerOf(ball)]);
+        let owner = SessionEvent::ObjectOwner {
+            object: ball,
+            owner: jane_id(),
+            group: Uuid::nil(),
+            name: Some("Ball".to_string()),
+        };
+        hear_at(&mut bot, owner, now);
+        let Some(Some(Ok(Found::Owner(events::Owner::Avatar(avatar))))) = got.seen().looked_up.first().cloned() else {
+            panic!("{:?}", got.seen().looked_up)
+        };
+        assert_eq!(avatar.uuid, jane_id());
+        // The next message of the ball is ready with its owner.
+        let source = session::Source::Object {
+            id: Some(ball),
+            name: "Ball".to_string(),
+            owner: Uuid::nil(),
+            group_owned: false,
+        };
+        let message = session::Message {
+            kind: "object".to_string(),
+            source,
+            sent_at: None,
+            text: "hello".to_string(),
+        };
+        hear_at(&mut bot, SessionEvent::InstantMessage(message), now);
+        let events = got.events();
+        let Some(events::Event::Im(im)) = events.last() else {
+            panic!("{events:?}")
+        };
+        let events::Sender::Object(object) = &im.sender else {
+            panic!("{:?}", im.sender)
+        };
+        assert!(matches!(&object.owner, Some(events::Owner::Avatar(owner)) if owner.uuid == jane_id()));
+        // A group that owns an object is a group.
+        let crate_ = Uuid::from_bytes([0xCA; 16]);
+        got.look_up(Lookup::Owner(crate_));
+        got.ask_lookups(&[Lookup::Owner(crate_)]);
+        pass(&mut bot, now);
+        let builders = crate::groups::testing::builders();
+        let owner = SessionEvent::ObjectOwner {
+            object: crate_,
+            owner: builders,
+            group: builders,
+            name: None,
+        };
+        hear_at(&mut bot, owner, now);
+        assert!(matches!(
+            got.seen().looked_up.first(),
+            Some(Some(Ok(Found::Owner(events::Owner::Group(group))))) if group.uuid == builders
+        ));
+    }
+
+    #[test]
+    fn a_display_name_looked_up_once_is_ready_the_next_time() {
+        // Scenario "Ready the next time" of "A value is looked up once for
+        // an event".
+        let now = Instant::now();
+        let (mut bot, got) = looking_up(Lookup::Names(jane_id()), now);
+        bot.names_resolved(vec![(jane_id(), janes_names())], vec![], now);
+        got.events();
+        hear_at(&mut bot, im_from(jane_id(), "Jane Doe", "again"), now + Duration::from_secs(60));
+        let events = got.events();
+        let Some(events::Event::Im(im)) = events.last() else {
+            panic!("{events:?}")
+        };
+        let events::Sender::Avatar(avatar) = &im.sender else {
+            panic!("{:?}", im.sender)
+        };
+        assert_eq!(avatar.display_name.as_deref(), Some("JD"));
+    }
+
+    #[test]
+    fn a_lookup_under_way_fails_when_the_session_is_lost() {
+        let now = Instant::now();
+        let (mut bot, got) = looking_up(Lookup::Names(jane_id()), now);
+        bot.drop_session();
+        pass(&mut bot, now);
+        assert_eq!(got.seen().looked_up, [Some(Err("the session was lost".to_string()))]);
     }
 }

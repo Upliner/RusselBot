@@ -317,6 +317,9 @@ impl View for Counting {
         self.asked.set(self.asked.get() + 1);
         self.sight.me()
     }
+    fn looked_up(&self, lookup: &events::Lookup) -> Option<events::Outcome> {
+        self.sight.looked_up(lookup)
+    }
 }
 
 #[test]
@@ -784,11 +787,19 @@ fn a_name_is_tested_as_text_through_its_field() {
     assert!(!rig.sees(&johns("hi")));
     assert!(!rig.sees(&im_of(Uuid::from_bytes([9; 16]), "Janet Doe", "hi")));
     // Scenario "Not and absent": nobody has told the bot Jane Doe's
-    // display name.
+    // display name, and its lookup fails.
     let mut rig = Rig::new();
     rig.seeing("im:avatar", &["$ev.sender.display_name not contains x"]);
+    rig.sight
+        .looked_up
+        .push((events::Lookup::Names(jane()), Err(russel_core::lookups::too_late())));
     assert!(!rig.sees(&janes("hi")));
-    assert_eq!(rig.log(), [] as [String; 0]);
+    assert_eq!(rig.asked, [events::Lookup::Names(jane())]);
+    assert_eq!(
+        rig.log(),
+        ["handler seen: lookup of `$ev.sender.display_name` failed: the grid did not answer within 5s"]
+    );
+    rig.sight.looked_up.clear();
     // With a display name the test is decided.
     let known = |id: Uuid| {
         (id == jane()).then(|| russel_protocol::names::Names {
@@ -903,14 +914,14 @@ fn no_operator_holds_on_an_absent_side() {
     let absent_left = |op: FilterOp| match op.kind() {
         OpKind::Equality | OpKind::Order => format!("$ev.sent_at {} $ev.time", op.name()),
         OpKind::Membership => format!("$ev.sender.Object {} things", op.name()),
-        OpKind::Text => format!("$ev.sender.display_name {} a", op.name()),
+        OpKind::Text => format!("$ev.sender.display_name.quick() {} a", op.name()),
         // A type: `is null` is the one test an absent value passes.
         OpKind::Is => format!("$ev.sender.Object {} Object", op.name()),
     };
     let absent_right = |op: FilterOp| match op.kind() {
         OpKind::Equality | OpKind::Order => format!("$ev.time {} $ev.sent_at", op.name()),
         OpKind::Membership => format!("$ev.sender.person {} $friends", op.name()),
-        OpKind::Text => format!("$ev.text {} $ev.sender.display_name", op.name()),
+        OpKind::Text => format!("$ev.text {} $ev.sender.display_name.quick()", op.name()),
         // `is` has no value on its right: a field of an absent value.
         OpKind::Is => format!("$ev.sender.owner {} Avatar", op.name()),
     };

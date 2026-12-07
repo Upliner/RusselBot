@@ -20,6 +20,7 @@ mod commands;
 mod comparisons;
 mod dialogs;
 mod group_chat;
+mod lazy;
 mod money;
 mod movement;
 #[path = "bot_tests/session.rs"]
@@ -752,7 +753,7 @@ fn an_action_waits_for_a_name_the_grid_has_to_resolve() {
 
 #[test]
 fn the_log_says_what_the_handlers_did_and_not_what_they_turned_away() {
-    let script = "handler greet event im:avatar\nhandler greet action im $ev.sender $ev.sender.display_name\n\
+    let script = "handler greet event im:avatar\nhandler greet action im $ev.sender $ev.sender.display_name.quick()\n\
                   handler greet filter add $ev.text == hi\nhandler greet rate limit 1\nhandler greet enable\n";
     let mut bot = handling(full(), script);
     hear(&mut bot, janes("hello"));
@@ -763,7 +764,7 @@ fn the_log_says_what_the_handlers_did_and_not_what_they_turned_away() {
         bot.take_handler_lines(),
         [
             "handler greet: acting on im:avatar",
-            "handler greet: gave up on im:avatar: `$ev.sender.display_name` is absent"
+            "handler greet: gave up on im:avatar: `$ev.sender.display_name.quick()` is absent"
         ]
     );
     assert_eq!(answers(&mut bot), []);

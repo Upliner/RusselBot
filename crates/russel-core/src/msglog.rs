@@ -185,6 +185,15 @@ impl Recorder {
         });
     }
 
+    /// The names of `id` are to be looked up with the next lookups,
+    /// unless they are known or asked for already: a handler waits for
+    /// them.
+    pub fn want(&mut self, id: Uuid, now: Instant) {
+        if !id.is_nil() && self.cached(id, now).is_none() && !self.awaited(id) {
+            self.wanted.push(id);
+        }
+    }
+
     /// Whether any ids are waiting to be looked up.
     #[cfg(test)]
     pub fn has_lookups(&self) -> bool {
