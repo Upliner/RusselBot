@@ -289,7 +289,7 @@ When a firing would be one more than the limit within a period, the bot SHALL NO
 - **THEN** `greet:pause` is disabled and `greet` goes on acting
 
 ### Requirement: Action
-`handler NAME action COMMAND...` SHALL set what the handler does. With several arguments they SHALL be the words of one command. With one argument it SHALL be read as the startup script is read (see `startup-script`, "Script lines" and "Arguments of a command"): one command per line. The word `try` in front of a command SHALL mark it as one whose refusal does not stop the action.
+`handler NAME action COMMAND...` SHALL set what the handler does. With several arguments they SHALL be the words of one command. With one argument it SHALL be read as the startup script is read (see `startup-script`, "Script lines" and "Arguments of a command"): one command per line. The word `try` in front of a command SHALL mark it as one whose refusal does not stop the action. The word `spawn` in front of a command SHALL mark it as one whose answer the action does not wait for (see "Spawn in an action"); a command with both marks SHALL have `try` first.
 
 #### Scenario: One command
 - **WHEN** `handler greet action im $ev.sender $params.message` is run
@@ -299,8 +299,16 @@ When a firing would be one more than the limit within a period, the bot SHALL NO
 - **WHEN** the startup script has `handler greet action "` followed by the lines `try im $ev.sender hello`, `im $ev.sender $params.message` and `"`
 - **THEN** the action has two commands, the first marked with `try`
 
+#### Scenario: Both marks
+- **WHEN** `handler club action try spawn tp 128 128 25 Club` is run
+- **THEN** the action is the one command `tp`, marked with `try` and with `spawn`, and `handler club show` gives it back as written
+
+#### Scenario: The marks the other way round
+- **WHEN** `handler club action spawn try tp 128 128 25 Club` is run
+- **THEN** the command is answered with an error saying that `try` comes first
+
 ### Requirement: Commands an action may use
-An action SHALL use only `im` (see `message-send`); `say`, `shout` and `whisper` (see "Chat in an action"); `group chat` (see "Group chat in an action"); `accept` and `decline` with a request (see "Answering a request"); `pay` (see "Pay in an action"); `dialog answer` and `dialog ignore` with a dialog (see "Answering a dialog"); `tp`, `sit`, `stand` and `home` (see "Movement in an action"); `tplm`, `requesttp` and `sendtp` (see "Teleports with others in an action"); `touch` (see "Touch in an action"); `addfriend` and `group invite` (see "Offers in an action"); `attach`, `wear`, `detach`, `anim` and `sound` (see "The inventory in an action"); and the forms `pause start` and `pause reset` of `handler` on a handler of its own family. Any other command, any other form of `group` or of `dialog`, `handler` on another family and any other form of `handler` SHALL be answered with an error when the action is set. A handler for a `sent` event whose action uses `im`, `say`, `shout`, `whisper` or `group chat` SHALL be refused by `enable`, since what it sent would fire it, or another handler for a `sent` event, again. A handler for a `money` event other than `money:received`, the family `money` among them, whose action uses `pay` SHALL be refused by `enable`, since its payment would fire it, or another such handler, again. A handler for a `dialog_closed` event whose action uses `dialog answer` or `dialog ignore` SHALL be refused by `enable`, since the dialog it tells of is closed.
+An action SHALL use only `im` (see `message-send`); `say`, `shout` and `whisper` (see "Chat in an action"); `group chat` (see "Group chat in an action"); `accept` and `decline` with a request (see "Answering a request"); `pay` (see "Pay in an action"); `dialog answer` and `dialog ignore` with a dialog (see "Answering a dialog"); `tp`, `sit`, `stand` and `home` (see "Movement in an action"); `tplm`, `requesttp` and `sendtp` (see "Teleports with others in an action"); `touch` (see "Touch in an action"); `addfriend` and `group invite` (see "Offers in an action"); `attach`, `wear`, `detach`, `anim` and `sound` (see "The inventory in an action"); `sleep` (see "Sleep in an action"); and the forms `pause start` and `pause reset` of `handler` on a handler of its own family. Any other command, any other form of `group` or of `dialog`, `handler` on another family and any other form of `handler` SHALL be answered with an error when the action is set. A handler for a `sent` event whose action uses `im`, `say`, `shout`, `whisper` or `group chat` SHALL be refused by `enable`, since what it sent would fire it, or another handler for a `sent` event, again. A handler for a `money` event other than `money:received`, the family `money` among them, whose action uses `pay` SHALL be refused by `enable`, since its payment would fire it, or another such handler, again. A handler for a `dialog_closed` event whose action uses `dialog answer` or `dialog ignore` SHALL be refused by `enable`, since the dialog it tells of is closed.
 
 #### Scenario: Not for an action
 - **WHEN** `handler greet action quit` is run
@@ -370,8 +378,12 @@ An action SHALL use only `im` (see `message-send`); `say`, `shout` and `whisper`
 - **WHEN** `handler greet action list trusted add $ev.sender` is run
 - **THEN** the command is answered with an error naming `list` and the commands an action may use
 
+#### Scenario: A sleep is for an action
+- **WHEN** `handler greet action sleep 3s` is run
+- **THEN** the action is accepted, and `handler greet show` gives it back as written
+
 ### Requirement: Carrying out an action
-The commands of an action SHALL be carried out in order, one at a time, each starting when the one before it has been answered. A refused command that is not marked with `try` SHALL end the action, and the action SHALL then have failed. An action that was carried out to its end SHALL have succeeded. A handler SHALL carry out one action at a time: further firings SHALL wait their turn, in the order their events arrived.
+The commands of an action SHALL be carried out in order, one at a time, each starting when the one before it has been answered, or, where that one is marked with `spawn`, has been answered or has gone on by itself (see "Spawn in an action"). A refused command that is not marked with `try` SHALL end the action, and the action SHALL then have failed. An action that was carried out to its end SHALL have succeeded, also while a spawned command of it is still under way. A handler SHALL carry out one action at a time: further firings SHALL wait their turn, in the order their events arrived.
 
 #### Scenario: Refused command
 - **WHEN** an action has the commands `im $ev.sender hello` and `im $ev.sender again`, and the first is refused
@@ -380,6 +392,10 @@ The commands of an action SHALL be carried out in order, one at a time, each sta
 #### Scenario: Refused under try
 - **WHEN** the first command is `try im $ev.sender hello` and is refused, and the second goes out
 - **THEN** the action has succeeded and the pause starts
+
+#### Scenario: Succeeded with a command under way
+- **WHEN** the one command of an action is `spawn tp 128 128 25 Club` and the teleport has begun
+- **THEN** the action has succeeded and the pause starts, before the avatar has arrived
 
 ### Requirement: Whose commands an action's are
 A command of an action SHALL be carried out as the control socket carries out the same command, as the handler's and not the operator's. RLV restrictions SHALL apply to it as to what the bot does by itself. It SHALL NOT be the command that `rlv mode override` exempts and SHALL leave the override in place. It SHALL change the placement mode only where it moves the avatar: a `tp`, a `tplm`, a `requesttp`, a `sit`, a `stand` and an `accept` of a teleport offer that is carried out SHALL put the bot in manual mode, as the operator's does (see `avatar-commands`, "Commands that suspend automatic placement"), and `home` SHALL put it in holding mode. A command that is refused, and every other command of an action, SHALL leave the mode as it is.
@@ -462,7 +478,7 @@ The forms `event`, `action`, `param add`, `filter add`, `filter expression`, `fi
 - **THEN** the command is answered with an error naming `disable`, and the filter is unchanged
 
 ### Requirement: Disabling and deleting
-`handler NAME disable` SHALL stop the handler from acting, drop the firings that wait, and keep everything else: its parameters and their values, its filter, its pauses and its rate limit. A firing being carried out SHALL end after the command it is carrying out. `disable` on a disabled handler SHALL succeed and say that nothing changed. `handler NAME delete` SHALL remove the handler and its dependent handlers, enabled or not.
+`handler NAME disable` SHALL stop the handler from acting, drop the firings that wait, and keep everything else: its parameters and their values, its filter, its pauses and its rate limit. A firing being carried out SHALL end after the command it is carrying out, and at once where that command is a `sleep`. `disable` on a disabled handler SHALL succeed and say that nothing changed. `handler NAME delete` SHALL remove the handler and its dependent handlers, enabled or not, and SHALL end a `sleep` of theirs at once.
 
 #### Scenario: Disable keeps the values
 - **WHEN** `greet` is disabled and enabled again
@@ -471,6 +487,18 @@ The forms `event`, `action`, `param add`, `filter add`, `filter expression`, `fi
 #### Scenario: Delete
 - **WHEN** `handler greet delete` is run and `handler greet show` after it
 - **THEN** the second command exits with status 1 with a text that names `greet`
+
+#### Scenario: Disabled in its sleep
+- **WHEN** `greet` has the action `sleep 10m` and `im $ev.sender hello`, a firing of it sleeps, and `handler greet disable` is run
+- **THEN** no instant message goes out, neither then nor ten minutes later, and no pause starts
+
+#### Scenario: Enabled again
+- **WHEN** `greet` is then enabled again and Jane Doe sends a message
+- **THEN** `greet` acts on that message, with a sleep of its own
+
+#### Scenario: Deleted in its sleep
+- **WHEN** a firing of `greet` sleeps and `handler greet delete` is run
+- **THEN** no command of that firing is carried out after it
 
 ### Requirement: When a handler acts
 For an event a handler is handed, the bot SHALL read the filter when the event arrives, and SHALL let a firing that passed it wait its turn. When the turn comes it SHALL look at the pause, then at the rate limit, and then carry out the action. A firing that the filter or a running pause turns away SHALL start no pause and SHALL NOT count towards the rate limit.
@@ -985,6 +1013,7 @@ A `pay` of an action SHALL be answered as `payments` answers the command: when t
 #### Scenario: Two payments in one action
 - **WHEN** the handler `split` has the commands `pay 30 avatar "Rig Owner"` and `pay 20 avatar "Rig Alt"`
 - **THEN** the second payment is sent when the first has been answered, and neither waits for the other's turn
+
 ### Requirement: A value among a list's values
 `LEFT contains RIGHT`, with a list of values as LEFT, SHALL hold when one of the list's values equals RIGHT, and `LEFT not contains RIGHT` when none does. RIGHT SHALL be written out and read as the type of the list's values, or be a value of that type. `starts` and `ends` SHALL NOT take a list, and a RIGHT of another type SHALL be refused by `enable`.
 
@@ -1231,6 +1260,7 @@ While a `tp`, a `tplm` or a `sit` of an action, or its `accept` of a teleport of
 #### Scenario: A teleport that was asked for
 - **WHEN** a handler acts with `requesttp "Jane Doe"`, Jane Doe sends her offer a minute later and the bot follows it
 - **THEN** `log` is handed the `region:entered` event of that arrival, since the `requesttp` was answered when it was sent
+
 ### Requirement: Filter expressions
 An expression SHALL be tests joined with `and` and `or`, with `(` and `)` around a part of it, each a word of its own. `&&` SHALL be read as `and` and `||` as `or`, and `and` SHALL bind before `or`. A test in an expression SHALL be written as one that `filter add` takes. An expression that does not read so SHALL be answered with an error when it is added, naming the word it stopped at, and SHALL change nothing.
 
@@ -1523,3 +1553,98 @@ While an `attach`, a `wear` or a `detach` of an action is being carried out, fro
 #### Scenario: An animation holds nothing back
 - **WHEN** an `anim play` of an action is being carried out and the operator attaches an item
 - **THEN** `worn` is handed the `attachment:attached` event
+
+### Requirement: Sleep in an action
+An action SHALL use `sleep DURATION` (see `command-timing`), with DURATION written out or a value of the type `duration`. A written duration that does not read SHALL be refused when the action is set, and a value of another type by `enable`. `spawn` in front of a `sleep` SHALL be refused when the action is set. `try` in front of a `sleep` SHALL be accepted and change nothing.
+
+#### Scenario: A moment before the answer
+- **WHEN** `greet` has the action of the two commands `sleep 3s` and `im $ev.sender hello`, and Jane Doe sends the avatar a message
+- **THEN** Jane Doe receives `hello` three seconds or more after her message arrived
+
+#### Scenario: A duration as a value
+- **WHEN** `greet` has the parameter `delay` of the type `duration` with the value `10s`, and its action starts with `sleep $params.delay`
+- **THEN** `handler greet enable` succeeds, a firing sleeps ten seconds, and after `handler greet param set delay 1m` the next firing sleeps a minute
+
+#### Scenario: Not a duration
+- **WHEN** `handler greet action sleep soon` is run
+- **THEN** the command is answered with an error that gives the form of a duration
+
+#### Scenario: A value of another type
+- **WHEN** the handler `greet` for `im:avatar` has the action `sleep $ev.text` and `handler greet enable` is run
+- **THEN** the command is answered with an error naming `string` and `duration`
+
+#### Scenario: A sleep that is spawned
+- **WHEN** `handler greet action spawn sleep 5s` is run
+- **THEN** the command is answered with an error saying that a `sleep` is not spawned
+
+### Requirement: A sleeping firing
+While a firing sleeps, its handler SHALL carry out no other: further firings SHALL wait their turn as behind any command. A `sleep` SHALL go on over a lost session and a login, and the command after it SHALL be carried out or refused as it is at that moment. A `sleep` SHALL write no line to the operator log, and SHALL neither start nor lengthen a pause.
+
+#### Scenario: Firings wait behind a sleep
+- **WHEN** `greet` has no pause and the action `sleep 10s` and `im $ev.sender hello`, and Jane Doe and John Roe send a message in the same second, Jane Doe first
+- **THEN** Jane Doe receives `hello` ten seconds later and John Roe twenty seconds later
+
+#### Scenario: Kicked in a sleep
+- **WHEN** a firing of `greet` is in its `sleep 10s`, the avatar is kicked, and the bot is not in a region when the sleep ends
+- **THEN** the `im` is refused as the control socket refuses it between logins, the action has failed, and no pause starts
+
+#### Scenario: Other handlers go on
+- **WHEN** a firing of `greet` sleeps and an event fires that the handler `log` is for
+- **THEN** `log` acts on it without waiting for `greet`
+
+### Requirement: Spawn in an action
+A command of an action marked with `spawn` SHALL be carried out as the same command without the mark, and the action SHALL NOT wait for an answer that does not come at once: it SHALL go on with its next command, or end as one that was carried out to its end. An answer that comes at once SHALL count as it does without `spawn`: a refusal ends the action unless the command is marked with `try`.
+
+#### Scenario: Not waited for
+- **WHEN** `radio` has the action `spawn attach "Bot gear/Radio"` and `im "Rig Owner" "putting it on"`, and fires
+- **THEN** Rig Owner receives `putting it on` before the Radio shows on the avatar
+
+
+#### Scenario: Refused at once
+- **WHEN** a collar holds `tploc` and the same action is carried out
+- **THEN** the operator log names `club`, the `tp` and `tploc`, Rig Owner receives nothing, and the action has failed
+
+#### Scenario: Refused at once under try
+- **WHEN** a collar holds `tploc` and the first command of the action is `try spawn tp 128 128 25 Club`
+- **THEN** Rig Owner receives `leaving`, and the action has succeeded
+
+#### Scenario: A command that waits for nothing
+- **WHEN** an action has the command `spawn say hello`
+- **THEN** it is carried out, answered and logged as `say hello` is
+
+### Requirement: Commands after a spawned teleport
+A command of an action after a spawned teleport SHALL be carried out while the avatar travels, and refused as it is then: one that talks to the grid, an instant message or a line of chat among them, SHALL be refused as between logins until the avatar has arrived.
+
+#### Scenario: Talking while the avatar travels
+- **WHEN** `club` has the action `spawn tp 128 128 25 Club` and `im "Rig Owner" leaving`, and fires
+- **THEN** the `im` is refused as the control socket refuses it between logins, and the action has failed
+
+### Requirement: A spawned command that ends later
+A spawned command of an action that is refused after the action has gone on SHALL NOT end the action or change whether it succeeded. The operator log SHALL then have the line that "Handlers appear in the operator log" gives a refused command of an action. The command SHALL go on to its end when its handler is disabled meanwhile, and whether or not the handler has begun another firing.
+
+#### Scenario: A teleport that fails later
+- **WHEN** `club` has the action `spawn tp 128 128 25 Nowhere`, and the grid reports that the teleport failed
+- **THEN** the action has succeeded and its pause has started, and the operator log has a line with `club`, the `tp` and the grid's reason
+
+#### Scenario: Disabled meanwhile
+- **WHEN** `handler club disable` is run while a spawned `tp` of `club` is under way
+- **THEN** the avatar arrives all the same
+
+#### Scenario: The next firing
+- **WHEN** a spawned `tp` of `club` is under way, its action has ended, and another event of `club` has waited its turn
+- **THEN** `club` begins that firing without waiting for the teleport to end
+
+### Requirement: Events of a spawned command
+A spawned command SHALL hold back from the handlers of this capability the events the same command holds back when it is waited for (see "Events of an action's movement" and "Events of an action's attachments"), from its start until it has ended, however far its action has got by then.
+
+#### Scenario: The arrival of a spawned teleport
+- **WHEN** `club` teleports the avatar with `spawn tp 128 128 25 Club`, its action has ended, and `log` is for `region:entered` with the action `im "Rig Owner" $ev.region`
+- **THEN** Rig Owner receives nothing for that arrival, and receives `Target` when the operator then runs `rslbot ctl tp 128 128 25 Target`
+
+#### Scenario: Taken off its seat
+- **WHEN** the avatar is seated on a bench, `club` gives `spawn tp 128 128 25 Club`, and `stood` is for `sit:stood`
+- **THEN** `stood` is not handed the `sit:stood` event of that teleport
+
+#### Scenario: A spawned attach
+- **WHEN** a handler gives `spawn attach $ev.item`, its action has ended, and `worn` is for `attachment:attached`
+- **THEN** `worn` is not handed the event of that item showing on the avatar
