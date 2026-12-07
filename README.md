@@ -3188,7 +3188,7 @@ line of chat.
 | `Object` | `uuid`, absent when the message does not say which object it was; `name`; `owner`, an `Avatar` or a `Group`, lazy: ready when the message names an owner, and otherwise asked of the simulator. Local chat does not say whether a group owns an object, so on a `chat` event the owner is always an `Avatar`: for a group's object, one with the group's UUID, which equals no avatar |
 | `Group` | `uuid`; `name`, lazy |
 | `System` | `name` |
-| `Sender` | One of `Avatar`, `Object` and `System`: `kind` (`avatar`, `object` or `system`), `name`, lazy as an avatar's, `uuid`, and `person`, a lazy `Avatar`: the sender itself, or the avatar that owns the object. A group's object and the grid have no `person` |
+| `Sender` | One of `Avatar`, `Object` and `System`: `kind` (`avatar`, `object` or `system`), `name`, lazy as an avatar's, `uuid`, and `person`, a `lazy<Avatar?>`: the sender itself, or the avatar that owns the object. A group's object and the grid have no `person`: it is null, and ready |
 
 A field is reached with a path: `$ev.sender.name`, `$ev.sender.owner.uuid`.
 A field that only some senders have, such as `owner`, is absent on the
@@ -3249,7 +3249,7 @@ before, and otherwise looked up when a handler reads them.
 | `name` of a `Group` | By the group's profile |
 | `name` of an `Experience` | By the service that names experiences |
 | `owner` of an `Object` | By asking the simulator who owns the object; an object without a UUID has none |
-| `name` and `person` of a `Sender` | As the member's `name`, and as the object's `owner` |
+| `name` and `person` of a `Sender` | As the member's `name`, and as the object's `owner`; `person` is ready with null for a group's object and the grid |
 
 An avatar's message carries its `name`, and chat the owner of an object;
 a `request` waits for the owner and the owner's name before it fires, and
@@ -3264,7 +3264,16 @@ A lazy field takes one of four methods, written after it with `()`:
   gives an absent value where the lookup fails.
 * `must()` does as `get()`, and where it cannot give the value the firing
   is given up, or the filter turns the event away, with a line in the log.
-* `ready()` gives a `bool`: `true` exactly where `quick()` gives a value.
+* `ready()` gives a `bool`: `true` exactly where the field is ready. That
+  is where `quick()` gives a value, and for `$ev.sender.person` also
+  where the bot knows there is no person: a group's object and the grid.
+  A lookup that fails or runs out of time leaves it `false`.
+
+`$ev.sender.person` is a `lazy<Avatar?>`: null, and ready, for a group's
+object and the grid, so that `quick()`, `get()` and `must()` give null
+for them without a lookup, and `$ev.sender.person.must() is null` holds
+for a group's object. `must()` turns an event away only where the owner
+of the object is not known and its lookup fails, or there is none.
 
 **A lazy field read without a method is read with `get()`**: in a test, a
 pause key and an action, and where a path goes on through it, so that

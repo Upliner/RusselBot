@@ -224,7 +224,7 @@ impl Type {
             Type::List(_) => "list",
             // The only lazy values an event carries.
             Type::Lazy(Type::String) => "lazy<string>",
-            Type::Lazy(Type::Avatar) => "lazy<Avatar>",
+            Type::Lazy(Type::Avatar) => "lazy<Avatar?>",
             Type::Lazy(Type::Owner) => "lazy<Avatar | Group>",
             Type::Lazy(_) => "lazy",
         }
@@ -919,14 +919,16 @@ impl Record {
             // so does its lookup.
             "person" => match (self.ty, self.field("owner")) {
                 (Type::Avatar, _) => Value::lazy(Value::Record(self.clone()), None, Pick::Person),
-                // An owner that is ready leaves nothing to look up, even
-                // where it is a group and there is no person.
+                // An owner that is ready leaves nothing to look up; where
+                // it is a group, there is no person, and that is ready.
+                // An owner not known leaves the person not ready, with
+                // the owner's lookup or with none.
                 (Type::Object, Value::Lazy(owner)) => match &owner.ready {
                     Value::Record(avatar) if avatar.ty == Type::Avatar => Value::lazy(Value::Record(avatar.clone()), None, Pick::Person),
                     Value::Absent => Value::lazy(Value::Absent, owner.lookup, Pick::Person),
-                    _ => Value::lazy(Value::Absent, None, Pick::Person),
+                    _ => Value::lazy_null(Pick::Person),
                 },
-                (Type::System, _) => Value::lazy(Value::Absent, None, Pick::Person),
+                (Type::System, _) => Value::lazy_null(Pick::Person),
                 _ => Value::Absent,
             },
             member if self.ty.kind().is_some() && self.ty.name() == member => Value::Record(self.clone()),
@@ -1004,6 +1006,14 @@ pub enum Pick {
     Person,
 }
 
+impl Pick {
+    /// Whether the field is a `lazy<T?>`, whose value may be null: one
+    /// that is ready with null or looked up as null has its value then.
+    fn optional(self) -> bool {
+        self == Pick::Person
+    }
+}
+
 impl Found {
     /// The part of it a lazy field reads.
     fn pick(&self, pick: Pick) -> Value {
@@ -1021,8 +1031,12 @@ impl Found {
 /// The value of a lazy field.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lazy {
-    /// What the bot has without asking; absent where it has nothing.
+    /// What the bot has without asking; absent where it has nothing, and
+    /// where it knows there is nothing (`null`).
     pub ready: Value,
+    /// Ready with null: the bot knows without asking that the field has
+    /// no value. Only a `lazy<T?>` is, and it has no lookup then.
+    pub null: bool,
     /// What would be looked up; none where no lookup can give the value.
     pub lookup: Option<Lookup>,
     pub pick: Pick,
@@ -1049,21 +1063,32 @@ impl Lazy {
         let must = method == Some("must()");
         match method {
             Some("quick()") => return Read::Value(self.ready.clone()),
-            Some("ready()") => return Read::Value(Value::Bool(!self.ready.is_absent())),
+            Some("ready()") => return Read::Value(Value::Bool(self.is_ready())),
             _ => {}
         }
-        let value = match (&self.ready, self.lookup) {
+        if self.null {
+            return Read::Value(Value::Absent);
+        }
+        // Whether the value, absent or not, is what the field holds: a
+        // `lazy<T?>` looked up as null holds null, which `must()` gives.
+        let (value, settled) = match (&self.ready, self.lookup) {
             (Value::Absent, Some(lookup)) => match outcomes(&lookup) {
                 None => return Read::Needs { lookup, must },
-                Some(Ok(found)) => found.pick(self.pick),
-                Some(Err(_)) => Value::Absent,
+                Some(Ok(found)) => (found.pick(self.pick), self.pick.optional()),
+                Some(Err(_)) => (Value::Absent, false),
             },
-            (ready, _) => ready.clone(),
+            (ready, _) => (ready.clone(), false),
         };
-        match must && value.is_absent() {
+        match must && value.is_absent() && !settled {
             true => Read::Must,
             false => Read::Value(value),
         }
+    }
+
+    /// Whether the bot has the value without asking: a value, or null
+    /// that it knows of.
+    pub fn is_ready(&self) -> bool {
+        self.null || !self.ready.is_absent()
     }
 }
 
@@ -1123,7 +1148,22 @@ impl Value {
     /// A lazy value, ready with `ready`, or with nothing where it is
     /// absent.
     pub fn lazy(ready: Value, lookup: Option<Lookup>, pick: Pick) -> Value {
-        Value::Lazy(Box::new(Lazy { ready, lookup, pick }))
+        Value::Lazy(Box::new(Lazy {
+            ready,
+            null: false,
+            lookup,
+            pick,
+        }))
+    }
+
+    /// A `lazy<T?>` ready with null: the bot knows it has no value.
+    pub fn lazy_null(pick: Pick) -> Value {
+        Value::Lazy(Box::new(Lazy {
+            ready: Value::Absent,
+            null: true,
+            lookup: None,
+            pick,
+        }))
     }
 
     /// What the value is ready with: a lazy value's ready value, and
@@ -6329,7 +6369,7 @@ mod tests {
         assert_eq!(declared("im", "sender.person"), Ok(Type::Lazy(&Type::Avatar)));
         assert_eq!(Type::Lazy(&Type::Owner).name(), "lazy<Avatar | Group>");
         assert_eq!(lazy_string.name(), "lazy<string>");
-        assert_eq!(Type::Lazy(&Type::Avatar).name(), "lazy<Avatar>");
+        assert_eq!(Type::Lazy(&Type::Avatar).name(), "lazy<Avatar?>");
     }
 
     #[test]
@@ -6545,6 +6585,55 @@ mod tests {
         assert_eq!(read_at(&janes("hi"), "sender.person.ready()", &[]), Read::Value(Value::Bool(true)));
         let system = im_of_system("hello");
         assert_eq!(read_at(&system, "sender.person", &[]), Read::Value(Value::Absent));
+    }
+
+    #[test]
+    fn a_person_that_is_none_is_ready_with_null() {
+        // Scenario "Object of a group": null, and ready.
+        let deeded = objects(Some(object_id()), builders(), true);
+        let system = im_of_system("hello");
+        let request = Event::Request(carried(ball_of(perms::Owner::Group(builders())), script(0x10, None)));
+        for event in [&deeded, &system, &request] {
+            assert_eq!(
+                read_at(event, "sender.person.ready()", &[]),
+                Read::Value(Value::Bool(true)),
+                "{}",
+                event.name()
+            );
+            assert_eq!(read_at(event, "sender.person.quick()", &[]), Read::Value(Value::Absent));
+            assert_eq!(read_at(event, "sender.person", &[]), Read::Value(Value::Absent));
+            // `must()` gives the null it is ready with.
+            assert_eq!(read_at(event, "sender.person.must()", &[]), Read::Value(Value::Absent));
+            let pending = event.record().map_or(vec![], |record| Value::Record(record).pending());
+            assert!(!pending.iter().any(|lookup| matches!(lookup, Lookup::Owner(_))), "{pending:?}");
+        }
+    }
+
+    #[test]
+    fn a_person_not_known_is_not_ready() {
+        // An object without a UUID: no lookup can give its person.
+        let event = objects(None, Uuid::nil(), false);
+        assert_eq!(read_at(&event, "sender.person.ready()", &[]), Read::Value(Value::Bool(false)));
+        assert_eq!(read_at(&event, "sender.person.must()", &[]), Read::Must);
+        // Scenario "A person the grid did not give": the owner's lookup
+        // fails, and the person is null and not ready.
+        let event = objects(Some(object_id()), Uuid::nil(), false);
+        let owner = Lookup::Owner(object_id());
+        let failed = [(owner, Err("the grid did not answer within 5s".to_string()))];
+        assert_eq!(read_at(&event, "sender.person.get()", &failed), Read::Value(Value::Absent));
+        assert_eq!(read_at(&event, "sender.person.must()", &failed), Read::Must);
+        assert_eq!(read_at(&event, "sender.person.ready()", &failed), Read::Value(Value::Bool(false)));
+        // Looked up as a group's: null, which `must()` gives; still not
+        // ready, as nothing the event fired with says so.
+        let group_owns = [(owner, Ok(Found::Owner(Owner::Group(Group::new(builders(), "")))))];
+        assert_eq!(read_at(&event, "sender.person.must()", &group_owns), Read::Value(Value::Absent));
+        assert_eq!(
+            read_at(&event, "sender.person.ready()", &group_owns),
+            Read::Value(Value::Bool(false))
+        );
+        // The owner itself is a `lazy<Avatar | Group>`: `must()` ends the
+        // firing where its lookup failed, as before.
+        assert_eq!(read_at(&event, "sender.owner.must()", &failed), Read::Must);
     }
 
     fn im_of_system(text: &str) -> Event {

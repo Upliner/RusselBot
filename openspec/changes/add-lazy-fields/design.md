@@ -1,6 +1,6 @@
 ## Context
 
-See `proposal.md` for the motivation, and `docs/objects.md`, "Lazy fields", for the type as it was decided with the user: the four methods, the conversion through `get()`, the fields, and the points settled since (`must()` ends the firing, a filter waits, `ready()` is true only with a value, a lookup has 5 seconds and is made once for an event). What shapes the approach:
+See `proposal.md` for the motivation, and `docs/objects.md`, "Lazy fields", for the type as it was decided with the user: the four methods, the conversion through `get()`, the fields, and the points settled since (`must()` ends the firing, a filter waits, `ready()` is true only where the field is ready, with a value or, for `person`, with null, a lookup has 5 seconds and is made once for an event). What shapes the approach:
 
 - An event reaches the scripted handlers as a `Record` that `Event::record` builds when the event fires. A field the bot does not know then is `Value::Absent`; the names come from a closure the bot hands the event's builder (`Recorder::known`, then `Commands::names_of`).
 - `Handlers::fire` reads a handler's filter at once, with the `View` it is lent, and queues a `Fired` for each handler the event passed. Reading a value (`Word::get`) is a plain function of the record, the bot's own avatar and the parameters.
@@ -28,9 +28,9 @@ See `proposal.md` for the motivation, and `docs/objects.md`, "Lazy fields", for 
 
 `Type::Lazy(&'static Type)`, named `lazy<T>`. A field's table entry says that it is lazy; `Type::fits`, `comparable` and `ordered` are asked of the `T` once a method or the conversion has taken the `lazy` away.
 
-`Value::Lazy` holds what the field is ready with, a value or `Absent`, and what would be looked up: an `events::Lookup`, one of the names of an avatar, the name of a group, the name of an experience, the owner of an object, each with the UUID it asks about; or none, for a field no lookup can give, such as the owner of an object without a UUID. The builders of the events make it from what they use today: where they wrote `Absent` for a name they do not know, they write a lazy value that is not ready and names its lookup.
+`Value::Lazy` holds what the field is ready with: a value, null for a `lazy<T?>` that is ready with none, or nothing where it is not ready; and what would be looked up: an `events::Lookup`, one of the names of an avatar, the name of a group, the name of an experience, the owner of an object, each with the UUID it asks about; or none, for a field no lookup can give, such as the owner of an object without a UUID. The builders of the events make it from what they use today: where they wrote `Absent` for a name they do not know, they write a lazy value that is not ready and names its lookup.
 
-`Sender.name` and `Sender.person` are worked out from the member, so they are lazy where the member's field is: `person` of an object is its `owner` narrowed to an avatar.
+`Sender.name` and `Sender.person` are worked out from the member, so they are lazy where the member's field is: `person` of an object is its `owner` narrowed to an avatar. It is a `lazy<Avatar?>`: ready with null where the owner is a group, and for a `System`, so that `ready()` tells a sender that has no person from one whose person the bot does not know. A failed lookup of the owner leaves it not ready, and `must()` ends the firing only there.
 
 ### A path with methods
 
@@ -71,7 +71,7 @@ Where `must()` cannot give its value, a command or a pause key gives the firing 
 - [`$ev.sender.person` asks the simulator who owns an object where the event does not say] → It is ready on every `request` event, which the short form of `perms` reads, and on chat, which carries the owner. It asks for an instant message of an object that names no owner. The README says which events carry the owner. Where the request waited for the owner or a name and did not get it, that counts as a failed lookup for the event, so the rules by name decide as before, without a second wait.
 - [A filter can now write a line, for `must()` and for a failed `get()`] → One line for each event and handler that waited. `quick()` writes none.
 - [The filter task reads lists and `$me` later than the event arrived] → Only where it waited for a lookup first; `value-lists` and "When a handler acts" say so.
-- [Two notions of "not there": absent, and not ready] → `is null` and every test read the value after the conversion, so a handler sees one. `ready()` and `quick()` are for the handler that wants to tell them apart.
+- [Three notions of "not there": absent, not ready, and, for `person`, ready with null] → `is null` and every test read the value after the conversion, so a handler sees one. `ready()` and `quick()` are for the handler that wants to tell them apart.
 
 ## Migration Plan
 

@@ -212,7 +212,16 @@ with `()` at the end of a path, as in `$ev.sender.display_name.quick()`:
 | `quick()` | `T?` | The value when the bot has it already and no lookup is needed, and null otherwise. It never waits |
 | `get()` | `T?` | Makes the lookup first where one is needed, and waits for its answer. Null when the lookup runs out of time or the grid answers with an error; the failed lookup is then written to the log |
 | `must()` | `T` | As `get()`, but where it cannot give a `T` it terminates the handler's firing: the firing is given up, with a line in the operator log, and the handler stays enabled |
-| `ready()` | `bool` | Whether the value is there without a lookup: true exactly where `quick()` gives a value |
+| `ready()` | `bool` | Whether the value is there without a lookup: true exactly where the field is ready, with a value or, for a `lazy<T?>`, with null |
+
+A `lazy<T?>` may be ready with null: the bot knows without asking that
+the field has no value. `Sender.person` is the one such field, ready
+with null for `system` and for an object a group owns. `quick()`,
+`get()` and `must()` give null then without a lookup, and `ready()` is
+true. `must()` also gives null where the lookup gives null, and ends
+the firing only where the field is not ready and its lookup fails or
+there is none. A lookup that fails or runs out of time leaves `ready()`
+false.
 
 A `lazy<T>` is converted to a `T?` wherever one is asked for, by its
 `get()`: `$ev.sender.display_name` in a test, a pause key or a command
@@ -236,7 +245,7 @@ The lazy fields, each with the lookup that stands behind it:
 | `Experience.name` | `lazy<string>` | The service that names experiences. Ready on a `request:experience` event, which waits for it |
 | `Object.owner` | `lazy<Avatar \| Group>` | The simulator's answer to who owns an object (`request_object_owner`). Ready where the message carries the owner and on a `request` event, which waits for it |
 | `Sender.name` | `lazy<string>` | As the member's: an avatar's is lazy, an object's and the grid's are there |
-| `Sender.person` | `lazy<Avatar>` | Follows `Object.owner` for an object; ready at once for an avatar |
+| `Sender.person` | `lazy<Avatar?>` | Follows `Object.owner` for an object; ready at once for an avatar, and ready with null for `system` and for an object a group owns |
 
 A field of a lazy field's value is reached through the conversion:
 `$ev.sender.owner.name` asks for the owner and then for the owner's name.
@@ -672,7 +681,7 @@ In the code: `session::Source::System`.
 | `kind` | `EntityKind` | `avatar`, `object`, `system` |
 | `name` | `lazy<string>` | The member's name |
 | `uuid` | `uuid?` | The member's UUID; absent for `system` |
-| `person` | `lazy<Avatar>` | The avatar that answers for the sender: the avatar itself, or the confirmed avatar owner of an object. Absent for a group's object, an object with no confirmed owner, and `system` |
+| `person` | `lazy<Avatar?>` | The avatar that answers for the sender: the avatar itself, or the confirmed avatar owner of an object. Null for a group's object and `system`, which are ready with it, and for an object with no confirmed owner, which is not ready |
 
 `person` is what `perms` means by "an avatar stands for its objects too"
 (`perms::Entry::matches`). A filter on `$ev.sender.person` covers a person
@@ -879,8 +888,11 @@ Decided for `lazy<T>` (see "Lazy fields"):
   `get()` in a test too, and all four methods may be called there. A
   handler's events are filtered in the order they came, each waiting for
   its lookups.
-- **`ready()` is true only where `quick()` gives a value.** A lookup that
-  has answered that there is no value leaves it false.
+- **`ready()` is true only where the field is ready**: where `quick()`
+  gives a value, and for `Sender.person`, a `lazy<Avatar?>`, also where
+  the bot knows without asking that there is none (a group's object,
+  `system`). A lookup leaves it as it was: false after one that failed,
+  ran out of time, or answered that there is no value.
 - **A field read without a method waits from then on.** A handler that
   reads `$ev.sender.display_name` today finds null where the bot does
   not know the name; with the conversion it is `get()`, and to keep what

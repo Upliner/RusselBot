@@ -20,7 +20,7 @@ An `Avatar` SHALL have `uuid`, `name` (the legacy name; lazy) and `display_name`
 - **THEN** the value is `false`, and `$ev.sender.name.ready()` is `true`
 
 ### Requirement: Sender
-A `Sender` SHALL be an `Avatar`, an `Object` or a `System`. It SHALL have `kind`, an `EntityKind`; `name` and `uuid`, those of the member, `uuid` absent for a `System` and `name` lazy as an avatar's is; and `person`, a lazy `Avatar`: the sender itself when it is an avatar, the owner of an object when the grid has said that an avatar owns it, and absent otherwise. `person` SHALL be ready where the sender is an avatar or a `System` and where the `owner` of the object is ready.
+A `Sender` SHALL be an `Avatar`, an `Object` or a `System`. It SHALL have `kind`, an `EntityKind`; `name` and `uuid`, those of the member, `uuid` absent for a `System` and `name` lazy as an avatar's is; and `person`, a `lazy<Avatar?>`: the sender itself when it is an avatar, the owner of an object when the grid has said that an avatar owns it, and null otherwise. `person` SHALL be ready where the sender is an avatar or a `System` and where the `owner` of the object is ready, a `System` and a group's object ready with null.
 
 #### Scenario: Person of an avatar
 - **WHEN** Jane Doe sends the avatar an instant message
@@ -32,16 +32,20 @@ A `Sender` SHALL be an `Avatar`, an `Object` or a `System`. It SHALL have `kind`
 
 #### Scenario: Object of a group
 - **WHEN** an object owned by a group sends the avatar an instant message
-- **THEN** the event's `sender.person` is absent
+- **THEN** the event's `sender.person` is null, and `sender.person.ready()` is `true`
 
 #### Scenario: A person that is looked up
 - **WHEN** a handler for `im:object` reads `$ev.sender.person` and the instant message of an object does not say who owns it
 - **THEN** the simulator is asked who owns the object, and the value is Jane Doe when it answers that she does
 
+#### Scenario: A person the grid did not give
+- **WHEN** the instant message of an object does not say who owns it, and the simulator does not answer who does within 5 seconds
+- **THEN** `$ev.sender.person.get()` is null, and `$ev.sender.person.ready()` is `false`, as it was before the lookup
+
 ## ADDED Requirements
 
 ### Requirement: Lazy values
-A field this capability calls lazy SHALL have the type `lazy<T>`: a `T` that the bot has as the event fires, or can ask the grid for, or cannot get. It SHALL be ready when the bot has the value without asking. Where a requirement of this capability says that a lazy field is present or absent on an event, it says what the field is ready with as the event fires. `event-handlers`, "Methods of a lazy value", says how a handler reads one.
+A field this capability calls lazy SHALL have the type `lazy<T>`: a `T` that the bot has as the event fires, or can ask the grid for, or cannot get. It SHALL be ready when the bot has the value without asking. A `lazy<T?>` MAY be ready with null. Where a requirement of this capability says that a lazy field is present or absent on an event, it says what the field is ready with as the event fires. `event-handlers` says how a handler reads one.
 
 #### Scenario: Ready at once
 - **WHEN** Jane Doe sends the avatar an instant message

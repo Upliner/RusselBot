@@ -262,6 +262,54 @@ fn a_type_and_null_are_tested_after_the_lookup() {
     assert_eq!(rig.log(), [] as [String; 0]);
 }
 
+#[test]
+fn a_person_ready_with_null_is_read_without_a_lookup() {
+    // Scenario "Ready with null".
+    let deeded = objects(Some(ball()), Uuid::from_bytes([0xB1; 16]), true);
+    let mut rig = handling(
+        "im:object",
+        &["$ev.sender.person.ready() == true", "$ev.sender.person is null"],
+        "im jane.doe seen",
+    );
+    rig.fire(&deeded);
+    assert_eq!(rig.count(), 1);
+    assert_eq!(rig.lookups(), [] as [Lookup; 0]);
+    assert_eq!(rig.log(), ["handler greet: acting on im:object"]);
+    // An object that does not say who owns it is not ready.
+    rig.fire(&balls());
+    assert_eq!(rig.count(), 0);
+    assert_eq!(rig.lookups(), [] as [Lookup; 0]);
+}
+
+#[test]
+fn must_gives_the_null_a_person_is_ready_with() {
+    // Scenario "Must with null".
+    use super::requests::{ball_of, janes_own, script, ANIM};
+    let mut rig = Rig::new();
+    rig.set(&[
+        "deeded event request:script",
+        "deeded filter add $ev.sender.person.must() is null",
+        "deeded action accept $ev",
+        "deeded enable",
+    ]);
+    rig.asked(ball_of(perms::Owner::Group(Uuid::from_bytes([0xB1; 16]))), script(ANIM));
+    assert_eq!(rig.answered().len(), 1);
+    assert_eq!(rig.log()[0], "handler deeded: acting on request:script");
+    // Jane Doe's object: a person, and the test does not hold.
+    rig.asked(ball_of(janes_own()), script(ANIM));
+    assert!(!rig.acted());
+    assert_eq!(rig.log(), [] as [String; 0]);
+    // A request that did not get the owner: turned away, with nothing
+    // asked of the grid.
+    rig.asked(ball_of(perms::Owner::Unconfirmed("Jane Doe".to_string())), script(ANIM));
+    assert!(!rig.acted());
+    assert_eq!(rig.lookups(), [] as [Lookup; 0]);
+    assert_eq!(
+        rig.log(),
+        ["handler deeded: turned away request:script: `$ev.sender.person.must()` is absent"]
+    );
+}
+
 // ---------------------------------------------- an avatar by its name
 
 #[test]

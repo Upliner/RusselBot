@@ -152,7 +152,7 @@ When the pause key or a command of an action reads an absent value, the firing S
 ## ADDED Requirements
 
 ### Requirement: Methods of a lazy value
-A lazy field of a path SHALL take one of four methods, written with `()` after the field. `quick()` SHALL give the value when the field is ready and an absent value otherwise, and SHALL never wait. `get()` SHALL look the value up first where the field is not ready, and give an absent value when the lookup fails. `must()` SHALL do as `get()` and end the firing where it would give none (see "A lookup that fails"). `ready()` SHALL give a `bool`, true exactly where `quick()` gives a value.
+A lazy field of a path SHALL take one of four methods, written with `()` after the field. `quick()` SHALL give the value when the field is ready and an absent value otherwise, and SHALL never wait. `get()` SHALL look the value up first where the field is not ready, and give an absent value when the lookup fails. `must()` SHALL do as `get()` and end the firing where it cannot give the value (see "A lookup that fails"). `ready()` SHALL give a `bool`, true exactly where the field is ready.
 
 #### Scenario: As it is
 - **WHEN** `greet` for `im:avatar` has the test `$ev.sender.display_name.quick() != JD` and an avatar the bot has never looked up sends a message
@@ -173,6 +173,17 @@ A lazy field of a path SHALL take one of four methods, written with `()` after t
 #### Scenario: A method in the middle of a path
 - **WHEN** a handler for `im:object` reads `$ev.sender.owner.quick().name`
 - **THEN** the owner is read as it is, without a lookup, and the name of an owner that is there is looked up
+
+### Requirement: A lazy value ready with null
+A `lazy<T?>` ready with null SHALL read as null with `quick()`, `get()` and `must()`, without a lookup, and `ready()` SHALL be true for it. `must()` SHALL end the firing only where the field is not ready and its lookup fails or there is none, and SHALL give null where the lookup gives null. A lookup that fails or runs out of time SHALL leave `ready()` false.
+
+#### Scenario: Ready with null
+- **WHEN** a handler for `im:object` has the tests `$ev.sender.person.ready() == true` and `$ev.sender.person is null`, and an object the grid says a group owns sends a message
+- **THEN** both hold, and nothing is asked of the grid
+
+#### Scenario: Must with null
+- **WHEN** a handler for `request:script` has the test `$ev.sender.person.must() is null`
+- **THEN** it holds for a script in a group's object, and the event is turned away where the request did not get the owner
 
 ### Requirement: Where a method may stand
 A method SHALL be written after a lazy field and nowhere else, in a filter test, a pause key and a command of an action alike. A name before `()` that is none of the four SHALL be refused when the test or the command is added, and a method after a field that is not lazy, and a field after `ready()`, by `enable`. The value of `quick()`, `get()` and `must()` SHALL have the type of the field's value.

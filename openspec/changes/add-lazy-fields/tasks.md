@@ -36,6 +36,12 @@
 - [x] 6.2 On the rig, with the new build: a handler for `im:avatar` that answers with `$ev.sender.display_name` sends the name to an avatar the bot has not seen since its start, a moment later than a second handler without the field answers; the same with `.quick()` gives the firing up at once the first time and sends the name the second time; a handler with `must()` on the name of an avatar while the name service is stopped is given up after 5 seconds with its line; a handler for `money:received` with `$ev.party in trusted`, the list holding `Rig Owner` by name, acts on `pay.py 5` right after the bot's start; a handler for `im:object` with `$ev.sender.person in trusted` acts on the asker box's `say /78 im hello`; `handler NAME show` gives the methods back as written; the handlers of `perms autoaccept` accept as before with no lookup in the log; verify that each row behaves as said
 - [x] 6.3 `docs/test-rig.md`: a section "Lazy fields" with the rows of 6.1 and 6.2, their results, and what the rig cannot show, such as an experience's name; verify that every row has its result
 
+## 7. `person` as `lazy<Avatar?>`
+
+- [x] 7.1 `Value::Lazy` tells "ready with null" from "not ready"; `Sender.person` is typed and named `lazy<Avatar?>`, ready with null for a `System` and for an object whose owner is a group, and not ready for an object whose owner is not known, with or without a lookup; `ready()` is true where the field is ready; `must()` gives null for a field ready with null or looked up as null, and ends the firing only where the field is not ready and its lookup fails or there is none; verify with tests for "Object of a group" and "A person the grid did not give" of `bot-events` "Sender", "Ready with null" and "Must with null" of `event-handlers` "Methods of a lazy value", and that every test of before passes
+- [x] 7.2 `docs/objects.md`: the `Sender.person` rows as `lazy<Avatar?>`, and the decision on `ready()` as "true where the field is ready"; `README.md`'s `ready()` and its list of the lazy fields; `docs/events.md` where it says the same; verify that no document says `ready()` is true only with a value
+- [x] 7.3 Run the checks of 6.1 again; verify that all pass and that the default build runs the tests of 6.1 plus the new ones
+
 ## Workflow follow-up
 
 - Archive the change once it is reviewed, so that the deltas are merged into `bot-events`, `event-handlers`, `bot-handlers` and `value-lists`.

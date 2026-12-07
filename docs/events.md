@@ -134,8 +134,9 @@ Built:
   `request` stands for them, and a handler made for it reads every field
   of the seven, one that only some of them carry as an optional one.
 - Lazy fields: the names of an `Avatar`, a `Group` and an `Experience`,
-  the `owner` of an `Object` and `name` and `person` of a `Sender`, ready
-  where the event carries the value or the bot has learned it, and
+  the `owner` of an `Object` and `name` and `person` of a `Sender`
+  (`person` a `lazy<Avatar?>`, ready with null for the grid and a
+  group's object), ready where the event carries the value or the bot has learned it, and
   otherwise looked up when a handler reads them, each lookup within 5
   seconds and once for an event. A scripted handler reads them with a
   method or as `get()`, its filter waiting in the order of its events; a
