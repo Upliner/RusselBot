@@ -553,40 +553,6 @@ const SCAN_POLL: Duration = Duration::from_millis(250);
 /// The most owners' names kept from one scan to the next.
 const MAX_OWNER_NAMES: usize = 10_000;
 
-/// A request whose answer names a folder of the inventory, while the
-/// grid is being asked which folder that is: an inventory offer that is
-/// being accepted (the folder for what is offered) or declined (the
-/// Trash), a friendship offer that is being accepted (Calling Cards).
-struct Filing {
-    request: perms::Request,
-    /// The `accept` or `decline` command that waits for it; nobody for a
-    /// request the bot accepts by itself.
-    reply: Option<Sender<Response>>,
-    /// Whose command that is.
-    origin: Origin,
-    /// The request is being declined.
-    decline: bool,
-    deadline: Instant,
-}
-
-impl Filing {
-    fn command(&self) -> &'static str {
-        match self.decline {
-            true => "decline",
-            false => "accept",
-        }
-    }
-}
-
-/// A task waiting for the inventory to name a folder, by the id of the
-/// inventory job that finds it.
-struct FolderWait {
-    /// When the worker, which keeps this deadline itself, is given up on.
-    deadline: Instant,
-    /// Ends with the folder, or with why there is none.
-    end: rt::Sender<Result<Uuid, String>>,
-}
-
 /// An `addfriend` whose avatar is known, while the grid is being asked
 /// for the Calling Cards folder its offer names.
 struct FriendOffer {
@@ -594,7 +560,7 @@ struct FriendOffer {
     /// The avatar's name, as far as known.
     name: String,
     text: String,
-    folder: rt::Receiver<Result<Uuid, String>>,
+    folder: rt::Receiver<JobAnswer>,
 }
 
 /// What a friendship offer says when the command gives no message.
@@ -671,12 +637,31 @@ enum JobAnswer {
     Dropped(String),
 }
 
-/// A command waiting as a task for an inventory job, by the job's id.
+/// Whose wait for an inventory job it is. Where several end in one call,
+/// those of one kind end before those of the next, in this order.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Whose {
+    /// A command that asks the inventory: `inventory`, `attach`, `wear`,
+    /// `detach`, `anim`, `sound` and `tplm`.
+    Command,
+    /// An `accept` or a `decline` of a request whose answer names a
+    /// folder: an inventory offer that is being accepted (the folder for
+    /// what is offered) or declined (the Trash), a friendship offer that
+    /// is being accepted (Calling Cards).
+    Request,
+    /// `addfriend`, for the Calling Cards folder its offer names.
+    Friendship,
+}
+
+/// A task waiting for an inventory job, by the job's id: a command that
+/// asks the inventory, an `accept` or a `decline` for the folder its
+/// answer names, or an `addfriend` for its Calling Cards folder.
 struct InventoryWait {
     /// When the worker, which keeps this deadline itself, is given up on:
     /// the command's own, `LIMIT` after it was given, whatever jobs it
     /// takes.
     deadline: Instant,
+    whose: Whose,
     end: rt::Sender<JobAnswer>,
 }
 
@@ -793,11 +778,14 @@ enum Restore {
 
 /// Carries out commands. Lives as long as the bot, across sessions.
 ///
-/// A command that waits is a task of the runtime (`tasks`). What has not
-/// moved yet waits in a table of its own until what it waits for comes:
-/// the requests that wait to know who is behind them, the invitations
-/// among them, and the fee of a group, which outlives the command that
-/// paid it. The entry points that end a wait drive the tasks.
+/// A command that waits is a task of the runtime (`tasks`); no command
+/// waits by hand. What waits and is no command keeps a row in a table of
+/// its own until what it waits for comes: the requests that wait to know
+/// who is behind them (`undecided`), the invitations among them, and the
+/// fee of a group, which outlives the command that paid it. A request
+/// that is not decided yet stays a row by design: nobody waits for an
+/// answer, and it waits for several things at once, which a task cannot.
+/// The entry points that end a wait drive the tasks.
 pub struct Commands {
     /// The channel `//` stands for.
     last_channel: i32,
@@ -829,14 +817,8 @@ pub struct Commands {
     /// out after all.
     put_back: Vec<u64>,
     /// Requests that do not begin to wait before the grid has said who
-    /// is behind them.
+    /// is behind them: rows, as they are no commands.
     undecided: Vec<Undecided>,
-    /// Inventory offers being accepted, by the id of the inventory job
-    /// that finds their folder.
-    filing: HashMap<u64, Filing>,
-    /// Tasks waiting for a folder of the inventory, `addfriend` for its
-    /// Calling Cards folder, by the id of the inventory job that finds it.
-    folders: HashMap<u64, FolderWait>,
     /// Avatars whose names `undecided` requests wait for, not asked yet.
     wanted_names: Vec<Uuid>,
     /// The `sit` command waiting for the simulator's verdict, and whose
@@ -851,7 +833,7 @@ pub struct Commands {
     /// and what waits for the end of a teleport; the commands that name
     /// an avatar, `im`, `requesttp`, `sendtp`, `addfriend`, `profile` and
     /// `group invite`, which wait for it in `lookups`, and `addfriend` for
-    /// its folder in `folders` too; the commands that ask the inventory,
+    /// its folder in `jobs` too; the commands that ask the inventory,
     /// `inventory`, `attach`, `wear`, `detach`, `anim`, `sound` and
     /// `tplm`, which wait for their jobs in `jobs`, `attach` and `wear` of
     /// an object for it to show in `attaching`, `detach` for its objects
@@ -862,11 +844,13 @@ pub struct Commands {
     /// `profiles`; `touch`, which waits for its object to be described in
     /// `looking` and for the touch the simulator connection holds in
     /// `touches`; `pay`, `prices` and `payees`, which wait in the
-    /// places of `money`; and the `group` commands and `accept group`,
+    /// places of `money`; the `group` commands and `accept group`,
     /// which wait in the tables of `group` for the grid to list the
     /// avatar's groups, to name the active group, to answer for a
     /// profile, to name a founder, to bear out a join or a leave and to
-    /// let the avatar into a chat session.
+    /// let the avatar into a chat session; and `accept` and `decline` of
+    /// the other kinds, which wait for the folder their answer names in
+    /// `jobs`, and `accept tp` for its teleport in `teleport`.
     tasks: Vec<Task>,
     mailbox: rt::Mailbox<ForCommands>,
     /// The tasks are being driven: a call that would drive them in the
@@ -905,8 +889,8 @@ pub struct Commands {
     /// The lines of chat `say`, `shout` and `whisper` commands handed to
     /// the simulator since `take_said` was last asked, in their order.
     said: Vec<Said>,
-    /// The commands waiting as tasks for an inventory job, by the job's
-    /// id, which is also the order they asked in.
+    /// The tasks waiting for an inventory job, whoever they are (see
+    /// `Whose`), by the job's id, which is also the order they asked in.
     jobs: BTreeMap<u64, InventoryWait>,
     job_ids: u64,
     /// Changes to the Current Outfit folder that follow an attach or a
@@ -1023,8 +1007,6 @@ impl Commands {
             arrivals: Vec::new(),
             put_back: Vec::new(),
             undecided: Vec::new(),
-            filing: HashMap::new(),
-            folders: HashMap::new(),
             wanted_names: Vec::new(),
             sit_slot: rt::Slot::default(),
             teleport: rt::Slot::default(),
@@ -1181,9 +1163,9 @@ impl Commands {
                     pay,
                     reply.clone(),
                 ))),
-                Request::Accept { kind, who, .. } => self.accept_command(&kind, who.as_deref(), &reply, grid.as_deref_mut(), now),
+                Request::Accept { kind, who, .. } => Ok(self.begin_task(accept(self.mailbox.cx(), origin, kind, who, reply.clone()))),
                 Request::Decline { kind, who } if kind == "group" => self.decline_group(who.as_deref(), grid.as_deref_mut(), now),
-                Request::Decline { kind, who } => self.decline_command(&kind, who.as_deref(), &reply, grid.as_deref_mut(), now),
+                Request::Decline { kind, who } => Ok(self.begin_task(decline(self.mailbox.cx(), origin, kind, who, reply.clone()))),
                 Request::AddFriend { to, message } => check_length(&message, MAX_TEXT)
                     .map(|()| self.begin_task(addfriend(self.mailbox.cx(), origin, to, message, reply.clone()))),
                 Request::Group(request) => Ok(self.begin_task(group::group(self.mailbox.cx(), origin, via, request, reply.clone()))),
@@ -1988,21 +1970,27 @@ impl Commands {
 
     // ----------------------------------------------------- the inventory
 
-    /// Hands the worker a job for a command that waits for it as a task,
-    /// with the command's deadline, and gives the wait for its end.
-    fn ask_inventory(&mut self, grid: &mut (dyn Grid + '_), what: What, deadline: Instant) -> Result<rt::Receiver<JobAnswer>, String> {
+    /// Hands the worker a job for a task of `whose` that waits for it,
+    /// with the task's deadline, and gives the wait for its end.
+    fn ask_inventory(
+        &mut self,
+        whose: Whose,
+        grid: &mut (dyn Grid + '_),
+        what: What,
+        deadline: Instant,
+    ) -> Result<rt::Receiver<JobAnswer>, String> {
         self.job_ids += 1;
         grid.inventory(self.job_ids, deadline, what)?;
         let (end, wait) = rt::oneshot();
-        self.jobs.insert(self.job_ids, InventoryWait { deadline, end });
+        self.jobs.insert(self.job_ids, InventoryWait { deadline, whose, end });
         Ok(wait)
     }
 
-    /// Ends the waits for a job that `ends` gives an end for, each with
-    /// what it gives for it.
-    fn end_jobs(&mut self, mut ends: impl FnMut(&InventoryWait) -> Option<JobAnswer>) {
+    /// Ends the waits of `whose` for a job that `ends` gives an end for,
+    /// each with what it gives for it, in the order they asked.
+    fn end_jobs(&mut self, whose: Whose, mut ends: impl FnMut(&InventoryWait) -> Option<JobAnswer>) {
         for (id, wait) in std::mem::take(&mut self.jobs) {
-            match ends(&wait) {
+            match Some(&wait).filter(|wait| wait.whose == whose).and_then(&mut ends) {
                 Some(end) => {
                     let _ = wait.end.send(end);
                 }
@@ -2030,7 +2018,7 @@ impl Commands {
         let grid = grid.ok_or(NOT_CONNECTED)?;
         let allowed = origin.limits(grid.restrictions()).inventory();
         allowed.map_err(|refusal| origin.refused(refusal))?;
-        let wait = self.ask_inventory(grid, what, now + inventory::LIMIT)?;
+        let wait = self.ask_inventory(Whose::Command, grid, what, now + inventory::LIMIT)?;
         Ok((args, wait))
     }
 
@@ -2038,7 +2026,7 @@ impl Commands {
     /// deadline this is.
     fn ask_item(&mut self, lookup: Ref, grid: Option<&mut (dyn Grid + '_)>, deadline: Instant) -> Result<rt::Receiver<JobAnswer>, String> {
         let grid = grid.ok_or(NOT_CONNECTED)?;
-        self.ask_inventory(grid, What::Find(lookup), deadline)
+        self.ask_inventory(Whose::Command, grid, What::Find(lookup), deadline)
     }
 
     /// `tplm` once its landmark is found: the asset, the restrictions,
@@ -2094,7 +2082,7 @@ impl Commands {
                 allowed.map_err(|refusal| origin.refused(refusal))?;
                 crate::info!("{}: taking off {}", origin.tag(), item.show());
                 let what = What::TakeOff(Clothes::Item(item));
-                self.ask_inventory(grid, what, deadline).map(Removing::Outfit)
+                self.ask_inventory(Whose::Command, grid, what, deadline).map(Removing::Outfit)
             }
             other => Err(format!(
                 "{} is {}, which is neither attached nor worn",
@@ -2122,7 +2110,7 @@ impl Commands {
         if items.is_empty() {
             return Err(format!("nothing is attached to {}", inventory::point_name(point)));
         }
-        let wait = self.ask_inventory(grid, What::Items(items.clone()), deadline)?;
+        let wait = self.ask_inventory(Whose::Command, grid, What::Items(items.clone()), deadline)?;
         Ok((items, wait))
     }
 
@@ -2197,7 +2185,7 @@ impl Commands {
         let allowed = origin.limits(grid.restrictions()).unwear(kind);
         allowed.map_err(|refusal| origin.refused(refusal))?;
         crate::info!("{}: taking off every {} the avatar wears", origin.tag(), inventory::kind_name(kind));
-        self.ask_inventory(grid, What::TakeOff(Clothes::Kind(kind)), deadline)
+        self.ask_inventory(Whose::Command, grid, What::TakeOff(Clothes::Kind(kind)), deadline)
     }
 
     /// A `detach` of `origin` waits for `waiting` to go from the avatar.
@@ -2224,64 +2212,6 @@ impl Commands {
     fn inventory_answered<G: Grid>(&mut self, id: u64, result: Result<Outcome, Failed>, grid: Option<&mut G>, now: Instant) {
         if self.restore == Restore::Reading(id) {
             self.restore_missing(result, grid, now);
-            return;
-        }
-        if let Some(filing) = self.filing.remove(&id) {
-            let sent = match (result, grid) {
-                (Ok(Outcome::Folder(folder)), Some(grid)) => match (&filing.request.ask, &filing.request.sender, filing.decline) {
-                    (
-                        Ask::Inventory {
-                            to,
-                            from_object,
-                            transaction,
-                            ..
-                        },
-                        _,
-                        false,
-                    ) => grid.accept_inventory(*to, *from_object, *transaction, folder, now),
-                    (
-                        Ask::Inventory {
-                            to,
-                            from_object,
-                            transaction,
-                            asset_type,
-                            item,
-                            ..
-                        },
-                        _,
-                        true,
-                    ) => {
-                        let declined = grid.decline_inventory(*to, *from_object, *transaction, folder, now);
-                        // The grid put what an avatar offers into the
-                        // inventory before it asked, and may leave it
-                        // there: it is moved as a viewer moves it.
-                        match (declined.is_ok(), item) {
-                            (true, Some(item)) => {
-                                let is_folder = *asset_type == inventory::ASSET_FOLDER;
-                                declined.and_then(|()| grid.trash(*item, is_folder, folder, now))
-                            }
-                            _ => declined,
-                        }
-                    }
-                    (Ask::Friend { transaction, .. }, perms::Sender::Avatar { id, .. }, false) => {
-                        grid.answer_friendship(*id, *transaction, folder, true, now)
-                    }
-                    _ => Err("not a request whose answer names a folder".to_string()),
-                },
-                (Ok(Outcome::Folder(_)), None) => Err(NOT_CONNECTED.to_string()),
-                (Ok(_), _) => Err("the inventory answered something else than a folder".to_string()),
-                (Err(failed), _) => Err(no_folder(failed)),
-            };
-            return self.filed(filing, sent);
-        }
-        if let Some(wait) = self.folders.remove(&id) {
-            // What waits for it goes on in the drive that follows.
-            let folder = match result {
-                Ok(Outcome::Folder(folder)) => Ok(folder),
-                Ok(_) => Err("the inventory answered something else than a folder".to_string()),
-                Err(failed) => Err(no_folder(failed)),
-            };
-            let _ = wait.end.send(folder);
             return;
         }
         if let Some(what) = self.notes.remove(&id) {
@@ -2363,7 +2293,8 @@ impl Commands {
                 let allowed = origin.limits(grid.restrictions()).wear(item.subtype(), replaces);
                 allowed.map_err(|refusal| origin.refused(refusal))?;
                 crate::info!("control: wearing {}", item.show());
-                self.ask_inventory(grid, What::Wear(item), deadline).map(Wearing::Outfit)
+                self.ask_inventory(Whose::Command, grid, What::Wear(item), deadline)
+                    .map(Wearing::Outfit)
             }
             other => Err(format!(
                 "{} is {}, which cannot be worn",
@@ -2603,19 +2534,16 @@ impl Commands {
     }
 
     fn fail_jobs(&mut self, reason: &str) {
-        self.end_jobs(|_| Some(JobAnswer::Dropped(reason.to_string())));
-        // Refused here, before the requests being filed, as ever.
+        // Refused here kind by kind, as ever: the commands, the requests
+        // being answered, which wait again, and the offers of friendship;
+        // then what comes after the inventory.
+        self.end_jobs(Whose::Command, |_| Some(JobAnswer::Dropped(reason.to_string())));
         self.drive(None, None);
         self.notes.clear();
-        // A request on its way to being answered waits again.
-        for (_, filing) in std::mem::take(&mut self.filing) {
-            self.filed(filing, Err(reason.to_string()));
+        for whose in [Whose::Request, Whose::Friendship] {
+            self.end_jobs(whose, |_| Some(JobAnswer::Dropped(reason.to_string())));
+            self.drive(None, None);
         }
-        for (_, wait) in std::mem::take(&mut self.folders) {
-            let _ = wait.end.send(Err(reason.to_string()));
-        }
-        // Refused here, before what comes after the inventory, as ever.
-        self.drive(None, None);
     }
 
     /// The first round trip of `avatar`: reads `to`, and settles it when
@@ -2815,29 +2743,14 @@ impl Commands {
             true => FRIEND_TEXT.to_string(),
             false => text,
         };
-        let folder = self.folder_of_type(grid, inventory::ASSET_CALLING_CARD, now)?;
+        let what = What::FolderOfType(inventory::ASSET_CALLING_CARD);
+        let folder = self.ask_inventory(Whose::Friendship, grid, what, now + inventory::LIMIT)?;
         Ok(FriendOffer {
             to: id,
             name,
             text,
             folder,
         })
-    }
-
-    /// Asks the inventory for the folder of `folder_type`, and gives the
-    /// wait for its answer.
-    fn folder_of_type(
-        &mut self,
-        grid: &mut (dyn Grid + '_),
-        folder_type: i32,
-        now: Instant,
-    ) -> Result<rt::Receiver<Result<Uuid, String>>, String> {
-        self.job_ids += 1;
-        let deadline = now + inventory::LIMIT;
-        grid.inventory(self.job_ids, deadline, What::FolderOfType(folder_type))?;
-        let (end, wait) = rt::oneshot();
-        self.folders.insert(self.job_ids, FolderWait { deadline, end });
-        Ok(wait)
     }
 
     /// The grid answered a lookup: the commands that waited for it go on.
@@ -2888,32 +2801,13 @@ impl Commands {
         self.end_lookups(|wait| (now >= wait.deadline).then_some(NameEnd::TimedOut));
         self.drive(None, Some(now));
         // The worker answers by the deadline; this is for one that does not.
-        self.end_jobs(|wait| (now >= wait.deadline + JOB_GRACE).then_some(JobAnswer::GivenUp));
-        // Refused here, before the requests being filed, as ever.
-        self.drive(None, Some(now));
-        let late: Vec<u64> = self
-            .filing
-            .iter()
-            .filter(|(_, filing)| now >= filing.deadline + JOB_GRACE)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in late {
-            if let Some(filing) = self.filing.remove(&id) {
-                self.filed(filing, Err(no_folder(Failed::TimedOut)));
-            }
+        let given_up = |wait: &InventoryWait| (now >= wait.deadline + JOB_GRACE).then_some(JobAnswer::GivenUp);
+        // Refused kind by kind, as ever: the commands, the requests being
+        // answered, the offers of friendship.
+        for whose in [Whose::Command, Whose::Request, Whose::Friendship] {
+            self.end_jobs(whose, given_up);
+            self.drive(None, Some(now));
         }
-        let late: Vec<u64> = self
-            .folders
-            .iter()
-            .filter(|(_, wait)| now >= wait.deadline + JOB_GRACE)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in late {
-            if let Some(wait) = self.folders.remove(&id) {
-                let _ = wait.end.send(Err(no_folder(Failed::TimedOut)));
-            }
-        }
-        self.drive(None, Some(now));
     }
 
     /// The session is gone, and with it any answer the commands waited for
@@ -2963,12 +2857,6 @@ impl Commands {
         self.restoring.clear();
         self.gave_up.clear();
         // Nothing that waited can be answered through another session.
-        for (_, filing) in std::mem::take(&mut self.filing) {
-            let command = filing.command();
-            if let Some(reply) = filing.reply {
-                refuse(CONTROL, command, &reply, "the session was lost".to_string());
-            }
-        }
         self.requests.clear();
         self.undecided.clear();
         self.wanted_names.clear();
@@ -2980,8 +2868,6 @@ impl Commands {
     pub fn next_deadline(&self) -> Option<Instant> {
         let lookups = self.lookups.iter().map(|wait| wait.deadline);
         let jobs = self.jobs.values().map(|wait| wait.deadline + JOB_GRACE);
-        let filing = self.filing.values().map(|filing| filing.deadline + JOB_GRACE);
-        let folders = self.folders.values().map(|wait| wait.deadline + JOB_GRACE);
         let undecided = self.undecided.iter().map(|waiting| waiting.deadline);
         let restore = match self.restore {
             Restore::Due(at) => Some(at),
@@ -2995,8 +2881,6 @@ impl Commands {
             .chain(tasks)
             .chain(groups)
             .chain(jobs)
-            .chain(filing)
-            .chain(folders)
             .chain(undecided)
             .chain(restore)
             .chain(scans)
@@ -3092,16 +2976,20 @@ impl Commands {
         }
     }
 
-    /// `accept KIND [WHO]`: accepts the request of that kind that came
-    /// last, among those of `who` when one is named.
-    fn accept_command<G: Grid>(
+    /// The part of `accept KIND [WHO]` up to its wait, for a command of
+    /// `origin`: takes the request of that kind that came last, among
+    /// those of `who` when one is named, and does what a viewer does when
+    /// its user accepts the dialog, as far as it can before a teleport
+    /// ends or a folder is known. Refused anywhere, the request is put
+    /// back where it was. What is accepted here is written here.
+    fn start_accept(
         &mut self,
+        origin: Origin,
         kind: &str,
         who: Option<&str>,
-        reply: &Sender<Response>,
-        grid: Option<&mut G>,
+        grid: Option<&mut (dyn Grid + '_)>,
         now: Instant,
-    ) -> Result<Done, String> {
+    ) -> Result<(Answering, perms::Request), String> {
         let kind = parse_kind(kind)?;
         let who = who.map(perms::Who::parse).transpose()?;
         let grid = grid.ok_or(NOT_CONNECTED)?;
@@ -3109,37 +2997,104 @@ impl Commands {
             return Err(none_waits(kind, who.as_ref()));
         };
         // A restriction leaves the request waiting, as any other reason does.
-        let barred = Commands::barred(&request, self.limits(&*grid), grid.sitting());
-        let done = match barred {
-            Some(refusal) => Err(self.refused(refusal)),
-            None => self.accept(&request, Some(reply), grid, now),
+        let barred = Commands::barred(&request, origin.limits(grid.restrictions()), grid.sitting());
+        let answering = match barred {
+            Some(refusal) => Err(origin.refused(refusal)),
+            None => self.accepting(origin, &request, grid, now),
         };
-        match &done {
+        match answering {
             // It keeps its place among the waiting ones.
-            Err(_) => {
+            Err(reason) => {
                 self.requests.push(request);
+                Err(reason)
             }
             // Said when the answer has gone out.
-            Ok(Done::Parked) if matches!(kind, Kind::Inventory | Kind::Friend) => {}
-            // A handler says in its own words what it accepted.
-            Ok(_) if self.origin.quiet() => {}
-            Ok(_) => self.tell(format!("control: accept {kind}: {}: accepted", request.describe())),
+            Ok(folder @ Answering::Folder(_)) => Ok((folder, request)),
+            Ok(answering) => {
+                // A handler says in its own words what it accepted.
+                if !origin.quiet() {
+                    self.tell(format!("control: accept {kind}: {}: accepted", request.describe()));
+                }
+                Ok((answering, request))
+            }
         }
-        done
     }
 
-    /// `decline KIND [WHO]`: turns the request down that `accept` with
-    /// the same words would accept, as a viewer does when its user
-    /// declines, and forgets it. No restriction keeps a request from
-    /// being declined.
-    fn decline_command<G: Grid>(
+    /// Does what a viewer does when its user accepts the dialog of
+    /// `request`, for a command of `origin`, as far as it can now.
+    fn accepting(
         &mut self,
+        origin: Origin,
+        request: &perms::Request,
+        grid: &mut (dyn Grid + '_),
+        now: Instant,
+    ) -> Result<Answering, String> {
+        match &request.ask {
+            Ask::Tp { lure, .. } => {
+                grid.accept_teleport(*lure, now)?;
+                self.moved_by(origin, MoveKind::Tp, None, None);
+                Ok(Answering::Teleport(self.teleport.take(origin, TeleportEnd::Superseded)))
+            }
+            Ask::Script { .. } => Commands::grant(request, grid, now).map(Answering::Answered),
+            // An invitation has its own command, which may pay its fee.
+            Ask::Group { .. } => Err("an invitation is accepted with `accept group`".to_string()),
+            // An offer, as `sendtp` without a message makes it.
+            Ask::TpRequest { .. } => {
+                let perms::Sender::Avatar { id, .. } = &request.sender else {
+                    return Err("not an avatar's request".to_string());
+                };
+                let message = format!("Join me in {}", grid.region().ok_or(NOT_CONNECTED)?);
+                grid.offer_teleport(*id, &message, now)?;
+                Ok(Answering::Answered(format!("offered {} a teleport", request.sender)))
+            }
+            Ask::Inventory { asset_type, .. } => {
+                let what = What::SystemFolder(*asset_type);
+                self.ask_inventory(Whose::Request, grid, what, now + inventory::LIMIT)
+                    .map(Answering::Folder)
+            }
+            // The answer names the folder for calling cards.
+            Ask::Friend { .. } => {
+                let what = What::FolderOfType(inventory::ASSET_CALLING_CARD);
+                self.ask_inventory(Whose::Request, grid, what, now + inventory::LIMIT)
+                    .map(Answering::Folder)
+            }
+        }
+    }
+
+    /// Grants a script's request what it asked for; the answer's text.
+    fn grant<G: Grid + ?Sized>(request: &perms::Request, grid: &mut G, now: Instant) -> Result<String, String> {
+        let Ask::Script {
+            object,
+            item,
+            mask,
+            experience,
+        } = &request.ask
+        else {
+            return Err("not a script's request".to_string());
+        };
+        grid.grant_permissions(*object, *item, *mask, now)?;
+        Ok(match experience {
+            // An experience is allowed whole: the script gets what it
+            // asked for, as the mask came, and the grid remembers.
+            Some(experience) => format!("allowed {experience} for {}", request.sender),
+            None => format!("granted {}: {}", request.sender, perms::permission_names(*mask)),
+        })
+    }
+
+    /// The part of `decline KIND [WHO]` up to its wait: turns the request
+    /// down that `accept` with the same words would accept, as a viewer
+    /// does when its user declines, and forgets it. No restriction keeps
+    /// a request from being declined. An inventory offer's answer names
+    /// the Trash, which is asked for first. Refused anywhere, the request
+    /// is put back where it was.
+    fn start_decline(
+        &mut self,
+        origin: Origin,
         kind: &str,
         who: Option<&str>,
-        reply: &Sender<Response>,
-        grid: Option<&mut G>,
+        grid: Option<&mut (dyn Grid + '_)>,
         now: Instant,
-    ) -> Result<Done, String> {
+    ) -> Result<(Answering, perms::Request), String> {
         let kind = parse_kind(kind)?;
         let who = who.map(perms::Who::parse).transpose()?;
         let grid = grid.ok_or(NOT_CONNECTED)?;
@@ -3147,19 +3102,16 @@ impl Commands {
             return Err(none_waits(kind, who.as_ref()));
         };
         let sent = match (&request.ask, &request.sender) {
-            (Ask::Tp { lure, .. }, perms::Sender::Avatar { id, .. }) => grid.decline_teleport(*id, *lure, now).map(|()| false),
+            (Ask::Tp { lure, .. }, perms::Sender::Avatar { id, .. }) => grid.decline_teleport(*id, *lure, now).map(|()| None),
             // A viewer sends nothing either.
-            (Ask::TpRequest { .. }, _) => Ok(false),
+            (Ask::TpRequest { .. }, _) => Ok(None),
             (Ask::Friend { transaction, .. }, perms::Sender::Avatar { id, .. }) => {
-                grid.answer_friendship(*id, *transaction, Uuid::nil(), false, now).map(|()| false)
+                grid.answer_friendship(*id, *transaction, Uuid::nil(), false, now).map(|()| None)
             }
-            (Ask::Script { object, item, .. }, _) => grid.grant_permissions(*object, *item, 0, now).map(|()| false),
-            // The answer names the Trash, which is asked for first.
+            (Ask::Script { object, item, .. }, _) => grid.grant_permissions(*object, *item, 0, now).map(|()| None),
             (Ask::Inventory { .. }, _) => {
-                self.job_ids += 1;
-                let deadline = now + inventory::LIMIT;
-                grid.inventory(self.job_ids, deadline, What::FolderOfType(inventory::FOLDER_TRASH))
-                    .map(|()| true)
+                let what = What::FolderOfType(inventory::FOLDER_TRASH);
+                self.ask_inventory(Whose::Request, grid, what, now + inventory::LIMIT).map(Some)
             }
             _ => Err(format!("a request of kind `{kind}` cannot be declined this way")),
         };
@@ -3169,23 +3121,14 @@ impl Commands {
                 self.requests.push(request);
                 Err(reason)
             }
-            Ok(true) => {
-                let filing = Filing {
-                    request,
-                    reply: Some(reply.clone()),
-                    origin: self.origin,
-                    decline: true,
-                    deadline: now + inventory::LIMIT,
-                };
-                self.filing.insert(self.job_ids, filing);
-                Ok(Done::Parked)
-            }
-            Ok(false) => {
+            Ok(Some(wait)) => Ok((Answering::Folder(wait), request)),
+            Ok(None) => {
                 // A handler says in its own words what it declined.
-                if !self.origin.quiet() {
+                if !origin.quiet() {
                     self.tell(format!("control: decline {kind}: {}: declined", request.describe()));
                 }
-                Ok(Done::Answer(Some(format!("declined the {}", request.describe()))))
+                let answer = format!("declined the {}", request.describe());
+                Ok((Answering::Answered(answer), request))
             }
         }
     }
@@ -3205,108 +3148,15 @@ impl Commands {
         }
     }
 
-    /// Does what a viewer does when its user accepts the dialog. A
-    /// teleport offer and an inventory offer end later: the command that
-    /// accepts one is parked.
-    fn accept<G: Grid>(
-        &mut self,
-        request: &perms::Request,
-        reply: Option<&Sender<Response>>,
-        grid: &mut G,
-        now: Instant,
-    ) -> Result<Done, String> {
-        match &request.ask {
-            Ask::Tp { lure, .. } => {
-                grid.accept_teleport(*lure, now)?;
-                // Without a command it is the bot's own doing.
-                let origin = if reply.is_some() { self.origin } else { Origin::Bot };
-                self.moves.push(Move {
-                    kind: MoveKind::Tp,
-                    origin,
-                    to: None,
-                    object: None,
-                });
-                match reply {
-                    Some(reply) => {
-                        self.wait_teleport(self.origin, reply.clone());
-                        Ok(Done::Parked)
-                    }
-                    None => Ok(Done::Answer(None)),
-                }
-            }
-            // An experience is allowed whole: the script gets what it
-            // asked for, as the mask came, and the grid remembers.
-            Ask::Script {
-                object,
-                item,
-                mask,
-                experience: Some(experience),
-            } => {
-                grid.grant_permissions(*object, *item, *mask, now)?;
-                Ok(Done::Answer(Some(format!("allowed {experience} for {}", request.sender))))
-            }
-            Ask::Script { object, item, mask, .. } => {
-                grid.grant_permissions(*object, *item, *mask, now)?;
-                let granted = perms::permission_names(*mask);
-                Ok(Done::Answer(Some(format!("granted {}: {granted}", request.sender))))
-            }
-            // An invitation has its own command, which may pay its fee.
-            Ask::Group { .. } => Err("an invitation is accepted with `accept group`".to_string()),
-            // An offer, as `sendtp` without a message makes it.
-            Ask::TpRequest { .. } => {
-                let perms::Sender::Avatar { id, .. } = &request.sender else {
-                    return Err("not an avatar's request".to_string());
-                };
-                let message = format!("Join me in {}", grid.region().ok_or(NOT_CONNECTED)?);
-                grid.offer_teleport(*id, &message, now)?;
-                Ok(Done::Answer(Some(format!("offered {} a teleport", request.sender))))
-            }
-            Ask::Inventory { asset_type, .. } => self.file(request, reply, What::SystemFolder(*asset_type), grid, now),
-            // The answer names the folder for calling cards.
-            Ask::Friend { .. } => self.file(request, reply, What::FolderOfType(inventory::ASSET_CALLING_CARD), grid, now),
-        }
-    }
-
-    /// Asks which folder the answer that accepts `request` names; the
-    /// answer goes out when the inventory has said.
-    fn file<G: Grid>(
-        &mut self,
-        request: &perms::Request,
-        reply: Option<&Sender<Response>>,
-        what: What,
-        grid: &mut G,
-        now: Instant,
-    ) -> Result<Done, String> {
-        self.job_ids += 1;
-        let deadline = now + inventory::LIMIT;
-        grid.inventory(self.job_ids, deadline, what)?;
-        let filing = Filing {
-            request: request.clone(),
-            reply: reply.cloned(),
-            origin: self.origin,
-            decline: false,
-            deadline,
-        };
-        self.filing.insert(self.job_ids, filing);
-        Ok(Done::Parked)
-    }
-
-    /// An inventory offer's answer went out, or could not: the command
-    /// that accepted it is answered, and an offer that could not be
-    /// accepted waits again.
-    fn filed(&mut self, filing: Filing, sent: Result<(), String>) {
-        let command = filing.command();
-        let Filing {
-            request,
-            reply,
-            origin,
-            decline,
-            ..
-        } = filing;
+    /// The answer of an `accept` or a `decline` of `request` that names a
+    /// folder went out, or could not: the command of `origin` is
+    /// answered, and a request that could not be answered waits again.
+    fn filed(&mut self, request: perms::Request, reply: &Sender<Response>, origin: Origin, decline: bool, sent: Result<(), String>) {
+        let command = if decline { "decline" } else { "accept" };
         let what = request.describe();
         let kind = request.kinds().first().map_or("", |kind| kind.name());
-        match (sent, reply) {
-            (Ok(()), Some(reply)) => {
+        match sent {
+            Ok(()) => {
                 let moved = matches!(request.ask, Ask::Inventory { item: Some(_), .. });
                 let done = match (decline, moved) {
                     (true, true) => "declined, and moved to the Trash",
@@ -3325,17 +3175,15 @@ impl Commands {
                 };
                 let _ = reply.send(Response::Ok(Some(answer)));
             }
-            (Ok(()), None) => self.tell(format!("{what}: accepted")),
-            (Err(reason), Some(reply)) => {
+            Err(reason) => {
                 // What a handler's `accept` left waiting, the log says
                 // once the handler has said why.
                 if matches!(origin, Origin::Handler(_)) && !decline {
                     self.put_back.push(request.number());
                 }
                 self.requests.push(request);
-                refuse_from(origin, command, &reply, reason);
+                refuse_from(origin, command, reply, reason);
             }
-            (Err(reason), None) => self.wait(request, &format!("cannot be accepted now: {reason}"), &[]),
         }
     }
 
@@ -3365,7 +3213,7 @@ impl Commands {
         }
         if !granted.is_empty() && granted.len() == kinds.len() {
             let done = match grid {
-                Some(grid) => self.accept(&request, None, grid, now),
+                Some(grid) => Commands::grant(&request, grid, now),
                 None => Err(NOT_CONNECTED.to_string()),
             };
             return match done {
@@ -3808,6 +3656,19 @@ fn no_folder(failed: Failed) -> String {
     }
 }
 
+/// The folder the wait for a job that finds one ended with, or why there
+/// is none.
+fn folder_of(answer: Option<JobAnswer>) -> Result<Uuid, String> {
+    match answer {
+        Some(JobAnswer::Answered(Ok(Outcome::Folder(folder)))) => Ok(folder),
+        Some(JobAnswer::Answered(Ok(_))) => Err("the inventory answered something else than a folder".to_string()),
+        Some(JobAnswer::Answered(Err(failed))) => Err(no_folder(failed)),
+        Some(JobAnswer::GivenUp) => Err(no_folder(Failed::TimedOut)),
+        Some(JobAnswer::Dropped(reason)) => Err(reason),
+        None => Err("the session was lost".to_string()),
+    }
+}
+
 /// The answer to `inventory`: the listing, or nothing when it is empty.
 fn list<G: Grid + ?Sized>(args: &ListArgs, entries: &[Entry], grid: &G) -> Option<String> {
     let attached: HashMap<Uuid, u8> = grid.attached().into_iter().collect();
@@ -3946,6 +3807,130 @@ async fn teleport_ended(end: rt::Receiver<TeleportEnd>, origin: Origin, reply: S
         None => return,
     };
     refuse_from(origin, "tp", &reply, reason);
+}
+
+/// How far the first part of an `accept` or a `decline` got.
+enum Answering {
+    /// Answered, with this text.
+    Answered(String),
+    /// A teleport offer was accepted: the command waits for the teleport.
+    Teleport(rt::Receiver<TeleportEnd>),
+    /// The answer names a folder, which the inventory is asked for.
+    Folder(rt::Receiver<JobAnswer>),
+}
+
+/// `accept KIND [WHO]`: the request taken out, the restriction and what
+/// can be done at once; then the wait for the teleport, or for the folder
+/// and the answer that names it.
+async fn accept(cx: rt::Cx<ForCommands>, origin: Origin, kind: String, who: Option<String>, reply: Sender<Response>) {
+    let refused = reply.clone();
+    let started = cx
+        .with(move |lent| {
+            let started = lent
+                .commands
+                .start_accept(origin, &kind, who.as_deref(), lent.grid.as_deref_mut(), lent.now);
+            started.map_err(|reason| refuse_from(origin, "accept", &refused, reason)).ok()
+        })
+        .await;
+    match started {
+        None => {}
+        Some((Answering::Answered(text), _)) => {
+            let _ = reply.send(Response::Ok(Some(text)));
+        }
+        Some((Answering::Teleport(end), _)) => teleport_ended(end, origin, reply).await,
+        Some((Answering::Folder(wait), request)) => name_folder(cx, wait, request, origin, false, reply).await,
+    }
+}
+
+/// `decline KIND [WHO]`: the request taken out and declined at once, or
+/// the Trash asked for; then the wait for it and the answer that names it.
+async fn decline(cx: rt::Cx<ForCommands>, origin: Origin, kind: String, who: Option<String>, reply: Sender<Response>) {
+    let refused = reply.clone();
+    let started = cx
+        .with(move |lent| {
+            let started = lent
+                .commands
+                .start_decline(origin, &kind, who.as_deref(), lent.grid.as_deref_mut(), lent.now);
+            started.map_err(|reason| refuse_from(origin, "decline", &refused, reason)).ok()
+        })
+        .await;
+    match started {
+        None => {}
+        Some((Answering::Answered(text), _)) => {
+            let _ = reply.send(Response::Ok(Some(text)));
+        }
+        // Nothing declined waits for a teleport.
+        Some((Answering::Teleport(_), _)) => {}
+        Some((Answering::Folder(wait), request)) => name_folder(cx, wait, request, origin, true, reply).await,
+    }
+}
+
+/// The end of an `accept` or a `decline` of `request` whose answer names
+/// a folder: the wait for the folder, the answer to the grid, and the
+/// command's.
+async fn name_folder(
+    cx: rt::Cx<ForCommands>,
+    wait: rt::Receiver<JobAnswer>,
+    request: perms::Request,
+    origin: Origin,
+    decline: bool,
+    reply: Sender<Response>,
+) {
+    let answer = wait.await;
+    cx.with(move |lent| {
+        let sent = folder_of(answer).and_then(|folder| {
+            let grid = lent.grid.as_deref_mut().ok_or(NOT_CONNECTED)?;
+            answer_naming(grid, &request, decline, folder, lent.now)
+        });
+        lent.commands.filed(request, &reply, origin, decline, sent);
+    })
+    .await;
+}
+
+/// Sends the answer to `request` that names `folder`: what accepts or
+/// declines an inventory offer, and for what an avatar gave and is
+/// declined the move into the Trash; what accepts a friendship offer.
+fn answer_naming(grid: &mut (dyn Grid + '_), request: &perms::Request, decline: bool, folder: Uuid, now: Instant) -> Result<(), String> {
+    match (&request.ask, &request.sender, decline) {
+        (
+            Ask::Inventory {
+                to,
+                from_object,
+                transaction,
+                ..
+            },
+            _,
+            false,
+        ) => grid.accept_inventory(*to, *from_object, *transaction, folder, now),
+        (
+            Ask::Inventory {
+                to,
+                from_object,
+                transaction,
+                asset_type,
+                item,
+                ..
+            },
+            _,
+            true,
+        ) => {
+            let declined = grid.decline_inventory(*to, *from_object, *transaction, folder, now);
+            // The grid put what an avatar offers into the inventory
+            // before it asked, and may leave it there: it is moved as a
+            // viewer moves it.
+            match (declined.is_ok(), item) {
+                (true, Some(item)) => {
+                    let is_folder = *asset_type == inventory::ASSET_FOLDER;
+                    declined.and_then(|()| grid.trash(*item, is_folder, folder, now))
+                }
+                _ => declined,
+            }
+        }
+        (Ask::Friend { transaction, .. }, perms::Sender::Avatar { id, .. }, false) => {
+            grid.answer_friendship(*id, *transaction, folder, true, now)
+        }
+        _ => Err("not a request whose answer names a folder".to_string()),
+    }
 }
 
 /// `sit`: the checks, a look for the object where the restrictions want
@@ -4311,8 +4296,7 @@ async fn addfriend(cx: rt::Cx<ForCommands>, origin: Origin, to: String, text: St
     let folder = offer.folder.await;
     cx.with(move |lent| {
         let who = whom(offer.to, &offer.name);
-        let folder = folder.unwrap_or_else(|| Err("the session was lost".to_string()));
-        let sent = folder.and_then(|folder| {
+        let sent = folder_of(folder).and_then(|folder| {
             let grid = lent.grid.as_deref_mut().ok_or(NOT_CONNECTED)?;
             grid.offer_friendship(offer.to, folder, &offer.text, lent.now)
         });
@@ -4736,6 +4720,8 @@ mod tests {
     use super::testing::{Call, FakeGrid};
     use super::*;
     use std::sync::mpsc::{self, Receiver};
+
+    mod requests;
 
     fn chat(channel: i32, chat_type: u8, text: &str) -> Result<Chat, String> {
         Ok(Chat {
@@ -11149,7 +11135,7 @@ mod tests {
 
         /// Nothing waits as a task, or for a name or a folder.
         fn nothing_waits(&self) -> bool {
-            self.commands.tasks.is_empty() && self.commands.lookups.is_empty() && self.commands.folders.is_empty()
+            self.commands.tasks.is_empty() && self.commands.lookups.is_empty() && !self.befriending()
         }
     }
 

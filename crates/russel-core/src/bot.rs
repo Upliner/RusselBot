@@ -7906,6 +7906,45 @@ mod tests {
         }
 
         #[test]
+        fn a_spawned_accept_is_answered_with_its_refusal_or_spawned_and_accepts_when_its_folder_comes() {
+            // Scenarios of "Answer of a spawned command" for `accept`.
+            let mut bot = paying(&[Interface::Ctl]);
+            // Refused in the call that gives it: its refusal.
+            let refused = error(&through(&mut bot, Interface::Ctl, false, "spawn\taccept\tinventory"));
+            assert_eq!(refused, "no request of kind `inventory` waits");
+            hear(
+                &mut bot,
+                SessionEvent::TeleportOffer {
+                    from: jane2(),
+                    name: "Jane Doe".to_string(),
+                    lure: Uuid::from_bytes([0x4C; 16]),
+                    text: String::new(),
+                },
+            );
+            bot.grid_mut()
+                .kept
+                .set(crate::rlv::Who::Object(Uuid::from_bytes([0xC0; 16])), "Collar", "tplure", None);
+            let refused = error(&through(&mut bot, Interface::Ctl, false, "spawn\taccept\ttp"));
+            assert!(refused.starts_with("refused by RLV: tplure, held by "), "{refused}");
+            assert_eq!(calls(&mut bot), []);
+            // An offer that waits: `spawned`, and accepted once its folder comes.
+            hear(&mut bot, notecard_from_jane(0x51));
+            let answer = through(&mut bot, Interface::Ctl, false, "spawn\taccept\tinventory");
+            assert_eq!(answer.try_recv(), Ok(Response::Ok(Some("spawned".to_string()))));
+            let jobs = std::mem::take(&mut bot.grid_mut().jobs);
+            let [(id, _, inventory::What::SystemFolder(inventory::ASSET_NOTECARD))] = jobs[..] else {
+                panic!("the look for the notecards folder, got {jobs:?}")
+            };
+            assert_eq!(calls(&mut bot), []);
+            let notecards = Uuid::from_bytes([0x70; 16]);
+            inventory_answered(&mut bot, id, Ok(inventory::Outcome::Folder(notecards)));
+            assert_eq!(
+                calls(&mut bot),
+                [Call::AcceptInventory(jane2(), false, Uuid::from_bytes([0x51; 16]), notecards)]
+            );
+        }
+
+        #[test]
         fn paying_over_xmpp_only() {
             let mut bot = paying(&[Interface::Xmpp]);
             pay_jane(&mut bot, Interface::Xmpp);
