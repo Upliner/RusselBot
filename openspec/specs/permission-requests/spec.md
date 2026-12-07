@@ -1020,11 +1020,11 @@ The handler `accept-script`, for `request:script`, SHALL have one entry for each
 - **THEN** `handler list` names `accept-script` and no `accept-anim`, `handler accept-script show` gives four expressions, one for each script permission, and `list accept-anim show` gives Jane Doe
 
 ### Requirement: Exceptions of a rule
-An exception SHALL be an element of the kind's lists `except-KIND`, `except-KIND-objects`, `except-group-groups` and `except-experience-ids`, as an entry is of its lists of entries. While such a list holds an element, the kind's handler SHALL have an entry that the request's value is `not in` it: `$ev.sender.person`, `$ev.sender`, `$ev.group` or `$ev.experience`. For a kind an object can ask for, the entry on `except-KIND` SHALL be `$ev.sender.owner.kind == group or $ev.sender.person not in except-KIND`. In `accept-script` each such entry SHALL begin as the kind's entry on its lists does, with the tests that the request does not ask for the permission or that RLV grants it. For a list that holds nothing there SHALL be no entry.
+An exception SHALL be an element of the kind's lists `except-KIND`, `except-KIND-objects`, `except-group-groups` and `except-experience-ids`, as an entry is of its lists of entries. While such a list holds an element, the kind's handler SHALL have an entry that the request's value is `not in` it: `$ev.sender.person`, `$ev.sender`, `$ev.group` or `$ev.experience`. For a kind an object can ask for, the entry on `except-KIND` SHALL be `$ev.sender.person is null or $ev.sender.person not in except-KIND`, so that a request with no avatar behind it, which no avatar's entry matches, passes it. In `accept-script` each such entry SHALL begin as the kind's entry on its lists does, with the tests that the request does not ask for the permission or that RLV grants it. For a list that holds nothing there SHALL be no entry.
 
 #### Scenario: Revoked under all
 - **WHEN** the rule for `inventory` is `all` and `rslbot ctl perms revoke inventory "John Roe"` is run
-- **THEN** the list `except-inventory` holds John Roe, the handler `accept-inventory` has the expression `$ev.sender.owner.kind == group or $ev.sender.person not in except-inventory`, and a notecard John Roe gives the avatar waits
+- **THEN** the list `except-inventory` holds John Roe, the handler `accept-inventory` has the expression `$ev.sender.person is null or $ev.sender.person not in except-inventory`, and a notecard John Roe gives the avatar waits
 
 #### Scenario: Auto-accepted again
 - **WHEN** `rslbot ctl perms autoaccept inventory "John Roe"` is then run
@@ -1036,7 +1036,7 @@ An exception SHALL be an element of the kind's lists `except-KIND`, `except-KIND
 
 #### Scenario: An exception under a script permission from everyone
 - **WHEN** the rule for `anim` is `all` and its exceptions list `John Roe`
-- **THEN** the handler `accept-script` has the expression `$ev.permissions not contains anim or $ev.sender.owner.kind == group or $ev.sender.person not in except-anim`, and no entry on the lists `accept-anim` and `accept-anim-objects`
+- **THEN** the handler `accept-script` has the expression `$ev.permissions not contains anim or $ev.sender.person is null or $ev.sender.person not in except-anim`, and no entry on the lists `accept-anim` and `accept-anim-objects`
 
 #### Scenario: An avatar that offers a teleport
 - **WHEN** the rule for `tp` is `all` and `rslbot ctl perms revoke tp "John Roe"` is run
@@ -1046,8 +1046,12 @@ An exception SHALL be an element of the kind's lists `except-KIND`, `except-KIND
 - **WHEN** the rule for `controls` is `all`, its exceptions list `John Roe`, a collar holds `acceptpermission`, and a script in an object of John Roe asks for permission to take controls and to trigger animations, whose rule is `all` too
 - **THEN** the request is accepted, since RLV grants `controls` whatever its exceptions are
 
+#### Scenario: An invitation keeps the plain test
+- **WHEN** the rule for `group` is `all` and `rslbot ctl perms revoke group "John Roe"` is run
+- **THEN** the handler `accept-group` has the test `$ev.sender.person not in except-group` and no test with `is null`, and an invitation whose inviter the bot has not learned waits
+
 ### Requirement: Where a rule's handlers accept less
-The handlers of a rule SHALL accept no request that the rule's entries and exceptions do not. They SHALL leave waiting these that an entry matches: a request from an object whose owner the grid has not confirmed, once the kind has an exception that is an avatar; an invitation whose inviter the bot has not learned, once `group` has such an exception; and an invitation that a name entry matches by an inviter the grid does not know (see "Whom an entry stands for").
+The handlers of a rule SHALL accept no request that the rule's entries and exceptions do not. They SHALL leave waiting these that an entry matches: an invitation whose inviter the bot has not learned, once `group` has an exception that is an avatar; and an invitation that a name entry matches by an inviter the grid does not know (see "Whom an entry stands for").
 
 #### Scenario: A group's object and no exception
 - **WHEN** the rule for `anim` is `all` without exceptions and a script in an object that a group owns asks for permission to trigger animations
@@ -1067,7 +1071,11 @@ The handlers of a rule SHALL accept no request that the rule's entries and excep
 
 #### Scenario: An owner that is not confirmed
 - **WHEN** the rule for `anim` is `all`, its exceptions list `John Roe`, and a script asks for permission to trigger animations from an object of which the grid has not said who owns it
-- **THEN** the request waits, and without the exception it is accepted
+- **THEN** the request is accepted, as it is without the exception: an exception that is an avatar matches no request that has no avatar behind it
+
+#### Scenario: An inviter the bot has not learned
+- **WHEN** the rule for `group` is `all`, its exceptions list `John Roe`, and an invitation names an inviter of whom the grid finds no avatar
+- **THEN** the invitation waits, since the rules match an inviter by the name the invitation gives
 
 ### Requirement: The rate limit of a rule's handlers
 Each handler of a rule SHALL have the rate limit of `event-handlers`: 50 firings in one minute unless `handler NAME rate` sets another. A handler that reaches it SHALL be disabled as any handler is, the requests it would have accepted SHALL wait, and `perms status` SHALL show the handler as off until `handler NAME enable`, or a `perms autoaccept` for its kind, enables it again.
