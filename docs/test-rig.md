@@ -3227,3 +3227,70 @@ rig's `friend.py await` logs in as `Rig Owner` only, so `addfriend` was
 run on `Rig Owner`, and the friendship was ended again at the end. The
 run left the `Builders` group of the bot (in memory, gone with the
 simulator). Nothing of this has been tried on Second Life.
+
+## The inventory commands on the runtime
+
+Run on 2026-12-07 after `inventory`, `attach`, `wear`, `detach`, `anim`,
+`sound` and `tplm` moved onto the runtime of the bot's own
+(`move-inventory-commands`), with the debug build on a fresh simulator
+started on a pipe. `stock.py` stocked `Bot gear/` before the bot started,
+with `Rig landmark` a landmark of 120, 120, 25 in `Target`, and
+`listen.py 1500` stood beside the bot for items 758 to 764 (as `Rig
+Owner`, which also made the name known to the grid). The bot held no seat
+and wore the `Relay` of earlier runs on `Chest`. `ctl` is `rslbot ctl` on
+the run's own socket. The config was `login_url`, `user`, `password`,
+`region = "Target"`, `position = [128.0, 128.0, 25.0]`, `socket = true`,
+and as its startup script the list `trusted` of `Rig Owner` and the
+handlers `keep`, `worn`, `dance`, `still` and `bell` of [More commands in
+an action](#more-commands-in-an-action), defined but not enabled until
+items 764 and 765.
+
+Items 766 and 767 ran on two more bots, one of this build and one of the
+commit before the change (`c74473b`, built in a worktree of its own), each
+started fresh with no handlers and this startup script, and each stopped
+after it was done with the Radio taken off and ten seconds for OpenSim to
+save that:
+
+```toml
+startup = '''
+sleep 10s
+attach "Bot gear/Radio" left hand
+sleep 3s
+anim play "Bot gear/Dance"
+anim stop "Bot gear/Dance"
+sound "Bot gear/Bell"
+inventory -a "Bot gear"
+detach left hand
+sleep 3s
+tplm "Bot gear/Rig landmark"
+sleep 5s
+spawn attach "Bot gear/Radio"
+say ready
+'''
+```
+
+| # | Inject | Expected | Result (2026-12-07, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 756 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate move-inventory-commands --strict` | All pass; the default build runs the 2612 tests of before and the new ones; no `unsafe` and no new dependency | Pass: 2639 tests pass and 1 is ignored: 126 in `russel-bot`, 1131 in `russel-core` (1104 before; 25 written first against the code as it was, and passing there, 24 in `commands.rs` and 1 in `bot.rs`, and 2 after the move), 779 in `russel-handlers`, 385 in `russel-protocol`, 93 in `russel-web` and 125 in `russel-xmpp`. 108, 126 and 126 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy` (`cargo clippy -p russel-core` alone has the one of `bot.rs` it had before, from the build without the feature `testing`); `Cargo.lock` unchanged |
+| 757 | `git diff` against `c74473b` | No line of a test of before changed in `russel-core`, `russel-handlers`, `russel-web` or `russel-xmpp`; `README.md` and `openspec/specs` untouched | Pass: in `commands.rs` the one change inside the test module is the block of new tests at its end, `bot.rs` gains one test and loses no line, and nothing else under `crates/` changed. The test modules were also compared after each group of the move with their state at the end of the tests written first: the same |
+| 758 | Items 84, 85 and 87: `ctl inventory`; `ctl inventory "Bot gear"`, `-n Clothing`, by the folder's UUID, `-n /`; `ctl inventory Nowhere`, `"Bot gear/Radio"`, `-x`, `Objects Clothing` | As those rows | Pass: 92 entries, among them `Bot gear/` with its five items, `Clothing/Default Shirt` as `clothing shirt` and the links of `Current Outfit/`, and `control: inventory: listed 92 entries under My Inventory`; the four listings; the four refusals with status 1, the last two without a job |
+| 759 | Items 86 and 88 to 90: `ctl inventory -a "Bot gear"` before and after `ctl attach "Bot gear/Radio" left hand`, `ctl inventory -a Clothing`; `ctl attach <watch> 5`; `ctl attach "Bot gear/Radio" Chest`, `"Bot gear/Dance"`, `"Bot gear/Radio" elbow`, `"Bot gear"`, `/` | As those rows | Pass: nothing, then `<radio> object Left Hand attached Bot gear/Radio`, then nothing; `"Watch" <...> is attached to Left Hand` and both listed on it, the helper printing `bot attachment ... on point 5` for each; the five refusals (`attached to Left Hand already`, `is an animation, not an object`, `"elbow" is not an attachment point`, `no item named "Bot gear" was found in My Inventory`, `My Inventory itself is a folder, not an item`) |
+| 760 | Items 91 to 94: `ctl detach left hand` with both on it; `ctl attach "Bot gear/Radio"` after the left hand and after the chest; `ctl detach`, `wear` and `unwear "Bot gear/Radio"`; `ctl detach "Bot gear/Watch"`, a point with nothing on it | As those rows | Pass: `detached "Radio" <...>, "Watch" <...>` in one answer and `gone` for both at the helper; `Left Hand`, then `Chest`; detached, attached to `Chest`, detached; `is not attached`, and `nothing is attached to Spine`. `Chest`, the row's point, had the `Relay` on it on this account, and `detach Chest` took that off as it should (`detached "Relay" <...>`); it was put back with `attach` |
+| 761 | Items 97 to 99: `ctl anim play`, `anim stop` twice; `anim play "Bot gear/Radio"`, `anim pause ...`, `anim play`; `ctl sound "Bot gear/Bell"`, `sound "Bot gear/Dance"` | As those rows | Pass: `playing "Dance" <...>`, `stopped ...` twice, and `bot plays 01645eeb-...` then `bot stops 01645eeb-...` at the helper; the three refusals; `played "Bell" <...>` and `bot sound c883968d-... at 128.0 128.0 27.3 gain 1.0`, then `is an animation, not a sound` |
+| 762 | Item 102: `kick user Sit Bot bye`, then before the next login `inventory`, `attach`, `wear`, `detach` of an item, of `skin` and of `Body Parts/Default Skin`, `unwear shirt`, `anim play`, `sound`, `tplm` | Each refused, and nothing done after the bot is back | Pass: `the avatar is not connected to a region` for each but `detach skin`, which is refused with `the avatar cannot be without skin; ...`: a kind of body part is refused before the avatar is looked at, as in the build before (the code of that check did not move in front of anything). After the login `inventory -a` listed only what was on before the kick, and the log had no `attaching`, `detaching` or `playing` |
+| 763 | Items 424 and 428: in `Target` at 128, 128, `ctl persist`, `ctl tplm "Bot gear/Rig landmark"`, `ctl status`; then, holding again after `ctl home`, `ctl tplm "Bot gear/Radio"`, `"Bot gear/Nowhere"`, `tplm` with no and with two arguments | As those rows | Pass: `arrived in Target`, `position: 120, 120, 24.77`, `mode: manual`, and in the log `control: teleporting to the landmark "Rig landmark" <...>`, `placement: manual; ...`, `teleport arrived`; the four refusals, and `mode: holding` after them |
+| 764 | Item 728: `ctl handler keep enable`, `ctl handler worn enable`; `ctl attach "Bot gear/Radio"`, then `ctl detach "Bot gear/Radio"` | `worn` speaks for the operator's attachment; after the detach `keep` attaches the Radio again, and `worn` is silent for that | Pass: `is attached to Chest`, `handler worn: acting on attachment:attached` and `autoresponse ...: attached` at the helper; then `detached "Radio"`, `handler keep: acting on attachment:detached`, `control: attaching "Radio" ... to the point it was last on`, `is attached to Chest`, and no second `acting on` of `worn` |
+| 765 | Item 729: `dance`, `still` and `bell` enabled; `Rig Owner` sends `dance`, `stop` and `bell` (`listen.py 6 im=1 text=...`, one after the other) | `dance` starts `Bot gear/Dance`, `still` stops it, `bell` plays `Bot gear/Bell` | Pass: `handler dance: acting on im:avatar`, `control: playing "Dance" <...>` and `bot plays 01645eeb-...` at the helper beside the standing animation; `control: stopped "Dance"` and only the standing animation left; `control: played "Bell" <...>` and `bot sound c883968d-... gain 1.0` |
+| 766 | Item 745, as the end of the script above: `spawn attach "Bot gear/Radio"`, `say ready` | `ready` is said before the Radio shows | Pass, on both builds: `line 12 answered: spawned`, `control: said on channel 0: ready`, `the script is done`, then `control: attaching "Radio" ...` and `is attached to Left Hand` |
+| 767 | The script above on a bot of this build and on one of the build before | The same lines of `control:`, `handler:` and `startup:` in the same order | Pass: the same 42 lines on both, from `startup: the avatar is in place` through the attach to `Left Hand`, the animation, the sound, the one-line listing, `detaching "Radio" ... from Left Hand`, `teleporting to the landmark ...` and `line 10 answered: arrived in Target`, to the spawned attach and the `detach` of the cleanup. A first try stopped at line 2 on both builds alike, `is attached to Chest already`: the Radio had been taken off just before the bot quit, and OpenSim had not saved that yet |
+| 768 | `ctl inventory`, `ctl anim play "Bot gear/Dance"` and `ctl sound "Bot gear/Bell"` sent at the same moment | Each answered with its own answer | Pass: the 92 entries with status 0, `playing "Dance" <...>` and `played "Bell" <...>`, and their three `control:` lines |
+
+Not covered on this rig: a worker that fails, is slow or is given up on;
+a simulator that changes or a session that is lost while a command waits
+for its job, its object or its objects; an attach the simulator does not
+carry out, or that a newer one supersedes; clothing and body parts, which
+OpenSim leaves to the viewer, and with them the second job of `wear` and
+of `detach`; and the link in the Current Outfit folder. All of these are
+unit-tested, each way a wait for a job ends for each of the eleven waits,
+and a lost session at every wait of the seven commands. Nothing of this
+has been tried on Second Life.

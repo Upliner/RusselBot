@@ -4799,6 +4799,36 @@ mod tests {
     }
 
     #[test]
+    fn a_spawned_attach_is_refused_at_once_or_answered_spawned() {
+        // Scenarios "Refused at once" and "A command that waits" of
+        // "Answer of a spawned command", for a command that asks the
+        // inventory.
+        use commands::testing::Call;
+        let (mut bot, _got) = recorded_by(full(), &[]);
+        // A body part that is none: refused before the worker is asked.
+        let reason = refused(&mut bot, "spawn\tattach\tObjects/Radio\telbow");
+        assert_eq!(reason, refused(&mut bot, "attach\tObjects/Radio\telbow"));
+        assert!(reason.contains("not an attachment point"), "{reason}");
+        assert!(bot.grid_mut().jobs.is_empty());
+        // An item the worker is asked for: spawned, and attached once it
+        // answers.
+        assert_eq!(ok(&mut bot, "spawn\tattach\tObjects/Radio\tleft hand"), "spawned");
+        let (job, _, _) = bot.grid_mut().jobs.remove(0);
+        assert!(bot.grid_mut().jobs.is_empty());
+        let radio = inventory::Item {
+            id: Uuid::from_bytes([0x7a; 16]),
+            name: "Radio".to_string(),
+            asset_type: inventory::ASSET_OBJECT,
+            inv_type: inventory::ASSET_OBJECT,
+            flags: 5,
+            asset_id: Uuid::from_bytes([0x7b; 16]),
+            ..inventory::Item::default()
+        };
+        testing::inventory_answered(&mut bot, job, Ok(inventory::Outcome::Found(radio.clone())));
+        assert_eq!(asked(&mut bot), [Call::Attach(radio, 5)]);
+    }
+
+    #[test]
     fn a_spawned_command_is_held_and_exempted_as_itself() {
         // Scenario "The exempt command" of "Spawn prefix".
         use commands::testing::Call;

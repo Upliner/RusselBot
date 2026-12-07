@@ -17,12 +17,12 @@ use crate::reconciler::same_region;
 use crate::rlv::{Check, Limits, Refusal, Restrictions, Sitting, Who};
 use crate::rt::{self, Task};
 use crate::scan::{self, Query, Sighting};
-use russel_protocol::inventory::{self, Clothes, Entry, Failed, Item, ListArgs, Outcome, Removal, What};
+use russel_protocol::inventory::{self, Clothes, Entry, Failed, Item, ListArgs, Outcome, Ref, Removal, What};
 use russel_protocol::names::Names;
 use russel_protocol::session::{InventoryOffer, Look, Placement, Thing, Touch, ATTACH_LIMIT, DETACH_LIMIT, NOT_CONNECTED};
 use russel_protocol::udp::messages::Click;
 use russel_protocol::udp::messages::{Vector3, MAX_TEXT};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -641,103 +641,118 @@ fn parse_kind(kind: &str) -> Result<Kind, String> {
     Kind::parse(kind).ok_or_else(|| format!("`{kind}` is no kind of request; the kinds are {}", perms::KINDS))
 }
 
-/// What a command does once the inventory has answered.
+/// What a command asked the inventory, for the words of its refusal
+/// when the job came to nothing.
 #[derive(Debug, Clone, PartialEq)]
-enum Then {
-    /// Print the listing.
-    List(ListArgs),
-    /// Attach the item found; `given` is the item as the command named it.
-    Attach {
-        given: String,
-        point: Option<u8>,
-    },
-    Wear {
-        given: String,
-    },
-    Detach {
-        given: String,
-    },
-    Anim {
-        given: String,
-        start: bool,
-    },
-    Sound {
-        given: String,
-    },
-    /// Teleport to where the landmark found points.
-    Landmark {
-        given: String,
-    },
-    /// Detach what is on the point, now that the items' names are known.
-    DetachPoint {
-        point: u8,
-        items: Vec<Uuid>,
-    },
-    /// Say what was put on, or taken off.
-    Outfit {
-        put_on: bool,
-    },
+enum Asked {
+    Listing,
+    /// The names of what is on this attachment point.
+    Point(u8),
+    /// A change of the outfit.
+    Outfit,
+    /// The lookup of an item, as the command named it.
+    Item(String),
 }
 
-impl Then {
-    /// What to tell the operator when the job came to nothing.
+impl Asked {
+    /// What to tell whoever gave the command when the job came to nothing.
     fn failure(&self, failed: Failed) -> String {
         let limit = inventory::LIMIT.as_secs();
         match (failed, self) {
             (Failed::Reason(reason), _) => reason,
-            (Failed::TimedOut, Then::List(_)) => {
+            (Failed::TimedOut, Asked::Listing) => {
                 format!("the listing took longer than {limit} s; name a folder to list less of the inventory")
             }
-            (Failed::TimedOut, Then::DetachPoint { point, .. }) => format!(
+            (Failed::TimedOut, Asked::Point(point)) => format!(
                 "the grid did not say within {limit} s what is attached to {}",
                 inventory::point_name(*point)
             ),
-            (Failed::TimedOut, Then::Outfit { .. }) => {
+            (Failed::TimedOut, Asked::Outfit) => {
                 format!("the grid did not answer within {limit} s; the avatar's outfit may or may not have changed")
             }
-            (
-                Failed::TimedOut,
-                Then::Attach { given, .. }
-                | Then::Wear { given }
-                | Then::Detach { given }
-                | Then::Anim { given, .. }
-                | Then::Sound { given }
-                | Then::Landmark { given },
-            ) => format!("the grid did not answer the lookup of \"{given}\" within {limit} s"),
+            (Failed::TimedOut, Asked::Item(given)) => {
+                format!("the grid did not answer the lookup of \"{given}\" within {limit} s")
+            }
         }
     }
 }
 
-/// A command waiting for an inventory job.
-struct Pending {
-    command: &'static str,
-    origin: Origin,
-    reply: Sender<Response>,
-    /// When the command gives up on the inventory: `LIMIT` after it
-    /// arrived, whatever jobs it takes.
-    deadline: Instant,
-    then: Then,
+/// How the wait of a command for an inventory job ended.
+enum JobAnswer {
+    /// The worker's answer.
+    Answered(Result<Outcome, Failed>),
+    /// The worker did not answer by the deadline, and `JOB_GRACE` after.
+    GivenUp,
+    /// The job was dropped, for this reason: the avatar changed
+    /// simulator, or the session was lost.
+    Dropped(String),
 }
 
-/// An `attach` or `wear` waiting to see its object on the avatar.
-struct Attaching {
-    command: &'static str,
+/// A command waiting as a task for an inventory job, by the job's id.
+struct InventoryWait {
+    /// When the worker, which keeps this deadline itself, is given up on:
+    /// the command's own, `LIMIT` after it was given, whatever jobs it
+    /// takes.
+    deadline: Instant,
+    end: rt::Sender<JobAnswer>,
+}
+
+/// An `attach` or `wear` waiting as a task to see its object on the
+/// avatar.
+struct AttachWait {
     item: Item,
-    reply: Sender<Response>,
     /// What the simulator said meanwhile, which may be why not.
     alert: Option<String>,
+    end: rt::Sender<Shown>,
 }
 
-/// A `detach` waiting to see its objects gone from the avatar.
+/// How the wait of an `attach` or a `wear` for its object ended.
+enum Shown {
+    /// The simulator shows it, on this point.
+    On(u8),
+    /// The simulator did not within `ATTACH_LIMIT`; what it said
+    /// meanwhile.
+    NotInTime(Option<String>),
+    /// A newer attach of the same item was sent.
+    Superseded,
+    /// The session is gone.
+    Lost,
+}
+
+/// How far `wear` got with the item it found.
+enum Wearing {
+    /// An object, being attached.
+    Object(rt::Receiver<Shown>),
+    /// Clothing or a body part, put on by the worker.
+    Outfit(rt::Receiver<JobAnswer>),
+}
+
+/// A `detach` waiting as a task to see its objects gone from the avatar.
 struct Detaching {
+    /// Whose command it is, for the line of each object that goes.
     origin: Origin,
-    reply: Sender<Response>,
     waiting: Vec<Item>,
     gone: Vec<Item>,
     /// Those the simulator did not take off in time.
     stuck: Vec<Item>,
-    /// What a restriction kept on the point, and which.
-    kept: Option<String>,
+    end: rt::Sender<Gone>,
+}
+
+/// How the wait of a `detach` for its objects ended.
+enum Gone {
+    /// Nothing is left to wait for: what went, and what the simulator did
+    /// not take off in time, each in the order it happened.
+    Settled { gone: Vec<Item>, stuck: Vec<Item> },
+    /// The session is gone.
+    Lost,
+}
+
+/// How far `detach` of an item got with the item it found.
+enum Removing {
+    /// An object, being detached.
+    Object(rt::Receiver<Gone>),
+    /// Clothing, taken off by the worker.
+    Outfit(rt::Receiver<JobAnswer>),
 }
 
 /// An instant message that went out, for the message log.
@@ -797,8 +812,8 @@ enum Restore {
 ///
 /// A command that waits is a task of the runtime (`tasks`), or one that
 /// has not moved yet, parked in a table of its own until what it waits
-/// for comes: the inventory, the listings, the payments, the groups, the
-/// requests. The entry points that end a wait drive the tasks.
+/// for comes: the listings, the payments, the groups, the requests. The
+/// entry points that end a wait drive the tasks.
 pub struct Commands {
     /// The channel `//` stands for.
     last_channel: i32,
@@ -849,11 +864,15 @@ pub struct Commands {
     /// `sit` commands waiting for their object to be looked for.
     sit_looks: Vec<(Uuid, rt::Sender<Looked>)>,
     /// The commands that wait as tasks of the runtime: `tp` and `sit`,
-    /// and what waits for the end of a teleport; and the commands that
-    /// name an avatar, `im`, `requesttp`, `sendtp`, `addfriend`, `profile`
-    /// and `group invite`, which wait for it in `lookups`, `addfriend` for
-    /// its folder in `folders` too, and `profile` until it waits in
-    /// `profiles`.
+    /// and what waits for the end of a teleport; the commands that name
+    /// an avatar, `im`, `requesttp`, `sendtp`, `addfriend`, `profile` and
+    /// `group invite`, which wait for it in `lookups`, `addfriend` for its
+    /// folder in `folders` too, and `profile` until it waits in
+    /// `profiles`; and the commands that ask the inventory, `inventory`,
+    /// `attach`, `wear`, `detach`, `anim`, `sound` and `tplm`, which wait
+    /// for their jobs in `jobs`, `attach` and `wear` of an object for it
+    /// to show in `attaching`, `detach` for its objects to go in
+    /// `detaching`, and `tplm` for its teleport in `teleport`.
     tasks: Vec<Task>,
     mailbox: rt::Mailbox<ForCommands>,
     /// The tasks are being driven: a call that would drive them in the
@@ -888,13 +907,15 @@ pub struct Commands {
     /// The lines of chat `say`, `shout` and `whisper` commands handed to
     /// the simulator since `take_said` was last asked, in their order.
     said: Vec<Said>,
-    /// Inventory jobs under way, by their id.
-    jobs: HashMap<u64, Pending>,
+    /// The commands waiting as tasks for an inventory job, by the job's
+    /// id, which is also the order they asked in.
+    jobs: BTreeMap<u64, InventoryWait>,
     job_ids: u64,
     /// Changes to the Current Outfit folder that follow an attach or a
     /// detach and that nobody waits for: what each is, by job id.
     notes: HashMap<u64, String>,
-    attaching: Vec<Attaching>,
+    /// The `attach` and `wear` commands waiting for their object to show.
+    attaching: Vec<AttachWait>,
     detaching: Vec<Detaching>,
     /// The config option `restore_attachments`.
     restore_on: bool,
@@ -1027,7 +1048,7 @@ impl Commands {
             origin: Origin::Operator,
             moves: Vec::new(),
             said: Vec::new(),
-            jobs: HashMap::new(),
+            jobs: BTreeMap::new(),
             job_ids: 0,
             notes: HashMap::new(),
             attaching: Vec::new(),
@@ -1170,10 +1191,7 @@ impl Commands {
                 Request::Perms(request) => self.perms(request),
                 Request::SendTp { to, message } => check_length(&message, MAX_OFFER_TEXT)
                     .map(|()| self.begin_task(sendtp(self.mailbox.cx(), origin, to, message, reply.clone()))),
-                Request::Tplm(landmark) => {
-                    let then = Then::Landmark { given: landmark.clone() };
-                    self.find(&landmark, then, command, &reply, grid.as_deref_mut(), now)
-                }
+                Request::Tplm(landmark) => Ok(self.begin_task(tplm(self.mailbox.cx(), origin, landmark, reply.clone()))),
                 Request::Touch(object, click) => self.touch(&object, click, &reply, grid.as_deref_mut(), now),
                 Request::Scan(args) => self.scan(&args, &reply, grid.as_deref_mut(), now),
                 Request::Friends => self.friends(&reply, grid.as_deref_mut(), now),
@@ -1192,24 +1210,12 @@ impl Commands {
                 | Request::Payees => Err("not a command for the grid".to_string()),
                 Request::Sleep(_) => Err(SLEEP_WHERE.to_string()),
                 Request::Spawn(_) => Err("a spawned command is carried out as the command itself".to_string()),
-                Request::Inventory(args) => self.inventory(&args, &reply, grid.as_deref_mut(), now),
-                Request::Attach { item, part } => self.find_for_attach(&item, part.as_deref(), &reply, grid.as_deref_mut(), now),
-                Request::Wear(item) => {
-                    let then = Then::Wear { given: item.clone() };
-                    self.find(&item, then, command, &reply, grid.as_deref_mut(), now)
-                }
-                Request::Detach(what) => self.detach(&what, &reply, grid.as_deref_mut(), now),
-                Request::Anim { stop, item } => {
-                    let then = Then::Anim {
-                        given: item.clone(),
-                        start: !stop,
-                    };
-                    self.find(&item, then, command, &reply, grid.as_deref_mut(), now)
-                }
-                Request::Sound(item) => {
-                    let then = Then::Sound { given: item.clone() };
-                    self.find(&item, then, command, &reply, grid.as_deref_mut(), now)
-                }
+                Request::Inventory(args) => Ok(self.begin_task(inventory(self.mailbox.cx(), origin, args, reply.clone()))),
+                Request::Attach { item, part } => Ok(self.begin_task(attach(self.mailbox.cx(), origin, item, part, reply.clone()))),
+                Request::Wear(item) => Ok(self.begin_task(wear(self.mailbox.cx(), origin, item, reply.clone()))),
+                Request::Detach(what) => Ok(self.begin_task(detach(self.mailbox.cx(), origin, what, reply.clone()))),
+                Request::Anim { stop, item } => Ok(self.begin_task(anim(self.mailbox.cx(), origin, item, !stop, reply.clone()))),
+                Request::Sound(item) => Ok(self.begin_task(sound(self.mailbox.cx(), origin, item, reply.clone()))),
             };
         finish(origin, command, done, &reply);
         self.origin = Origin::Operator;
@@ -1972,143 +1978,236 @@ impl Commands {
 
     // ----------------------------------------------------- the inventory
 
-    /// Hands the worker a job and parks the command until it answers.
-    fn start<G: Grid>(
-        &mut self,
-        grid: &mut G,
-        what: What,
-        then: Then,
-        command: &'static str,
-        reply: &Sender<Response>,
-        deadline: Instant,
-    ) -> Result<Done, String> {
+    /// Hands the worker a job for a command that waits for it as a task,
+    /// with the command's deadline, and gives the wait for its end.
+    fn ask_inventory(&mut self, grid: &mut (dyn Grid + '_), what: What, deadline: Instant) -> Result<rt::Receiver<JobAnswer>, String> {
         self.job_ids += 1;
         grid.inventory(self.job_ids, deadline, what)?;
-        let pending = Pending {
-            command,
-            origin: self.origin,
-            reply: reply.clone(),
-            deadline,
-            then,
-        };
-        self.jobs.insert(self.job_ids, pending);
-        Ok(Done::Parked)
+        let (end, wait) = rt::oneshot();
+        self.jobs.insert(self.job_ids, InventoryWait { deadline, end });
+        Ok(wait)
     }
 
-    /// `inventory [-a] [-n] [<folder>]`.
-    fn inventory<G: Grid>(
+    /// Ends the waits for a job that `ends` gives an end for, each with
+    /// what it gives for it.
+    fn end_jobs(&mut self, mut ends: impl FnMut(&InventoryWait) -> Option<JobAnswer>) {
+        for (id, wait) in std::mem::take(&mut self.jobs) {
+            match ends(&wait) {
+                Some(end) => {
+                    let _ = wait.end.send(end);
+                }
+                None => {
+                    self.jobs.insert(id, wait);
+                }
+            }
+        }
+    }
+
+    /// The first round trip of `inventory [-a] [-n] [<folder>]`: the
+    /// arguments, the restriction, and the job.
+    fn ask_listing(
         &mut self,
+        origin: Origin,
         args: &[String],
-        reply: &Sender<Response>,
-        grid: Option<&mut G>,
+        grid: Option<&mut (dyn Grid + '_)>,
         now: Instant,
-    ) -> Result<Done, String> {
+    ) -> Result<(ListArgs, rt::Receiver<JobAnswer>), String> {
         let args = inventory::parse_list_args(args)?;
         let what = What::List {
             folder: args.folder.clone(),
             recursive: args.recursive,
         };
         let grid = grid.ok_or(NOT_CONNECTED)?;
-        let allowed = self.limits(&*grid).inventory();
-        allowed.map_err(|refusal| self.refused(refusal))?;
-        self.start(grid, what, Then::List(args), "inventory", reply, now + inventory::LIMIT)
+        let allowed = origin.limits(grid.restrictions()).inventory();
+        allowed.map_err(|refusal| origin.refused(refusal))?;
+        let wait = self.ask_inventory(grid, what, now + inventory::LIMIT)?;
+        Ok((args, wait))
     }
 
-    /// Looks the item a command names up, for `then` to go on with.
-    fn find<G: Grid>(
+    /// Asks the inventory for the item `lookup` names, for a command whose
+    /// deadline this is.
+    fn ask_item(&mut self, lookup: Ref, grid: Option<&mut (dyn Grid + '_)>, deadline: Instant) -> Result<rt::Receiver<JobAnswer>, String> {
+        let grid = grid.ok_or(NOT_CONNECTED)?;
+        self.ask_inventory(grid, What::Find(lookup), deadline)
+    }
+
+    /// `tplm` once its landmark is found: the asset, the restrictions,
+    /// the teleport, and its slot.
+    fn start_landmark(
         &mut self,
-        item: &str,
-        then: Then,
-        command: &'static str,
-        reply: &Sender<Response>,
-        grid: Option<&mut G>,
+        origin: Origin,
+        item: &Item,
+        grid: Option<&mut (dyn Grid + '_)>,
         now: Instant,
-    ) -> Result<Done, String> {
-        let item = inventory::parse_ref(item)?;
-        self.start(
-            grid.ok_or(NOT_CONNECTED)?,
-            What::Find(item),
-            then,
-            command,
-            reply,
-            now + inventory::LIMIT,
-        )
+    ) -> Result<rt::Receiver<TeleportEnd>, String> {
+        let grid = grid.ok_or(NOT_CONNECTED)?;
+        // A nil asset would ask the simulator to take the avatar home:
+        // `asset_of` gives none.
+        let landmark = asset_of(item, inventory::ASSET_LANDMARK, "a landmark")?;
+        let allowed = origin.limits(grid.restrictions()).landmark(grid.sitting());
+        allowed.map_err(|refusal| origin.refused(refusal))?;
+        grid.teleport_landmark(landmark, now)?;
+        self.moved_by(origin, MoveKind::Tp, None, None);
+        crate::info!("{}: teleporting to the landmark {}", origin.tag(), item.show());
+        Ok(self.teleport.take(origin, TeleportEnd::Superseded))
     }
 
-    /// `attach <item> [<body part>]`: the body part is read before the
-    /// grid is asked anything.
-    fn find_for_attach<G: Grid>(
+    /// `detach` once the item it names is found: an object is detached,
+    /// and waited for to go; clothing is taken off by a second job, with
+    /// the command's deadline.
+    fn take_off(
         &mut self,
-        item: &str,
-        part: Option<&str>,
-        reply: &Sender<Response>,
-        grid: Option<&mut G>,
+        origin: Origin,
+        item: Item,
+        deadline: Instant,
+        grid: Option<&mut (dyn Grid + '_)>,
         now: Instant,
-    ) -> Result<Done, String> {
-        let point = match part {
-            Some(part) => Some(inventory::parse_point(part).ok_or_else(|| {
-                format!("\"{part}\" is not an attachment point; give a name such as `Left Hand` or `HUD Center`, or a number from 1 to 127")
-            })?),
-            None => None,
-        };
-        let then = Then::Attach {
-            given: item.to_string(),
-            point,
-        };
-        self.find(item, then, "attach", reply, grid, now)
-    }
-
-    /// `detach <what>`, or `unwear`: an item, an attachment point, or a
-    /// kind of clothing.
-    fn detach<G: Grid>(&mut self, what: &str, reply: &Sender<Response>, grid: Option<&mut G>, now: Instant) -> Result<Done, String> {
-        let deadline = now + inventory::LIMIT;
-        match inventory::parse_removal(what)? {
-            Removal::Item(item) => {
-                let then = Then::Detach { given: what.to_string() };
-                self.start(grid.ok_or(NOT_CONNECTED)?, What::Find(item), then, "detach", reply, deadline)
-            }
-            Removal::Point(point) => {
-                let grid = grid.ok_or(NOT_CONNECTED)?;
-                let items: Vec<Uuid> = grid
-                    .attached()
-                    .iter()
-                    .filter(|(_, on)| *on == point)
-                    .map(|(item, _)| *item)
-                    .collect();
-                if items.is_empty() {
-                    return Err(format!("nothing is attached to {}", inventory::point_name(point)));
-                }
-                // The items' names, for the answer and the log.
-                let then = Then::DetachPoint {
-                    point,
-                    items: items.clone(),
+    ) -> Result<Removing, String> {
+        let grid = grid.ok_or(NOT_CONNECTED)?;
+        match item.asset_type {
+            inventory::ASSET_OBJECT => {
+                let Some((_, point)) = grid.attached().into_iter().find(|(attached, _)| *attached == item.id) else {
+                    return Err(format!("{} is not attached", item.show()));
                 };
-                self.start(grid, What::Items(items), then, "detach", reply, deadline)
+                let allowed = origin.limits(grid.restrictions()).detach(point, &grid.attachment_prims(item.id));
+                allowed.map_err(|refusal| origin.refused(refusal))?;
+                grid.detach(item.id, now)?;
+                crate::info!("{}: detaching {}", origin.tag(), item.show());
+                Ok(Removing::Object(self.wait_detach(origin, vec![item])))
             }
-            Removal::Kind(kind) if inventory::is_body_part(kind) => Err(keeps_body_part(kind)),
-            Removal::Kind(kind) => {
-                let grid = grid.ok_or(NOT_CONNECTED)?;
+            inventory::ASSET_BODY_PART => Err(format!("{} is a body part: {}", item.show(), keeps_body_part(item.subtype()))),
+            inventory::ASSET_CLOTHING => {
                 if !grid.outfit_service() {
                     return Err(inventory::NO_OUTFIT_SERVICE.to_string());
                 }
-                let allowed = self.limits(&*grid).unwear(kind);
-                allowed.map_err(|refusal| self.refused(refusal))?;
-                crate::info!(
-                    "{}: taking off every {} the avatar wears",
-                    self.origin.tag(),
-                    inventory::kind_name(kind)
-                );
-                let what = What::TakeOff(Clothes::Kind(kind));
-                self.start(grid, what, Then::Outfit { put_on: false }, "detach", reply, deadline)
+                let allowed = origin.limits(grid.restrictions()).unwear(item.subtype());
+                allowed.map_err(|refusal| origin.refused(refusal))?;
+                crate::info!("{}: taking off {}", origin.tag(), item.show());
+                let what = What::TakeOff(Clothes::Item(item));
+                self.ask_inventory(grid, what, deadline).map(Removing::Outfit)
+            }
+            other => Err(format!(
+                "{} is {}, which is neither attached nor worn",
+                item.show(),
+                inventory::type_phrase(other)
+            )),
+        }
+    }
+
+    /// The first round trip of `detach` of an attachment point: what is
+    /// on it, and the job for their names, for the answer and the log.
+    fn ask_point(
+        &mut self,
+        point: u8,
+        grid: Option<&mut (dyn Grid + '_)>,
+        deadline: Instant,
+    ) -> Result<(Vec<Uuid>, rt::Receiver<JobAnswer>), String> {
+        let grid = grid.ok_or(NOT_CONNECTED)?;
+        let items: Vec<Uuid> = grid
+            .attached()
+            .iter()
+            .filter(|(_, on)| *on == point)
+            .map(|(item, _)| *item)
+            .collect();
+        if items.is_empty() {
+            return Err(format!("nothing is attached to {}", inventory::point_name(point)));
+        }
+        let wait = self.ask_inventory(grid, What::Items(items.clone()), deadline)?;
+        Ok((items, wait))
+    }
+
+    /// `detach` of a point once the names of `items` are known, as the
+    /// inventory `found` them: detaches what no restriction holds. Gives
+    /// the wait for those to go, and what a restriction kept on.
+    fn detach_point(
+        &mut self,
+        origin: Origin,
+        point: u8,
+        items: Vec<Uuid>,
+        found: &[Item],
+        grid: &mut (dyn Grid + '_),
+        now: Instant,
+    ) -> Result<(rt::Receiver<Gone>, Option<String>), String> {
+        // What is on the point may have changed while the grid was asked.
+        let attached = grid.attached();
+        let still: Vec<Uuid> = items.into_iter().filter(|item| attached.contains(&(*item, point))).collect();
+        if still.is_empty() {
+            return Err(format!("nothing is attached to {}", inventory::point_name(point)));
+        }
+        // An item the inventory did not describe goes by its id.
+        let described = |id: Uuid| {
+            let described = found.iter().find(|item| item.id == id).cloned();
+            described.unwrap_or(Item { id, ..Item::default() })
+        };
+        // What a restriction holds on the point stays there.
+        let (mut free, mut held) = (Vec::new(), Vec::new());
+        for id in still {
+            match origin.limits(grid.restrictions()).detach(point, &grid.attachment_prims(id)) {
+                Ok(()) => free.push(id),
+                Err(refusal) => held.push((described(id), refusal)),
             }
         }
+        let kept = held.first().map(|(_, refusal)| {
+            let stayed: Vec<Item> = held.iter().map(|(item, _)| item.clone()).collect();
+            format!("{} stayed on: {}", names(&stayed), origin.refused(refusal.clone()))
+        });
+        if free.is_empty() {
+            return Err(kept.unwrap_or_default());
+        }
+        let mut waiting = Vec::new();
+        for id in free {
+            grid.detach(id, now)?;
+            waiting.push(described(id));
+        }
+        crate::info!(
+            "{}: detaching {} from {}",
+            origin.tag(),
+            names(&waiting),
+            inventory::point_name(point)
+        );
+        Ok((self.wait_detach(origin, waiting), kept))
+    }
+
+    /// The first round trip of `detach` of a kind of clothing: the checks,
+    /// and the job that takes off every piece of it.
+    fn ask_take_off(
+        &mut self,
+        origin: Origin,
+        kind: u8,
+        grid: Option<&mut (dyn Grid + '_)>,
+        deadline: Instant,
+    ) -> Result<rt::Receiver<JobAnswer>, String> {
+        if inventory::is_body_part(kind) {
+            return Err(keeps_body_part(kind));
+        }
+        let grid = grid.ok_or(NOT_CONNECTED)?;
+        if !grid.outfit_service() {
+            return Err(inventory::NO_OUTFIT_SERVICE.to_string());
+        }
+        let allowed = origin.limits(grid.restrictions()).unwear(kind);
+        allowed.map_err(|refusal| origin.refused(refusal))?;
+        crate::info!("{}: taking off every {} the avatar wears", origin.tag(), inventory::kind_name(kind));
+        self.ask_inventory(grid, What::TakeOff(Clothes::Kind(kind)), deadline)
+    }
+
+    /// A `detach` of `origin` waits for `waiting` to go from the avatar.
+    fn wait_detach(&mut self, origin: Origin, waiting: Vec<Item>) -> rt::Receiver<Gone> {
+        let (end, wait) = rt::oneshot();
+        self.detaching.push(Detaching {
+            origin,
+            waiting,
+            gone: Vec::new(),
+            stuck: Vec::new(),
+            end,
+        });
+        wait
     }
 
     /// The inventory worker answered job `id`: the command that waited for
     /// it goes on. An answer nobody waits for any more is ignored.
     pub fn inventory_answer<G: Grid>(&mut self, id: u64, result: Result<Outcome, Failed>, mut grid: Option<&mut G>, now: Instant) {
         self.inventory_answered(id, result, grid.as_deref_mut(), now);
-        // A `tplm` may have begun its teleport.
+        // The task that waited for it goes on, with the grid.
         self.run(grid, now);
     }
 
@@ -2183,199 +2282,23 @@ impl Commands {
             }
             return;
         }
-        let Some(pending) = self.jobs.remove(&id) else {
-            return;
-        };
-        let Pending {
-            command,
-            origin,
-            reply,
-            deadline,
-            then,
-        } = pending;
-        // What follows is still that command, whoever asked for it.
-        self.origin = origin;
-        let done = match result {
-            Err(failed) => Err(then.failure(failed)),
-            Ok(outcome) => self.go_on(then, outcome, command, &reply, deadline, grid, now),
-        };
-        self.origin = Origin::Operator;
-        finish(origin, command, done, &reply);
-    }
-
-    /// What a command does with the inventory's answer.
-    #[allow(clippy::too_many_arguments)]
-    fn go_on<G: Grid>(
-        &mut self,
-        then: Then,
-        outcome: Outcome,
-        command: &'static str,
-        reply: &Sender<Response>,
-        deadline: Instant,
-        grid: Option<&mut G>,
-        now: Instant,
-    ) -> Result<Done, String> {
-        let grid = grid.ok_or(NOT_CONNECTED)?;
-        match (then, outcome) {
-            (Then::List(args), Outcome::Listed(entries)) => Ok(Done::Answer(list(&args, &entries, grid))),
-            (Then::Attach { point, .. }, Outcome::Found(item)) => self.attach(item, point, command, reply, grid, now),
-            (Then::Wear { .. }, Outcome::Found(item)) => match item.asset_type {
-                inventory::ASSET_OBJECT => self.attach(item, None, command, reply, grid, now),
-                inventory::ASSET_CLOTHING | inventory::ASSET_BODY_PART => {
-                    if !grid.outfit_service() {
-                        return Err(inventory::NO_OUTFIT_SERVICE.to_string());
-                    }
-                    let replaces = item.asset_type == inventory::ASSET_BODY_PART;
-                    let allowed = self.limits(&*grid).wear(item.subtype(), replaces);
-                    allowed.map_err(|refusal| self.refused(refusal))?;
-                    crate::info!("control: wearing {}", item.show());
-                    self.start(grid, What::Wear(item), Then::Outfit { put_on: true }, command, reply, deadline)
-                }
-                other => Err(format!(
-                    "{} is {}, which cannot be worn",
-                    item.show(),
-                    inventory::type_phrase(other)
-                )),
-            },
-            (Then::Detach { .. }, Outcome::Found(item)) => match item.asset_type {
-                inventory::ASSET_OBJECT => {
-                    let Some((_, point)) = grid.attached().into_iter().find(|(attached, _)| *attached == item.id) else {
-                        return Err(format!("{} is not attached", item.show()));
-                    };
-                    let allowed = self.limits(&*grid).detach(point, &grid.attachment_prims(item.id));
-                    allowed.map_err(|refusal| self.refused(refusal))?;
-                    grid.detach(item.id, now)?;
-                    crate::info!("{}: detaching {}", self.origin.tag(), item.show());
-                    self.detaching.push(Detaching {
-                        origin: self.origin,
-                        reply: reply.clone(),
-                        waiting: vec![item],
-                        gone: Vec::new(),
-                        stuck: Vec::new(),
-                        kept: None,
-                    });
-                    Ok(Done::Parked)
-                }
-                inventory::ASSET_BODY_PART => Err(format!("{} is a body part: {}", item.show(), keeps_body_part(item.subtype()))),
-                inventory::ASSET_CLOTHING => {
-                    if !grid.outfit_service() {
-                        return Err(inventory::NO_OUTFIT_SERVICE.to_string());
-                    }
-                    let allowed = self.limits(&*grid).unwear(item.subtype());
-                    allowed.map_err(|refusal| self.refused(refusal))?;
-                    crate::info!("{}: taking off {}", self.origin.tag(), item.show());
-                    let what = What::TakeOff(Clothes::Item(item));
-                    self.start(grid, what, Then::Outfit { put_on: false }, command, reply, deadline)
-                }
-                other => Err(format!(
-                    "{} is {}, which is neither attached nor worn",
-                    item.show(),
-                    inventory::type_phrase(other)
-                )),
-            },
-            (Then::DetachPoint { point, items }, Outcome::Items(found)) => {
-                // What is on the point may have changed while the grid was asked.
-                let attached = grid.attached();
-                let still: Vec<Uuid> = items.into_iter().filter(|item| attached.contains(&(*item, point))).collect();
-                if still.is_empty() {
-                    return Err(format!("nothing is attached to {}", inventory::point_name(point)));
-                }
-                // An item the inventory did not describe goes by its id.
-                let described = |id: Uuid| {
-                    let described = found.iter().find(|item| item.id == id).cloned();
-                    described.unwrap_or(Item { id, ..Item::default() })
-                };
-                // What a restriction holds on the point stays there.
-                let (mut free, mut held) = (Vec::new(), Vec::new());
-                for id in still {
-                    match self.limits(&*grid).detach(point, &grid.attachment_prims(id)) {
-                        Ok(()) => free.push(id),
-                        Err(refusal) => held.push((described(id), refusal)),
-                    }
-                }
-                let kept = held.first().map(|(_, refusal)| {
-                    let stayed: Vec<Item> = held.iter().map(|(item, _)| item.clone()).collect();
-                    format!("{} stayed on: {}", names(&stayed), self.refused(refusal.clone()))
-                });
-                if free.is_empty() {
-                    return Err(kept.unwrap_or_default());
-                }
-                let mut waiting = Vec::new();
-                for id in free {
-                    grid.detach(id, now)?;
-                    waiting.push(described(id));
-                }
-                crate::info!(
-                    "{}: detaching {} from {}",
-                    self.origin.tag(),
-                    names(&waiting),
-                    inventory::point_name(point)
-                );
-                self.detaching.push(Detaching {
-                    origin: self.origin,
-                    reply: reply.clone(),
-                    waiting,
-                    gone: Vec::new(),
-                    stuck: Vec::new(),
-                    kept,
-                });
-                Ok(Done::Parked)
-            }
-            (Then::Anim { start, .. }, Outcome::Found(item)) => {
-                let animation = asset_of(&item, inventory::ASSET_ANIMATION, "an animation")?;
-                grid.animate(animation, start, now)?;
-                let text = match start {
-                    true => format!("playing {}", item.show()),
-                    false => format!("stopped {}", item.show()),
-                };
-                crate::info!("control: {text}");
-                Ok(Done::Answer(Some(text)))
-            }
-            (Then::Landmark { .. }, Outcome::Found(item)) => {
-                // A nil asset would ask the simulator to take the avatar
-                // home: `asset_of` gives none.
-                let landmark = asset_of(&item, inventory::ASSET_LANDMARK, "a landmark")?;
-                let allowed = self.limits(&*grid).landmark(grid.sitting());
-                allowed.map_err(|refusal| self.refused(refusal))?;
-                grid.teleport_landmark(landmark, now)?;
-                self.moved(MoveKind::Tp, None, None);
-                crate::info!("{}: teleporting to the landmark {}", self.origin.tag(), item.show());
-                self.wait_teleport(self.origin, reply.clone());
-                Ok(Done::Parked)
-            }
-            (Then::Sound { .. }, Outcome::Found(item)) => {
-                let sound = asset_of(&item, inventory::ASSET_SOUND, "a sound")?;
-                grid.play_sound(sound, now)?;
-                let text = format!("played {}", item.show());
-                crate::info!("control: {text}");
-                Ok(Done::Answer(Some(text)))
-            }
-            (Then::Outfit { put_on }, Outcome::Outfit(items)) => {
-                let text = match put_on {
-                    true => {
-                        let kinds: Vec<String> = items.iter().map(|item| inventory::kind_name(item.subtype())).collect();
-                        format!("wearing {} ({})", names(&items), kinds.join(", "))
-                    }
-                    false => format!("took off {}", names(&items)),
-                };
-                crate::info!("{}: {text}", self.origin.tag());
-                Ok(Done::Answer(Some(text)))
-            }
-            (then, outcome) => Err(format!("the inventory answered {outcome:?} where {then:?} was expected")),
+        if let Some(wait) = self.jobs.remove(&id) {
+            // The command goes on in the drive that follows.
+            let _ = wait.end.send(JobAnswer::Answered(result));
         }
     }
 
-    /// Attaches an item the inventory has described: to `point`, or where
-    /// the simulator puts it, which is where it was last.
-    fn attach<G: Grid>(
+    /// Attaches an item the inventory has described, for a command of
+    /// `origin`: to `point`, or where the simulator puts it, which is
+    /// where it was last. Gives the wait for the object to show.
+    fn attach(
         &mut self,
+        origin: Origin,
         item: Item,
         point: Option<u8>,
-        command: &'static str,
-        reply: &Sender<Response>,
-        grid: &mut G,
+        grid: &mut (dyn Grid + '_),
         now: Instant,
-    ) -> Result<Done, String> {
+    ) -> Result<rt::Receiver<Shown>, String> {
         if item.asset_type != inventory::ASSET_OBJECT {
             return Err(format!(
                 "{} is {}, not an object",
@@ -2388,8 +2311,8 @@ impl Commands {
         }
         // Without a point named, the object goes where it was last.
         let goes_to = point.or(Some(item.subtype()).filter(|last| *last != 0));
-        let allowed = self.limits(&*grid).attach(goes_to);
-        allowed.map_err(|refusal| self.refused(refusal))?;
+        let allowed = origin.limits(grid.restrictions()).attach(goes_to);
+        allowed.map_err(|refusal| origin.refused(refusal))?;
         grid.attach(&item, point.unwrap_or(0), now)?;
         let place = point.map_or("the point it was last on".to_string(), inventory::point_name);
         crate::info!("control: attaching {} to {place}", item.show());
@@ -2401,20 +2324,43 @@ impl Commands {
             .partition(|earlier| earlier.item.id == item.id);
         self.attaching = others;
         for earlier in same {
-            refuse(
-                CONTROL,
-                earlier.command,
-                &earlier.reply,
-                "superseded by a newer attach of the same item".to_string(),
-            );
+            let _ = earlier.end.send(Shown::Superseded);
         }
-        self.attaching.push(Attaching {
-            command,
-            item,
-            reply: reply.clone(),
-            alert: None,
-        });
-        Ok(Done::Parked)
+        let (end, wait) = rt::oneshot();
+        self.attaching.push(AttachWait { item, alert: None, end });
+        Ok(wait)
+    }
+
+    /// `wear` once its item is found: an object is attached as `attach`
+    /// attaches one without a body part; clothing and body parts are put
+    /// on by a second job, with the command's deadline.
+    fn put_on(
+        &mut self,
+        origin: Origin,
+        item: Item,
+        deadline: Instant,
+        grid: Option<&mut (dyn Grid + '_)>,
+        now: Instant,
+    ) -> Result<Wearing, String> {
+        let grid = grid.ok_or(NOT_CONNECTED)?;
+        match item.asset_type {
+            inventory::ASSET_OBJECT => self.attach(origin, item, None, grid, now).map(Wearing::Object),
+            inventory::ASSET_CLOTHING | inventory::ASSET_BODY_PART => {
+                if !grid.outfit_service() {
+                    return Err(inventory::NO_OUTFIT_SERVICE.to_string());
+                }
+                let replaces = item.asset_type == inventory::ASSET_BODY_PART;
+                let allowed = origin.limits(grid.restrictions()).wear(item.subtype(), replaces);
+                allowed.map_err(|refusal| origin.refused(refusal))?;
+                crate::info!("control: wearing {}", item.show());
+                self.ask_inventory(grid, What::Wear(item), deadline).map(Wearing::Outfit)
+            }
+            other => Err(format!(
+                "{} is {}, which cannot be worn",
+                item.show(),
+                inventory::type_phrase(other)
+            )),
+        }
     }
 
     /// Asks for a change to the Current Outfit folder that nobody waits
@@ -2436,7 +2382,7 @@ impl Commands {
     /// The simulator shows the object of `item` on the avatar. Returns
     /// whether the bot asked for it, by a command or to restore it; the
     /// log then has its line already.
-    pub fn attached<G: Grid>(&mut self, item: Uuid, point: u8, grid: Option<&mut G>, now: Instant) -> bool {
+    pub fn attached<G: Grid>(&mut self, item: Uuid, point: u8, mut grid: Option<&mut G>, now: Instant) -> bool {
         let (done, attaching): (Vec<_>, Vec<_>) = std::mem::take(&mut self.attaching).into_iter().partition(|a| a.item.id == item);
         self.attaching = attaching;
         let Some(attach) = done.into_iter().next() else {
@@ -2456,9 +2402,9 @@ impl Commands {
             }
             return false;
         };
-        let text = format!("{} is attached to {}", attach.item.show(), inventory::point_name(point));
-        crate::info!("control: {text}");
-        let _ = attach.reply.send(Response::Ok(Some(text)));
+        let _ = attach.end.send(Shown::On(point));
+        // The command is answered before the folder is brought up to date.
+        self.run(grid.as_deref_mut(), now);
         let what = format!("adding {}", attach.item.show());
         self.note(grid, What::Link(attach.item), what, now);
         true
@@ -2485,16 +2431,9 @@ impl Commands {
             self.gave_up.push(attach.item.clone());
         }
         for attach in failed {
-            let mut reason = format!(
-                "the simulator did not attach {} within {} s",
-                attach.item.show(),
-                ATTACH_LIMIT.as_secs()
-            );
-            if let Some(alert) = attach.alert {
-                reason.push_str(&format!("; it said: {alert}"));
-            }
-            refuse(CONTROL, attach.command, &attach.reply, reason);
+            let _ = attach.end.send(Shown::NotInTime(attach.alert));
         }
+        self.drive(None, None);
     }
 
     /// The simulator sent text for the user to read: it may be why an
@@ -2507,7 +2446,7 @@ impl Commands {
 
     /// The object of `item` is gone from the avatar. Returns whether a
     /// command of the bot's took it off.
-    pub fn detached<G: Grid>(&mut self, item: Uuid, grid: Option<&mut G>, now: Instant) -> bool {
+    pub fn detached<G: Grid>(&mut self, item: Uuid, mut grid: Option<&mut G>, now: Instant) -> bool {
         let mut ours = None;
         for detach in &mut self.detaching {
             if let Some(index) = detach.waiting.iter().position(|waiting| waiting.id == item) {
@@ -2518,6 +2457,8 @@ impl Commands {
             }
         }
         self.settle_detaches();
+        // The commands are answered before the folder is brought up to date.
+        self.run(grid.as_deref_mut(), now);
         match ours {
             Some(shown) => {
                 self.note(grid, What::Unlink(item), format!("removing {shown}"), now);
@@ -2535,40 +2476,20 @@ impl Commands {
             }
         }
         self.settle_detaches();
+        self.drive(None, None);
     }
 
-    /// Answers the `detach` commands that have nothing left to wait for.
+    /// Ends the waits of the `detach` commands that have nothing left to
+    /// wait for.
     fn settle_detaches(&mut self) {
         let (settled, detaching): (Vec<_>, Vec<_>) = std::mem::take(&mut self.detaching).into_iter().partition(|d| d.waiting.is_empty());
         self.detaching = detaching;
         for detach in settled {
-            // What a restriction kept on is the operator's to know; a
-            // force command has done what it could.
-            let kept = detach.kept.filter(|_| detach.origin.is_operator());
-            if detach.stuck.is_empty() {
-                match kept {
-                    Some(kept) => {
-                        let reason = format!("detached {}; {kept}", names(&detach.gone));
-                        refuse(detach.origin.tag(), "detach", &detach.reply, reason);
-                    }
-                    None => {
-                        let _ = detach.reply.send(Response::Ok(Some(format!("detached {}", names(&detach.gone)))));
-                    }
-                }
-                continue;
-            }
-            let mut reason = format!(
-                "the simulator did not detach {} within {} s",
-                names(&detach.stuck),
-                DETACH_LIMIT.as_secs()
-            );
-            if !detach.gone.is_empty() {
-                reason.push_str(&format!("; detached {}", names(&detach.gone)));
-            }
-            if let Some(kept) = kept {
-                reason.push_str(&format!("; {kept}"));
-            }
-            refuse(detach.origin.tag(), "detach", &detach.reply, reason);
+            let gone = Gone::Settled {
+                gone: detach.gone,
+                stuck: detach.stuck,
+            };
+            let _ = detach.end.send(gone);
         }
     }
 
@@ -2672,9 +2593,9 @@ impl Commands {
     }
 
     fn fail_jobs(&mut self, reason: &str) {
-        for (_, pending) in std::mem::take(&mut self.jobs) {
-            refuse(pending.origin.tag(), pending.command, &pending.reply, reason.to_string());
-        }
+        self.end_jobs(|_| Some(JobAnswer::Dropped(reason.to_string())));
+        // Refused here, before the requests being filed, as ever.
+        self.drive(None, None);
         self.notes.clear();
         // A request on its way to being answered waits again.
         for (_, filing) in std::mem::take(&mut self.filing) {
@@ -2915,17 +2836,9 @@ impl Commands {
         self.end_lookups(|wait| (now >= wait.deadline).then_some(NameEnd::TimedOut));
         self.drive(None, Some(now));
         // The worker answers by the deadline; this is for one that does not.
-        let late: Vec<u64> = self
-            .jobs
-            .iter()
-            .filter(|(_, job)| now >= job.deadline + JOB_GRACE)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in late {
-            if let Some(job) = self.jobs.remove(&id) {
-                refuse(job.origin.tag(), job.command, &job.reply, job.then.failure(Failed::TimedOut));
-            }
-        }
+        self.end_jobs(|wait| (now >= wait.deadline + JOB_GRACE).then_some(JobAnswer::GivenUp));
+        // Refused here, before the requests being filed, as ever.
+        self.drive(None, Some(now));
         let late: Vec<u64> = self
             .filing
             .iter()
@@ -2986,11 +2899,14 @@ impl Commands {
         self.scan_poll = None;
         self.owner_lookups.clear();
         for attach in std::mem::take(&mut self.attaching) {
-            refuse(CONTROL, attach.command, &attach.reply, "the session was lost".to_string());
+            let _ = attach.end.send(Shown::Lost);
         }
+        // Refused here, before the detaches, as ever.
+        self.drive(None, None);
         for detach in std::mem::take(&mut self.detaching) {
-            refuse(detach.origin.tag(), "detach", &detach.reply, "the session was lost".to_string());
+            let _ = detach.end.send(Gone::Lost);
         }
+        self.drive(None, None);
         // The next login compares anew, and owes this one's attaches nothing.
         self.restore = Restore::Idle;
         self.restoring.clear();
@@ -3012,7 +2928,7 @@ impl Commands {
     /// When `tick` next has something to do.
     pub fn next_deadline(&self) -> Option<Instant> {
         let lookups = self.lookups.iter().map(|wait| wait.deadline);
-        let jobs = self.jobs.values().map(|job| job.deadline + JOB_GRACE);
+        let jobs = self.jobs.values().map(|wait| wait.deadline + JOB_GRACE);
         let filing = self.filing.values().map(|filing| filing.deadline + JOB_GRACE);
         let folders = self.folders.values().map(|wait| wait.deadline + JOB_GRACE);
         let undecided = self.undecided.iter().map(|waiting| waiting.deadline);
@@ -3842,7 +3758,7 @@ fn no_folder(failed: Failed) -> String {
 }
 
 /// The answer to `inventory`: the listing, or nothing when it is empty.
-fn list<G: Grid>(args: &ListArgs, entries: &[Entry], grid: &G) -> Option<String> {
+fn list<G: Grid + ?Sized>(args: &ListArgs, entries: &[Entry], grid: &G) -> Option<String> {
     let attached: HashMap<Uuid, u8> = grid.attached().into_iter().collect();
     let (text, count) = inventory::listing(entries, &attached, args.attached);
     let mut filters = String::new();
@@ -4161,6 +4077,398 @@ async fn addfriend(cx: rt::Cx<ForCommands>, origin: Origin, to: String, text: St
         }
     })
     .await;
+}
+
+/// The worker's answer to the job a command of `origin` waits for on
+/// `wait`, which `asked` says what about. A wait that ends without one
+/// refuses the command and gives `None`: the worker's own failure as a
+/// refusal of `origin` is written, the others with the line of whose
+/// command it is.
+async fn answer_of(
+    wait: rt::Receiver<JobAnswer>,
+    asked: Asked,
+    origin: Origin,
+    command: &'static str,
+    reply: &Sender<Response>,
+) -> Option<Outcome> {
+    let reason = match wait.await? {
+        JobAnswer::Answered(Ok(outcome)) => return Some(outcome),
+        JobAnswer::Answered(Err(failed)) => {
+            refuse_from(origin, command, reply, asked.failure(failed));
+            return None;
+        }
+        JobAnswer::GivenUp => asked.failure(Failed::TimedOut),
+        JobAnswer::Dropped(reason) => reason,
+    };
+    refuse(origin.tag(), command, reply, reason);
+    None
+}
+
+/// Why a command is refused whose job the worker answered with something
+/// else than `expected`.
+fn unexpected(outcome: &Outcome, expected: &str) -> String {
+    format!("the inventory answered {outcome:?} where {expected} was expected")
+}
+
+/// The item a command of `origin` names as `given`, looked up as
+/// `lookup` with the command's `deadline`; `None` once the command has
+/// been refused on the way.
+async fn item(
+    cx: &rt::Cx<ForCommands>,
+    (origin, command): (Origin, &'static str),
+    given: String,
+    lookup: Ref,
+    deadline: Instant,
+    reply: &Sender<Response>,
+) -> Option<Item> {
+    let refused = reply.clone();
+    let wait = cx
+        .with(move |lent| {
+            let asked = lent.commands.ask_item(lookup, lent.grid.as_deref_mut(), deadline);
+            asked.map_err(|reason| refuse_from(origin, command, &refused, reason)).ok()
+        })
+        .await?;
+    match answer_of(wait, Asked::Item(given), origin, command, reply).await? {
+        Outcome::Found(item) => Some(item),
+        outcome => {
+            refuse_from(origin, command, reply, unexpected(&outcome, "an item"));
+            None
+        }
+    }
+}
+
+/// `item` for an item as the command names it, read first.
+async fn named_item(
+    cx: &rt::Cx<ForCommands>,
+    (origin, command): (Origin, &'static str),
+    given: String,
+    deadline: Instant,
+    reply: &Sender<Response>,
+) -> Option<Item> {
+    match inventory::parse_ref(&given) {
+        Ok(lookup) => item(cx, (origin, command), given, lookup, deadline, reply).await,
+        Err(reason) => {
+            refuse_from(origin, command, reply, reason);
+            None
+        }
+    }
+}
+
+/// `inventory [-a] [-n] [<folder>]`: the arguments, the restriction and
+/// the job; then the listing.
+async fn inventory(cx: rt::Cx<ForCommands>, origin: Origin, args: Vec<String>, reply: Sender<Response>) {
+    let refused = reply.clone();
+    let asked = cx
+        .with(move |lent| {
+            let asked = lent.commands.ask_listing(origin, &args, lent.grid.as_deref_mut(), lent.now);
+            asked.map_err(|reason| refuse_from(origin, "inventory", &refused, reason)).ok()
+        })
+        .await;
+    let Some((args, wait)) = asked else {
+        return;
+    };
+    let Some(outcome) = answer_of(wait, Asked::Listing, origin, "inventory", &reply).await else {
+        return;
+    };
+    cx.with(move |lent| {
+        let done = match (lent.grid.as_deref(), outcome) {
+            (None, _) => Err(NOT_CONNECTED.to_string()),
+            (Some(grid), Outcome::Listed(entries)) => Ok(Done::Answer(list(&args, &entries, grid))),
+            (Some(_), outcome) => Err(unexpected(&outcome, "a listing")),
+        };
+        finish(origin, "inventory", done, &reply);
+    })
+    .await;
+}
+
+/// `anim play` or `anim stop`: the item; then the animation's asset, the
+/// call to the simulator and the answer.
+async fn anim(cx: rt::Cx<ForCommands>, origin: Origin, given: String, start: bool, reply: Sender<Response>) {
+    let command = match start {
+        true => "anim play",
+        false => "anim stop",
+    };
+    let deadline = cx.now() + inventory::LIMIT;
+    let Some(item) = named_item(&cx, (origin, command), given, deadline, &reply).await else {
+        return;
+    };
+    cx.with(move |lent| {
+        let done = animate(lent.grid.as_deref_mut(), &item, start, lent.now);
+        finish(origin, command, done, &reply);
+    })
+    .await;
+}
+
+/// `anim` once its item is found.
+fn animate(grid: Option<&mut (dyn Grid + '_)>, item: &Item, start: bool, now: Instant) -> Result<Done, String> {
+    let grid = grid.ok_or(NOT_CONNECTED)?;
+    let animation = asset_of(item, inventory::ASSET_ANIMATION, "an animation")?;
+    grid.animate(animation, start, now)?;
+    let text = match start {
+        true => format!("playing {}", item.show()),
+        false => format!("stopped {}", item.show()),
+    };
+    crate::info!("control: {text}");
+    Ok(Done::Answer(Some(text)))
+}
+
+/// `sound`: the item; then the sound's asset, the call to the simulator
+/// and the answer.
+async fn sound(cx: rt::Cx<ForCommands>, origin: Origin, given: String, reply: Sender<Response>) {
+    let deadline = cx.now() + inventory::LIMIT;
+    let Some(item) = named_item(&cx, (origin, "sound"), given, deadline, &reply).await else {
+        return;
+    };
+    cx.with(move |lent| {
+        let done = play(lent.grid.as_deref_mut(), &item, lent.now);
+        finish(origin, "sound", done, &reply);
+    })
+    .await;
+}
+
+/// `sound` once its item is found.
+fn play(grid: Option<&mut (dyn Grid + '_)>, item: &Item, now: Instant) -> Result<Done, String> {
+    let grid = grid.ok_or(NOT_CONNECTED)?;
+    let sound = asset_of(item, inventory::ASSET_SOUND, "a sound")?;
+    grid.play_sound(sound, now)?;
+    let text = format!("played {}", item.show());
+    crate::info!("control: {text}");
+    Ok(Done::Answer(Some(text)))
+}
+
+/// `tplm`: the landmark; then the teleport and its slot; then the end of
+/// the teleport, as `tp` ends.
+async fn tplm(cx: rt::Cx<ForCommands>, origin: Origin, given: String, reply: Sender<Response>) {
+    let deadline = cx.now() + inventory::LIMIT;
+    let Some(item) = named_item(&cx, (origin, "tplm"), given, deadline, &reply).await else {
+        return;
+    };
+    let refused = reply.clone();
+    let started = cx
+        .with(move |lent| {
+            let started = lent.commands.start_landmark(origin, &item, lent.grid.as_deref_mut(), lent.now);
+            started.map_err(|reason| refuse_from(origin, "tplm", &refused, reason)).ok()
+        })
+        .await;
+    if let Some(end) = started {
+        teleport_ended(end, origin, reply).await;
+    }
+}
+
+/// `attach <item> [<body part>]`: the body part, read first, and the
+/// item; then the attach; then the wait for the object to show.
+async fn attach(cx: rt::Cx<ForCommands>, origin: Origin, given: String, part: Option<String>, reply: Sender<Response>) {
+    let point = part.map(|part| {
+        inventory::parse_point(&part).ok_or_else(|| {
+            format!("\"{part}\" is not an attachment point; give a name such as `Left Hand` or `HUD Center`, or a number from 1 to 127")
+        })
+    });
+    let point = match point.transpose() {
+        Ok(point) => point,
+        Err(reason) => return refuse_from(origin, "attach", &reply, reason),
+    };
+    let deadline = cx.now() + inventory::LIMIT;
+    let Some(item) = named_item(&cx, (origin, "attach"), given, deadline, &reply).await else {
+        return;
+    };
+    let shown = item.clone();
+    let refused = reply.clone();
+    let wait = cx
+        .with(move |lent| {
+            let grid = lent.grid.as_deref_mut().ok_or(NOT_CONNECTED.to_string());
+            let started = grid.and_then(|grid| lent.commands.attach(origin, item, point, grid, lent.now));
+            started.map_err(|reason| refuse_from(origin, "attach", &refused, reason)).ok()
+        })
+        .await;
+    if let Some(wait) = wait {
+        attach_ended(wait, &shown, "attach", reply).await;
+    }
+}
+
+/// `wear <item>`: the item; then, for an object, what `attach` does
+/// without a body part, and for clothing or a body part the checks and a
+/// second job with the command's deadline.
+async fn wear(cx: rt::Cx<ForCommands>, origin: Origin, given: String, reply: Sender<Response>) {
+    let deadline = cx.now() + inventory::LIMIT;
+    let Some(item) = named_item(&cx, (origin, "wear"), given, deadline, &reply).await else {
+        return;
+    };
+    let shown = item.clone();
+    let refused = reply.clone();
+    let wearing = cx
+        .with(move |lent| {
+            let wearing = lent.commands.put_on(origin, item, deadline, lent.grid.as_deref_mut(), lent.now);
+            wearing.map_err(|reason| refuse_from(origin, "wear", &refused, reason)).ok()
+        })
+        .await;
+    match wearing {
+        Some(Wearing::Object(wait)) => attach_ended(wait, &shown, "wear", reply).await,
+        Some(Wearing::Outfit(wait)) => outfit_changed(&cx, wait, (origin, "wear"), true, reply).await,
+        None => {}
+    }
+}
+
+/// Answers an `attach` or a `wear` of `item` once its object shows, or
+/// refuses it, as the operator's whoever gave it.
+async fn attach_ended(wait: rt::Receiver<Shown>, item: &Item, command: &'static str, reply: Sender<Response>) {
+    let reason = match wait.await {
+        Some(Shown::On(point)) => {
+            let text = format!("{} is attached to {}", item.show(), inventory::point_name(point));
+            crate::info!("control: {text}");
+            let _ = reply.send(Response::Ok(Some(text)));
+            return;
+        }
+        Some(Shown::NotInTime(alert)) => {
+            let mut reason = format!("the simulator did not attach {} within {} s", item.show(), ATTACH_LIMIT.as_secs());
+            if let Some(alert) = alert {
+                reason.push_str(&format!("; it said: {alert}"));
+            }
+            reason
+        }
+        Some(Shown::Superseded) => "superseded by a newer attach of the same item".to_string(),
+        Some(Shown::Lost) => "the session was lost".to_string(),
+        None => return,
+    };
+    refuse(CONTROL, command, &reply, reason);
+}
+
+/// Answers a command that changes the outfit once the worker has: with
+/// what it put on, or took off.
+async fn outfit_changed(
+    cx: &rt::Cx<ForCommands>,
+    wait: rt::Receiver<JobAnswer>,
+    (origin, command): (Origin, &'static str),
+    put_on: bool,
+    reply: Sender<Response>,
+) {
+    let Some(outcome) = answer_of(wait, Asked::Outfit, origin, command, &reply).await else {
+        return;
+    };
+    cx.with(move |lent| {
+        let done = match (lent.grid.is_some(), outcome) {
+            (false, _) => Err(NOT_CONNECTED.to_string()),
+            (true, Outcome::Outfit(items)) => {
+                let text = match put_on {
+                    true => {
+                        let kinds: Vec<String> = items.iter().map(|item| inventory::kind_name(item.subtype())).collect();
+                        format!("wearing {} ({})", names(&items), kinds.join(", "))
+                    }
+                    false => format!("took off {}", names(&items)),
+                };
+                crate::info!("{}: {text}", origin.tag());
+                Ok(Done::Answer(Some(text)))
+            }
+            (true, outcome) => Err(unexpected(&outcome, "an outfit")),
+        };
+        finish(origin, command, done, &reply);
+    })
+    .await;
+}
+
+/// `detach <what>`, or `unwear`: by what it names. An item: the job,
+/// then the detach of an object and the wait for it to go, or the second
+/// job for a piece of clothing. A point: what is on it and the job for
+/// their names, then the detach of what no restriction holds and the wait
+/// for those to go. A kind of clothing: the checks and the job.
+async fn detach(cx: rt::Cx<ForCommands>, origin: Origin, what: String, reply: Sender<Response>) {
+    let deadline = cx.now() + inventory::LIMIT;
+    let removal = match inventory::parse_removal(&what) {
+        Ok(removal) => removal,
+        Err(reason) => return refuse_from(origin, "detach", &reply, reason),
+    };
+    let refused = reply.clone();
+    let refuses = move |reason| refuse_from(origin, "detach", &refused, reason);
+    match removal {
+        Removal::Item(lookup) => {
+            let Some(item) = item(&cx, (origin, "detach"), what, lookup, deadline, &reply).await else {
+                return;
+            };
+            let removing = cx
+                .with(move |lent| {
+                    let removing = lent.commands.take_off(origin, item, deadline, lent.grid.as_deref_mut(), lent.now);
+                    removing.map_err(refuses).ok()
+                })
+                .await;
+            match removing {
+                Some(Removing::Object(wait)) => detach_ended(wait, origin, None, reply).await,
+                Some(Removing::Outfit(wait)) => outfit_changed(&cx, wait, (origin, "detach"), false, reply).await,
+                None => {}
+            }
+        }
+        Removal::Point(point) => {
+            let refuses_too = refuses.clone();
+            let asked = cx
+                .with(move |lent| {
+                    let asked = lent.commands.ask_point(point, lent.grid.as_deref_mut(), deadline);
+                    asked.map_err(refuses_too).ok()
+                })
+                .await;
+            let Some((items, wait)) = asked else {
+                return;
+            };
+            let Some(outcome) = answer_of(wait, Asked::Point(point), origin, "detach", &reply).await else {
+                return;
+            };
+            let going = cx
+                .with(move |lent| {
+                    let going = match (lent.grid.as_deref_mut(), outcome) {
+                        (None, _) => Err(NOT_CONNECTED.to_string()),
+                        (Some(grid), Outcome::Items(found)) => lent.commands.detach_point(origin, point, items, &found, grid, lent.now),
+                        (Some(_), outcome) => Err(unexpected(&outcome, "the items on a point")),
+                    };
+                    going.map_err(refuses).ok()
+                })
+                .await;
+            if let Some((wait, kept)) = going {
+                detach_ended(wait, origin, kept, reply).await;
+            }
+        }
+        Removal::Kind(kind) => {
+            let asked = cx
+                .with(move |lent| {
+                    let asked = lent.commands.ask_take_off(origin, kind, lent.grid.as_deref_mut(), deadline);
+                    asked.map_err(refuses).ok()
+                })
+                .await;
+            if let Some(wait) = asked {
+                outfit_changed(&cx, wait, (origin, "detach"), false, reply).await;
+            }
+        }
+    }
+}
+
+/// Answers a `detach` of `origin` once nothing is left to wait for,
+/// naming the objects in the order they went; `kept` is what a
+/// restriction kept on the point.
+async fn detach_ended(wait: rt::Receiver<Gone>, origin: Origin, kept: Option<String>, reply: Sender<Response>) {
+    let (gone, stuck) = match wait.await {
+        Some(Gone::Settled { gone, stuck }) => (gone, stuck),
+        Some(Gone::Lost) => return refuse(origin.tag(), "detach", &reply, "the session was lost".to_string()),
+        None => return,
+    };
+    // What a restriction kept on is the operator's to know; a force
+    // command has done what it could.
+    let kept = kept.filter(|_| origin.is_operator());
+    if stuck.is_empty() {
+        match kept {
+            Some(kept) => {
+                let reason = format!("detached {}; {kept}", names(&gone));
+                refuse(origin.tag(), "detach", &reply, reason);
+            }
+            None => {
+                let _ = reply.send(Response::Ok(Some(format!("detached {}", names(&gone)))));
+            }
+        }
+        return;
+    }
+    let mut reason = format!("the simulator did not detach {} within {} s", names(&stuck), DETACH_LIMIT.as_secs());
+    if !gone.is_empty() {
+        reason.push_str(&format!("; detached {}", names(&gone)));
+    }
+    if let Some(kept) = kept {
+        reason.push_str(&format!("; {kept}"));
+    }
+    refuse(origin.tag(), "detach", &reply, reason);
 }
 
 /// Answers a command that has come to an end.
@@ -10479,6 +10787,725 @@ mod tests {
         assert_eq!(answered_once(addfriend), Response::Ok(Some(format!("offered {who} friendship"))));
         assert!(matches!(answered_once(profile), Response::Ok(Some(text)) if text.contains("\nname: Jane Doe\n")));
         assert!(matches!(answered_once(invite), Response::Ok(Some(text)) if text.starts_with(&format!("invited {who} into"))));
+        assert!(rig.nothing_waits());
+        assert_eq!(rig.commands.next_deadline(), None);
+    }
+
+    // ------------------------------------- the commands that ask the inventory
+
+    impl Rig {
+        /// Gives `request` as a command of `origin`.
+        fn command_of(&mut self, origin: Origin, request: Request) -> Receiver<Response> {
+            let (reply, answer) = mpsc::channel();
+            self.commands.handle_from(origin, request, reply, Some(&mut self.grid), self.now);
+            answer
+        }
+    }
+
+    /// A wait of a command for an inventory job: how the command is given
+    /// and brought to it, and what the worker would answer.
+    struct JobWait {
+        /// The command its refusal line names.
+        command: &'static str,
+        /// Gives the command and brings it to its wait: one job is then
+        /// handed to the grid, and nothing else is.
+        begin: fn(&mut Rig) -> Receiver<Response>,
+        /// An answer of the worker that the command would go on with.
+        answer: Outcome,
+        /// The answer when the worker, or the bot, gives up on the job.
+        timed_out: String,
+    }
+
+    fn lookup_timed_out(given: &str) -> String {
+        format!("the grid did not answer the lookup of \"{given}\" within 50 s")
+    }
+
+    const OUTFIT_TIMED_OUT: &str = "the grid did not answer within 50 s; the avatar's outfit may or may not have changed";
+
+    /// How a wait for an inventory job ends without the command going on.
+    #[derive(Debug, Clone, Copy)]
+    enum JobEnd {
+        /// The worker gives a reason.
+        Reason,
+        /// The worker says the time ran out.
+        TimedOut,
+        /// The worker does not answer, and is given up on.
+        GivenUp,
+        SimulatorChanged,
+        Lost,
+        /// The answer comes while the avatar is in no region.
+        NoRegion,
+    }
+
+    const JOB_ENDS: [JobEnd; 6] = [
+        JobEnd::Reason,
+        JobEnd::TimedOut,
+        JobEnd::GivenUp,
+        JobEnd::SimulatorChanged,
+        JobEnd::Lost,
+        JobEnd::NoRegion,
+    ];
+
+    impl Rig {
+        /// Ends the wait for job `id` as `end` says, whose answer would be
+        /// `answer`; gives the reason the command is refused for. Checks
+        /// that `tick` gives up on the worker `JOB_GRACE` after
+        /// `deadline` and not before.
+        fn end_job(&mut self, id: u64, end: JobEnd, answer: &Outcome, deadline: Instant, refused: &Receiver<Response>) -> Option<String> {
+            match end {
+                JobEnd::Reason => {
+                    self.answer(id, Err(Failed::Reason("the grid said no".into())));
+                    Some("the grid said no".to_string())
+                }
+                JobEnd::TimedOut => {
+                    self.answer(id, Err(Failed::TimedOut));
+                    None
+                }
+                JobEnd::GivenUp => {
+                    self.commands.tick(deadline + JOB_GRACE - Duration::from_millis(1));
+                    not_answered(refused);
+                    self.commands.tick(deadline + JOB_GRACE);
+                    None
+                }
+                JobEnd::SimulatorChanged => {
+                    self.commands.simulator_changed();
+                    Some("the avatar changed simulator while the inventory was being read".to_string())
+                }
+                JobEnd::Lost => {
+                    self.commands.session_lost();
+                    Some("the session was lost".to_string())
+                }
+                JobEnd::NoRegion => {
+                    self.commands
+                        .inventory_answer(id, Ok(answer.clone()), None::<&mut FakeGrid>, self.now);
+                    Some(NOT_CONNECTED.to_string())
+                }
+            }
+        }
+    }
+
+    /// Brings the command of `wait` to its job and ends the wait each way
+    /// it can end: the command is refused with the text for that, the
+    /// log has its line, nothing is asked of the simulator, nothing waits,
+    /// and an answer of the worker that comes later is nobody's.
+    fn refused_at_its_job(wait: JobWait) {
+        for end in JOB_ENDS {
+            let mut rig = Rig::new();
+            let answer = (wait.begin)(&mut rig);
+            assert_eq!(rig.calls(), [], "{} {end:?}", wait.command);
+            take_refusals();
+            let (id, _) = rig.job();
+            not_answered(&answer);
+            let deadline = rig.now + inventory::LIMIT;
+            assert_eq!(rig.commands.next_deadline(), Some(deadline + JOB_GRACE), "{} {end:?}", wait.command);
+            let reason = rig.end_job(id, end, &wait.answer, deadline, &answer);
+            let reason = reason.unwrap_or_else(|| wait.timed_out.clone());
+            assert_eq!(error(&answer), reason, "{} {end:?}", wait.command);
+            let line = format!("control: {} refused: {reason}", wait.command);
+            assert_eq!(take_refusals(), [line], "{end:?}");
+            assert_eq!(rig.calls(), [], "{} {end:?}", wait.command);
+            assert_eq!(rig.commands.next_deadline(), None, "{} {end:?}", wait.command);
+            rig.answer(id, Ok(wait.answer.clone()));
+            assert!(answer.try_recv().is_err(), "{} {end:?}", wait.command);
+            assert_eq!((rig.calls(), rig.grid.jobs.len()), (vec![], 0), "{} {end:?}", wait.command);
+            assert_eq!(take_refusals(), [] as [String; 0], "{} {end:?}", wait.command);
+            assert!(!rig.commands.take_manual(), "{} {end:?}", wait.command);
+        }
+    }
+
+    #[test]
+    fn inventory_is_refused_however_its_job_ends() {
+        refused_at_its_job(JobWait {
+            command: "inventory",
+            begin: |rig| rig.inventory(&[]),
+            answer: Outcome::Listed(vec![entry(&radio(), "Objects/Radio")]),
+            timed_out: "the listing took longer than 50 s; name a folder to list less of the inventory".to_string(),
+        });
+    }
+
+    #[test]
+    fn attach_is_refused_however_its_job_ends() {
+        refused_at_its_job(JobWait {
+            command: "attach",
+            begin: |rig| {
+                let request = rig.attach("Objects/Radio", Some("Left Hand"));
+                rig.command(request)
+            },
+            answer: Outcome::Found(radio()),
+            timed_out: lookup_timed_out("Objects/Radio"),
+        });
+    }
+
+    #[test]
+    fn wear_is_refused_however_its_job_ends() {
+        refused_at_its_job(JobWait {
+            command: "wear",
+            begin: |rig| rig.command(Request::Wear("Objects/Hat".into())),
+            answer: Outcome::Found(hat()),
+            timed_out: lookup_timed_out("Objects/Hat"),
+        });
+    }
+
+    #[test]
+    fn detach_of_an_item_is_refused_however_its_job_ends() {
+        refused_at_its_job(JobWait {
+            command: "detach",
+            begin: |rig| {
+                rig.grid.attached = vec![(radio().id, 5)];
+                rig.command(Request::Detach("Objects/Radio".into()))
+            },
+            answer: Outcome::Found(radio()),
+            timed_out: lookup_timed_out("Objects/Radio"),
+        });
+    }
+
+    #[test]
+    fn detach_of_a_point_is_refused_however_its_job_ends() {
+        refused_at_its_job(JobWait {
+            command: "detach",
+            begin: |rig| {
+                rig.grid.attached = vec![(radio().id, 5)];
+                rig.command(Request::Detach("Left Hand".into()))
+            },
+            answer: Outcome::Items(vec![radio()]),
+            timed_out: "the grid did not say within 50 s what is attached to Left Hand".to_string(),
+        });
+    }
+
+    #[test]
+    fn detach_of_a_kind_of_clothing_is_refused_however_its_job_ends() {
+        refused_at_its_job(JobWait {
+            command: "detach",
+            begin: |rig| {
+                rig.grid.outfit = true;
+                rig.command(Request::Detach("shirt".into()))
+            },
+            answer: Outcome::Outfit(vec![shirt()]),
+            timed_out: OUTFIT_TIMED_OUT.to_string(),
+        });
+    }
+
+    #[test]
+    fn anim_play_is_refused_however_its_job_ends() {
+        refused_at_its_job(JobWait {
+            command: "anim play",
+            begin: |rig| rig.command(anim(false, "Animations/Dance")),
+            answer: Outcome::Found(dance()),
+            timed_out: lookup_timed_out("Animations/Dance"),
+        });
+    }
+
+    #[test]
+    fn sound_is_refused_however_its_job_ends() {
+        refused_at_its_job(JobWait {
+            command: "sound",
+            begin: |rig| rig.command(Request::Sound("Sounds/Bell".into())),
+            answer: Outcome::Found(bell()),
+            timed_out: lookup_timed_out("Sounds/Bell"),
+        });
+    }
+
+    #[test]
+    fn tplm_is_refused_however_its_job_ends() {
+        refused_at_its_job(JobWait {
+            command: "tplm",
+            begin: |rig| rig.command(Request::Tplm("Landmarks/Club entrance".into())),
+            answer: Outcome::Found(club()),
+            timed_out: lookup_timed_out("Landmarks/Club entrance"),
+        });
+    }
+
+    #[test]
+    fn the_second_job_of_wear_is_refused_however_it_ends() {
+        refused_at_its_job(JobWait {
+            command: "wear",
+            begin: |rig| {
+                rig.grid.outfit = true;
+                rig.with_item(Request::Wear("Clothing/Blue shirt".into()), &shirt())
+            },
+            answer: Outcome::Outfit(vec![shirt()]),
+            timed_out: OUTFIT_TIMED_OUT.to_string(),
+        });
+    }
+
+    #[test]
+    fn the_second_job_of_detach_is_refused_however_it_ends() {
+        refused_at_its_job(JobWait {
+            command: "detach",
+            begin: |rig| {
+                rig.grid.outfit = true;
+                rig.with_item(Request::Detach("Clothing/Blue shirt".into()), &shirt())
+            },
+            answer: Outcome::Outfit(vec![shirt()]),
+            timed_out: OUTFIT_TIMED_OUT.to_string(),
+        });
+    }
+
+    #[test]
+    fn the_second_job_has_the_deadline_of_the_command() {
+        for request in [
+            Request::Wear("Clothing/Blue shirt".into()),
+            Request::Detach("Clothing/Blue shirt".into()),
+        ] {
+            let mut rig = Rig::new();
+            rig.grid.outfit = true;
+            take_refusals();
+            let start = rig.now;
+            let answer = rig.command(request.clone());
+            let (id, _) = rig.job();
+            // The first job is answered twenty seconds after the command.
+            rig.now += Duration::from_secs(20);
+            rig.answer(id, Ok(Outcome::Found(shirt())));
+            assert_eq!(rig.grid.jobs.len(), 1);
+            assert_eq!(rig.grid.jobs[0].1, start + inventory::LIMIT, "{request:?}");
+            rig.job();
+            let given_up = start + inventory::LIMIT + JOB_GRACE;
+            assert_eq!(rig.commands.next_deadline(), Some(given_up), "{request:?}");
+            rig.commands.tick(given_up - Duration::from_millis(1));
+            not_answered(&answer);
+            rig.commands.tick(given_up);
+            assert_eq!(error(&answer), OUTFIT_TIMED_OUT, "{request:?}");
+            let line = format!("control: {} refused: {OUTFIT_TIMED_OUT}", request.name());
+            assert_eq!(take_refusals(), [line]);
+            assert_eq!(rig.commands.next_deadline(), None);
+        }
+    }
+
+    // ---------------------------------- what is kept as found in the log
+
+    #[test]
+    fn a_quiet_command_the_worker_refuses_writes_no_line_and_one_given_up_on_does() {
+        let attach = Request::Attach {
+            item: "Objects/Radio".into(),
+            part: None,
+        };
+        let quiet = [
+            (HELD, attach, "handler: attach", Outcome::Found(radio())),
+            (
+                Origin::Page,
+                Request::Inventory(vec![]),
+                "control: inventory",
+                Outcome::Listed(vec![]),
+            ),
+        ];
+        for (origin, request, written, outcome) in quiet {
+            for end in JOB_ENDS {
+                let mut rig = Rig::new();
+                take_refusals();
+                let answer = rig.command_of(origin, request.clone());
+                let (id, _) = rig.job();
+                rig.end_job(id, end, &outcome, rig.now + inventory::LIMIT, &answer);
+                let reason = error(&answer);
+                let lines = match end {
+                    // The worker's own answer, or the step after it: answered only.
+                    JobEnd::Reason | JobEnd::TimedOut | JobEnd::NoRegion => vec![],
+                    JobEnd::GivenUp | JobEnd::SimulatorChanged | JobEnd::Lost => vec![format!("{written} refused: {reason}")],
+                };
+                assert_eq!(take_refusals(), lines, "{written} {end:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_handlers_attach_that_the_simulator_does_not_carry_out_is_written_as_controls() {
+        for request in [
+            Request::Attach {
+                item: "Objects/Radio".into(),
+                part: None,
+            },
+            Request::Wear("Objects/Radio".into()),
+        ] {
+            let command = request.name();
+            // Not carried out in time.
+            let mut rig = Rig::new();
+            take_refusals();
+            let answer = rig.command_of(HELD, request.clone());
+            let (id, _) = rig.job();
+            rig.answer(id, Ok(Outcome::Found(radio())));
+            assert_eq!(rig.calls(), [Call::Attach(radio(), 0)]);
+            rig.commands.attach_failed(radio().id);
+            let reason = error(&answer);
+            assert!(reason.contains("did not attach"), "{reason}");
+            assert_eq!(take_refusals(), [format!("control: {command} refused: {reason}")]);
+            // Superseded by the operator's.
+            let answer = rig.command_of(HELD, request.clone());
+            let (id, _) = rig.job();
+            rig.answer(id, Ok(Outcome::Found(radio())));
+            let newer = rig.attach("Objects/Radio", None);
+            let newer = rig.with_item(newer, &radio());
+            let reason = "superseded by a newer attach of the same item";
+            assert_eq!(error(&answer), reason);
+            assert_eq!(take_refusals(), [format!("control: {command} refused: {reason}")]);
+            // The session ends.
+            rig.commands.session_lost();
+            assert_eq!(error(&newer), "the session was lost");
+            take_refusals();
+            let answer = rig.command_of(HELD, request);
+            let (id, _) = rig.job();
+            rig.answer(id, Ok(Outcome::Found(radio())));
+            rig.commands.session_lost();
+            assert_eq!(error(&answer), "the session was lost");
+            assert_eq!(take_refusals(), [format!("control: {command} refused: the session was lost")]);
+        }
+    }
+
+    #[test]
+    fn a_handlers_detach_whose_object_stays_on_is_written_as_the_handlers() {
+        let mut rig = Rig::new();
+        rig.grid.attached = vec![(radio().id, 5)];
+        take_refusals();
+        let answer = rig.command_of(HELD, Request::Detach("Objects/Radio".into()));
+        let (id, _) = rig.job();
+        rig.answer(id, Ok(Outcome::Found(radio())));
+        assert_eq!(rig.calls(), [Call::Detach(radio().id)]);
+        rig.commands.detach_failed(radio().id);
+        let reason = error(&answer);
+        assert!(reason.contains("did not detach"), "{reason}");
+        assert_eq!(take_refusals(), [format!("handler: detach refused: {reason}")]);
+        let answer = rig.command_of(HELD, Request::Detach("Objects/Radio".into()));
+        let (id, _) = rig.job();
+        rig.answer(id, Ok(Outcome::Found(radio())));
+        rig.commands.session_lost();
+        assert_eq!(error(&answer), "the session was lost");
+        assert_eq!(take_refusals(), ["handler: detach refused: the session was lost"]);
+    }
+
+    #[test]
+    fn a_tplm_whose_teleport_fails_is_refused_as_tp() {
+        let mut rig = Rig::new();
+        take_refusals();
+        let request = rig.tplm("Landmarks/Club entrance");
+        let answer = rig.with_item(request, &club());
+        assert!(rig.commands.teleport_failed("the landmark is gone").is_some());
+        assert_eq!(error(&answer), "the landmark is gone");
+        assert_eq!(take_refusals(), ["control: tp refused: the landmark is gone"]);
+    }
+
+    // ------------------------------------ whose command it is, across a wait
+
+    #[test]
+    fn a_detach_and_a_tplm_stay_whose_they_are_across_their_wait() {
+        // The operator's detach of the locked cuff, and an exempt one.
+        let mut rig = Rig::new();
+        let child = Uuid::from_bytes([0xC1; 16]);
+        rig.grid.attached = vec![(cuff().id, 5)];
+        rig.grid.worn = vec![(collar(), cuff().id), (child, cuff().id)];
+        rig.hold_as(Who::Object(child), "Cuff", "detach");
+        let held = rig.command(Request::Detach("Objects/Cuff".into()));
+        let (held_job, _) = rig.job();
+        let exempt = rig.exempt(Request::Detach("Objects/Cuff".into()));
+        let (exempt_job, _) = rig.job();
+        // The worker answers the later one first.
+        rig.answer(exempt_job, Ok(Outcome::Found(cuff())));
+        assert_eq!(rig.calls(), [Call::Detach(cuff().id)]);
+        rig.answer(held_job, Ok(Outcome::Found(cuff())));
+        held_back(&held, "detach");
+        assert_eq!(rig.calls(), []);
+        not_answered(&exempt);
+        assert!(rig.sim_detached(&cuff()));
+        assert_eq!(ok(&exempt), Some(format!("detached {}", cuff().show())));
+
+        // A handler's tplm under `@tplm=n`, with a command of the operator's
+        // that stands otherwise given while its landmark is looked up.
+        for (standing, meanwhile) in [(Standing::Held, Origin::Exempt), (Standing::Exempt, Origin::Operator)] {
+            let mut rig = Rig::new();
+            rig.hold(&["tplm"]);
+            let answer = rig.command_of(Origin::Handler(standing), Request::Tplm("Landmarks/Club entrance".into()));
+            let (id, _) = rig.job();
+            assert_eq!(ok(&rig.command_of(meanwhile, Request::Say("hello".into()))), None);
+            assert_eq!(rig.calls(), [Call::Say(0, SAY, "hello".into())]);
+            rig.answer(id, Ok(Outcome::Found(club())));
+            match standing {
+                Standing::Held => {
+                    let reason = error(&answer);
+                    assert!(reason.starts_with("tplm, held by ") && !reason.contains("override"), "{reason}");
+                    assert_eq!(rig.calls(), []);
+                }
+                _ => {
+                    assert_eq!(rig.calls(), [Call::Landmark(club().asset_id)]);
+                    not_answered(&answer);
+                    rig.commands.arrived("Blue Lagoon");
+                    assert_eq!(ok(&answer), Some("arrived in Blue Lagoon".to_string()));
+                }
+            }
+        }
+    }
+
+    // --------------------------------------------- the wait for an object
+
+    #[test]
+    fn a_newer_attach_of_the_same_item_supersedes_the_older_once_it_is_sent() {
+        let mut rig = Rig::new();
+        take_refusals();
+        let request = rig.attach("Objects/Radio", Some("Left Hand"));
+        let older = rig.with_item(request, &radio());
+        assert_eq!(rig.calls(), [Call::Attach(radio(), 5)]);
+        // A newer one that the simulator cannot be asked for leaves it waiting.
+        let request = rig.attach("Objects/Radio", Some("Chest"));
+        let newer = rig.command(request);
+        let (id, _) = rig.job();
+        rig.grid.offline = true;
+        rig.answer(id, Ok(Outcome::Found(radio())));
+        assert_eq!(error(&newer), NOT_CONNECTED);
+        not_answered(&older);
+        assert_eq!(take_refusals(), [format!("control: attach refused: {NOT_CONNECTED}")]);
+        // One that is sent supersedes it.
+        rig.grid.offline = false;
+        let request = rig.attach("Objects/Radio", Some("Chest"));
+        let newer = rig.with_item(request, &radio());
+        assert_eq!(rig.calls(), [Call::Attach(radio(), 1)]);
+        let reason = "superseded by a newer attach of the same item";
+        assert_eq!(error(&older), reason);
+        assert_eq!(take_refusals(), [format!("control: attach refused: {reason}")]);
+        not_answered(&newer);
+        assert!(rig.sim_attached(&radio(), 1));
+        assert!(ok(&newer).unwrap().ends_with("is attached to Chest"));
+        assert_eq!(take_refusals(), [] as [String; 0]);
+    }
+
+    #[test]
+    fn attaches_of_different_items_are_each_answered_by_their_own_object() {
+        for radio_first in [true, false] {
+            let mut rig = Rig::new();
+            let request = rig.attach("Objects/Radio", None);
+            let for_radio = rig.with_item(request, &radio());
+            let request = rig.attach("Objects/Hat", None);
+            let for_hat = rig.with_item(request, &hat());
+            let shown = match radio_first {
+                true => [(radio(), 5, &for_radio, "Left Hand"), (hat(), 2, &for_hat, "Skull")],
+                false => [(hat(), 2, &for_hat, "Skull"), (radio(), 5, &for_radio, "Left Hand")],
+            };
+            not_answered(shown[1].2);
+            for (item, point, answer, on) in shown {
+                assert!(rig.sim_attached(&item, point));
+                assert_eq!(ok(answer), Some(format!("{} is attached to {on}", item.show())));
+            }
+        }
+    }
+
+    #[test]
+    fn what_the_simulator_says_reaches_every_attach_that_waits_and_no_later_one() {
+        let mut rig = Rig::new();
+        let request = rig.attach("Objects/Radio", None);
+        let for_radio = rig.with_item(request, &radio());
+        let request = rig.attach("Objects/Hat", None);
+        let for_hat = rig.with_item(request, &hat());
+        rig.commands.alert("Too many attachments");
+        let request = rig.attach("Objects/Watch", None);
+        let for_watch = rig.with_item(request, &watch());
+        for item in [radio(), hat(), watch()] {
+            rig.commands.attach_failed(item.id);
+        }
+        assert!(error(&for_radio).ends_with("; it said: Too many attachments"));
+        assert!(error(&for_hat).ends_with("; it said: Too many attachments"));
+        let reason = error(&for_watch);
+        assert!(
+            reason.contains("did not attach \"Watch\"") && !reason.contains("it said"),
+            "{reason}"
+        );
+    }
+
+    // ------------------------------------------- the wait for objects to go
+
+    #[test]
+    fn a_detach_of_a_point_names_its_objects_in_the_order_they_went() {
+        for watch_first in [true, false] {
+            let mut rig = Rig::new();
+            rig.grid.attached = vec![(watch().id, 5), (radio().id, 5)];
+            let answer = rig.command(Request::Detach("Left Hand".into()));
+            let (id, _) = rig.job();
+            rig.answer(id, Ok(Outcome::Items(vec![watch(), radio()])));
+            assert_eq!(rig.calls(), [Call::Detach(watch().id), Call::Detach(radio().id)]);
+            let went = match watch_first {
+                true => [watch(), radio()],
+                false => [radio(), watch()],
+            };
+            assert!(rig.sim_detached(&went[0]));
+            not_answered(&answer);
+            assert!(rig.sim_detached(&went[1]));
+            assert_eq!(ok(&answer), Some(format!("detached {}", names(&went))));
+        }
+    }
+
+    #[test]
+    fn two_detaches_of_one_object_are_both_answered_when_it_goes() {
+        let mut rig = Rig::new();
+        rig.grid.outfit = true;
+        rig.grid.attached = vec![(radio().id, 5)];
+        let first = rig.with_item(Request::Detach("Objects/Radio".into()), &radio());
+        let second = rig.with_item(Request::Detach(radio().id.to_string()), &radio());
+        assert_eq!(rig.calls(), [Call::Detach(radio().id), Call::Detach(radio().id)]);
+        not_answered(&first);
+        assert!(rig.sim_detached(&radio()));
+        for answer in [&first, &second] {
+            assert_eq!(ok(answer), Some(format!("detached {}", radio().show())));
+        }
+        // Its link is taken out of the Current Outfit folder once.
+        assert_eq!(rig.job().1, What::Unlink(radio().id));
+    }
+
+    #[test]
+    fn what_stays_on_a_point_is_told_the_operator_and_not_a_sender_of_rlv_commands() {
+        let child = Uuid::from_bytes([0xC1; 16]);
+        for origin in [Origin::Operator, Origin::Rlv(Who::Object(other_object()))] {
+            let mut rig = Rig::new();
+            rig.grid.attached = vec![(cuff().id, 5), (watch().id, 5)];
+            rig.grid.worn = vec![(collar(), cuff().id), (child, cuff().id)];
+            rig.hold_as(Who::Object(child), "Cuff", "detach");
+            let answer = rig.command_of(origin, Request::Detach("left hand".into()));
+            let (id, _) = rig.job();
+            rig.answer(id, Ok(Outcome::Items(vec![cuff(), watch()])));
+            assert_eq!(rig.calls(), [Call::Detach(watch().id)]);
+            assert!(rig.sim_detached(&watch()));
+            match origin {
+                Origin::Operator => {
+                    let reason = error(&answer);
+                    assert!(
+                        reason.starts_with(&format!("detached {}; ", watch().show()))
+                            && reason.contains("\"Cuff\"")
+                            && reason.contains("stayed on: refused by RLV: detach"),
+                        "{reason}"
+                    );
+                }
+                _ => assert_eq!(ok(&answer), Some(format!("detached {}", watch().show()))),
+            }
+        }
+    }
+
+    // ------------------------------------------- the teleport of a landmark
+
+    #[test]
+    fn a_tplm_takes_the_teleport_once_its_landmark_is_found() {
+        let mut rig = Rig::new();
+        take_refusals();
+        let tplm = rig.command(Request::Tplm("Landmarks/Club entrance".into()));
+        let (id, _) = rig.job();
+        let tp = rig.tp(&["128", "128", "25", "Elsewhere"]);
+        assert_eq!(rig.calls(), [Call::Teleport("Elsewhere".into(), [128.0, 128.0, 25.0])]);
+        not_answered(&tp);
+        rig.answer(id, Ok(Outcome::Found(club())));
+        assert_eq!(rig.calls(), [Call::Landmark(club().asset_id)]);
+        let reason = "superseded by a newer teleport";
+        assert_eq!(error(&tp), reason);
+        assert_eq!(take_refusals(), [format!("control: tp refused: {reason}")]);
+        not_answered(&tplm);
+        rig.commands.arrived("Blue Lagoon");
+        assert_eq!(ok(&tplm), Some("arrived in Blue Lagoon".to_string()));
+    }
+
+    // ------------------------------------- the seven commands that ask it
+
+    /// The commands that ask the inventory, in this order: `inventory`,
+    /// `attach`, `wear`, `detach`, `anim`, `sound` and `tplm`.
+    fn the_seven() -> Vec<Request> {
+        vec![
+            Request::Inventory(vec![]),
+            Request::Attach {
+                item: "Objects/Radio".into(),
+                part: Some("Left Hand".into()),
+            },
+            Request::Wear("Objects/Hat".into()),
+            Request::Detach("Objects/Watch".into()),
+            anim(false, "Animations/Dance"),
+            Request::Sound("Sounds/Bell".into()),
+            Request::Tplm("Landmarks/Club entrance".into()),
+        ]
+    }
+
+    #[test]
+    fn the_seven_commands_end_with_the_session_at_each_of_their_waits() {
+        // At the job, all seven.
+        let mut rig = Rig::new();
+        rig.grid.attached = vec![(watch().id, 5)];
+        let answers: Vec<_> = the_seven().into_iter().map(|request| rig.command(request)).collect();
+        assert_eq!(rig.grid.jobs.len(), 7);
+        assert_eq!(rig.commands.tasks.len(), 7);
+        rig.commands.session_lost();
+        for answer in &answers {
+            assert_eq!(answered_once(answer), Response::Error("the session was lost".into()));
+        }
+        assert!(rig.nothing_waits());
+        assert_eq!(rig.commands.next_deadline(), None);
+        assert_eq!(rig.calls(), []);
+
+        // At each later wait: the second job of `wear` and of `detach`,
+        // the object of `attach` and `wear`, the objects of `detach` of
+        // an item and of a point, and the teleport of `tplm`.
+        let mut rig = Rig::new();
+        rig.grid.outfit = true;
+        rig.grid.attached = vec![(watch().id, 5), (badge().id, 1)];
+        let mut answers = Vec::new();
+        for (request, found) in [
+            (Request::Wear("Clothing/Blue shirt".into()), Outcome::Found(shirt())),
+            (Request::Detach("Clothing/Blue shirt".into()), Outcome::Found(shirt())),
+            (rig.attach("Objects/Radio", None), Outcome::Found(radio())),
+            (Request::Wear("Objects/Hat".into()), Outcome::Found(hat())),
+            (Request::Detach("Objects/Watch".into()), Outcome::Found(watch())),
+            (Request::Detach("Chest".into()), Outcome::Items(vec![badge()])),
+            (Request::Tplm("Landmarks/Club entrance".into()), Outcome::Found(club())),
+        ] {
+            answers.push(rig.command(request));
+            let (id, _) = rig.job();
+            rig.answer(id, Ok(found));
+            rig.grid.jobs.clear();
+        }
+        assert_eq!(rig.calls().len(), 5);
+        assert_eq!(rig.commands.tasks.len(), 7);
+        rig.commands.session_lost();
+        for answer in &answers {
+            assert_eq!(answered_once(answer), Response::Error("the session was lost".into()));
+        }
+        assert!(rig.nothing_waits());
+        assert_eq!(rig.commands.next_deadline(), None);
+        assert_eq!(rig.calls(), []);
+    }
+
+    #[test]
+    fn the_seven_commands_answered_last_first_get_each_its_own_answer() {
+        let mut rig = Rig::new();
+        rig.grid.attached = vec![(watch().id, 5)];
+        let answers: Vec<_> = the_seven().into_iter().map(|request| rig.command(request)).collect();
+        let jobs = std::mem::take(&mut rig.grid.jobs);
+        assert_eq!(jobs.len(), 7);
+        let found = [
+            Outcome::Listed(vec![entry(&radio(), "Objects/Radio")]),
+            Outcome::Found(radio()),
+            Outcome::Found(hat()),
+            Outcome::Found(watch()),
+            Outcome::Found(dance()),
+            Outcome::Found(bell()),
+            Outcome::Found(club()),
+        ];
+        for ((id, _, _), found) in jobs.into_iter().zip(found).rev() {
+            rig.answer(id, Ok(found));
+        }
+        assert_eq!(
+            rig.calls(),
+            [
+                Call::Landmark(club().asset_id),
+                Call::Sound(bell().asset_id),
+                Call::Animate(dance().asset_id, true),
+                Call::Detach(watch().id),
+                Call::Attach(hat(), 0),
+                Call::Attach(radio(), 5),
+            ]
+        );
+        assert!(rig.sim_attached(&radio(), 5));
+        assert!(rig.sim_attached(&hat(), 2));
+        assert!(rig.sim_detached(&watch()));
+        rig.commands.arrived("Blue Lagoon");
+        let [inventory, attach, wear, detach, anim, sound, tplm] = &answers[..] else {
+            panic!("seven answers");
+        };
+        let listed = format!("{}\tobject\tLeft Hand\t-\tObjects/Radio", radio().id);
+        assert_eq!(answered_once(inventory), Response::Ok(Some(listed)));
+        let on = |item: Item, point: &str| Response::Ok(Some(format!("{} is attached to {point}", item.show())));
+        assert_eq!(answered_once(attach), on(radio(), "Left Hand"));
+        assert_eq!(answered_once(wear), on(hat(), "Skull"));
+        assert_eq!(answered_once(detach), Response::Ok(Some(format!("detached {}", watch().show()))));
+        assert_eq!(answered_once(anim), Response::Ok(Some(format!("playing {}", dance().show()))));
+        assert_eq!(answered_once(sound), Response::Ok(Some(format!("played {}", bell().show()))));
+        assert_eq!(answered_once(tplm), Response::Ok(Some("arrived in Blue Lagoon".into())));
         assert!(rig.nothing_waits());
         assert_eq!(rig.commands.next_deadline(), None);
     }
