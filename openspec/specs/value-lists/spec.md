@@ -127,7 +127,7 @@ A value SHALL be written for a list as it is written on the right of `==` in a f
 - **THEN** the answer gives `Avatar`, then the name, then the UUID
 
 ### Requirement: A list an enabled handler names
-`list NAME delete` SHALL remove the list. While an enabled handler has a filter test that names the list, `delete` and a `type` that would change its type SHALL be answered with an error naming the handler and `handler NAME disable`. `add`, `remove` and `clear` SHALL work at any time, and a filter SHALL read the list as it is when an event arrives.
+`list NAME delete` SHALL remove the list. While an enabled handler has a filter test that names the list, `delete` and a `type` that would change its type SHALL be answered with an error naming the handler and `handler NAME disable`. `add`, `remove` and `clear` SHALL work at any time, and a filter SHALL read the list as it is when the test on it is read: when the event arrives, or later where the filter waits for a lookup first (see `event-handlers`, "A filter that waits").
 
 #### Scenario: Deleted
 - **WHEN** no enabled handler names the list `trusted` and `rslbot ctl list trusted delete` is run
