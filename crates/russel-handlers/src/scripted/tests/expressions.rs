@@ -3,7 +3,7 @@
 //! their tests, when they hold for an event, and how `show` gives them
 //! back.
 
-use super::measure::{asked, ball, builders, group_owned, invitation, janes, johns, object, other_ball, script, ANIM, CONTROLS};
+use super::measure::{asked, ball, builders, group_owned, invitation, janes, johns, object, other_ball, script, ANIM, ATTACH, CONTROLS};
 use super::*;
 use russel_core::perms;
 
@@ -283,17 +283,31 @@ fn what_does_not_read_as_an_expression_is_refused_and_changes_nothing() {
     assert!(reason.contains("is no list"), "{reason}");
     let reason = refused(&mut rig, "$ev.text contains \"\" or $ev.sender in balls");
     assert!(reason.contains("every text contains the empty text"), "{reason}");
-    // Scenario "No not" of "When an expression holds".
-    let reason = refused(&mut rig, "not ( $ev.sender in banned )");
-    assert!(
-        reason.contains("`not`") && reason.contains("every operator has a form of its own"),
-        "{reason}"
-    );
-    let reason = refused(&mut rig, "$ev.sender in balls or not $ev.sender.person in banned");
-    assert!(
-        reason.contains("`not`") && reason.contains("every operator has a form of its own"),
-        "{reason}"
-    );
+    // Scenario "Nothing after it" of "Not in an expression", and the
+    // same with `!` and before `)`.
+    for words in [
+        "not",
+        "$ev.kind == anim and not",
+        "not or $ev.kind == anim",
+        "( not ) or $ev.kind == anim",
+        "! && $ev.kind == anim",
+        "$ev.kind == anim or !",
+    ] {
+        let reason = refused(&mut rig, words);
+        assert!(reason.contains("a test or a `(` is expected after `"), "{words}: {reason}");
+    }
+    // Scenario "Not inside a word".
+    for (words, word) in [("!( $ev.sender in balls )", "`!(`"), ("!$ev.kind == anim", "`!$ev.kind`")] {
+        let reason = refused(&mut rig, words);
+        assert!(
+            reason.contains(word) && reason.contains("`!` is a word of its own"),
+            "{words}: {reason}"
+        );
+    }
+    // `not` with no space before a bracket is a word with a bracket at
+    // its edge.
+    let reason = refused(&mut rig, "not( $ev.sender in balls )");
+    assert!(reason.contains("a bracket is a word of its own"), "{reason}");
 }
 
 #[test]
@@ -529,4 +543,505 @@ fn an_expression_read_back_from_show_is_stored_the_same() {
         handler.filter.clone()
     };
     assert_eq!(kept(&rig, "scripts"), kept(&rig, "again"));
+}
+
+// ---------------------------------------------------------------- not
+
+/// The entry of `scripts` as it is kept.
+fn entry_of(rig: &Rig, name: &str) -> Entry {
+    let handler = rig.handlers.list.iter().find(|handler| handler.name == name).unwrap();
+    handler.filter[0].clone()
+}
+
+#[test]
+fn not_over_a_bracket() {
+    // Scenario "Over a bracket" of "Not in an expression".
+    let mut rig = listing();
+    scripts(&mut rig);
+    let expression = format!("not ( {OBJECT_OR_OWNER} )");
+    assert_eq!(
+        rig.ok(&format!("scripts filter expression {expression}")),
+        format!("handler scripts: expression 1: {expression}")
+    );
+    let Entry::Expression(Expr::Not(inner)) = entry_of(&rig, "scripts") else {
+        panic!("{:?}", entry_of(&rig, "scripts"))
+    };
+    assert!(matches!(*inner, Expr::Bracket(_)));
+    rig.ok("scripts enable");
+    // John Roe's object outside `balls`: neither part holds.
+    assert!(rig.takes(johns_other(ANIM)));
+    // An object in `balls`, and one of Jane Doe's, who is in `trusted`.
+    assert!(!rig.takes(johns_ball(ANIM)));
+    assert!(!rig.takes(janes_other(ANIM)));
+}
+
+#[test]
+fn not_before_a_test_takes_that_test_alone() {
+    // Scenario "Before a test" of "Not in an expression": `not` binds
+    // before `and`.
+    let mut rig = listing();
+    scripts(&mut rig);
+    rig.ok("scripts filter expression not $ev.kind == anim and $ev.sender in balls");
+    let Entry::Expression(Expr::And(parts)) = entry_of(&rig, "scripts") else {
+        panic!("{:?}", entry_of(&rig, "scripts"))
+    };
+    assert!(matches!(&parts[..], [Expr::Not(_), Expr::Test(_)]), "{parts:?}");
+    rig.ok("scripts enable");
+    assert!(rig.takes(janes_ball(CONTROLS)));
+    assert!(rig.takes(johns_ball(CONTROLS)));
+    assert!(!rig.takes(janes_ball(ANIM)));
+    assert!(!rig.takes(johns_other(CONTROLS)));
+}
+
+#[test]
+fn the_other_spelling_of_not_is_stored_as_not() {
+    // Scenario "The other spelling of not".
+    let mut rig = listing();
+    scripts(&mut rig);
+    rig.ok("scripts filter expression ! ( $ev.sender in balls || $ev.sender.person in trusted )");
+    let spelled = entry_of(&rig, "scripts");
+    rig.ok("scripts filter clear");
+    rig.ok(&format!("scripts filter expression not ( {OBJECT_OR_OWNER} )"));
+    assert_eq!(entry_of(&rig, "scripts"), spelled);
+    assert_eq!(filter_of(&mut rig, "scripts"), [format!("not ( {OBJECT_OR_OWNER} )")]);
+}
+
+#[test]
+fn not_is_shown_as_it_was_written_and_read_back_the_same() {
+    // Scenario "Not as it is shown".
+    let mut rig = listing();
+    scripts(&mut rig);
+    rig.ok("scripts filter expression ! ( $ev.sender in balls || $ev.sender.person in trusted ) && ! $ev.kind == anim");
+    let shown = "not ( $ev.sender in balls or $ev.sender.person in trusted ) and not $ev.kind == anim";
+    assert_eq!(filter_of(&mut rig, "scripts"), [shown]);
+    let kept = entry_of(&rig, "scripts");
+    rig.ok("scripts filter clear");
+    rig.ok(&format!("scripts filter expression {shown}"));
+    assert_eq!(entry_of(&rig, "scripts"), kept);
+    // Scenario "Twice": both words are kept and shown.
+    rig.ok("scripts filter clear");
+    rig.ok("scripts filter expression not not $ev.kind == anim");
+    assert_eq!(filter_of(&mut rig, "scripts"), ["not not $ev.kind == anim"]);
+    rig.ok("scripts enable");
+    assert!(rig.takes(janes_other(ANIM)));
+    assert!(!rig.takes(janes_other(CONTROLS)));
+}
+
+#[test]
+fn not_before_an_operators_own_not() {
+    // Scenario "Before an operator's own not".
+    let mut rig = listing();
+    scripts(&mut rig);
+    rig.ok("scripts filter expression not $ev.sender not in balls");
+    let Entry::Expression(Expr::Not(inner)) = entry_of(&rig, "scripts") else {
+        panic!("{:?}", entry_of(&rig, "scripts"))
+    };
+    let Expr::Test(test) = *inner else { panic!("{inner:?}") };
+    assert_eq!(test.op, FilterOp::NotIn);
+    rig.ok("scripts enable");
+    assert!(rig.takes(janes_ball(ANIM)));
+    assert!(!rig.takes(janes_other(ANIM)));
+}
+
+/// A rig with the enabled handler `help` for `im` with the expression
+/// `expression`, which writes to Jane Doe when it acts, and the
+/// parameter `word` of the type `string` set to `word`.
+fn helping(expression: &str, word: &str) -> Rig {
+    let mut rig = listing();
+    rig.set(&[
+        "help event im",
+        "help action im jane.doe seen",
+        "help param add word string",
+        &format!("help param set word {}", quote(word)),
+    ]);
+    rig.ok(&format!("help filter expression {expression}"));
+    rig.ok("help enable");
+    rig
+}
+
+impl Rig {
+    /// Whether the handlers wrote to Jane Doe for her message `text`.
+    fn answers(&mut self, text: &str) -> bool {
+        self.fire(&events::testing::janes(text));
+        self.count() == 1
+    }
+}
+
+#[test]
+fn not_and_an_exclamation_mark_are_values_on_the_right() {
+    // Scenario "Not as a value".
+    let mut rig = helping("$ev.text == not or $ev.text == !", "x");
+    assert!(rig.answers("not"));
+    assert!(rig.answers("!"));
+    assert!(!rig.answers("hi"));
+    // A word that starts with `!` is a text there too.
+    let mut rig = helping("$ev.text starts !help or $ev.text == !=", "x");
+    assert!(rig.answers("!help me"));
+    assert!(rig.answers("!="));
+    assert!(!rig.answers("help"));
+}
+
+#[test]
+fn enable_checks_the_tests_under_not() {
+    let mut rig = listing();
+    scripts(&mut rig);
+    rig.ok("scripts filter expression not ( $ev.sender in balls or $ev.price == 0 )");
+    let reason = rig.err("scripts enable");
+    assert!(reason.starts_with("expression 1 of `scripts`: `$ev.price == 0`: "), "{reason}");
+    assert!(reason.contains("price"), "{reason}");
+    // A list named under `not` is kept while the handler is enabled.
+    rig.ok("scripts filter clear");
+    rig.ok("scripts filter expression not ( $ev.sender in balls )");
+    rig.ok("scripts enable");
+    let reason = rig.list_err("balls delete");
+    assert!(
+        reason.contains("`scripts`") && reason.contains("`handler scripts disable`"),
+        "{reason}"
+    );
+}
+
+// ------------------------------------------- the three outcomes under not
+
+/// The ball, its owner not confirmed by the grid.
+fn unconfirmed_ball(mask: i32) -> perms::Request {
+    asked(
+        object(ball(), perms::Owner::Unconfirmed("Jane Doe".to_string())),
+        script(ball(), mask),
+    )
+}
+
+/// A rig as `listing` gives it, with the enabled handler `scripts` with
+/// this expression.
+fn reading(expression: &str) -> Rig {
+    let mut rig = listing();
+    rig.list_ok("dangerous type RequestKind");
+    rig.list_ok("dangerous add attach");
+    rig.list_ok("harmless type RequestKind");
+    rig.list_ok("harmless add anim controls");
+    rig.list_ok("boxes type Object");
+    rig.list_ok(&format!("boxes add {}", ball()));
+    scripts(&mut rig);
+    rig.ok(&format!("scripts filter expression {expression}"));
+    rig.ok("scripts enable");
+    rig
+}
+
+#[test]
+fn each_of_the_three_outcomes() {
+    // Scenario "Each of the three" of "The three outcomes of a test":
+    // `not` over the test holds where it does not hold, and neither holds
+    // where it is not decided.
+    let mut rig = reading("$ev.sender.person in banned");
+    assert!(rig.takes(johns_other(ANIM)));
+    assert!(!rig.takes(janes_other(ANIM)));
+    assert!(!rig.takes(groups_ball(ANIM)));
+    let mut rig = reading("not ( $ev.sender.person in banned )");
+    assert!(!rig.takes(johns_other(ANIM)));
+    assert!(rig.takes(janes_other(ANIM)));
+    assert!(!rig.takes(groups_ball(ANIM)));
+    for expression in ["$ev.sender.person not in banned", "not ( $ev.sender.person not in banned )"] {
+        let mut rig = reading(expression);
+        assert!(!rig.takes(groups_ball(ANIM)), "{expression}");
+    }
+}
+
+#[test]
+fn null_is_decided_under_not() {
+    // Scenario "Null is decided".
+    for expression in ["not ( $ev.sender.person is null )", "$ev.sender.person is not null"] {
+        let mut rig = reading(expression);
+        assert!(rig.takes(janes_other(ANIM)), "{expression}");
+        assert!(!rig.takes(groups_ball(ANIM)), "{expression}");
+    }
+}
+
+#[test]
+fn neither_form_holds_and_not_over_either_does() {
+    // Scenario "Neither form holds, and both are decided".
+    for expression in ["$ev.permissions in dangerous", "$ev.permissions not in dangerous"] {
+        let mut rig = reading(expression);
+        assert!(!rig.takes(janes_other(ANIM | ATTACH)), "{expression}");
+        let mut rig = reading(&format!("not ( {expression} )"));
+        assert!(rig.takes(janes_other(ANIM | ATTACH)), "not ( {expression} )");
+    }
+}
+
+#[test]
+fn not_over_no_avatar_behind_it() {
+    // Scenario "No avatar behind it" of "What not gives", and "Not over
+    // an absent value" of "When an expression holds".
+    let mut rig = reading("not ( $ev.sender.person in banned )");
+    assert!(rig.takes(janes_other(ANIM)));
+    assert!(!rig.takes(johns_other(ANIM)));
+    assert!(!rig.takes(groups_ball(ANIM)));
+    let mut rig = reading("$ev.sender.person not in banned");
+    assert!(!rig.takes(groups_ball(ANIM)));
+}
+
+#[test]
+fn let_through_on_purpose() {
+    // Scenario "Let through on purpose".
+    let mut rig = reading("$ev.sender.person is null or not ( $ev.sender.person in banned )");
+    assert!(rig.takes(groups_ball(ANIM)));
+    assert!(rig.takes(janes_other(ANIM)));
+    assert!(!rig.takes(johns_other(ANIM)));
+}
+
+#[test]
+fn not_over_a_list_the_bot_does_not_know() {
+    // Scenario "Not over a list the bot does not know".
+    let mut rig = listing();
+    rig.sight.groups = None;
+    rig.set(&[
+        "join event request:group",
+        "join action accept $ev",
+        "join filter expression not ( $ev.group in $groups.quick() )",
+        "join enable",
+    ]);
+    assert!(!rig.takes(invitation("Jane Doe", None, Some("Builders"), 0)));
+    assert_eq!(rig.lookups(), [] as [Lookup; 0], "nothing is waited for");
+    let handler = rig.handlers.list.iter().find(|handler| handler.name == "join").unwrap();
+    assert!(handler.filtering.is_empty());
+    // Once the bot knows them, and the avatar is in no group.
+    rig.sight.groups = Some(Vec::new());
+    assert!(rig.takes(invitation("Jane Doe", None, Some("Builders"), 0)));
+}
+
+#[test]
+fn not_over_a_sort_that_is_absent() {
+    // Scenario "A sort that is absent".
+    let mut rig = reading("not ( $ev.sender.owner is Avatar )");
+    assert!(rig.takes(groups_ball(ANIM)));
+    assert!(!rig.takes(janes_other(ANIM)));
+    assert!(!rig.takes(unconfirmed_ball(ANIM)));
+}
+
+#[test]
+fn not_over_an_empty_value_on_the_right() {
+    // Scenario "An empty value on the right".
+    let mut rig = helping("not ( $ev.text contains $params.word )", "");
+    assert!(!rig.answers("hello"));
+    assert!(!rig.answers(""));
+    let mut rig = helping("$ev.text not contains $params.word", "");
+    assert!(!rig.answers("hello"));
+}
+
+#[test]
+fn not_over_a_test_on_one_value_is_the_operators_own() {
+    // Scenario "The same as the operator's own".
+    for expression in ["not ( $ev.text starts \"!\" )", "$ev.text not starts \"!\""] {
+        let mut rig = helping(expression, "x");
+        assert!(rig.answers("hello"), "{expression}");
+        assert!(!rig.answers("!help"), "{expression}");
+    }
+    // And for every operator that has a negative form, on a value that is
+    // there.
+    for (positive, negative) in [("==", "!="), ("contains", "not contains"), ("ends", "not ends")] {
+        for text in ["hi", "oh hi", "ho"] {
+            let mut turned = helping(&format!("not ( $ev.text {positive} hi )"), "x");
+            let mut own = helping(&format!("$ev.text {negative} hi"), "x");
+            assert_eq!(turned.answers(text), own.answers(text), "{positive} {text}");
+        }
+    }
+}
+
+#[test]
+fn one_of_them_is_listed_and_not_every_one_of_them() {
+    // Scenarios "One of them is listed" and "Not every one of them".
+    let mut rig = reading("not ( $ev.permissions not in dangerous )");
+    assert!(rig.takes(janes_other(ANIM | ATTACH)));
+    assert!(!rig.takes(janes_other(ANIM)));
+    let mut rig = reading("not ( $ev.permissions in harmless )");
+    assert!(rig.takes(janes_other(ANIM | ATTACH)));
+    assert!(!rig.takes(janes_other(ANIM | CONTROLS)));
+}
+
+#[test]
+fn and_is_decided_by_its_other_part() {
+    // Scenario "Decided by the other part of and".
+    let mut rig = reading("not ( $ev.sender.person in banned and $ev.kind == anim )");
+    assert!(rig.takes(groups_ball(CONTROLS)));
+    assert!(!rig.takes(groups_ball(ANIM)));
+}
+
+#[test]
+fn or_is_decided_by_its_other_part() {
+    // Scenario "Decided by the other part of or".
+    let mut rig = reading("not ( $ev.sender.person in banned or $ev.sender in balls )");
+    assert!(rig.takes(janes_other(ANIM)));
+    assert!(!rig.takes(groups_ball(ANIM)));
+    let groups_other = asked(object(other_ball(), group_owned()), script(other_ball(), ANIM));
+    assert!(!rig.takes(groups_other));
+}
+
+#[test]
+fn without_not_a_part_that_is_not_decided_does_not_hold() {
+    // Scenario "No not" of "When an expression holds".
+    for mask in [ANIM, CONTROLS] {
+        let mut rig = reading("$ev.sender.person in banned and $ev.kind == anim");
+        assert!(!rig.takes(groups_ball(mask)));
+        let mut rig = reading("$ev.sender.person in banned or $ev.kind == anim");
+        assert_eq!(rig.takes(groups_ball(mask)), mask == ANIM);
+    }
+}
+
+// --------------------------------- no part read that cannot matter
+
+/// A view that tells what `Sight` tells and counts how often it is asked
+/// about each list the bot keeps.
+struct Asking {
+    sight: Sight,
+    asked: RefCell<Vec<&'static str>>,
+}
+
+impl Asking {
+    fn new(sight: Sight) -> Asking {
+        Asking {
+            sight,
+            asked: RefCell::new(Vec::new()),
+        }
+    }
+
+    /// How often it was asked about this list.
+    fn times(&self, list: &str) -> usize {
+        self.asked.borrow().iter().filter(|asked| **asked == list).count()
+    }
+}
+
+impl View for Asking {
+    fn state(&self) -> Option<&events::AvatarState> {
+        self.sight.state()
+    }
+    fn step(&self, step: &russel_core::handler::Step, standing: Standing) -> russel_core::handler::Verdict {
+        self.sight.step(step, standing)
+    }
+    fn region_of(&self, object: Uuid) -> Option<String> {
+        self.sight.region_of(object)
+    }
+    fn follows(&self) -> bool {
+        self.sight.follows()
+    }
+    fn friend(&self, avatar: Uuid) -> Option<bool> {
+        self.asked.borrow_mut().push("friends");
+        self.sight.friend(avatar)
+    }
+    fn member(&self, group: Uuid) -> Option<bool> {
+        self.asked.borrow_mut().push("groups");
+        self.sight.member(group)
+    }
+    fn nearby(&self, avatar: Uuid) -> Option<bool> {
+        self.asked.borrow_mut().push("nearby");
+        self.sight.nearby(avatar)
+    }
+    fn friend_count(&self) -> Option<usize> {
+        self.asked.borrow_mut().push("friends");
+        self.sight.friend_count()
+    }
+    fn group_count(&self) -> Option<usize> {
+        self.asked.borrow_mut().push("groups");
+        self.sight.group_count()
+    }
+    fn nearby_count(&self) -> Option<usize> {
+        self.asked.borrow_mut().push("nearby");
+        self.sight.nearby_count()
+    }
+    fn waits(&self, request: u64) -> bool {
+        self.sight.waits(request)
+    }
+    fn dialog_waits(&self, dialog: u64) -> bool {
+        self.sight.dialog_waits(dialog)
+    }
+    fn me(&self) -> Option<events::Avatar> {
+        self.sight.me()
+    }
+    fn looked_up(&self, lookup: &Lookup) -> Option<Outcome> {
+        self.sight.looked_up(lookup)
+    }
+    fn teleporting(&self) -> bool {
+        self.sight.teleporting()
+    }
+}
+
+/// A rig with the list `boxes` of the type `Object`, which holds the
+/// ball, `banned` as `listing` has it, and the enabled handler `look`
+/// for `im:object` with this expression.
+fn looking(expression: &str) -> Rig {
+    let mut rig = listing();
+    rig.list_ok("boxes type Object");
+    rig.list_ok(&format!("boxes add {}", ball()));
+    rig.set(&[
+        "look event im:object",
+        "look action im jane.doe seen",
+        &format!("look filter expression {expression}"),
+        "look enable",
+    ]);
+    rig
+}
+
+impl Rig {
+    /// Hands `event` to the handlers through `view`, and says whether
+    /// `look` let it through at once: `None` where it waits to be
+    /// filtered, for a lookup no one answers.
+    fn looks(&mut self, event: &Event, view: &Asking) -> Option<bool> {
+        self.handlers.fire(event, view, self.now);
+        let handler = self.handlers.list.iter_mut().find(|handler| handler.name == "look").unwrap();
+        if !handler.filtering.is_empty() {
+            return None;
+        }
+        let passed = !handler.waiting.is_empty();
+        handler.waiting.clear();
+        Some(passed)
+    }
+}
+
+#[test]
+fn settled_under_not() {
+    // Scenario "Settled under not" of "No part of an expression read that
+    // cannot matter": the box's owner is not looked up.
+    let mut rig = looking("not ( $ev.sender in boxes or $ev.sender.person in banned )");
+    let view = Asking::new(Sight::default());
+    assert_eq!(rig.looks(&objects(Some(ball()), Uuid::nil(), false), &view), Some(false));
+    // Another object of no known owner needs the owner: the `or` can still
+    // be decided either way.
+    assert_eq!(rig.looks(&objects(Some(other_ball()), Uuid::nil(), false), &view), None);
+}
+
+#[test]
+fn read_on_under_not() {
+    // Scenario "Read on under not".
+    let mut rig = looking("not ( $ev.sender.person.quick() in banned and $ev.text == \"!go\" )");
+    let view = Asking::new(Sight::default());
+    let hello = objects_saying(Some(ball()), Uuid::nil(), "hello");
+    assert_eq!(rig.looks(&hello, &view), Some(true));
+    let go = objects_saying(Some(ball()), Uuid::nil(), "!go");
+    assert_eq!(rig.looks(&go, &view), Some(false));
+}
+
+#[test]
+fn not_read_without_not() {
+    // Scenario "Not read without not": `$groups` is neither asked about
+    // nor waited for.
+    let mut rig = looking("$ev.sender.person.quick() in banned and $ev.sender.owner in $groups");
+    let view = Asking::new(Sight::default());
+    assert_eq!(rig.looks(&objects(Some(ball()), Uuid::nil(), false), &view), Some(false));
+    // Asked once, for `$groups.ready()` as the event arrived.
+    assert_eq!(view.times("groups"), 1);
+    // Under `not`, the second test is read: it waits for the owner of
+    // the object, its left side, and then for the list.
+    let mut rig = looking("not ( $ev.sender.person.quick() in banned and $ev.sender.owner in $groups )");
+    let view = Asking::new(Sight::default());
+    assert_eq!(rig.looks(&objects(Some(ball()), Uuid::nil(), false), &view), None);
+    let mut rig = looking("not ( $ev.sender.person.quick() in banned and $me in $friends )");
+    let me = events::Avatar {
+        uuid: Uuid::from_bytes([0xB0; 16]),
+        name: Some("Russel Bot".to_string()),
+        display_name: None,
+    };
+    let view = Asking::new(Sight {
+        me: Some(me),
+        ..Sight::default()
+    });
+    assert_eq!(rig.looks(&objects(Some(ball()), Uuid::nil(), false), &view), None);
+    // Once as the event arrived, and once more for the test.
+    assert_eq!(view.times("friends"), 2);
 }

@@ -650,3 +650,191 @@ fn a_list_that_came_after_a_failure_is_ready_the_next_time() {
     assert_eq!(rig.accepted(), ["clubs"]);
     assert_eq!(rig.lookups(), [Lookup::Groups], "the first event's lookup only");
 }
+
+// ------------------------------------------ empty tests on a kept list
+
+/// The handler `greet` for `im:avatar` with these tests, whose action
+/// answers the sender, enabled, after a login as `after_login` has it.
+fn greeting_after_login(tests: &[&str]) -> Rig {
+    let lines: Vec<String> = tests.iter().map(|test| format!("greet filter add {test}")).collect();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let mut rig = greeting_with(&lines);
+    rig.sight.friends = Some(vec![jane()]);
+    rig.sight.groups = None;
+    rig
+}
+
+#[test]
+fn no_friends() {
+    // Scenario "No friends" of "Empty tests on a list the bot keeps".
+    let mut rig = greeting_after_login(&["$friends is empty"]);
+    rig.sight.friends = Some(Vec::new());
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 1);
+    rig.fire(&johns("hi"));
+    assert_eq!(rig.count(), 1);
+    // The avatar and Jane Doe are friends.
+    rig.sight.friends = Some(vec![jane()]);
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 0);
+    assert_eq!(rig.lookups(), [] as [Lookup; 0]);
+}
+
+#[test]
+fn a_list_that_is_waited_for_and_comes() {
+    // Scenario "A list that is waited for".
+    let mut rig = greeting_after_login(&["$groups is not empty"]);
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 0);
+    assert_eq!(rig.lookups(), [Lookup::Groups]);
+    rig.later(1);
+    rig.groups_come();
+    assert_eq!(rig.count(), 1);
+    // Scenario "An empty list that came".
+    for (test, holds) in [("$groups is not empty", false), ("$groups is empty", true)] {
+        let mut rig = greeting_after_login(&[test]);
+        rig.fire(&janes("hi"));
+        rig.later(1);
+        rig.sight.groups = Some(Vec::new());
+        let (lookup, outcome) = groups_listed();
+        rig.looked_up(lookup, outcome);
+        assert_eq!(rig.count() == 1, holds, "{test}");
+        assert_eq!(rig.failures(), [] as [String; 0], "{test}");
+    }
+}
+
+#[test]
+fn a_list_that_does_not_come_in_an_empty_test() {
+    // Scenario "A list that does not come" of "A kept list that is not
+    // known, in an empty test".
+    for test in ["$groups is empty", "$groups is not empty"] {
+        let mut rig = greeting_after_login(&[test]);
+        rig.fire(&janes("hi"));
+        rig.later(5);
+        let (lookup, outcome) = groups_failed();
+        rig.looked_up(lookup, outcome);
+        assert_eq!(rig.count(), 0, "{test}");
+        assert_eq!(
+            rig.failures(),
+            ["handler greet: lookup of `$groups` failed: the grid did not answer within 5s"],
+            "{test}"
+        );
+    }
+    // Scenario "Must".
+    let mut rig = greeting_after_login(&["$groups.must() is not empty"]);
+    rig.fire(&janes("hi"));
+    let (lookup, outcome) = groups_failed();
+    rig.looked_up(lookup, outcome);
+    assert_eq!(rig.count(), 0);
+    assert_eq!(rig.failures(), ["handler greet: turned away im:avatar: `$groups.must()` is absent"]);
+}
+
+#[test]
+fn quick_on_a_list_not_known_in_an_empty_test() {
+    // As "Not listed yet", with `$groups` before the grid has listed the
+    // groups: neither holds, nothing is waited for or written.
+    for test in ["$groups.quick() is empty", "$groups.quick() is not empty"] {
+        let mut rig = greeting_after_login(&[test]);
+        rig.fire(&janes("hi"));
+        assert_eq!(rig.count(), 0, "{test}");
+        assert_eq!(rig.lookups(), [] as [Lookup; 0], "{test}");
+        assert_eq!(rig.log(), [] as [String; 0], "{test}");
+    }
+}
+
+#[test]
+fn no_session_for_a_timer() {
+    // Scenario "No session" of "A kept list that is not known, in an empty
+    // test", with a handler for `timer`.
+    for test in ["$friends.quick() is empty", "$friends.quick() is not empty"] {
+        let mut rig = Rig::new();
+        rig.sight.friends = None;
+        let start = rig.now;
+        rig.set(&[
+            "lonely event timer",
+            "lonely rate pace 1m",
+            &format!("lonely filter add {test}"),
+            "lonely action say lonely",
+            "lonely enable",
+        ]);
+        rig.now = start + Duration::from_secs(60);
+        rig.carry_out();
+        assert_eq!(rig.spoken(), [], "{test}");
+        assert_eq!(rig.lookups(), [] as [Lookup; 0], "{test}");
+        assert_eq!(rig.log(), [] as [String; 0], "{test}");
+        // With a session and no friends one of the two holds.
+        rig.sight.friends = Some(Vec::new());
+        rig.now = start + Duration::from_secs(120);
+        rig.carry_out();
+        assert_eq!(rig.spoken().len(), usize::from(test.ends_with("is empty")), "{test}");
+    }
+}
+
+#[test]
+fn a_kept_list_stands_before_is_empty_only() {
+    let mut rig = Rig::new();
+    rig.ok("greet event im:avatar");
+    // Scenario "A list the bot keeps" of "What a test with is may read".
+    let reason = rig.err("greet filter add $friends is not null");
+    assert!(reason.contains("`$friends`") && reason.contains("`is empty`"), "{reason}");
+    // Scenario "Another operator".
+    for (line, list) in [
+        ("greet filter add $friends contains $ev.sender", "`$friends`"),
+        ("greet filter add $nearby.avatars == $me", "`$nearby.avatars`"),
+        ("greet filter add $groups is Group", "`$groups`"),
+    ] {
+        let reason = rig.err(line);
+        assert!(
+            reason.contains(list) && reason.contains("is a list the bot keeps"),
+            "{line}: {reason}"
+        );
+    }
+    // A method that is none, in the words the right of `in` has for it.
+    let reason = rig.err("greet filter add $friends.fetch() is empty");
+    assert_eq!(
+        reason,
+        "`$friends.fetch()`: `fetch` is no method of a list; the methods of a list the bot keeps are `quick()`, \
+         `get()` and `must()`"
+    );
+    assert!(rig.ok("greet show").contains("filter: none"));
+    // Scenario "Ready is a bool": refused by `enable`.
+    rig.ok("greet action im $ev.sender hello");
+    rig.ok("greet filter add $groups.ready() is empty");
+    let reason = rig.err("greet enable");
+    assert!(reason.contains("`$groups.ready()`") && reason.contains("`bool`"), "{reason}");
+}
+
+#[test]
+fn an_empty_test_on_a_kept_list_is_shown_as_it_was_written() {
+    let mut rig = Rig::new();
+    rig.ok("greet event im:avatar");
+    for (number, test) in [
+        "$friends is empty",
+        "$groups.quick() is not empty",
+        "$nearby.avatars.get() is empty",
+        "$groups.must() is empty",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            rig.ok(&format!("greet filter add {test}")),
+            format!("handler greet: test {}: {test}", number + 1)
+        );
+    }
+    rig.ok("greet filter expression not ( $friends.quick() is empty )");
+    let shown = rig.ok("greet show");
+    assert!(shown.contains("  5. not ( $friends.quick() is empty )\n"), "{shown}");
+}
+
+#[test]
+fn a_membership_test_and_an_empty_test_wait_for_one_lookup() {
+    let mut rig = after_login();
+    rig.accepting("new", "request:group", &["$ev.group not in $groups"]);
+    rig.accepting("any", "request:group", &["$groups is not empty"]);
+    rig.invited(builders(), true, 0);
+    assert_eq!(rig.lookups(), [Lookup::Groups], "asked once");
+    assert!(!rig.acted());
+    rig.groups_come();
+    assert_eq!(rig.accepted(), ["any"]);
+}

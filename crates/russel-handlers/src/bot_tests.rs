@@ -19,6 +19,7 @@ mod chat;
 mod commands;
 mod comparisons;
 mod dialogs;
+mod empty;
 mod group_chat;
 mod lazy;
 mod lazy_lists;

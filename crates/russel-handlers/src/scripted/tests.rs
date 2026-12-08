@@ -350,6 +350,7 @@ mod money;
 mod moved;
 mod movement;
 mod nearby;
+mod outcomes;
 mod pace;
 mod pay;
 mod requests;

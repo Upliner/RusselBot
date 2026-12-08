@@ -222,6 +222,16 @@ null`, and whether it has a value with `is not null`. `null` is written
 after `is` and nowhere else; a list that holds nothing and a text that is
 empty are not null.
 
+Built by `add-not-and-empty-tests`: an empty text and an empty list are
+tested with `is empty`, and a text or a list that holds something with
+`is not empty`, as `$ev.buttons is empty` for a text box and
+`$ev.answer is empty` for a text box answered with nothing. `empty` is
+written after `is` and `is not` only, as `null` is; after any other
+operator it is the word `empty`. The left side is a `string` or a list
+of values, which `enable` checks, or a list the bot keeps (see "Lists
+the bot keeps"). An absent value is not empty: neither test holds for
+it, as no test but `is null` holds for an absent value.
+
 Decided: a firing whose action reads an absent field is given up, with
 a line in the operator log that names the handler and the field. It does not
 send an empty argument and does not stop the handler.
@@ -418,7 +428,12 @@ a `$` value and a list are read as they are.
 
 Built, in `events::order` and `events::within`, beside `events::equal`.
 Each of the three says yes, no, or that it is not decided, and a test
-holds only on a yes or a no that its operator asks for. Not decided is an
+holds only on a yes or a no that its operator asks for. Since
+`add-not-and-empty-tests` a test keeps that third outcome up to the
+entry of the filter, which holds only on a yes: `not` over a test that is
+not decided is not decided either, so `not ( $ev.text contains
+$params.word )` holds for no message while the parameter is empty, as
+`$ev.text not contains $params.word` does not. Not decided is an
 absent side, two values of different types, and for text an empty text on
 the right, which a `$` value can still give when an event arrives: so
 `not contains` on an absent text and on an empty parameter does not hold
@@ -554,8 +569,10 @@ Built, with the rest of this section, by `add-scripted-requests`
 ### Lists the bot keeps
 
 Decided: beside the lists the operator makes, the bot keeps lists of its
-own for the right side of `in` and `not in`: its friends, the groups the
-avatar is in, and the other avatars in its region.
+own for the right side of `in` and `not in`, and since
+`add-not-and-empty-tests` for the left side of `is empty` and `is not
+empty`: its friends, the groups the avatar is in, and the other avatars
+in its region.
 
 | List | Type | Holds | In the code |
 |---|---|---|---|
@@ -589,6 +606,15 @@ Also decided:
   a list written without a method is read with `get()`. `must()` waits,
   and turns the event away where the list does not come. A test whose
   left side is absent waits for nothing.
+- **The left of `is empty`** (`add-not-and-empty-tests`). `$friends is
+  empty`, `$groups is not empty` and `$nearby.avatars.quick() is empty`
+  ask whether the list holds anything as the bot knows it when the test
+  is read, with the methods as on the right of `in`. Where the bot does
+  not know the list, neither `is empty` nor `is not empty` holds: the
+  test is not decided. No other operator takes such a list on its left.
+  A Rust handler asks the same of `View::friend_count`,
+  `View::group_count` and `View::nearby_count`, each `None` where the
+  list is not known.
 - **`ready()` is a `bool` value** wherever a `bool` stands:
   `$groups.ready() == false` is a test. It never waits.
 - **The lookup behind a list** (`Lookup::Friends`, `Lookup::Groups`,
@@ -603,7 +629,7 @@ Also decided:
   (`Found::Listed`); `View::friend`, `View::member` and `View::nearby`
   still answer about one avatar or group.
 - **A list is no value.** `is null` does not ask it, and `$friends is not
-  null` and `im $friends.get() hello` are refused.
+  null`, naming `is empty`, and `im $friends.get() hello` are refused.
 - **Compared by UUID.** The lists hold UUIDs, so no name is looked up and
   none is compared.
 - **For filters only.** No command takes a list as an argument yet.
@@ -622,9 +648,9 @@ Decided: `$nearby` is what is around the avatar.
 
 Built by `add-nearby-avatars`: `$nearby.avatars` is a list the bot keeps
 (see "Lists the bot keeps"), of the type `Avatar`, and not yet a field of
-a root. It stands on the right of `in` and `not in`, alone or with
-`quick()`, `get()` or `must()`, and `$nearby.avatars.ready()` is a
-`bool`. `$nearby` alone, `$nearby.objects` and a field after `avatars`
+a root. It stands on the right of `in` and `not in` and on the left of
+`is empty` and `is not empty`, alone or with `quick()`, `get()` or
+`must()`, and `$nearby.avatars.ready()` is a `bool`. `$nearby` alone, `$nearby.objects` and a field after `avatars`
 are refused when a test is added. The bot's own avatar is not in it. It
 becomes a field of the type `list<Avatar>` once a list can be a value;
 the spelling stays.
@@ -1023,10 +1049,15 @@ Not designed, and said so where it comes up: `remove`, showing and
 deleting a list, and further lists of the bot's own. Casts wait for a
 later change, and so do, for the lazy values, a longer or a configured
 time limit than the 5 seconds of every lookup, a lazy parameter, a list
-the bot keeps anywhere but on the right of `in` and `not in`, the
-friends that are online as a list, and asking the grid for the avatar's
-groups again where the list did not come. `docs/events.md` lists what is
-still open there.
+the bot keeps anywhere but on the right of `in` and `not in` and on the
+left of `is empty` and `is not empty`, the friends that are online as a
+list, and asking the grid for the avatar's groups again where the list
+did not come. A count of a list and the length of a text as values,
+`count()`, wait too: `View` has the counts of the lists the bot keeps,
+and the language has no lazy `int` yet. So does `is empty` on a list the
+operator made, which would be the first bare name on the left of a test
+and which no handler can change. `docs/events.md` lists what is still
+open there.
 
 Decided for text in lower case (`add-lower-method`):
 

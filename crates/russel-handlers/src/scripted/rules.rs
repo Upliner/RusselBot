@@ -13,7 +13,7 @@
 //! not `all`: the request does not ask for it, RLV grants it, or the
 //! sender is in its lists.
 
-use super::{Entry as Part, Expr, Handlers, Is, ListSide, Listed, Right, Test, Word};
+use super::{Entry as Part, Expr, Handlers, Is, Left, ListSide, Listed, Right, Test, Word};
 use russel_core::control::{FilterOp, PermsRequest};
 use russel_core::events::{self, Type, Value};
 use russel_core::perms::{self, Entry, Kind, Rule, Rules};
@@ -122,7 +122,7 @@ fn event_of(kind: Kind) -> String {
 /// A test as a handler keeps it.
 fn test(left: &str, op: FilterOp, right: Right) -> Test {
     Test {
-        left: Word::read(left).expect("a value of a request"),
+        left: Left::Value(Word::read(left).expect("a value of a request")),
         op,
         right,
     }

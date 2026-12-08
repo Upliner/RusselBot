@@ -3070,7 +3070,8 @@ instant message, once in two hours for each avatar.
 | `handler NAME filter add LEFT in LIST`, `handler NAME filter add LEFT not in LIST` | Adds a test against a [list](#lists); see [Membership tests](#membership-tests) |
 | `handler NAME filter add LEFT < RIGHT`, and likewise with `<=`, `>` and `>=` | Adds a test that compares two numbers; see [Comparisons](#comparisons) |
 | `handler NAME filter add LEFT contains RIGHT`, and likewise with `starts` and `ends`, each alone or after `not` | Adds a test on a text; see [Tests on text](#tests-on-text). With a list of values on the left, `contains` and `not contains` test its values; see [One of a list's values](#one-of-a-lists-values) |
-| `handler NAME filter expression EXPRESSION...` | Adds tests joined with `and` and `or`, of which the filter takes the whole as one entry; see [Expressions](#expressions) |
+| `handler NAME filter add LEFT is null`, `LEFT is empty`, `LEFT is TYPE`, and each with `is not` | Adds a test for an absent value, for an empty text or list, or for the sort of a value; see [Tests with is](#tests-with-is) |
+| `handler NAME filter expression EXPRESSION...` | Adds tests joined with `and` and `or`, with `not` before a test or a bracket, of which the filter takes the whole as one entry; see [Expressions](#expressions). `filter add` takes one test and no `not` before it |
 | `handler NAME filter remove N`, `handler NAME filter clear` | Removes the test or expression `show` gives the number `N`, or all of them |
 | `handler NAME pause period DURATION` | How long the handler does not act again after it has acted; `0`, which a new handler has, for no pause |
 | `handler NAME pause key VALUE...` | The values that have a pause each; see [Pauses](#pauses) |
@@ -3833,11 +3834,14 @@ holds for it also in a filter that is read after the list has come:
 handler clubs filter add $groups.ready() == true
 ```
 
-`filter add` refuses `ready()` on the right of `in` and `not in`, since
-it gives a `bool`, any other name before `()`, a method after a list you
-made, and anything after the method. A list the bot keeps is no value
-otherwise: `im $friends.get() hello` and `$friends.quick() is null` are
-refused. `show` gives the list back as it was written: `$groups` as
+**Where such a list stands.** A list the bot keeps stands on the right
+of `in` and `not in`, and on the left of `is empty` and `is not empty`
+(see [Tests with is](#tests-with-is)), with the same three methods in
+both places. `filter add` refuses `ready()` on the right of `in` and `not
+in`, since it gives a `bool`, any other name before `()`, a method after
+a list you made, and anything after the method. A list the bot keeps is
+no value otherwise: `im $friends.get() hello`, `$friends.quick() is null`
+and `$nearby.avatars == $me` are refused. `show` gives the list back as it was written: `$groups` as
 `$groups`, `$groups.get()` as `$groups.get()`.
 
 **The avatars nearby.** `$nearby.avatars` holds every other avatar in the
@@ -3955,16 +3959,83 @@ not Avatar` holds for a group's object and not for one whose owner the
 simulator does not name when it is asked, which has no owner at all. Ask
 that with `is null`.
 
+**`is empty` asks whether a text or a list holds anything.** `LEFT is
+empty` holds for a text of no characters and a list that holds nothing,
+and `LEFT is not empty` for a text or a list that holds something:
+
+```
+handler box filter add $ev.buttons is empty
+handler answered filter add $ev.answer is not empty
+handler help filter add $params.word is empty
+```
+
+`$ev.buttons is empty` holds for a text box and not for a menu, and
+`$ev.answer is empty` for a text box answered with nothing. **An absent
+value is not empty**: neither test holds for it, so neither holds for a
+dialog that was ignored, which has no `answer`, and `$ev.answer is null`
+does. A text that is looked up, such as `$ev.sender.display_name`, is
+waited for as `is null` waits for it.
+
+* `enable` asks for a `string` or a list of values on the left, and
+  refuses any other type, naming it: `$ev.sender is empty` and `$ev.fee
+  is empty` are refused with a reason that ends in "`is empty` asks about
+  a text or a list". A parameter needs the type `string`.
+* `empty` means this after `is` and `is not` only. After any other
+  operator it is the word it is: `$ev.text == empty` holds for the
+  message `empty`, and not for a message with no text.
+  `$ev.buttons == empty` is refused, naming the tests a list of values
+  takes, `is empty` among them.
+* A list you made is no value here either: `trusted is empty` is
+  refused, naming `trusted`.
+
+**A list the bot keeps on the left.** `$friends`, `$groups` and
+`$nearby.avatars` stand before `is empty` and `is not empty`, alone or
+with a method, and the test asks whether the list holds anything as the
+bot knows it when the test is read. The methods do what they do on the
+right of `in` (see [Lists the bot keeps](#lists-the-bot-keeps)): written
+alone, or with `get()`, the test waits for the list up to 5 seconds;
+with `must()` the event is turned away where it does not come. **Where
+the bot does not know the list, neither `is empty` nor `is not empty`
+holds**, as for an absent value. This handler has the avatar say a line
+each minute while nobody else is in the region:
+
+```
+handler alone event timer
+handler alone rate pace 1m
+handler alone filter add $nearby.avatars is empty
+handler alone action say alone
+handler alone enable
+```
+
+For a handler for `timer`, write the test with `quick()`:
+
+```
+handler alone filter add $nearby.avatars.quick() is empty
+```
+
+A timer fires whether or not the list can be had. Without `quick()`,
+each event while there is no session or while RLV hides the list writes
+a line to the operator log, such as
+
+```
+handler here: lookup of `$nearby.avatars` failed: RLV hides the avatars nearby (shownearby)
+```
+
+and right after an arrival each event waits for the simulator's list.
+With `quick()` the test does not hold then, waits for nothing and writes
+nothing; the next event finds the list.
+
 * `null` is written after `is` and `is not` and nowhere else. `enable`
   refuses `$ev.sender.owner == null` and its like with a pointer to `is
   null`, and `not` comes after `is`: `$ev.sender.owner not is null` is
-  refused, naming `$ev.sender.owner is not null`.
+  refused, naming `$ev.sender.owner is not null`, and `$ev.buttons not
+  is empty` naming `is not empty`.
 * The word after `is` is written out: `$ev.sender is $params.what` is
   refused, and so is a type of another name, `avatar` or `Robot`.
 * `enable` checks a test with `is` as it checks any: the field has to be
   one the event has, so `$ev.sender.colour is null` is refused, and
-  `$friends is not null` is refused, since a list the bot keeps is no
-  value. It does not ask whether the field can be absent: `$ev.text is
+  `$friends is not null` is refused, naming `is empty`, the one test with
+  `is` a list the bot keeps takes. It does not ask whether the field can be absent: `$ev.text is
   null` is accepted and holds for no message.
 * `enable` refuses a type the value can never be: `$ev.sender is Group` in
   a handler for `im`, whose sender is an `Avatar`, an `Object` or a
@@ -4056,17 +4127,91 @@ and `filter remove 2` takes the expression away as a whole.
   same: before the grid has listed the avatar's groups, `$ev.group in
   $groups.quick() or $ev.group in clubs` holds for an invitation into a
   group in `clubs`.
-* **There is no `not`** in front of a test or a bracket. Every operator
-  has a form of its own for it, `!=`, `not in`, `not contains`, `>=` for
-  `<`, `is not` for `is`; and `not ( $ev.sender.person in banned )` would
-  hold for an object a group owns, which `$ev.sender.person not in banned`
-  keeps out on purpose. `$ev.sender.person is null or $ev.sender.person
-  not in banned` lets it through, and says so.
 * A test with `is not` has four words, as one with `not in` has:
   `$ev.sender is not Avatar and $ev.sender.owner is not null` is two
   tests.
 * An expression stands in a filter only: a pause key and a command of an
-  action take values, and `and`, `or` and a bracket are none.
+  action take values, and `and`, `or`, `not` and a bracket are none.
+
+**`not`** stands before a test or a bracket, as a word of its own, and
+turns it about. `!` may be written for it:
+
+```
+handler scripts filter expression not ( $ev.sender in balls or $ev.sender.person in trusted )
+```
+
+accepts a request from an object that is not in `balls` and whose owner
+is not in `trusted`. `show` gives the word `not` wherever either was
+written: after
+
+```
+handler scripts filter expression ! ( $ev.sender in balls || $ev.sender.person in trusted ) && ! $ev.kind == anim
+```
+
+it gives the entry as
+
+```
+not ( $ev.sender in balls or $ev.sender.person in trusted ) and not $ev.kind == anim
+```
+
+* **`not` takes the one test or the one bracket after it**, and so binds
+  before `and`: `not $ev.kind == anim and $ev.sender in balls` is
+  `( not $ev.kind == anim ) and $ev.sender in balls`. Put a bracket where
+  more is meant.
+* `not $ev.sender not in balls` is `not` over the test of four words
+  `$ev.sender not in balls`; `not not` is read as written.
+* `!` is a word of its own, with a space after it: `!(` and `!$ev.kind`
+  are refused, naming the word. On the right of an operator `not` and
+  `!` are values as any word: `$ev.text == not or $ev.text == !` holds
+  for the messages `not` and `!`.
+* Nothing but a test or a `(` may follow `not`: `filter expression not`,
+  `... and not` and `not or ...` are refused with "a test or a `(` is
+  expected after `not`".
+* `filter add` takes one test and no `not` before it: `handler scripts
+  filter add not $ev.sender in balls` is refused, naming `handler scripts
+  filter expression`. The forms an operator has of its own, `not in`,
+  `not contains`, `not starts`, `not ends` and `is not`, are as they were.
+
+**A test holds, does not hold, or is not decided.** It is not decided
+where it cannot be answered: its value is absent, a list it needs is one
+the bot does not know, or the text on the right of `contains` is empty.
+An entry lets an event through only where it holds. `not` over a test
+that is not decided is not decided either, so `not` never lets through
+what the test alone would have kept out:
+
+* `and` does not hold when one part does not hold; otherwise it is not
+  decided when one part is not, and holds when every part does.
+* `or` holds when one part holds; otherwise it is not decided when one
+  part is not, and does not hold when no part does.
+* `is null` and `is not null` are always decided.
+
+Over a test on one value, `not` so holds where the operator's own form
+holds: `not ( $ev.text starts "!" )` is `$ev.text not starts "!"`.
+**`not ( $ev.sender.person in banned )` keeps out an object with no
+avatar behind it**, such as one a group owns, as `$ev.sender.person not
+in banned` does. To let it through, say so:
+
+```
+handler scripts filter expression $ev.sender.person is null or not ( $ev.sender.person in banned )
+```
+
+Over a list of values `not` says what no operator says.
+`$ev.permissions in dangerous` holds where every permission asked for is
+in `dangerous`, and `$ev.permissions not in dangerous` where none is;
+for a request with one of each, both are decided and neither holds. So
+
+```
+handler scripts filter expression not ( $ev.permissions not in dangerous )
+```
+
+holds where one of them is listed: with `attach` in `dangerous`, for a
+request for animations and attaching, and not for one for animations
+alone.
+
+Expressions are read from left to right, and a part that cannot change
+the outcome is not read, so it makes no lookup: `not ( $ev.sender in
+boxes or $ev.sender.person in banned )` asks nothing about the owner of
+an object in `boxes`.
 
 #### Lists
 

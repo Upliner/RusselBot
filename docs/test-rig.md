@@ -4095,3 +4095,80 @@ machine that sleeps, which `the_bot_did_not_run` stands for with a pass
 four hours late; and a handler written in Rust that wants `timer`, which
 `bot_tests/timer.rs` drives. Nothing of this has been tried on Second
 Life.
+
+## `not` and tests for empty
+
+Run on 2026-12-08 after `not` and `!` came into expressions and `is
+empty` and `is not empty` into tests (`add-not-and-empty-tests`): `not`
+over a test or a bracket, which leaves a test that is not decided as it
+is, and the test for empty on a text, a list of values and a list the
+bot keeps. The debug build was used on a simulator started fresh on a
+pipe, with `Rig Owner` as the second avatar through `listen.py`, and the
+two asker boxes of `Rig Owner` left in `Target` (`Asker box` on channel
+78, `Asker box 2` on 79). `asker.py 1 nobox` and `listen.py 3 as=alt`
+logged both helper accounts in once before the bot started, so that the
+grid knows their names. `ctl` is `rslbot ctl` on the run's own socket. The
+config is `login_url`, `user`, `password`, `region = "Target"`,
+`position = [128.0, 128.0, 25.0]` and `socket = true`, with no `[perms]`
+table, so that no `accept-script` is made, and this startup script:
+
+```toml
+startup = '''
+rlv mode on
+list banned type Avatar
+list banned add "Rig Alt"
+list dangerous type RequestKind
+list dangerous add attach
+handler alone event timer
+handler alone rate pace 5s
+handler alone filter add $nearby.avatars.quick() is empty
+handler alone action say /5 alone
+handler alone enable
+handler company event timer
+handler company rate pace 5s
+handler company filter add $nearby.avatars.quick() is not empty
+handler company action say /5 company
+handler company enable
+handler notbanned event request:script
+handler notbanned filter expression not ( $ev.sender.person in banned )
+handler notbanned action accept $ev
+handler notbanned enable
+handler some event request:script
+handler some filter expression not ( $ev.permissions not in dangerous )
+handler some action decline $ev
+handler some enable
+handler box event dialog
+handler box filter add $ev.buttons is empty
+handler box action im "Rig Owner" textbox
+handler box enable
+'''
+```
+
+The firings are read off the operator log, one `handler NAME: acting on
+...` line each, stamped through `ts`.
+
+| # | Inject | Expected | Result (2026-12-08, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 926 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-not-and-empty-tests --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 3204 tests in the default build (3132 before the change, 72 new: 55 added to the test files there were, among them `scripted/tests/expressions.rs`, `is.rs`, `lazy_lists.rs` and `nearby.rs`, the `View` counts in `handler.rs` and `bot.rs` and `filter add not` in `control.rs`, 12 in `scripted/tests/outcomes.rs`, one for each row of the table of outcomes, and 5 in `bot_tests/empty.rs`); of the tests of before, the one that expected the refusal of `not` was rewritten to the new errors, and those that quoted the errors of `is` and of a list the bot keeps on the left expect the new words; 108, 126 and 126 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy`; the change is valid |
+| 927 | The bot started with the script above, nobody else in `Target` | Every handler enabled before the login; `alone` acts every five seconds, `company` not | Pass: the expressions stored as `not ( $ev.sender.person in banned )` and `not ( $ev.permissions not in dangerous )`, every `enabled` before `logging in`; `connected, in region "Target"` at 19:19:29, and `handler alone: acting on timer` at 19:19:34, 39, 44 and 49, with `said on channel 5: alone` |
+| 928 | `listen.py 30`: `Rig Owner` logs in to `Target`, and out 30 seconds later | `company` acts while `Rig Owner` is in the region and `alone` does not; the other way round once it has left | Pass: the helper listened at 19:19:50.78; `company` acted at 19:19:54, 59, 19:20:04, 09, 14 and 19, and no `alone` in between; the helper ended at 19:20:21.9, and `alone` acted from 19:20:24 on, no `company` |
+| 929 | `ctl handler alone rate pace 1s`, the same for `company`; `ctl tp 128 128 25 Home`; the paces back to `5s` four seconds later | Neither acts between the arrival in `Home` and the simulator's list of its avatars | Pass: `teleporting to "Home"` at 19:20:42.818, `connected, in region "Home"` at 43.194; the events of 43, 44, 45 and 46, the first in the teleport, acted on nothing and wrote no line, and `alone` acted at 47 once the list had come. The paces were made `1s` for this row only, so that an event falls into the second or so the list takes: at `5s` one falls there one time in five |
+| 930 | `ctl tp 128 128 25 Target`; `ctl rlv cmd @shownearby=n` | With `shownearby` held neither acts, and no line is written | Pass: `rlv: operator: shownearby=n: set` at 19:21:03.70, `rlv status` with `operator: shownearby`; the events of 07, 12 and 17 acted on nothing and wrote nothing |
+| 931 | Both handlers disabled, their filters cleared and written without `quick()`, `$nearby.avatars is empty` and `$nearby.avatars is not empty`, and enabled again | Each event writes the line naming `shownearby`, and neither acts | Pass: at 19:21:29, 34, 39 and 44 ``handler alone: lookup of `$nearby.avatars` failed: RLV hides the avatars nearby (shownearby)`` and the same of `company`, and no `acting on` line |
+| 932 | `ctl rlv cmd @clear`, the tests with `quick()` again; `listen.py 25`; `ctl say /79 textbox -7701`; `ctl say /78 dialog -7700 Red Green`; `ctl dialog list` | `box` sends its message for the text box and not for the menu | Pass: `clear: lifted 1 restriction`; `dialog 1 of Asker box 2 ...: waits`, `handler box: acting on dialog:text` and `im [im_auto] Rig Owner (Rig Owner): textbox`, which the helper printed as `autoresponse Sit Bot ...: textbox`; for dialog 2, the menu, no `handler` line, and `dialog list` had both `waiting`. Both were then ignored with `ctl dialog ignore` |
+| 933 | `ctl handler notbanned show`; `ctl handler x event request:script`; `ctl handler x filter expression '!' '(' '$ev.kind' == anim ')'`, `show`; `ctl handler x filter expression not`; `... expression '!(' '$ev.kind' == anim ')'`; `... filter add not '$ev.kind' == anim`; `... filter add trusted is empty`; `... filter add '$friends' is null`; `handler y` for `request:script` with `filter add '$ev.sender' is empty`, an action, and `enable` | The expression with `not`; `x` stored and shown with `not`; the next five refused with their words; `enable` of `y` refused | Pass: `filter:` / `1. not ( $ev.sender.person in banned )`; `handler x: expression 1: not ( $ev.kind == anim )`, the same in `show`; status 1 each: ``a test or a `(` is expected after `not` ``; `` `!(`: `!` is a word of its own, with a space after it, as in `! ( ... )`; a text that starts with `!` stands on the right of an operator ``; ``` `handler NAME filter add` takes one test and no `not` before it: a test with `not` before it is written in an expression, `handler x filter expression not LEFT OP RIGHT` ```; `` `trusted` is no value: the left side of a test is `$ev.FIELD`, `$params.PARAM` or `$me` ``; `` `$friends` is a list the bot keeps and no value: it stands on the right of `in` and `not in` and on the left of `is empty` and `is not empty` only, and `$friends.ready()` is a `bool` ``; `x` kept its one entry; `y` took the test and `enable` gave status 1, ``test 1 of `y`: `$ev.sender` is an `Object`, and a `string` is asked for there: `is empty` asks about a text or a list``. Both deleted |
+| 934 | `ctl friends`; `ctl group list`; four handlers for `im:avatar` that `say` a line: `fe` with `$friends is empty`, `fs` with `$friends is not empty`, `ge` with `$groups is empty`, `gs` with `$groups is not empty`; `listen.py 6 im=1 text=hi` | Each holds or not as the two lists say | Pass: `friends` printed `Rig Owner` and `group list` nothing (the grid listed 0 groups at the login, the simulator having forgotten them); on `hi` the helper heard `Sit Bot: friends-some` and `Sit Bot: groups-empty`, and neither `fe` nor `gs` acted |
+| 935 | `asker.py as=alt name="Alt box"`, two boxes of `Rig Alt` on the same channels; `ctl say /78 ask 16`; `ctl perms waiting` | `notbanned` accepts the request of `Rig Owner`'s box; that of `Rig Alt`'s box waits | Pass: `handler notbanned: permission request (anim) from Asker box <...> of Rig Owner <...aa>: accepted` and the box's `granted: 16`; `permission request (anim) from Alt box <...> of Rig Alt <...a1>: waits`, the one line of `perms waiting`. Then `ctl decline anim` |
+| 936 | `ctl handler notbanned disable`; `ctl say /79 ask 48`; `ctl say /79 ask 16`; `ctl perms waiting` | `some` declines a request for animations and attaching, and not one for animations alone | Pass: `handler some: permission request (anim, attach) from Asker box 2 ...: declined` and the same for `Alt box 2`, each box saying `granted: 0`; for `ask 16` no `handler` line, and both requests waited. `notbanned` was disabled so that the two handlers did not race for one request; both requests were declined at the end |
+| 937 | An object that a group owns, or one whose owner the simulator does not name, asks for permissions | Neither `notbanned` nor a handler with `$ev.sender.person not in banned` accepts it, and one with `$ev.sender.person is null or not ( $ev.sender.person in banned )` does | Not run: the rig has no such object. No helper deeds an object to a group, and OpenSim names the owner of every box. The scenarios "No avatar behind it", "Let through on purpose" and "Not over an absent value" stand for the row, in `scripted/tests/outcomes.rs` and `expressions.rs`, and `not_over_an_owner_that_is_no_avatar` of `bot_tests/empty.rs` through a bot on a stand-in for the simulator |
+
+Not covered on this rig: an avatar with no friend and in no group at
+once, since `Rig Owner` is the bot's friend here; a list that does not
+come within 5 seconds, which the simulator always sends in time, and
+`must()` turning an event away for it; the counts of `View` read by a
+handler written in Rust; and an object with no avatar behind it, as item
+937 says. All of these are unit-tested, the list that does not come and
+`$groups is empty` waiting for it also through a bot on a stand-in for
+the simulator. The run rezzed the two boxes of `Rig Alt` and deleted them
+at its end, leaving the asker boxes of `Rig Owner` in `Target`; nothing
+is saved. Nothing of this has been tried on Second Life.

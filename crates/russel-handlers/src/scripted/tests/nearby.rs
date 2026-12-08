@@ -86,8 +86,8 @@ fn nearby_is_written_whole() {
     let reason = rig.err("here filter add $nearby.avatars contains $ev.sender");
     assert_eq!(
         reason,
-        "`$nearby.avatars` is a list the bot keeps and no value: it stands on the right of `in` and `not in` only, \
-         and `$nearby.avatars.ready()` is a `bool`"
+        "`$nearby.avatars` is a list the bot keeps and no value: it stands on the right of `in` and `not in` and on \
+         the left of `is empty` and `is not empty` only, and `$nearby.avatars.ready()` is a `bool`"
     );
     // "Not asked for null".
     for line in [
@@ -418,4 +418,138 @@ fn ready_the_next_time() {
     rig.fire(&johns("again"));
     assert_eq!(rig.count(), 1, "decided at once");
     assert_eq!(rig.lookups(), [Lookup::Nearby], "the first event's lookup only");
+}
+
+// ------------------------------------------ empty tests on $nearby.avatars
+
+/// A rig whose bot is logged in and in a region whose avatars the
+/// simulator has listed as `nearby`, with `name` for `timer` with the
+/// pace `1m`, this test and the action `say NAME`, enabled.
+fn paced(name: &str, test: &str, nearby: &[Uuid]) -> Rig {
+    let mut rig = Rig::new();
+    rig.sight.me = Some(events::Avatar::new(me(), "Russel Bot", None));
+    rig.sight.friends = Some(Vec::new());
+    rig.sight.nearby = Some(nearby.to_vec());
+    rig.set(&[
+        &format!("{name} event timer"),
+        &format!("{name} rate pace 1m"),
+        &format!("{name} filter add {test}"),
+        &format!("{name} action say {name}"),
+        &format!("{name} enable"),
+    ]);
+    rig
+}
+
+impl Rig {
+    /// The texts said since the last look, `minutes` after `start`.
+    fn said_at(&mut self, start: Instant, minutes: u64) -> Vec<String> {
+        self.now = start + Duration::from_secs(60 * minutes);
+        self.carry_out();
+        self.spoken().into_iter().map(|(_, _, _, text)| text).collect()
+    }
+}
+
+#[test]
+fn nobody_else_in_the_region() {
+    // Scenario "Nobody else in the region" of "Empty tests on a list the
+    // bot keeps".
+    let mut rig = paced("alone", "$nearby.avatars is empty", &[]);
+    let start = rig.now;
+    assert_eq!(rig.said_at(start, 1), ["alone"]);
+    assert_eq!(rig.said_at(start, 2), ["alone"]);
+    // Jane Doe arrives, and the simulator lists her.
+    rig.sight.nearby = Some(vec![jane()]);
+    assert_eq!(rig.said_at(start, 3), [] as [String; 0]);
+    assert_eq!(rig.lookups(), [] as [Lookup; 0]);
+}
+
+#[test]
+fn someone_is_here() {
+    // Scenario "Someone is here".
+    let mut rig = paced("company", "$nearby.avatars is not empty", &[jane()]);
+    let start = rig.now;
+    assert_eq!(rig.said_at(start, 1), ["company"]);
+    // She has left, and the simulator has listed the region without her.
+    rig.sight.nearby = Some(Vec::new());
+    assert_eq!(rig.said_at(start, 2), [] as [String; 0]);
+}
+
+#[test]
+fn not_listed_yet_in_an_empty_test() {
+    // Scenario "Not listed yet" of "A kept list that is not known, in an
+    // empty test", and "A list that is not known, under not".
+    for test in ["$nearby.avatars.quick() is empty", "$nearby.avatars.quick() is not empty"] {
+        let mut rig = here("im:avatar", &[test]);
+        rig.fire(&janes("hi"));
+        assert_eq!(rig.count(), 0, "{test}");
+        assert_eq!(rig.lookups(), [] as [Lookup; 0], "{test}");
+        assert_eq!(rig.log(), [] as [String; 0], "{test}");
+    }
+    let mut rig = Rig::new();
+    rig.sight.nearby = None;
+    rig.set(&[
+        "here event im:avatar",
+        "here action im $ev.sender seen",
+        "here filter expression not ( $nearby.avatars.quick() is empty )",
+        "here enable",
+    ]);
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 0);
+}
+
+#[test]
+fn a_list_that_names_nobody_is_known() {
+    // Scenario "A list that names nobody is known".
+    let mut rig = here(
+        "im:avatar",
+        &["$nearby.avatars.ready() == true", "$nearby.avatars.quick() is empty"],
+    );
+    rig.sight.nearby = Some(Vec::new());
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 1);
+}
+
+#[test]
+fn an_empty_test_waits_for_the_list() {
+    let mut rig = here("im:avatar", &["$nearby.avatars is not empty"]);
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 0);
+    assert_eq!(rig.lookups(), [Lookup::Nearby]);
+    rig.nearby_come(&[jane()]);
+    assert_eq!(rig.count(), 1);
+}
+
+#[test]
+fn hidden_in_an_empty_test() {
+    // Scenario "Hidden by RLV" of "A kept list that is not known, in an
+    // empty test": the bot fails the lookup at once, naming the
+    // restriction.
+    let mut rig = here("im:avatar", &["$nearby.avatars is empty"]);
+    let why = "RLV hides the avatars nearby (`shownearby`)".to_string();
+    rig.sight.looked_up.push((Lookup::Nearby, Err(why.clone())));
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 0);
+    assert_eq!(
+        failed(&mut rig),
+        [format!("handler here: lookup of `$nearby.avatars` failed: {why}")]
+    );
+    // With `quick()` nothing is written.
+    let mut rig = here("im:avatar", &["$nearby.avatars.quick() is empty"]);
+    rig.sight.looked_up.push((Lookup::Nearby, Err(why)));
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 0);
+    assert_eq!(rig.log(), [] as [String; 0]);
+}
+
+#[test]
+fn an_empty_test_on_the_list_that_did_not_come() {
+    let mut rig = here("im:avatar", &["$nearby.avatars.get() is empty"]);
+    rig.fire(&janes("hi"));
+    let (lookup, outcome) = not_listed();
+    rig.looked_up(lookup, outcome);
+    assert_eq!(rig.count(), 0);
+    assert_eq!(
+        failed(&mut rig),
+        ["handler here: lookup of `$nearby.avatars.get()` failed: the grid did not answer within 5s"]
+    );
 }

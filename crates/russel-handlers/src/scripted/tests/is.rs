@@ -13,7 +13,7 @@ use russel_protocol::names::Names;
 use russel_protocol::session::Source;
 
 /// What an error about the right side of `is` says.
-const TAKES: &str = "`is` takes `null` or a type written out, one of `Avatar`, `Object`, `System` and `Group`";
+const TAKES: &str = "`is` takes `null`, `empty` or a type written out, one of `Avatar`, `Object`, `System` and `Group`";
 
 /// The ball of these tests.
 fn ball() -> Uuid {
@@ -128,7 +128,9 @@ fn is_takes_null_or_one_of_four_types() {
     rig.ok("greet event im");
     // Scenario "No such type" of "Type tests": a type is written as it
     // is named.
-    for word in ["Robot", "avatar", "Sender", "string", "NULL", "Null", "absent"] {
+    for word in [
+        "Robot", "avatar", "Sender", "string", "NULL", "Null", "absent", "Empty", "EMPTY", "none",
+    ] {
         let reason = rig.err(&format!("greet filter add $ev.sender is {word}"));
         assert!(reason.contains(TAKES), "{word}: {reason}");
         assert!(reason.contains(&format!("`{word}`")), "{word}: {reason}");
@@ -599,4 +601,223 @@ fn not_in_lets_no_absent_value_through_and_is_null_does() {
     assert!(rig.notices(&no_owner));
     assert!(rig.notices(&janes("hi")));
     assert!(!rig.notices(&johns("hi")));
+}
+
+// ------------------------------------------------------- empty tests
+
+#[test]
+fn a_text_box_has_no_buttons() {
+    // Scenario "A text box" of "Empty tests".
+    let mut rig = noticing("dialog", &["$ev.buttons is empty"]);
+    rig.sight.dialogs.push(1);
+    assert!(rig.notices(&dialog_of(&vendors(1, -7700, &[TEXT_BOX]))));
+    rig.sight.dialogs.push(2);
+    assert!(!rig.notices(&dialog_of(&vendors(2, -7700, &["Yes", "No"]))));
+    let mut rig = noticing("dialog", &["$ev.buttons is not empty"]);
+    rig.sight.dialogs.push(2);
+    assert!(rig.notices(&dialog_of(&vendors(2, -7700, &["Yes", "No"]))));
+    rig.sight.dialogs.push(3);
+    assert!(!rig.notices(&dialog_of(&vendors(3, -7700, &[TEXT_BOX]))));
+}
+
+#[test]
+fn nothing_granted() {
+    // Scenario "Nothing granted": RLV grants nothing.
+    let mut rig = noticing("request:script", &["$ev.granted is not empty"]);
+    assert!(!rig.notices_request(balls(measure::janes())));
+    let mut rig = noticing("request:script", &["$ev.granted is empty"]);
+    assert!(rig.notices_request(balls(measure::janes())));
+    assert!(rig.notices_request(balls(group_owned())));
+}
+
+#[test]
+fn an_empty_answer_and_no_answer_at_all() {
+    // Scenario "An empty answer".
+    let text_box = vendors(3, -7700, &[TEXT_BOX]);
+    let mut rig = noticing("dialog_closed:answered", &["$ev.answer is empty"]);
+    assert!(rig.notices(&closed(&text_box, Closing::Answered(String::new()), SentBy::Operator)));
+    assert!(!rig.notices(&closed(&text_box, Closing::Answered("hi".to_string()), SentBy::Operator)));
+    // Scenario "No answer at all": neither holds for an ignored dialog,
+    // and `is null` does.
+    for test in ["$ev.answer is empty", "$ev.answer is not empty"] {
+        let mut rig = noticing("dialog_closed", &[test]);
+        assert!(!rig.notices(&closed(&text_box, Closing::Ignored, SentBy::Operator)), "{test}");
+    }
+    let mut rig = noticing("dialog_closed", &["$ev.answer is null"]);
+    assert!(rig.notices(&closed(&text_box, Closing::Ignored, SentBy::Operator)));
+}
+
+#[test]
+fn a_text_that_is_looked_up() {
+    // Scenario "A text that is looked up": the test waits for the name.
+    let mut rig = noticing("im:avatar", &["$ev.sender.display_name is not empty"]);
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.lookups(), [Lookup::Names(jane())]);
+    assert_eq!(rig.count(), 0);
+    let names = Names {
+        legacy: "Jane Doe".to_string(),
+        display: "JD".to_string(),
+    };
+    rig.looked_up(Lookup::Names(jane()), Ok(events::Found::Names(names)));
+    assert_eq!(rig.count(), 1);
+    // A lookup that fails leaves it absent: the test does not hold.
+    let mut rig = noticing("im:avatar", &["$ev.sender.display_name is not empty"]);
+    rig.fire(&janes("hi"));
+    rig.looked_up(Lookup::Names(jane()), Err("the grid did not say".to_string()));
+    assert_eq!(rig.count(), 0);
+}
+
+/// A rig with the handler `help` for `im`, which writes to Jane Doe when
+/// it acts, with the parameter `word` of the type `string` set to the
+/// empty text and this test, enabled.
+fn helping(test: &str) -> Rig {
+    let mut rig = Rig::new();
+    rig.set(&[
+        "help event im",
+        "help action im jane.doe seen",
+        "help param add word string",
+        "help param set word \"\"",
+        &format!("help filter add {test}"),
+        "help enable",
+    ]);
+    rig
+}
+
+#[test]
+fn a_parameter_is_empty_while_it_is_set_so() {
+    // Scenario "A parameter".
+    let mut rig = helping("$params.word is empty");
+    assert!(rig.notices(&janes("hi")));
+    rig.ok("help param set word hi");
+    assert!(!rig.notices(&janes("hi")));
+}
+
+#[test]
+fn empty_in_an_expression_and_under_not() {
+    // Scenario "Empty in an expression".
+    let mut rig = Rig::new();
+    rig.set(&[
+        "seen event dialog",
+        "seen action im jane.doe seen",
+        "seen filter expression $ev.buttons is empty or $ev.buttons contains OK",
+        "seen enable",
+    ]);
+    rig.sight.dialogs.extend([1, 2, 3]);
+    assert!(rig.notices(&dialog_of(&vendors(1, -7700, &[TEXT_BOX]))));
+    assert!(rig.notices(&dialog_of(&vendors(2, -7700, &["OK", "Cancel"]))));
+    assert!(!rig.notices(&dialog_of(&vendors(3, -7700, &["Yes", "No"]))));
+    // Scenario "Empty under not".
+    let text_box = vendors(3, -7700, &[TEXT_BOX]);
+    let mut rig = Rig::new();
+    rig.set(&[
+        "seen event dialog_closed",
+        "seen action im jane.doe seen",
+        "seen filter expression not ( $ev.answer is empty )",
+        "seen enable",
+    ]);
+    assert!(rig.notices(&closed(&text_box, Closing::Answered("hi".to_string()), SentBy::Operator)));
+    assert!(!rig.notices(&closed(&text_box, Closing::Answered(String::new()), SentBy::Operator)));
+    assert!(!rig.notices(&closed(&text_box, Closing::Ignored, SentBy::Operator)));
+}
+
+#[test]
+fn is_empty_and_the_empty_text_hold_for_the_same_messages() {
+    let mut empty = noticing("im", &["$ev.text is empty"]);
+    let mut written = noticing("im", &["$ev.text == \"\""]);
+    for text in ["", "hi", " "] {
+        assert_eq!(empty.notices(&janes(text)), written.notices(&janes(text)), "{text:?}");
+    }
+    assert!(empty.notices(&janes("")));
+}
+
+// ------------------------------------------- what an empty test may read
+
+#[test]
+fn is_empty_asks_about_a_text_or_a_list() {
+    // Scenario "Neither a text nor a list".
+    let mut rig = Rig::new();
+    for (test, value, ty) in [
+        ("$ev.sender is empty", "$ev.sender", "`Avatar`"),
+        ("$ev.fee is empty", "$ev.fee", "`amount`"),
+    ] {
+        let reason = rig.refuses_is("request:group", test);
+        assert!(reason.contains(&format!("`{value}`")) && reason.contains(ty), "{test}: {reason}");
+        assert!(reason.contains("`is empty` asks about a text or a list"), "{test}: {reason}");
+    }
+    let reason = rig.refuses_is("im", "$ev.sender is not empty");
+    assert!(reason.contains("`Sender`") && reason.contains("a text or a list"), "{reason}");
+    // A `bool`, as `ready()` gives.
+    let reason = rig.refuses_is("im", "$me.online is empty");
+    assert!(reason.contains("`bool`"), "{reason}");
+}
+
+#[test]
+fn a_parameter_without_a_type_is_no_text() {
+    // Scenario "A parameter without a type".
+    let mut rig = Rig::new();
+    rig.set(&[
+        "help event im",
+        "help action im jane.doe seen",
+        "help param add word",
+        "help param set word hi",
+        "help filter add $params.word is empty",
+    ]);
+    let reason = rig.err("help enable");
+    assert!(reason.contains("`word` needs the type `string`"), "{reason}");
+}
+
+#[test]
+fn empty_is_a_word_after_any_other_operator() {
+    // Scenario "The word after another operator".
+    let mut rig = noticing("im", &["$ev.text == empty"]);
+    assert!(rig.notices(&janes("empty")));
+    assert!(!rig.notices(&janes("")));
+    // Scenario "A list compared with the word".
+    let reason = rig.refuses_is("dialog", "$ev.buttons == empty");
+    assert!(reason.contains("`$ev.buttons`") && reason.contains("`is empty`"), "{reason}");
+}
+
+#[test]
+fn a_list_the_operator_made_is_no_value() {
+    // Scenario "A list the operator made".
+    let mut rig = Rig::new();
+    rig.list_ok("trusted type Avatar");
+    rig.ok("tp event request:tp");
+    let reason = rig.err("tp filter add trusted is empty");
+    assert!(reason.contains("`trusted` is no value"), "{reason}");
+}
+
+#[test]
+fn not_comes_after_is_before_empty() {
+    // Scenario "Not before is empty".
+    let mut rig = Rig::new();
+    rig.ok("menu event dialog");
+    let reason = rig.err("menu filter add $ev.buttons not is empty");
+    assert!(reason.contains("`$ev.buttons is not empty`"), "{reason}");
+    let reason = rig.err("menu filter expression $ev.buttons not is empty");
+    assert!(reason.contains("`$ev.buttons is not empty`"), "{reason}");
+    assert!(rig.handlers.list[0].filter.is_empty());
+}
+
+#[test]
+fn empty_is_shown_as_it_was_written() {
+    let mut rig = Rig::new();
+    rig.ok("menu event dialog");
+    assert_eq!(
+        rig.ok("menu filter add $ev.buttons is empty"),
+        "handler menu: test 1: $ev.buttons is empty"
+    );
+    assert_eq!(
+        rig.ok("menu filter add $ev.buttons is not empty"),
+        "handler menu: test 2: $ev.buttons is not empty"
+    );
+    assert_eq!(
+        rig.ok("menu filter expression not ( $ev.text is empty ) and $ev.buttons is not empty"),
+        "handler menu: expression 3: not ( $ev.text is empty ) and $ev.buttons is not empty"
+    );
+    let shown = rig.ok("menu show");
+    assert!(
+        shown.contains("  1. $ev.buttons is empty\n  2. $ev.buttons is not empty\n"),
+        "{shown}"
+    );
 }

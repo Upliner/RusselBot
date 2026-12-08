@@ -119,6 +119,15 @@ pub trait View {
     /// listed the region's avatars since the avatar entered it, or RLV
     /// hides the list.
     fn nearby(&self, avatar: Uuid) -> Option<bool>;
+    /// How many friends the bot's avatar has. `None` exactly where
+    /// `friend` is.
+    fn friend_count(&self) -> Option<usize>;
+    /// How many groups the bot's avatar is in. `None` exactly where
+    /// `member` is.
+    fn group_count(&self) -> Option<usize>;
+    /// How many other avatars are in the region with the bot's avatar.
+    /// `None` exactly where `nearby` is.
+    fn nearby_count(&self) -> Option<usize>;
     /// Whether the request of this number still waits.
     fn waits(&self, request: u64) -> bool;
     /// Whether the dialog of this number still waits.
@@ -295,6 +304,11 @@ pub mod testing {
         /// Whether each avatar the test has it ask about is in the
         /// region.
         pub nearby: Vec<Option<bool>>,
+        /// How many friends, groups and other avatars in the region the
+        /// bot said there are.
+        pub friend_count: Option<usize>,
+        pub group_count: Option<usize>,
+        pub nearby_count: Option<usize>,
         pub waits: Vec<bool>,
         /// Whether each dialog the test has it ask about waits.
         pub dialogs: Vec<bool>,
@@ -342,14 +356,33 @@ pub mod testing {
 
     impl Tape {
         fn look(&mut self, view: &dyn View) {
+            let friends: Vec<_> = self.avatars.iter().map(|avatar| view.friend(*avatar)).collect();
+            let members: Vec<_> = self.groups.iter().map(|group| view.member(*group)).collect();
+            let nearby: Vec<_> = self.nearby.iter().map(|avatar| view.nearby(*avatar)).collect();
+            let (friend_count, group_count, nearby_count) = (view.friend_count(), view.group_count(), view.nearby_count());
+            // A count is not known exactly where a question about one
+            // avatar or group of its list is not, whatever the state.
+            for (count, answers, what) in [
+                (friend_count, &friends, "friends"),
+                (group_count, &members, "groups"),
+                (nearby_count, &nearby, "avatars nearby"),
+            ] {
+                assert!(
+                    answers.iter().all(|answer| answer.is_none() == count.is_none()),
+                    "the count of the {what} is {count:?} and the answers {answers:?}"
+                );
+            }
             self.seen = Some(Seen {
                 state: view.state().cloned(),
                 follows: view.follows(),
                 verdicts: self.steps.iter().map(|(step, standing)| view.step(step, *standing)).collect(),
                 regions: self.objects.iter().map(|object| view.region_of(*object)).collect(),
-                friends: self.avatars.iter().map(|avatar| view.friend(*avatar)).collect(),
-                members: self.groups.iter().map(|group| view.member(*group)).collect(),
-                nearby: self.nearby.iter().map(|avatar| view.nearby(*avatar)).collect(),
+                friends,
+                members,
+                nearby,
+                friend_count,
+                group_count,
+                nearby_count,
                 waits: self.requests.iter().map(|request| view.waits(*request)).collect(),
                 dialogs: self.dialogs.iter().map(|dialog| view.dialog_waits(*dialog)).collect(),
                 me: view.me(),
@@ -621,6 +654,18 @@ pub mod testing {
             self.nearby.as_ref().map(|nearby| nearby.contains(&avatar))
         }
 
+        fn friend_count(&self) -> Option<usize> {
+            self.friends.as_ref().map(Vec::len)
+        }
+
+        fn group_count(&self) -> Option<usize> {
+            self.groups.as_ref().map(Vec::len)
+        }
+
+        fn nearby_count(&self) -> Option<usize> {
+            self.nearby.as_ref().map(Vec::len)
+        }
+
         fn waits(&self, request: u64) -> bool {
             self.waiting.contains(&request)
         }
@@ -885,6 +930,41 @@ mod tests {
             (seen.friends, seen.members, seen.waits),
             (vec![Some(false); 2], vec![None; 2], vec![true, false])
         );
+    }
+
+    #[test]
+    fn a_handler_is_told_how_many_friends_groups_and_avatars_nearby_there_are() {
+        let (handler, got) = recording("only", &["im:avatar"]);
+        let mut set = Set::new(vec![handler]);
+        let now = Instant::now();
+        let (jane, john) = (Uuid::from_bytes([0x1a; 16]), Uuid::from_bytes([0x2b; 16]));
+        let builders = Uuid::from_bytes([0xB1; 16]);
+        let sight = Sight {
+            friends: Some(vec![jane, john]),
+            groups: Some(vec![builders]),
+            nearby: Some(Vec::new()),
+            ..Sight::default()
+        };
+        set.fire(&janes("hi"), &sight, now);
+        let seen = got.seen();
+        assert_eq!(
+            (seen.friend_count, seen.group_count, seen.nearby_count),
+            (Some(2), Some(1), Some(0))
+        );
+        // A list the bot does not know has no count.
+        set.next(&blind(), now);
+        let seen = got.seen();
+        assert_eq!((seen.friend_count, seen.group_count, seen.nearby_count), (None, None, None));
+        // Nor when the handler is given a command.
+        got.own("handler", Ok("mine"));
+        let some = Sight {
+            friends: Some(Vec::new()),
+            nearby: Some(vec![jane]),
+            ..Sight::default()
+        };
+        set.command(&list(), Origin::Operator, &some, now);
+        let seen = got.seen();
+        assert_eq!((seen.friend_count, seen.group_count, seen.nearby_count), (Some(0), None, Some(1)));
     }
 
     #[test]

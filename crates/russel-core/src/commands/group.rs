@@ -1270,6 +1270,13 @@ impl Commands {
         groups.known().then(|| groups.get(group).is_some())
     }
 
+    /// How many groups the avatar is in, as the grid last listed them.
+    /// `None` exactly where `member` is.
+    pub fn group_count(&self) -> Option<usize> {
+        let groups = &self.group.groups;
+        groups.known().then(|| groups.count())
+    }
+
     /// Whether the grid has listed the avatar's groups since the login.
     pub fn groups_known(&self) -> bool {
         self.group.groups.known()

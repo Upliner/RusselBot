@@ -120,8 +120,8 @@ impl Word {
             Some(Ok((kept, Some("ready()")))) => return Ok(Word::Ready(kept)),
             Some(Ok((kept, _))) => {
                 return Err(format!(
-                    "`{kept}` is a list the bot keeps and no value: it stands on the right of `in` and `not in` only, \
-                     and `{kept}.ready()` is a `bool`"
+                    "`{kept}` is a list the bot keeps and no value: it stands on the right of `in` and `not in` and on \
+                     the left of `is empty` and `is not empty` only, and `{kept}.ready()` is a `bool`"
                 ))
             }
             Some(Err(reason)) => return Err(reason),
@@ -547,17 +547,19 @@ impl fmt::Display for Listed {
 }
 
 /// What the right side of `is` and `is not` takes, as an error says it.
-const IS_SIDE: &str = "`is` takes `null` or a type written out, one of `Avatar`, `Object`, `System` and `Group`";
+const IS_SIDE: &str = "`is` takes `null`, `empty` or a type written out, one of `Avatar`, `Object`, `System` and `Group`";
 
 /// The types `is` and `is not` ask about: the members of a union.
 const IS_TYPES: [Type; 4] = [Type::Avatar, Type::Object, Type::System, Type::Group];
 
-/// The right side of `is` and `is not`: whether a value is absent, or of
-/// which sort it is.
+/// The right side of `is` and `is not`: whether a value is absent,
+/// whether it holds anything, or of which sort it is.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Is {
     /// `null`: the value is absent.
     Null,
+    /// `empty`: a text of no characters, or a list that holds nothing.
+    Empty,
     /// `Avatar`, `Object`, `System` or `Group`.
     Type(Type),
 }
@@ -565,8 +567,10 @@ enum Is {
 impl Is {
     /// Reads the word after `is` or `is not`.
     fn read(text: &str) -> Result<Is, String> {
-        if text == "null" {
-            return Ok(Is::Null);
+        match text {
+            "null" => return Ok(Is::Null),
+            "empty" => return Ok(Is::Empty),
+            _ => {}
         }
         if let Some(ty) = IS_TYPES.into_iter().find(|ty| ty.name() == text) {
             return Ok(Is::Type(ty));
@@ -578,13 +582,21 @@ impl Is {
     }
 
     /// Whether `is` holds for `value`, or with `affirm` false `is not`:
-    /// for an absent value only `is null` does.
-    fn holds(self, affirm: bool, value: &Value) -> bool {
+    /// yes, no, or not decided. `is null` and `is not null` are always
+    /// decided; a type is not decided for an absent value, nor for any
+    /// other that is no record, and `empty` for any that is neither a
+    /// text nor a list, which `enable` keeps out but for the absent one.
+    fn holds(self, affirm: bool, value: &Value) -> Option<bool> {
         match self {
-            Is::Null => value.is_absent() == affirm,
+            Is::Null => Some(value.is_absent() == affirm),
+            Is::Empty => match value {
+                Value::Text(text) => Some(text.is_empty() == affirm),
+                Value::List(values) => Some(values.is_empty() == affirm),
+                _ => None,
+            },
             Is::Type(ty) => match value {
-                Value::Record(record) => (record.ty == ty) == affirm,
-                _ => false,
+                Value::Record(record) => Some((record.ty == ty) == affirm),
+                _ => None,
             },
         }
     }
@@ -594,6 +606,7 @@ impl fmt::Display for Is {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Is::Null => f.write_str("null"),
+            Is::Empty => f.write_str("empty"),
             Is::Type(ty) => write!(f, "{ty}"),
         }
     }
@@ -610,10 +623,27 @@ enum Right {
     Is(Is),
 }
 
+/// The left side of a test: a value, or before `is empty` and `is not
+/// empty` a list the bot keeps, with its method.
+#[derive(Debug, Clone, PartialEq)]
+enum Left {
+    Value(Word),
+    Kept(ListSide),
+}
+
+impl fmt::Display for Left {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Left::Value(word) => write!(f, "{word}"),
+            Left::Kept(side) => write!(f, "{side}"),
+        }
+    }
+}
+
 /// A test of the filter as it was added.
 #[derive(Debug, Clone, PartialEq)]
 struct Test {
-    left: Word,
+    left: Left,
     op: FilterOp,
     right: Right,
 }
@@ -632,8 +662,20 @@ impl Test {
                 op.name()
             ));
         }
+        // A list the bot keeps on the left of `is empty` and `is not
+        // empty`, read as on the right of `in`; with `ready()` it is the
+        // `bool` it is, a value. On the left of any other test it is no
+        // value, and `Word::value` says where it stands.
+        let kept = match Listed::split(left) {
+            Some(Ok((_, rest))) => rest != Some("ready()"),
+            _ => false,
+        };
+        let left = match op.kind() == OpKind::Is && right == "empty" && kept {
+            true => Left::Kept(Listed::read(left)?),
+            false => Left::Value(Word::value(left, "the left side of a test")?),
+        };
         Ok(Test {
-            left: Word::value(left, "the left side of a test")?,
+            left,
             op,
             right: match op.kind() {
                 OpKind::Membership => Right::List(Listed::read(right)?),
@@ -676,6 +718,8 @@ enum Expr {
     Or(Vec<Expr>),
     /// `( ... )`
     Bracket(Box<Expr>),
+    /// `not` and the factor after it: a test, a bracket or another `not`.
+    Not(Box<Expr>),
 }
 
 impl Expr {
@@ -684,7 +728,7 @@ impl Expr {
         match self {
             Expr::Test(test) => vec![test],
             Expr::And(parts) | Expr::Or(parts) => parts.iter().flat_map(Expr::tests).collect(),
-            Expr::Bracket(inner) => inner.tests(),
+            Expr::Bracket(inner) | Expr::Not(inner) => inner.tests(),
         }
     }
 }
@@ -697,18 +741,15 @@ impl fmt::Display for Expr {
             Expr::And(parts) => f.write_str(&joined(parts, " and ")),
             Expr::Or(parts) => f.write_str(&joined(parts, " or ")),
             Expr::Bracket(inner) => write!(f, "( {inner} )"),
+            Expr::Not(inner) => write!(f, "not {inner}"),
         }
     }
 }
 
-/// What the operator writes where an expression is to have `not`.
-const NO_NOT: &str = "an expression has no `not`: every operator has a form of its own for it, `!=` for `==`, \
-     `not in` for `in`, `not contains` for `contains`, and `>=` for `<`; and `not` over a test on an absent value \
-     would let through what the test keeps out";
-
 /// Reads the words of `filter expression`: an expression is terms joined
 /// by `or` or `||`, a term factors joined by `and` or `&&`, and a factor
-/// `( EXPRESSION )` or a test, three words or four with `not`.
+/// `( EXPRESSION )`, a test, three words or four with `not`, or `not` or
+/// `!` and a factor.
 struct Reader<'a> {
     words: &'a [String],
     at: usize,
@@ -778,7 +819,22 @@ impl Reader<'_> {
                 }
             }
             Some(")") => Err("a test is expected where `)` stands".to_string()),
-            Some("not") => Err(format!("`not`: {NO_NOT}")),
+            // `not` takes the one factor after it, and so binds before
+            // `and`.
+            Some(word @ ("not" | "!")) => {
+                let word = word.to_string();
+                self.at += 1;
+                match self.peek() {
+                    None | Some(")" | "and" | "&&" | "or" | "||") => Err(format!("a test or a `(` is expected after `{word}`")),
+                    Some(_) => Ok(Expr::Not(Box::new(self.factor()?))),
+                }
+            }
+            // `!` before a test or a bracket, with no space: where a test
+            // starts, `!=` is no operator but a word.
+            Some(word) if word.len() > 1 && word.starts_with('!') && word != "!=" => Err(format!(
+                "`{word}`: `!` is a word of its own, with a space after it, as in `! ( ... )`; a text that starts \
+                 with `!` stands on the right of an operator"
+            )),
             Some(word @ ("and" | "&&" | "or" | "||")) => Err(format!("a test is expected where `{word}` stands")),
             Some(_) => self.test().map(Expr::Test),
         }
@@ -887,14 +943,14 @@ enum Against {
     Value(Word),
     /// A list, read when the event arrives, as it was written.
     List(ListSide),
-    /// `null` or a type, after `is` and `is not`.
+    /// `null`, `empty` or a type, after `is` and `is not`.
     Is(Is),
 }
 
 /// A test as an enabled handler reads it.
 #[derive(Debug, Clone, PartialEq)]
 struct Check {
-    left: Word,
+    left: Left,
     op: FilterOp,
     right: Against,
 }
@@ -904,6 +960,8 @@ struct Check {
 #[derive(Debug, Clone, PartialEq)]
 enum Reading {
     Test(Check),
+    /// `not` over a part.
+    Not(Box<Reading>),
     All(Vec<Reading>),
     Any(Vec<Reading>),
 }
@@ -1429,39 +1487,44 @@ impl Handler {
     }
 }
 
-/// Whether a test of `op` holds for these two sides. It holds only when
-/// what the operator asks for is decided: an absent side, an empty text
-/// on the right of a test on text and two values that cannot be put in
-/// order decide nothing, so the test does not hold, with `not` or
-/// without. A membership test is read against its list, not here. With
-/// a list of values on the left, `contains` asks that one of them equals
-/// the right side and `not contains` that none does.
-fn decided(op: FilterOp, left: &Value, right: &Value) -> bool {
+/// Whether a test of an operator that compares two values holds: yes,
+/// no, or not decided. It asks the operator's positive question and turns
+/// the answer for its negative form, so that `==` and `!=`, `contains` and
+/// `not contains` cannot drift apart. It is not decided where `equal`,
+/// `order` or `within` cannot decide it: an absent side, a `float` that is
+/// no number in an order, an empty text on the right. A membership test is
+/// read against its list, and a test with `is` against `null` or a type,
+/// not here. With a list of values on the left, `contains` asks that one
+/// of them equals the right side and `not contains` that none does.
+fn decided(op: FilterOp, left: &Value, right: &Value) -> Option<bool> {
+    let turned = |answer: Option<bool>| answer.map(|answer| !answer);
     if let Value::List(values) = left {
         return match op {
-            FilterOp::Contains => among(values, right) == Some(true),
-            FilterOp::NotContains => among(values, right) == Some(false),
-            _ => false,
+            FilterOp::Contains => among(values, right),
+            FilterOp::NotContains => turned(among(values, right)),
+            // `enable` keeps out every other operator.
+            _ => None,
         };
     }
-    let equal = |wanted: bool| events::equal(left, right) == Some(wanted);
-    let order = |wanted: &[Ordering]| events::order(left, right).is_some_and(|order| wanted.contains(&order));
-    let within = |place: Place, wanted: bool| events::within(left, right, place) == Some(wanted);
+    let equal = || events::equal(left, right);
+    let order = |wanted: &[Ordering]| events::order(left, right).map(|order| wanted.contains(&order));
+    let within = |place: Place| events::within(left, right, place);
     match op {
-        FilterOp::Eq => equal(true),
-        FilterOp::Ne => equal(false),
+        FilterOp::Eq => equal(),
+        // A `float` that is no number equals nothing: `!=` holds for it.
+        FilterOp::Ne => turned(equal()),
         FilterOp::Lt => order(&[Ordering::Less]),
         FilterOp::Le => order(&[Ordering::Less, Ordering::Equal]),
         FilterOp::Gt => order(&[Ordering::Greater]),
         FilterOp::Ge => order(&[Ordering::Greater, Ordering::Equal]),
-        FilterOp::Contains => within(Place::Inside, true),
-        FilterOp::Starts => within(Place::Start, true),
-        FilterOp::Ends => within(Place::End, true),
-        FilterOp::NotContains => within(Place::Inside, false),
-        FilterOp::NotStarts => within(Place::Start, false),
-        FilterOp::NotEnds => within(Place::End, false),
+        FilterOp::Contains => within(Place::Inside),
+        FilterOp::Starts => within(Place::Start),
+        FilterOp::Ends => within(Place::End),
+        FilterOp::NotContains => turned(within(Place::Inside)),
+        FilterOp::NotStarts => turned(within(Place::Start)),
+        FilterOp::NotEnds => turned(within(Place::End)),
         // Read against a list, or against `null` or a type.
-        FilterOp::In | FilterOp::NotIn | FilterOp::Is | FilterOp::IsNot => false,
+        FilterOp::In | FilterOp::NotIn | FilterOp::Is | FilterOp::IsNot => None,
     }
 }
 
@@ -2973,31 +3036,52 @@ impl Handlers {
 
     /// Checks a test of the handler's filter; returns it as it is read.
     fn check_test(&self, handler: &Handler, test: &Test) -> Result<Check, String> {
+        let word = match &test.left {
+            // Every list the bot keeps holds something or nothing: there
+            // is nothing to check. `Test::read` reads one only before
+            // `is empty` and `is not empty`.
+            Left::Kept(side) => {
+                return Ok(Check {
+                    left: Left::Kept(side.clone()),
+                    op: test.op,
+                    right: Against::Is(Is::Empty),
+                })
+            }
+            Left::Value(word) => word,
+        };
         let ty = |word: &Word| word.ty(handler.event, &handler.params);
-        let left = ty(&test.left)?;
+        let left = ty(word)?;
         let right = match &test.right {
             Right::List(side) => {
-                self.check_member(&test.left, left, &side.list)?;
+                self.check_member(word, left, &side.list)?;
                 Against::List(side.clone())
             }
             // Any value may be absent, or not: nothing is asked of its
             // type. A type has to be one the value can be.
             Right::Is(Is::Null) => Against::Is(Is::Null),
             Right::Is(Is::Type(ty)) => {
-                let of = test.left.narrowed_from(handler.event);
-                Handlers::check_is(&test.left, left, of, *ty)?;
+                let of = word.narrowed_from(handler.event);
+                Handlers::check_is(word, left, of, *ty)?;
                 Against::Is(Is::Type(*ty))
+            }
+            // A text, which a parameter without a type is not, or a list.
+            Right::Is(Is::Empty) => {
+                if left.element().is_none() {
+                    Handlers::fits(word, left, Type::String)
+                        .map_err(|reason| format!("{reason}: `is empty` asks about a text or a list"))?;
+                }
+                Against::Is(Is::Empty)
             }
             Right::Word(right) => {
                 let right_ty = match right {
                     Word::Literal(_) => None,
                     value => Some(ty(value)?),
                 };
-                Handlers::check_sides(test, left, right_ty)?
+                Handlers::check_sides(test, word, left, right_ty)?
             }
         };
         Ok(Check {
-            left: test.left.clone(),
+            left: Left::Value(word.clone()),
             op: test.op,
             right,
         })
@@ -3020,14 +3104,15 @@ impl Handlers {
             Expr::And(all) => parts(all).map(Reading::All),
             Expr::Or(any) => parts(any).map(Reading::Any),
             Expr::Bracket(inner) => self.check_expr(handler, inner),
+            Expr::Not(inner) => self.check_expr(handler, inner).map(|part| Reading::Not(Box::new(part))),
         }
     }
 
     /// Checks a test of an operator other than `in` and `not in`, whose
-    /// left side has the type `left`, and whose right side is a value of
+    /// left side is `value` of the type `left`, and whose right side is a value of
     /// the type `right` or, with `None`, a written word. Returns what the
     /// left side is compared with from now on.
-    fn check_sides(test: &Test, left: Type, right: Option<Type>) -> Result<Against, String> {
+    fn check_sides(test: &Test, value: &Word, left: Type, right: Option<Type>) -> Result<Against, String> {
         let Right::Word(word) = &test.right else {
             unreachable!("a list stands on the right of `in` and `not in` only, and `null` or a type on that of `is`");
         };
@@ -3035,17 +3120,17 @@ impl Handlers {
             return Err(format!(
                 "an absent value is tested with `is null` and `is not null`, as in `{} is null`: `null` stands after \
                  `is` and `is not` only",
-                test.left
+                value
             ));
         }
         // A written word against a text in lower case: with a capital it
         // could never be equal, nor be in it.
-        if let (Word::Literal(text), true) = (word, test.left.lowered()) {
+        if let (Word::Literal(text), true) = (word, value.lowered()) {
             let lowered = text.to_lowercase();
             if matches!(test.op.kind(), OpKind::Equality | OpKind::Text) && lowered != *text {
                 return Err(format!(
                     "`{}` is in lower case, so it never has `{}`: write `{}`",
-                    test.left,
+                    value,
                     quote(text),
                     quote(&lowered)
                 ));
@@ -3053,7 +3138,7 @@ impl Handlers {
         }
         let op = test.op.name();
         // A value on the right goes in as it is; a word is read as a type.
-        let value = || Against::Value(word.clone());
+        let against = || Against::Value(word.clone());
         let written = |ty: Type| match word {
             Word::Literal(text) => events::read(ty, text).map(Against::Written),
             _ => unreachable!("a value has a type"),
@@ -3061,15 +3146,16 @@ impl Handlers {
         let two_types = |right: Type| {
             format!(
                 "`{}` is {} and `{word}` {}; the two sides of a test have one type",
-                test.left,
+                value,
                 a_type(left),
                 a_type(right)
             )
         };
         let listed = || {
             format!(
-                "`{0}` is a list of values, which only `in`, `not in`, `contains` and `not contains` test: `{0} in LIST`",
-                test.left
+                "`{0}` is a list of values, which only `in`, `not in`, `contains`, `not contains`, `is empty` and `is not \
+                 empty` test: `{0} in LIST`",
+                value
             )
         };
         match test.op.kind() {
@@ -3082,10 +3168,10 @@ impl Handlers {
                 // below.
                 if let Some(right) = right.filter(|_| left.union()) {
                     return match right != left && right.fits(left) {
-                        true => Ok(value()),
+                        true => Ok(against()),
                         false => Err(format!(
                             "`{}` is {} and `{word}` {}; {} is compared with a value that is one of its members, such as `$me`",
-                            test.left,
+                            value,
                             a_type(left),
                             a_type(right),
                             a_type(left)
@@ -3095,19 +3181,19 @@ impl Handlers {
                 if left == Type::Sender {
                     return Err(format!(
                         "`{0}` is a `Sender`, which is compared through `{0}.Avatar` or `{0}.person`",
-                        test.left
+                        value
                     ));
                 }
                 if left.element().is_some() {
                     return Err(listed());
                 }
                 if !left.comparable() {
-                    return Err(format!("`{}` is {}, which no test compares", test.left, a_type(left)));
+                    return Err(format!("`{}` is {}, which no test compares", value, a_type(left)));
                 }
                 match right {
                     None => written(left),
                     Some(right) if right != left => Err(two_types(right)),
-                    Some(_) => Ok(value()),
+                    Some(_) => Ok(against()),
                 }
             }
             OpKind::Order => {
@@ -3118,7 +3204,7 @@ impl Handlers {
                     return Err(format!(
                         "`{}` is {}, which has no order: `{op}` compares an `int`, a `float`, an `amount`, a `channel`, a `duration` \
                          or a `time`",
-                        test.left,
+                        value,
                         a_type(left)
                     ));
                 }
@@ -3126,7 +3212,7 @@ impl Handlers {
                     // A `time` has no written form, and `read` says so.
                     None => written(left),
                     Some(right) if right != left => Err(two_types(right)),
-                    Some(_) => Ok(value()),
+                    Some(_) => Ok(against()),
                 }
             }
             OpKind::Text => {
@@ -3138,18 +3224,18 @@ impl Handlers {
                         None => written(element),
                         Some(right) => {
                             Handlers::fits(word, right, element)
-                                .map_err(|reason| format!("{reason}: `{}` holds values of the type `{element}`", test.left))?;
-                            Ok(value())
+                                .map_err(|reason| format!("{reason}: `{}` holds values of the type `{element}`", value))?;
+                            Ok(against())
                         }
                     };
                 }
                 // Both sides are a `string`; `any` is none.
-                Handlers::fits(&test.left, left, Type::String).map_err(|reason| format!("{reason}: `{op}` tests a text"))?;
+                Handlers::fits(value, left, Type::String).map_err(|reason| format!("{reason}: `{op}` tests a text"))?;
                 match right {
                     None => written(Type::String),
                     Some(right) => {
                         Handlers::fits(word, right, Type::String).map_err(|reason| format!("{reason}: `{op}` tests a text"))?;
-                        Ok(value())
+                        Ok(against())
                     }
                 }
             }
@@ -3612,9 +3698,14 @@ impl Handlers {
     fn filter_holds(&self, index: usize, values: &Values, view: &dyn View) -> Got<bool> {
         let handler = &self.list[index];
         for reading in &handler.checks {
-            match self.entry_holds(handler, reading, values, view) {
-                Got::Is(true) => {}
-                other => return other,
+            // An entry holds only where it comes out as holding: one that
+            // is not decided turns the event away as one that does not
+            // hold.
+            match self.entry_holds(handler, reading, true, values, view) {
+                Got::Is(Some(true)) => {}
+                Got::Is(_) => return Got::Is(false),
+                Got::Needs(need) => return Got::Needs(need),
+                Got::Must(word) => return Got::Must(word),
             }
         }
         Got::Is(true)
@@ -3694,38 +3785,71 @@ impl Handlers {
         }
     }
 
-    /// Whether an entry of the handler's filter holds for this event, or
-    /// the lookup it needs first. A test that is not decided does not
-    /// hold, and with no `not` above it, `and` and `or` can only leave
-    /// the outcome to their other parts: an expression holds only where
-    /// it holds without that test. The parts are read from left to right,
-    /// and no further than the outcome is known.
-    fn entry_holds(&self, handler: &Handler, reading: &Reading, values: &Values, view: &dyn View) -> Got<bool> {
+    /// Whether an entry of the handler's filter, or a part of one, holds
+    /// for this event: yes, no, or not decided; or the lookup it needs
+    /// first. `holds` is what is asked of the part: whether it holds, or
+    /// with `false` whether it does not; `not` asks its part the other
+    /// question. The parts are read from left to right, and no further
+    /// than the answer to what is asked is known, so that nothing is read
+    /// or looked up that cannot change it. Asked whether it holds, a part
+    /// that is not decided answers as one that does not hold, so an entry
+    /// without `not` reads what it read with two outcomes.
+    fn entry_holds(&self, handler: &Handler, reading: &Reading, holds: bool, values: &Values, view: &dyn View) -> Got<Option<bool>> {
         match reading {
-            Reading::Test(check) => self.test_holds(handler, check, values, view),
-            Reading::All(parts) => {
-                for part in parts {
-                    match self.entry_holds(handler, part, values, view) {
-                        Got::Is(true) => {}
-                        other => return other,
-                    }
-                }
-                Got::Is(true)
-            }
-            Reading::Any(parts) => {
-                for part in parts {
-                    match self.entry_holds(handler, part, values, view) {
-                        Got::Is(false) => {}
-                        other => return other,
-                    }
-                }
-                Got::Is(false)
-            }
+            Reading::Test(check) => self.test_holds(handler, check, holds, values, view),
+            // "Not decided" stays as it is.
+            Reading::Not(part) => self
+                .entry_holds(handler, part, !holds, values, view)
+                .map(|outcome| outcome.map(|outcome| !outcome)),
+            Reading::All(parts) => self.parts_hold(handler, parts, false, holds, values, view),
+            Reading::Any(parts) => self.parts_hold(handler, parts, true, holds, values, view),
         }
     }
 
-    fn test_holds(&self, handler: &Handler, check: &Check, values: &Values, view: &dyn View) -> Got<bool> {
-        let left = match Handlers::test_word(&check.left, values, &handler.params) {
+    /// `and` over `parts`, or with `any` `or`, asked whether it holds or,
+    /// with `holds` false, whether it does not. `and` does not hold where
+    /// a part does not hold, `or` holds where a part holds; otherwise each
+    /// is not decided where a part is not, and else gives what all parts
+    /// give. It stops at the part that settles it, and also, asked whether
+    /// `and` holds or whether `or` does not, at a part that is not decided:
+    /// what is asked can then no longer be so.
+    fn parts_hold(
+        &self,
+        handler: &Handler,
+        parts: &[Reading],
+        any: bool,
+        holds: bool,
+        values: &Values,
+        view: &dyn View,
+    ) -> Got<Option<bool>> {
+        // `or` is settled by a part that holds, `and` by one that does not.
+        let settles = any;
+        let mut undecided = false;
+        for part in parts {
+            match self.entry_holds(handler, part, holds, values, view) {
+                Got::Is(Some(outcome)) if outcome == settles => return Got::Is(Some(outcome)),
+                Got::Is(Some(_)) => {}
+                Got::Is(None) if holds != any => return Got::Is(None),
+                Got::Is(None) => undecided = true,
+                other => return other,
+            }
+        }
+        Got::Is(match undecided {
+            true => None,
+            false => Some(!settles),
+        })
+    }
+
+    /// Whether a test holds for this event: yes, no, or not decided; or
+    /// the lookup it needs first. `holds` is what is asked of it, as for
+    /// a part of an expression: a membership test of a list of values
+    /// reads its elements no further than the answer to that is known.
+    fn test_holds(&self, handler: &Handler, check: &Check, holds: bool, values: &Values, view: &dyn View) -> Got<Option<bool>> {
+        let word = match &check.left {
+            Left::Kept(side) => return Handlers::kept_empty(side, check.op == FilterOp::Is, values, view),
+            Left::Value(word) => word,
+        };
+        let left = match Handlers::test_word(word, values, &handler.params) {
             Got::Is(value) => value,
             Got::Needs(need) => return Got::Needs(need),
             Got::Must(word) => return Got::Must(word),
@@ -3738,11 +3862,16 @@ impl Handlers {
                 Got::Must(word) => return Got::Must(word),
             },
             Against::List(side) => {
-                if let Some(got) = Handlers::kept_list(&left, side, values, view) {
+                // An absent value is in no list, nor outside one, and
+                // nothing is looked up for it.
+                if left.is_absent() {
+                    return Got::Is(None);
+                }
+                if let Some(got) = Handlers::kept_list(side, values, view) {
                     return got;
                 }
-                let list = &side.list;
-                return self.is_member(&left, &check.left.to_string(), list, check.op == FilterOp::In, values, view);
+                let within = check.op == FilterOp::In;
+                return self.is_member(&left, &word.to_string(), &side.list, within, holds, values, view);
             }
             // The one test an absent value can pass, `is null`.
             Against::Is(is) => return Got::Is(is.holds(check.op == FilterOp::Is, &left)),
@@ -3751,13 +3880,13 @@ impl Handlers {
         // not ready: its name is looked up.
         if matches!(check.op, FilterOp::Eq | FilterOp::Ne) && events::equal(&left, &right).is_none() {
             let (left, right) = match (&left, &right, &check.right) {
-                (Value::Record(_), Value::Name(_), _) => match Handlers::named(&left, &check.left.to_string(), values) {
+                (Value::Record(_), Value::Name(_), _) => match Handlers::named(&left, &word.to_string(), values) {
                     Got::Is(left) => (left, right),
-                    other => return other.map(|_| false),
+                    other => return other.map(|_| None),
                 },
                 (Value::Name(_), Value::Record(_), Against::Value(word)) => match Handlers::named(&right, &word.to_string(), values) {
                     Got::Is(right) => (left, right),
-                    other => return other.map(|_| false),
+                    other => return other.map(|_| None),
                 },
                 _ => (left, right),
             };
@@ -3811,25 +3940,22 @@ impl Handlers {
         }
     }
 
-    /// What a membership test on a list the bot keeps comes to before its
-    /// elements are read: `None` where they are to be read, which is where
-    /// the bot knows the list. In this order: an absent left side is not
-    /// decided, and nothing is looked up for it; a lookup of the list that
-    /// failed for the event is not made again; a list the bot knows is
-    /// read, whatever the method; `quick()` does not wait; and otherwise
-    /// the list is looked up, unless it was for this event and the bot no
-    /// longer knows it since, as when the session ended. Where the test is
-    /// not decided, `must()` turns the event away.
-    fn kept_list(left: &Value, side: &ListSide, values: &Values, view: &dyn View) -> Option<Got<bool>> {
+    /// What a test on a list the bot keeps comes to before the list is
+    /// read: `None` where it is to be read, which is where the bot knows
+    /// the list. In this order: a lookup of the list that failed for the
+    /// event is not made again; a list the bot knows is read, whatever
+    /// the method; `quick()` does not wait; and otherwise the list is
+    /// looked up, unless it was for this event and the bot no longer knows
+    /// it since, as when the session ended. Where the test is not decided,
+    /// `must()` turns the event away. A membership test and an empty test
+    /// share it.
+    fn kept_list(side: &ListSide, values: &Values, view: &dyn View) -> Option<Got<Option<bool>>> {
         let lookup = side.list.lookup()?;
         let must = side.method == Some(ListMethod::Must);
         let undecided = || match must {
             true => Got::Must(side.to_string()),
-            false => Got::Is(false),
+            false => Got::Is(None),
         };
-        if left.is_absent() {
-            return Some(Got::Is(false));
-        }
         let outcome = values.outcome(&lookup);
         if let Some(Err(_)) = outcome {
             return Some(undecided());
@@ -3838,7 +3964,7 @@ impl Handlers {
             return None;
         }
         if side.method == Some(ListMethod::Quick) {
-            return Some(Got::Is(false));
+            return Some(Got::Is(None));
         }
         Some(match outcome {
             None => Got::Needs(Need {
@@ -3848,6 +3974,23 @@ impl Handlers {
             }),
             Some(_) => undecided(),
         })
+    }
+
+    /// Whether a list the bot keeps holds nothing, or with `affirm` false
+    /// whether it holds something: as `kept_list` says before the list is
+    /// read, and where the bot knows the list, by how many it holds.
+    fn kept_empty(side: &ListSide, affirm: bool, values: &Values, view: &dyn View) -> Got<Option<bool>> {
+        if let Some(got) = Handlers::kept_list(side, values, view) {
+            return got;
+        }
+        let count = match side.list {
+            Listed::Friends => view.friend_count(),
+            Listed::Groups => view.group_count(),
+            Listed::Nearby => view.nearby_count(),
+            // `Test::read` reads no list the operator made on the left.
+            Listed::Named(_) => None,
+        };
+        Got::Is(count.map(|count| (count == 0) == affirm))
     }
 
     /// Whether `value` is in `list`: yes, no, or not decided. It is not
@@ -3912,27 +4055,42 @@ impl Handlers {
         }
     }
 
-    /// Whether a membership test holds: `in` when the left side is in
-    /// the list, `not in` when it is not, and neither when that is not
-    /// decided. Of a list of values on the left, `in` asks that every
-    /// one is in the list and `not in` that none is.
-    fn is_member(&self, left: &Value, word: &str, list: &Listed, within: bool, values: &Values, view: &dyn View) -> Got<bool> {
-        let one = |value: &Value| {
-            self.member_named(value, word, list, values, view)
-                .map(|member| member == Some(within))
+    /// Whether a membership test holds: yes, no, or not decided. `in`
+    /// holds where the left side is in the list, `not in` where it is not,
+    /// and neither is decided where that is not. Of a list of values on
+    /// the left, `in` asks that every one is in the list and does not
+    /// hold where one is outside it, and `not in` asks that none is and
+    /// does not hold where one is inside it; where no element settles it
+    /// so and one is not decided, the test is not decided. The elements
+    /// are read no further than the answer to what is asked, `holds`, is
+    /// known: asked whether the test holds, up to the first that leaves
+    /// it short of holding.
+    #[allow(clippy::too_many_arguments)]
+    fn is_member(
+        &self,
+        left: &Value,
+        word: &str,
+        list: &Listed,
+        within: bool,
+        holds: bool,
+        values: &Values,
+        view: &dyn View,
+    ) -> Got<Option<bool>> {
+        let one = |value: &Value| self.member_named(value, word, list, values, view);
+        let Value::List(elements) = left else {
+            return one(left).map(|member| member.map(|member| member == within));
         };
-        match left {
-            Value::List(elements) => {
-                for value in elements {
-                    match one(value) {
-                        Got::Is(true) => {}
-                        other => return other,
-                    }
-                }
-                Got::Is(true)
+        let mut undecided = false;
+        for value in elements {
+            match one(value) {
+                Got::Is(Some(member)) if member == within => {}
+                Got::Is(Some(_)) => return Got::Is(Some(false)),
+                Got::Is(None) if holds => return Got::Is(None),
+                Got::Is(None) => undecided = true,
+                other => return other,
             }
-            value => one(value),
         }
+        Got::Is((!undecided).then_some(true))
     }
 
     /// Goes on with the firings: takes the answers that have come, lets

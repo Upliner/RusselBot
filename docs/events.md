@@ -79,8 +79,13 @@ handed the event at a pace of its own (`rate pace`), the changes in
 between folded into one. The change `add-avatar-arrival-events` has built
 `avatar:arrived` and `avatar:left`, read off `$nearby.avatars`. The
 change `add-timer-handlers` has built `timer`, which the scripted
-handlers make for a handler for it each time its pace has passed.
-Everything else here is design, for later changes.
+handlers make for a handler for it each time its pace has passed. The
+change `add-not-and-empty-tests` has built `not` and `!` in an
+expression over a test or a bracket, with the three outcomes of a test
+under it, and `is empty` and `is not empty` for a text, a list of values
+and a list the bot keeps, with `View::friend_count`, `group_count` and
+`nearby_count` for a handler written in Rust. Everything else here is
+design, for later changes.
 
 Built:
 
@@ -252,8 +257,12 @@ Built:
   refused when it is written and holding under no operator when a `$`
   value gives it; `contains` and `not contains` with a list of values on
   the left, which ask whether one of its values equals the right side;
-  `filter add`, `filter expression` with `and`, `or`, `&&`, `||` and
-  brackets, `filter remove N` and `filter clear`; a written right side read as the
+  `is empty` and `is not empty` with a text, a list of values or a list
+  the bot keeps on the left, the one place such a list stands but the
+  right of `in`; `filter add`, `filter expression` with `and`, `or`,
+  `&&`, `||`, brackets, and `not` and `!` before a test or a bracket,
+  `filter remove N` and `filter clear`; the three outcomes of a test, of
+  which "not decided" stays so under `not`; a written right side read as the
   left side's type; a test on an absent field, or on a list the bot does
   not know, that never holds; the filter before the pause; the pause
   looked at when the firing's turn comes; the checks of `enable`, those
@@ -1301,8 +1310,9 @@ A filter says which events of its name a handler acts on. Without one,
   `docs/objects.md`, "Lists the bot keeps" and "`$nearby`").
 - Numbers can be compared, and text can be tested for what it contains.
 - An expression is tests joined with `and` and `or`, with `(` and `)`
-  around a part, each a word of its own; `&&` is read as `and` and `||`
-  as `or`, and `and` binds before `or`. A test in it is written, checked
+  around a part and `not` before a test or a bracket, each a word of its
+  own; `&&` is read as `and`, `||` as `or` and `!` as `not`; `not` binds
+  before `and`, and `and` before `or`. A test in it is written, checked
   at `enable` and read as one `filter add` takes, and the lists it names
   are the handler's. `show` gives it with the words `and` and `or` and
   the brackets as they were written. See "Expressions" below.
@@ -1356,6 +1366,8 @@ handler balls filter expression $ev.sender in balls or $ev.sender.person in trus
 | `not contains` | a `list<T>` | the same | None of the left equals the right |
 | `is null`, `is not null` | a value of any type | `null`, written | The value is absent, or is there |
 | `is TYPE`, `is not TYPE` | a value that can be `TYPE`: of that type, or of a union that has it, or narrowed from one | `Avatar`, `Object`, `System` or `Group`, written | The value is of that type, or of another; neither for an absent value |
+| `is empty` | a `string`, a `list<T>`, or a list the bot keeps | `empty`, written | The text has no character, or the list holds nothing; neither for an absent value, nor for a list the bot does not know |
+| `is not empty` | the same | the same | The text or the list holds something; the same exceptions |
 
 A list on the right is one the operator made with `list`, written by its
 name, or one the bot keeps, written with `$`.
@@ -1431,9 +1443,21 @@ the action hands it on it stays a `string` that no command reads again
   `enable` with a pointer to `is null`, since a `null` that `==` and `in`
   took would be a second way to let an absent value through. `not` comes
   after `is`, as SQL has it, so a test with `is not` has four words as one
-  with `not in` has; `not is` is refused naming `is not`. There is no
-  three-valued logic: `is not Avatar` does not hold for an absent value,
-  as `!=` does not.
+  with `not in` has; `not is` is refused naming `is not`. `empty` is
+  written after `is` and `is not` the same way (`add-not-and-empty-tests`),
+  as a third word beside `null` and the types; after any other operator
+  it is the word it is, so `$ev.text == empty` compares with the text
+  `empty`. `is not Avatar` and `is not empty` do not hold for an absent
+  value, as `!=` does not.
+- **Three outcomes.** A test holds, does not hold, or is not decided
+  (`add-not-and-empty-tests`). It is not decided exactly where it does
+  not hold whatever its operator: an absent value, a membership test
+  that cannot be decided, an empty text on the right of a text test, a
+  value `is empty` cannot read, and a list the bot keeps that it does not
+  know. `is null` and `is not null` are always decided. An entry lets an
+  event through only where it holds, so without `not` "not decided" is
+  as "does not hold", as it was; under `not` it stays not decided (see
+  "Expressions").
 - **Checked as other tests are.** `enable` resolves the left side of `is
   null` and asks nothing of its type: a value that is never absent, such
   as `$ev.text`, is accepted and the test never holds, since a path
@@ -1511,19 +1535,43 @@ handler club filter expression $ev.fee == 0 and ( $ev.sender in trusted || $ev.g
 - **Stored with one spelling.** `show` gives `and` and `or` and the
   brackets where they were written, and what it gives is read back to the
   same expression.
-- **No `not` over an expression.** Every operator has its negative form,
-  so nothing is lost; and `not ( $ev.sender.person in banned )` would hold
-  for a request with no avatar behind it, which `$ev.sender.person not in
-  banned` keeps out on purpose. `not` where a test is expected is refused
-  by name. `$ev.sender.person is null or $ev.sender.person not in banned`
-  lets such a request through where that is meant.
-- **Absent fails closed in an expression too.** A test that does not hold
-  because its value is absent, or because the list is one the bot does not
-  know, does not hold in the expression either; `is null` holds there as
-  it does alone. With no `not` above it,
-  `and` and `or` can only leave the outcome to their other parts, so an
-  expression holds only where it holds without that test, and there is no
-  third value to carry.
+- **`not` before a test or a bracket** (`add-not-and-empty-tests`). `not`
+  or `!`, a word of its own, takes the one test or bracket after it, and
+  so binds before `and`; `show` gives `not` for either. Nothing but a test
+  or a `(` may follow it, and a word that begins with `!` where a test
+  begins is refused as a bracket inside a word is; on the right of an
+  operator `!help` is a text and `!=` an operator. `filter add` takes no
+  `not`: its one arm in `control.rs` names `filter expression`.
+- **`not` keeps "not decided".** Over a part that holds it does not hold,
+  over one that does not it holds, and over one that is not decided it is
+  not decided. `and` does not hold when a part does not, is otherwise not
+  decided when a part is not, and holds when all do; `or` the other way
+  round. So `not ( $ev.sender.person in banned )` keeps out a request with
+  no avatar behind it, as `$ev.sender.person not in banned` does, and
+  over a test on one value `not` holds where the operator's own negative
+  form holds. `$ev.sender.person is null or not ( $ev.sender.person in
+  banned )` lets such a request through where that is meant. Over a list
+  of values it says what no operator says: `not ( $ev.permissions not in
+  dangerous )` holds where one of them is listed.
+- **Absent fails closed in an expression too.** A test that is not
+  decided does not hold in the expression either, and neither does `not`
+  over it; `is null` holds there as it does alone. Without `not`, `and`
+  and `or` read and wait as they did before `not` was built.
+- **Nothing read in vain.** A part is asked whether it holds or, under
+  `not`, whether it does not, and `and` and `or` stop at the first part
+  that settles that question. So no part is read whose outcome cannot
+  change the entry: `not ( $ev.sender in boxes or $ev.sender.person in
+  banned )` looks up no owner for an object in `boxes`, while under `not
+  ( A and B )` with `A` not decided, `B` is still read, since a "no" from
+  it makes the entry hold.
+- **Not taken.** `not` as the plain opposite of a test, which would let
+  through what an absent value keeps out; `not` before a bracket only,
+  since `not $ev.kind == anim` is what one writes first; `not` in
+  `filter add`, which reads one test by counting its words and would
+  need a second reader of `not`; and, for the test for empty, a method
+  `empty()` giving a `bool`, which would stand in a pause key and an
+  action where nothing asks for it, and `count()`, a number out of a
+  list the bot may have to wait for, which is a lazy `int`.
 - **Checked as tests are.** `enable` checks every test of an expression as
   a test of the filter, and its error names the entry's number and the
   test; the lists an expression names are the handler's, which `list NAME
@@ -2014,10 +2062,13 @@ one addition to `russel-core`. Nothing changed in the `tp` command.
 
 Decided to wait for later changes:
 
-- `not` over an expression, and an expression in a pause key or an
-  action; `null` on the right of any operator but `is`; a test on
-  whether a list or a text is empty; `is` with a scalar type, an enum or
-  an event's name;
+- an expression in a pause key or an action; `not` in `filter add`;
+  `null` on the right of any operator but `is`; `is` with a scalar type,
+  an enum or an event's name; a count of a list and the length of a text
+  as values, for which `View` has the counts of the lists the bot keeps
+  and the language has no lazy `int` yet; and `is empty` on a list the
+  operator made, which no handler can change. `not` over an expression
+  and the test for empty are built (`add-not-and-empty-tests`);
 - a threshold in metres for `state`, and a distance between two
   positions, which need arithmetic. `state` is built for the `handler`
   command (`add-state-handlers`), and `moved` and `placement` with their
@@ -2110,3 +2161,15 @@ event at a time; and the count goes on from an event that came a whole
 pace late. The bot fires none, and a handler written in Rust is handed
 none. `rate pace` for a handler of any other event names `state` and
 `timer`; nothing else changed for a handler that exists.
+
+After that, `add-not-and-empty-tests`, which is built: `not` and `!` in
+an expression, before a test or a bracket and binding before `and`, with
+`show` giving `not`; three outcomes of a test, "not decided" folded into
+"does not hold" only at the entry, so that `not` lets nothing through
+that its test keeps out and an expression without `not` reads and waits
+as before; `is empty` and `is not empty`, for a `string`, a list of
+values and a list the bot keeps, with its methods as on the right of
+`in`; and `View::friend_count`, `group_count` and `nearby_count`. A
+`not` before the test of `filter add` is refused, naming `filter
+expression`. Nothing changed in `FilterOp`, the short forms, a pause key
+or an action.

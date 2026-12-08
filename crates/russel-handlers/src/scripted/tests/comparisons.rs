@@ -314,6 +314,15 @@ impl View for Counting {
     fn nearby(&self, avatar: Uuid) -> Option<bool> {
         self.sight.nearby(avatar)
     }
+    fn friend_count(&self) -> Option<usize> {
+        self.sight.friend_count()
+    }
+    fn group_count(&self) -> Option<usize> {
+        self.sight.group_count()
+    }
+    fn nearby_count(&self) -> Option<usize> {
+        self.sight.nearby_count()
+    }
     fn waits(&self, request: u64) -> bool {
         self.sight.waits(request)
     }

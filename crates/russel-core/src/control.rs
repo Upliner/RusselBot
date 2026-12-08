@@ -102,7 +102,7 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl handler NAME filter add LEFT in | not in LIST
        rslbot ctl handler NAME filter add LEFT < | <= | > | >= RIGHT
        rslbot ctl handler NAME filter add LEFT [not] contains|starts|ends RIGHT
-       rslbot ctl handler NAME filter add LEFT is | is not null|TYPE
+       rslbot ctl handler NAME filter add LEFT is | is not null|empty|TYPE
        rslbot ctl handler NAME filter remove N
        rslbot ctl handler NAME filter clear
        rslbot ctl handler NAME pause period DURATION
@@ -1048,8 +1048,8 @@ pub const HANDLER_FORMS: &str = "`handler` takes `list`, or a handler's name and
 /// What `handler NAME filter add` takes, as an error says it.
 const FILTER_ADD: &str = "a test with one of the operators `==`, `!=`, `in`, `not in`, `<`, `<=`, `>`, `>=`, `contains`, `starts`, \
      `ends`, `not contains`, `not starts`, `not ends`, `is` and `is not`: `handler NAME filter add LEFT OP RIGHT`, with a list \
-     on the right of `in` and `not in`: `handler NAME filter add LEFT in LIST`, and `null` or a type on the right of `is` and \
-     `is not`: `handler NAME filter add LEFT is not null`; a value of several words has to be quoted";
+     on the right of `in` and `not in`: `handler NAME filter add LEFT in LIST`, and `null`, `empty` or a type on the right of `is` \
+     and `is not`: `handler NAME filter add LEFT is not null`; a value of several words has to be quoted";
 
 /// Reads the arguments of `handler`.
 fn handler_request(mut fields: Vec<String>) -> Result<HandlerRequest, String> {
@@ -1097,6 +1097,15 @@ fn handler_request(mut fields: Vec<String>) -> Result<HandlerRequest, String> {
             )
         }
         ["param", ..] => return takes("param", "`add PARAM [TYPE]` or `set PARAM VALUE...`"),
+        // A test turned around is written in an expression: `filter add`
+        // takes one test, and `not` before it is said so before the words
+        // are counted.
+        ["filter", "add", word @ ("not" | "!"), ..] => {
+            return Err(format!(
+                "`handler NAME filter add` takes one test and no `{word}` before it: a test with `not` before it is \
+                 written in an expression, `handler {name} filter expression not LEFT OP RIGHT`"
+            ))
+        }
         // An operator is one word, or `not` and one more: a right side
         // that is the word `not` makes five words, and is no operator.
         ["filter", "add", left, "not", "is", right] => return Err(FilterOp::not_is(left, right)),
@@ -3715,6 +3724,60 @@ mod tests {
             },
         );
         assert_eq!(typed("handler greet filter add $ev.text starts \"\""), read);
+    }
+
+    #[test]
+    fn filter_add_takes_no_not_before_its_test() {
+        // Scenario "Not before the test of filter add" of "No not in filter
+        // add", with both spellings, however many words follow.
+        for line in [
+            "handler scripts filter add not $ev.sender in balls",
+            "handler scripts filter add ! $ev.sender in balls",
+            "handler scripts filter add not $ev.sender not in balls",
+            "handler scripts filter add ! $ev.kind == anim",
+            "handler scripts filter add not $ev.x is null",
+            "handler scripts filter add not",
+        ] {
+            let error = typed(line).expect_err(line);
+            assert!(
+                error.contains("`handler scripts filter expression not LEFT OP RIGHT`"),
+                "{line}: {error}"
+            );
+            assert!(error.contains("no `"), "{line}: {error}");
+        }
+        let error = typed("handler scripts filter add ! $ev.kind == anim").unwrap_err();
+        assert!(error.contains("no `!` before it"), "{error}");
+        // Scenario "The operator's own form": read as before.
+        let read = on(
+            "scripts",
+            HandlerForm::FilterAdd {
+                left: "$ev.sender".into(),
+                op: FilterOp::NotIn,
+                right: "balls".into(),
+            },
+        );
+        assert_eq!(typed("handler scripts filter add $ev.sender not in balls"), read);
+        let read = on(
+            "scripts",
+            HandlerForm::FilterAdd {
+                left: "$ev.x".into(),
+                op: FilterOp::IsNot,
+                right: "null".into(),
+            },
+        );
+        assert_eq!(typed("handler scripts filter add $ev.x is not null"), read);
+        let error = typed("handler scripts filter add $ev.x not is null").unwrap_err();
+        assert!(error.contains("`$ev.x is not null`"), "{error}");
+        // `not` on the right is the word it is.
+        let read = on(
+            "scripts",
+            HandlerForm::FilterAdd {
+                left: "$ev.text".into(),
+                op: FilterOp::Eq,
+                right: "not".into(),
+            },
+        );
+        assert_eq!(typed("handler scripts filter add $ev.text == not"), read);
     }
 
     // ---------------------------------------------------------------- list

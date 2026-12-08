@@ -3083,6 +3083,31 @@ impl handler::View for Bot {
         }
     }
 
+    fn friend_count(&self) -> Option<usize> {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(grid) = &self.grid {
+            return (!grid.offline).then(|| grid.friends.len());
+        }
+        let session = self.session.as_ref()?;
+        Some(session.friends().len())
+    }
+
+    fn group_count(&self) -> Option<usize> {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(grid) = &self.grid {
+            return self.commands.group_count().filter(|_| !grid.offline);
+        }
+        self.session.as_ref()?;
+        self.commands.group_count()
+    }
+
+    fn nearby_count(&self) -> Option<usize> {
+        match self.nearby_avatars() {
+            Nearby::Known(avatars) => Some(avatars.len()),
+            Nearby::Unknown | Nearby::Hidden(_) => None,
+        }
+    }
+
     fn waits(&self, request: u64) -> bool {
         self.commands.request_waits(request)
     }
@@ -7240,6 +7265,20 @@ mod tests {
     }
 
     #[test]
+    fn a_handler_is_told_how_many_friends_the_avatar_has() {
+        // Scenario "How many friends" of "What a handler can ask the bot".
+        let (mut bot, got) = recorded_by(full(), &REQUESTS);
+        let john = Uuid::from_bytes([3; 16]);
+        bot.grid_mut().friends = russel_protocol::friends::Friends::new(&[(jane2(), 1), (john, 1)]);
+        got.ask(&[jane2(), john], &[], &[]);
+        bot.service_handlers(Instant::now());
+        assert_eq!(got.seen().friend_count, Some(2));
+        bot.grid_mut().friends.ended(john);
+        bot.service_handlers(Instant::now());
+        assert_eq!(got.seen().friend_count, Some(1));
+    }
+
+    #[test]
     fn a_handler_is_not_told_of_groups_the_grid_has_not_listed() {
         // Scenario "Groups not known" of "What a handler can ask the bot".
         let (mut bot, got) = recorded_by(full(), &REQUESTS);
@@ -7248,10 +7287,13 @@ mod tests {
         got.ask(&[], &[builders, dancers], &[]);
         bot.service_handlers(Instant::now());
         assert_eq!(got.seen().members, [None, None]);
+        // Scenario "How many, not known": nor how many there are.
+        assert_eq!(got.seen().group_count, None);
         // The grid lists the groups: yes for one of them, no for another.
         assert_eq!(in_builders(&mut bot), builders);
         bot.service_handlers(Instant::now());
         assert_eq!(got.seen().members, [Some(true), Some(false)]);
+        assert_eq!(got.seen().group_count, Some(1));
     }
 
     #[test]
@@ -7342,6 +7384,8 @@ mod tests {
         bot.service_handlers(Instant::now());
         let seen = got.seen();
         assert_eq!((seen.friends, seen.members, seen.waits), (vec![None], vec![None], vec![false]));
+        // Scenario "How many, not known": nor how many friends or groups.
+        assert_eq!((seen.friend_count, seen.group_count), (None, None));
         // In a session it knows both.
         let (mut bot, got) = recorded_by(full(), &[]);
         got.ask(&[jane2()], &[builders], &[]);
@@ -7350,6 +7394,7 @@ mod tests {
         bot.service_handlers(Instant::now());
         let seen = got.seen();
         assert_eq!((seen.friends, seen.members), (vec![Some(true)], vec![Some(true)]));
+        assert_eq!((seen.friend_count, seen.group_count), (Some(1), Some(1)));
         // The session is lost: both are unknown, and the groups stay so
         // after the next login until the grid has listed them.
         hear(&mut bot, SessionEvent::Lost("kicked".to_string()));
@@ -7357,10 +7402,12 @@ mod tests {
         bot.service_handlers(Instant::now());
         let seen = got.seen();
         assert_eq!((seen.friends, seen.members), (vec![None], vec![None]));
+        assert_eq!((seen.friend_count, seen.group_count), (None, None));
         bot.grid_mut().offline = false;
         bot.service_handlers(Instant::now());
         let seen = got.seen();
         assert_eq!((seen.friends, seen.members), (vec![Some(true)], vec![None]));
+        assert_eq!((seen.friend_count, seen.group_count), (Some(1), None));
     }
 
     #[test]
@@ -10368,6 +10415,24 @@ mod tests {
             // and "The nearby list held" of "The avatars nearby as a list".
             let (_, got) = held("@shownearby=n");
             assert_eq!(told(&got), [None, None]);
+            // Scenario "How many, not known": nor how many there are.
+            assert_eq!(got.seen().nearby_count, None);
+        }
+
+        #[test]
+        fn alone_in_the_region() {
+            // Scenario "Alone in the region" of "What a handler can ask the
+            // bot": the list names none but the bot's own.
+            let (mut bot, got) = among(&[], true);
+            assert_eq!(got.seen().nearby_count, Some(0));
+            // Jane Doe arrives and the simulator lists her.
+            bot.grid_mut().avatars = vec![listed(jane_id())];
+            pass(&mut bot, Instant::now());
+            assert_eq!(got.seen().nearby_count, Some(1));
+            // Before the simulator has listed the region there is no count.
+            bot.grid_mut().avatars_known = false;
+            pass(&mut bot, Instant::now());
+            assert_eq!(got.seen().nearby_count, None);
         }
 
         #[test]
