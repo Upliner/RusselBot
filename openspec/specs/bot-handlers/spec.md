@@ -140,7 +140,7 @@ A handler SHALL be able to give a command that no RLV restriction holds, or that
 - **THEN** the message is held back, whatever the handler is set to
 
 ### Requirement: What a handler can ask the bot
-When a handler is handed an event, asked for its next step or given a command, it SHALL be able to ask the bot: the avatar's state (see `bot-events`, "Avatar state"); the bot's own avatar, which it has from the first login on (see `event-handlers`, "The bot's own avatar"); the region an object is known to be in; whether forced RLV movements are followed (see `rlv-commands`, "RLV persist setting"); what RLV says of a teleport, a sit, a ground sit or a stand it means to give; whether an avatar is a friend of the avatar, whether a group is one the avatar is in and whether an avatar is in the region with the avatar, each answered with yes, no, or that the bot does not know (see `value-lists`, "A list the bot does not know" and "When the avatars nearby are known"); what has come of a lookup it had the bot make (see "Looking a value up"); whether the request of a number still waits; and whether the dialog of a number still waits.
+When a handler is handed an event, asked for its next step or given a command, it SHALL be able to ask the bot: the avatar's state (see `bot-events`, "Avatar state"); the bot's own avatar, which it has from the first login on (see `event-handlers`, "The bot's own avatar"); the region an object is known to be in; whether forced RLV movements are followed (see `rlv-commands`, "RLV persist setting"); what RLV says of a teleport, a sit, a ground sit or a stand it means to give; whether an avatar is a friend of the avatar, whether a group is one the avatar is in and whether an avatar is in the region with the avatar, each answered with yes, no, or that the bot does not know (see `value-lists`, "A list the bot does not know" and "When the avatars nearby are known"); how many friends the avatar has, how many groups it is in and how many other avatars are in the region with it, each answered with the number, or that the bot does not know while it does not know that list; what has come of a lookup it had the bot make (see "Looking a value up"); whether the request of a number still waits; and whether the dialog of a number still waits.
 
 #### Scenario: State without an event
 - **WHEN** a handler is given the command `persist cur cur` while the avatar sits on a prim
@@ -184,6 +184,18 @@ When a handler is handed an event, asked for its next step or given a command, i
 
 #### Scenario: Hidden by RLV
 - **WHEN** a collar holds `shownearby` and a handler asks whether Jane Doe, who is in the region, is in it
+- **THEN** it is told that the bot does not know
+
+#### Scenario: Alone in the region
+- **WHEN** the simulator has listed the region's avatars, the list names none but the bot's own, and a handler asks how many other avatars are in the region
+- **THEN** it is told none, and one once Jane Doe has arrived and the simulator has listed her
+
+#### Scenario: How many friends
+- **WHEN** the avatar has the friends Jane Doe and John Roe and a handler asks how many friends it has
+- **THEN** it is told two
+
+#### Scenario: How many, not known
+- **WHEN** a handler asks how many groups the avatar is in after a login and before the grid has listed the groups, how many friends it has while there is no session, or how many avatars are in the region while a collar holds `shownearby`
 - **THEN** it is told that the bot does not know
 
 ### Requirement: Asking about a step first
