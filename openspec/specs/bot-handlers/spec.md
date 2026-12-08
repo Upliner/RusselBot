@@ -219,7 +219,7 @@ A handler SHALL be able to raise an event of `bot-events` in place of giving a c
 - **THEN** every handler that wants both is handed them in that order
 
 ### Requirement: Looking a value up
-A handler SHALL be able to have the bot look up the names of an avatar, the name of a group, the name of an experience and the owner of an object, as `bot-events`, "Lookups behind a lazy value", says. Asked what has come of a lookup, the bot SHALL say the value, that there is none, or that it is still asking. The bot SHALL ask the grid once for a value that several handlers have it look up, and SHALL ask the handlers for their next step when a lookup has been answered or has failed.
+A handler SHALL be able to have the bot look up the names of an avatar, the name of a group, the name of an experience and the owner of an object, as `bot-events`, "Lookups behind a lazy value", says, and the lists of the avatar's friends and of its groups, as `value-lists`, "The lookup behind a list the bot keeps", says. Asked what has come of a lookup, the bot SHALL say the value, or of a list that the bot has it, that there is none, or that it is still asking. The bot SHALL ask the grid once for a value that several handlers have it look up, and SHALL ask the handlers for their next step when a lookup has been answered or has failed.
 
 #### Scenario: A name looked up for a handler
 - **WHEN** a handler has the bot look up the names of an avatar it knows by UUID, and the grid answers
@@ -236,3 +236,11 @@ A handler SHALL be able to have the bot look up the names of an avatar, the name
 #### Scenario: Known already
 - **WHEN** a handler has the bot look up the names of an avatar whose names the bot has
 - **THEN** it is told the names without the grid being asked
+
+#### Scenario: The groups looked up for a handler
+- **WHEN** a handler has the bot look the avatar's groups up after a login and before the grid has listed them, and the list comes
+- **THEN** the handler is asked for its next step, is told that the bot has the list, and is told yes or no when it then asks whether a group is one of the avatar's
+
+#### Scenario: Friends without a session
+- **WHEN** a handler has the bot look the avatar's friends up while there is no session
+- **THEN** it is told that there is no value, without a wait
