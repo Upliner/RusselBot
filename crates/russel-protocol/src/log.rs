@@ -14,10 +14,28 @@ pub fn verbose() -> bool {
     VERBOSE.load(Ordering::Relaxed)
 }
 
-/// Formats seconds since the Unix epoch as `YYYY-MM-DDTHH:MM:SSZ`.
-pub fn format_timestamp(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
+/// A moment as the calendar and the clock show it: the proleptic
+/// Gregorian calendar, with no time zone of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Civil {
+    pub year: i64,
+    /// From 1 to 12.
+    pub month: u8,
+    /// From 1 to 31.
+    pub day: u8,
+    /// From 0 to 23.
+    pub hour: u8,
+    /// From 0 to 59.
+    pub minute: u8,
+    /// From 0 to 59.
+    pub second: u8,
+}
+
+/// The calendar and the clock of a count of seconds since the Unix epoch,
+/// before it where the count is negative.
+pub fn civil(secs: i64) -> Civil {
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
     // Civil-from-days, proleptic Gregorian calendar.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -28,12 +46,28 @@ pub fn format_timestamp(secs: u64) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        rem / 3_600,
-        rem % 3_600 / 60,
-        rem % 60
-    )
+    // Each part is within its bounds, so the casts lose nothing.
+    Civil {
+        year,
+        month: month as u8,
+        day: day as u8,
+        hour: (rem / 3_600) as u8,
+        minute: (rem % 3_600 / 60) as u8,
+        second: (rem % 60) as u8,
+    }
+}
+
+/// Formats seconds since the Unix epoch as `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn format_timestamp(secs: u64) -> String {
+    let Civil {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+    } = civil(secs as i64);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 /// Reads `YYYY-MM-DDTHH:MM:SSZ` back into seconds since the Unix epoch.
@@ -92,7 +126,7 @@ macro_rules! debug {
 
 #[cfg(test)]
 mod tests {
-    use super::{format_timestamp, one_line, parse_timestamp};
+    use super::{civil, format_timestamp, one_line, parse_timestamp, Civil};
 
     #[test]
     fn multi_line_text_becomes_one_line() {
@@ -121,5 +155,23 @@ mod tests {
         ] {
             assert_eq!(parse_timestamp(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn gives_the_parts_of_a_moment() {
+        let parts = |year, month, day, hour, minute, second| Civil {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+        };
+        assert_eq!(civil(0), parts(1970, 1, 1, 0, 0, 0));
+        assert_eq!(civil(1_796_747_405), parts(2026, 12, 8, 16, 30, 5));
+        assert_eq!(civil(1_835_438_400), parts(2028, 2, 29, 12, 0, 0));
+        assert_eq!(civil(1_798_763_400), parts(2027, 1, 1, 0, 30, 0));
+        // Before the epoch, as an offset west of UTC may ask for.
+        assert_eq!(civil(-3_600), parts(1969, 12, 31, 23, 0, 0));
     }
 }

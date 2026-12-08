@@ -357,6 +357,7 @@ mod requests;
 mod session;
 mod state;
 mod timer;
+mod zones;
 
 const MINUTE: u64 = 60;
 const HOUR: u64 = 3600;

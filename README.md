@@ -358,6 +358,29 @@ cargo build --release -p russel-bot --no-default-features --features web   # the
 cargo build --release -p russel-bot --no-default-features --features xmpp  # the XMPP gateway only
 ```
 
+### Building without time zones
+
+The time zones of the world are the Cargo feature `timezones` of
+`russel-bot`, on by default too. It brings in one crate, `jiff`, which reads
+the time zone database: the host's own (`/usr/share/zoneinfo`) on Linux and
+macOS, a copy built into the program on Windows. A handler then reads the
+time of day in `UTC`, `SLT`, `local`, an offset or a zone by name (see [The
+time of day](#the-time-of-day)). A build without it leaves the crate out and
+reads `UTC` and an offset only; it refuses the other three forms where they
+are written:
+
+```sh
+cargo build --release -p russel-bot --no-default-features --features web,xmpp  # both modules, no time zones
+cargo build --release -p russel-bot --no-default-features --features timezones # time zones, no module
+```
+
+```
+`$ev.time.zone(SLT).hour`: `SLT` needs the time zone database, and this `rslbot` was built without the feature `timezones`: it reads `UTC` and an offset such as `-08:00` only
+```
+
+The feature has nothing to do with the two modules, and nothing else differs
+between the builds.
+
 A build without a module is the same bot in everything else: the control
 socket, its commands and `rslbot ctl --help` do not change, `handler` and
 `autoreply` work as in a default build, and an `xmpp` command is answered as
@@ -3242,7 +3265,15 @@ bot keeps](#lists-the-bot-keeps)).
 A value that is a `string` takes `lower()`, which gives the text with
 every letter in lower case: `$ev.text.lower()`,
 `$ev.sender.display_name.lower()`, `$params.word.lower()`. It stands
-wherever a value does, and nothing follows it. `enable` refuses it after
+wherever a value does, and nothing follows it.
+
+A value that is a `time` takes `zone(ZONE)`, which gives that moment as
+the calendar and the clock of the time zone ZONE show it: a `localtime`,
+read through its fields as a `Vector` is. `$ev.time.zone(SLT).hour` is the
+hour by the time of Second Life. A `localtime` has `year`, `month` (1 to
+12), `day` (1 to 31), `hour` (0 to 23), `minute` and `second` (0 to 59),
+each an `int`, and `weekday`, a `Weekday`: `mon`, `tue`, `wed`, `thu`,
+`fri`, `sat` or `sun`. See [The time of day](#the-time-of-day). `enable` refuses it after
 any other type, an `Avatar`, a number, a list of values or a parameter
 without a type among them: `` `$ev.sender.lower()`: `lower()` gives a text
 in lower case, and `sender` is an `Avatar`, not a `string` ``. See [Tests on
@@ -4252,13 +4283,15 @@ bot's.
 | `TransactionKind` | `paid`, `unconfirmed`, `failed`, `received`, `spent` |
 | `DialogKind`, `Sitting` | `buttons`, `text`; `object`, `ground`, `none` |
 | `PlacementMode`, `HeldSit` | `holding`, `manual`; `object`, `ground`, `stand`, `unchanged` |
+| `Weekday` | `mon`, `tue`, `wed`, `thu`, `fri`, `sat`, `sun` |
 | `EntityKind`, `SentBy` | `avatar`, `object`, `group`, `system`; `operator`, `handler`, `rlv`, `bot` |
 | `string`, `int`, `bool`, `uuid`, `duration`, `amount` | As on the right of `==`; an `amount` is a sum of L$ in digits |
 | `any` | Any word, kept as text. A new list has this type until `type` sets one, and no test takes such a list |
 
 A `float` is no type of a list: two of them are compared exactly, so a
 list of heights would rarely hold the one an event carries. Nor are a
-`Vector`, an `AvatarState` and a `Location`, which have no written form.
+`Vector`, an `AvatarState`, a `Location` and a `localtime`, which have no
+written form.
 
 * A value is read as the list's type when it is added. When one of them
   does not read, `add` is refused and adds none.
@@ -5486,11 +5519,134 @@ rest as any handler's do, as they are when the event is handed over.
   does. With the default limit of 50 in `1m`, a pace of `1s` disables the
   handler on its 51st event, and the log names it and its limit. Give it
   a longer pace or a `rate limit` of its own.
-* **There is no time of day.** `$ev.time` says when the event was handed
-  over, and no test reads its hour; a pace of `1d` counts from `enable`,
-  not from midnight.
+* **A pace is no time of day.** A pace of `1d` counts from `enable`, not
+  from midnight. `$ev.time` says when the event was handed over, and
+  `zone()` reads its hour: see [The time of day](#the-time-of-day).
 * A handler written in Rust is handed no `timer` event: it keeps time
   through its deadline.
+
+#### The time of day
+
+A `time`, the `time` of every event and the `sent_at` of a stored message,
+is a moment and has no hour of its own: the hour depends on where the clock
+stands. `zone(ZONE)` after it reads it in a time zone, and a field after
+that is a part of it, an `int` or a `Weekday`, that stands wherever a value
+of its type does: in a test, in an expression and as a pause key.
+
+This handler says good morning once a day at eight by the time of Second
+Life. It looks each minute, and its pause keeps it from saying it again
+within the hour:
+
+```toml
+startup = '''
+handler morning event timer
+handler morning rate pace 1m
+handler morning filter add $ev.time.zone(SLT).hour == 8
+handler morning pause period 1h
+handler morning action say Good morning
+handler morning enable
+'''
+```
+
+It says it at the first event from 08:00 on: after 16:00 UTC in winter and
+after 15:00 UTC in summer. More:
+
+```
+# At night where the host is: an answer of its own.
+handler night filter expression $ev.time.zone(local).hour >= 22 or $ev.time.zone(local).hour < 6
+
+# Only on working days.
+list workdays type Weekday
+list workdays add mon tue wed thu fri
+handler office filter add $ev.time.zone(UTC).weekday in workdays
+
+# Once a day for each avatar: the day is a pause key.
+handler greet pause key $ev.sender $ev.time.zone(UTC).day
+handler greet pause period 1d
+
+# A message stored while the avatar was offline, sent before 06:00.
+handler early filter add $ev.sent_at.zone(UTC).hour < 6
+```
+
+A zone is written in one of five forms:
+
+| ZONE | Is |
+|---|---|
+| `UTC` | The time the logs are written in |
+| `SLT` | The time of Second Life, which is that of `America/Los_Angeles` |
+| `local` | The zone the host the bot runs on is set to (`TZ`, or `/etc/localtime`), read each time the value is read |
+| `+HH:MM`, `-HH:MM` | An offset from UTC: `+01:00`, `-08:00`, `+05:30`. HH is 00 to 23 and MM 00 to 59 |
+| A name | A name of the time zone database: `Europe/Warsaw`, `Asia/Tokyo` |
+
+* **Written out, quotes or not.** `zone(SLT)` and `zone("SLT")` are the
+  same, and `show` gives the zone without quotes. A zone is no `$` value,
+  so `zone($params.tz)` is refused, and neither is `zone()`, empty.
+* **Checked where it is written.** A zone that is none is refused by the
+  command that writes it, in a test, a pause key and an action alike, and
+  the handler is left as it was:
+
+  ```
+  `$ev.time.zone(Mars/Olympus).hour`: `Mars/Olympus` is no time zone the time zone database has: a zone is `UTC`, `SLT`, `local`, an offset such as `+01:00` or a name such as `Europe/Warsaw`
+  ```
+
+  ```
+  `$ev.time.zone(+1).hour`: `+1` is no time zone: an offset is `+HH:MM` or `-HH:MM`, with HH from 00 to 23 and MM from 00 to 59, as `+01:00`
+  ```
+
+* **Summer time.** `SLT`, `local` and a named zone follow summer time as
+  the database has it; `UTC` and an offset are the same all year. On the
+  night the clock goes forward an hour is skipped, and a handler on that
+  hour does not act that day; on the night it goes back an hour comes
+  twice, and a handler on it with a pause of an hour acts twice. That is
+  what the clock on the wall does. A handler that must not care uses `UTC`
+  or an offset.
+* **No part without a zone.** `$ev.time.hour` is added, and `enable`
+  refuses it:
+
+  ```
+  test 1 of `y`: `$ev.time.hour`: a `time` has no `hour`: the parts of a moment are read in a time zone, with `zone()`, as in `$ev.time.zone(UTC).hour`
+  ```
+
+  `zone()` follows a `time` only, one field of a `localtime` follows it,
+  and nothing follows that field.
+* **A local time as a whole** is tested with `is null` and `is not null`
+  only: for a message that was not stored, `$ev.sent_at.zone(UTC) is
+  null` holds. `==`, a pause key and an argument of an action refuse it;
+  compare its parts.
+
+  ```
+  test 1 of `b`: `$ev.time.zone(UTC)` is a `localtime`, which no test compares
+  ```
+
+* **A `Weekday` has no order**: `==`, `!=`, `in` and `not in` take it,
+  `<` does not. A list of the type `Weekday` holds the seven names, and
+  `list workdays add monday` is refused:
+
+  ```
+  `monday` is not a `Weekday`: the names are `mon`, `tue`, `wed`, `thu`, `fri`, `sat`, `sun`
+  ```
+
+* **No hour as text yet.** A part is an `int`: `hour == eight` is
+  refused, and so is an action that says it, since `say` asks for a
+  `string`:
+
+  ```
+  the action of `hour`: `say $ev.time.zone(UTC).hour`: `$ev.time.zone(UTC).hour` is an `int`, and a `string` is asked for there
+  ```
+
+  A time such as "08:30" is no value either, and "before 08:30" is two
+  tests: `hour < 8`, or `hour == 8` and `minute < 30`.
+* **A host without a time zone database**, such as a bare container,
+  reads `UTC` and offsets only, and refuses the others where they are
+  written, saying so:
+
+  ```
+  `$ev.time.zone(SLT).hour`: `SLT`: the host the bot runs on has no time zone database, so no `SLT` and no zone by name; a zone here is `UTC` or an offset such as `-08:00`
+  ```
+
+  Installing the host's `tzdata` package cures it. An `rslbot` built
+  without the feature `timezones` reads the same two forms (see [Building
+  without time zones](#building-without-time-zones)).
 
 #### Movement in an action
 

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 const TICK: &str = "handler tick event timer\nhandler tick rate pace 1m\nhandler tick action say tick";
 
 /// The lines said on channel 0 since the last look.
-fn said(bot: &mut Bot) -> Vec<String> {
+pub(super) fn said(bot: &mut Bot) -> Vec<String> {
     let calls = asked(bot);
     calls
         .into_iter()
@@ -31,7 +31,7 @@ fn said(bot: &mut Bot) -> Vec<String> {
 
 /// The full config with no seat held and nothing persisted, so that no
 /// sit is tried again and the timer's is the bot's only deadline.
-fn quiet() -> Config {
+pub(super) fn quiet() -> Config {
     Config {
         sit: None,
         persist: Persist::Off,
@@ -41,7 +41,7 @@ fn quiet() -> Config {
 
 /// A bot in `Target` on a simulator that takes everything, with the
 /// handlers of `script`, and nothing it did so far left to look at.
-fn in_target(script: &str) -> Bot {
+pub(super) fn in_target(script: &str) -> Bot {
     let mut bot = handling(quiet(), script);
     arrive(&mut bot, "Target");
     asked(&mut bot);

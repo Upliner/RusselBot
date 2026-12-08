@@ -15,6 +15,7 @@ use crate::perms;
 use crate::persist::SitState;
 use crate::rlv::Who;
 use crate::txlog::{self, Transaction};
+use crate::zones::{self, LocalTime, WEEKDAYS};
 use russel_protocol::inventory;
 use russel_protocol::names::{full_name, Names};
 use russel_protocol::session::{Message, Source};
@@ -91,6 +92,11 @@ pub enum Type {
     PlacementMode,
     /// `object`, `ground`, `stand` or `unchanged`: the held sit state.
     HeldSit,
+    /// A moment as the calendar and the clock of one time zone show it,
+    /// which `zone(ZONE)` after a `time` gives: read through its fields.
+    LocalTime,
+    /// `mon` to `sun`: a day of the week.
+    Weekday,
     /// Values of one type, in order.
     List(&'static Type),
     /// A value the bot may have to look up first: one it has as the
@@ -174,6 +180,16 @@ const LOCATION: [Field; 4] = [
     has("x", Type::Float),
     has("y", Type::Float),
     has("z", Type::Float),
+];
+/// The parts of a moment in a time zone.
+const LOCAL_TIME: [Field; 7] = [
+    has("year", Type::Int),
+    has("month", Type::Int),
+    has("day", Type::Int),
+    has("hour", Type::Int),
+    has("minute", Type::Int),
+    has("second", Type::Int),
+    has("weekday", Type::Weekday),
 ];
 
 /// The methods of a lazy value, as a path writes them.
@@ -266,6 +282,8 @@ impl Type {
             Type::Location => "Location",
             Type::PlacementMode => "PlacementMode",
             Type::HeldSit => "HeldSit",
+            Type::LocalTime => "localtime",
+            Type::Weekday => "Weekday",
             // The only lists an event carries.
             Type::List(Type::RequestKind) => "list<RequestKind>",
             Type::List(Type::String) => "list<string>",
@@ -308,6 +326,7 @@ impl Type {
             Type::Vector => &VECTOR,
             Type::AvatarState => &AVATAR_STATE,
             Type::Location => &LOCATION,
+            Type::LocalTime => &LOCAL_TIME,
             _ => &[],
         }
     }
@@ -333,6 +352,7 @@ impl Type {
             Type::Sitting => Some(&SITTING),
             Type::PlacementMode => Some(&PLACEMENT_MODES),
             Type::HeldSit => Some(&HELD_SIT),
+            Type::Weekday => Some(&WEEKDAYS),
             _ => None,
         }
     }
@@ -357,7 +377,8 @@ impl Type {
     /// Whether `==` and `!=` take a value of this type on their left, and
     /// a pause key one as a value: a scalar other than `any`, an enum, an
     /// `Avatar`, an `Object`, a `Group` or an `Experience`. A `Vector`,
-    /// an `AvatarState` and a `Location` are read through their fields.
+    /// an `AvatarState`, a `Location` and a `localtime` are read through
+    /// their fields.
     pub fn comparable(self) -> bool {
         !matches!(
             self,
@@ -372,6 +393,7 @@ impl Type {
                 | Type::Vector
                 | Type::AvatarState
                 | Type::Location
+                | Type::LocalTime
                 | Type::List(_)
                 | Type::Lazy(_)
         )
@@ -946,8 +968,22 @@ pub fn own(path: &[String]) -> Result<Type, String> {
 
 /// Whether a step of a path is a method: one of a lazy value,
 /// `quick()`, `get()`, `must()` or `ready()`, or `lower()` of a text.
+/// `zone(ZONE)` is none: it has its zone between the brackets.
 pub fn is_method(step: &str) -> bool {
     step.ends_with("()")
+}
+
+/// The zone of a step `zone(ZONE)`, as it is written between the
+/// brackets; `None` for any other step, and for `zone()`, which is a
+/// method by its brackets and none by the list.
+pub fn zone_of(step: &str) -> Option<&str> {
+    let zone = step.strip_prefix("zone(")?.strip_suffix(')')?;
+    (!zone.is_empty()).then_some(zone)
+}
+
+/// A step `zone(ZONE)` as a path keeps it.
+pub fn zone_step(zone: &str) -> String {
+    format!("zone({zone})")
 }
 
 /// Whether a step of a path is a method of a lazy value.
@@ -986,6 +1022,13 @@ fn a_type(ty: Type) -> String {
 /// event may have narrowed from the union `of`, with the union the
 /// field is narrowed from.
 fn step_type(ty: Type, of: Option<Type>, step: &str) -> Result<(Type, Option<Type>), String> {
+    // The zone is written where the clock is read.
+    if ty == Type::Time {
+        return Err(format!(
+            "a `time` has no `{step}`: the parts of a moment are read in a time zone, with `zone()`, as in \
+             `$ev.time.zone(UTC).hour`"
+        ));
+    }
     let fields = ty.fields();
     if let Some(field) = fields.iter().find(|field| field.name == step) {
         return Ok((field.ty, field.of));
@@ -1012,7 +1055,8 @@ fn step_type(ty: Type, of: Option<Type>, step: &str) -> Result<(Type, Option<Typ
 /// read as its `T` where a method or a field follows it; at the end of
 /// the path it stays `lazy<T>`. A method follows a lazy field only, and
 /// nothing follows `ready()`; `lower()` follows a `string`, lazy or not,
-/// and nothing follows it either.
+/// and nothing follows it either. `zone(ZONE)` follows a `time` and
+/// gives a `localtime`, whose fields follow it.
 fn walk_to(from: Type, of: Option<Type>, field: &str, path: &[String]) -> Result<(Type, Option<Type>), String> {
     let mut at = (from, of);
     let mut field = field.to_string();
@@ -1027,6 +1071,17 @@ fn walk_to(from: Type, of: Option<Type>, field: &str, path: &[String]) -> Result
                 ));
             }
             return Ok((lowered, None));
+        }
+        if zone_of(step).is_some() {
+            if ty.read_as() != Type::Time {
+                return Err(format!(
+                    "`zone()` reads a `time` in a time zone, and `{field}` is {}, not a `time`",
+                    a_type(ty.read_as())
+                ));
+            }
+            at = (Type::LocalTime, None);
+            field = step.clone();
+            continue;
         }
         if is_method(step) {
             let Type::Lazy(value) = ty else {
@@ -1414,10 +1469,32 @@ impl Value {
     /// The value one step further along a path. A field of an absent
     /// value is absent too.
     fn step(&self, name: &str) -> Value {
-        match self {
-            Value::Record(record) => record.step(name),
+        match (self, zone_of(name)) {
+            (Value::Time(seconds), Some(zone)) => match zones::local_time(zone, *seconds) {
+                Some(shown) => Value::local_time(shown),
+                None => Value::Absent,
+            },
+            (Value::Record(record), None) => record.step(name),
             _ => Value::Absent,
         }
+    }
+
+    /// A moment in a time zone: a `localtime` of its seven parts.
+    pub fn local_time(shown: LocalTime) -> Value {
+        let civil = shown.civil;
+        let int = |part: u8| Value::Int(i64::from(part));
+        Value::Record(Record {
+            ty: Type::LocalTime,
+            fields: vec![
+                ("year", Value::Int(civil.year)),
+                ("month", int(civil.month)),
+                ("day", int(civil.day)),
+                ("hour", int(civil.hour)),
+                ("minute", int(civil.minute)),
+                ("second", int(civil.second)),
+                ("weekday", Value::Enum(Type::Weekday, shown.weekday)),
+            ],
+        })
     }
 
     /// The value at `path` from here, with a lazy field read as what it
@@ -1732,7 +1809,8 @@ pub fn read(ty: Type, word: &str) -> Result<Value, String> {
         | Type::DialogKind
         | Type::Sitting
         | Type::PlacementMode
-        | Type::HeldSit => {
+        | Type::HeldSit
+        | Type::Weekday => {
             let names = ty.names().unwrap_or_default();
             match names.iter().find(|name| **name == word) {
                 Some(name) => Ok(Value::Enum(ty, name)),
@@ -1770,6 +1848,7 @@ pub fn read(ty: Type, word: &str) -> Result<Value, String> {
         | Type::Vector
         | Type::AvatarState
         | Type::Location
+        | Type::LocalTime
         | Type::List(_)
         | Type::Lazy(_) => Err(format!("{} `{ty}` has no written form", article(ty))),
     }
@@ -7894,5 +7973,127 @@ mod tests {
         );
         let asked = Event::Request(carried(ball_of(janes_owner()), script(0x10, Some("Realms"))));
         assert_eq!(read_at(&asked, "experience.name.ready()", &[]), Read::Value(Value::Bool(true)));
+    }
+
+    // -------------------------------------------------- the time of day
+
+    /// 2026-12-08 23:30:00 UTC, a Tuesday.
+    const TUESDAY_NIGHT: u64 = 1_796_772_600;
+
+    #[test]
+    fn a_local_time_and_a_weekday_are_named_as_written() {
+        assert_eq!(Type::LocalTime.name(), "localtime");
+        assert_eq!(Type::Weekday.name(), "Weekday");
+        assert_eq!(Type::Weekday.names(), Some(&["mon", "tue", "wed", "thu", "fri", "sat", "sun"][..]));
+        let fields: Vec<(&str, Type)> = Type::LocalTime.fields().iter().map(|field| (field.name, field.ty)).collect();
+        assert_eq!(
+            fields,
+            [
+                ("year", Type::Int),
+                ("month", Type::Int),
+                ("day", Type::Int),
+                ("hour", Type::Int),
+                ("minute", Type::Int),
+                ("second", Type::Int),
+                ("weekday", Type::Weekday),
+            ]
+        );
+        for ty in [Type::LocalTime, Type::Weekday] {
+            assert!(!Type::PARAMETERS.contains(&ty), "{ty}");
+            assert_eq!(Type::parameter(ty.name()), None);
+        }
+        assert!(!Type::LocalTime.comparable());
+        assert!(Type::Weekday.comparable());
+        assert!(!Type::Weekday.ordered() && !Type::LocalTime.ordered());
+    }
+
+    #[test]
+    fn a_weekday_is_read_by_its_name() {
+        assert_eq!(read(Type::Weekday, "sat"), Ok(Value::Enum(Type::Weekday, "sat")));
+        let error = read(Type::Weekday, "saturday").unwrap_err();
+        assert!(error.contains("`saturday`") && error.contains("`Weekday`"), "{error}");
+        assert!(read(Type::LocalTime, "2026-12-08").unwrap_err().contains("no written form"));
+    }
+
+    #[test]
+    fn two_weekdays_are_equal_or_not_and_have_no_order() {
+        let (sat, sun) = (Value::Enum(Type::Weekday, "sat"), Value::Enum(Type::Weekday, "sun"));
+        assert_eq!(equal(&sat, &sat), Some(true));
+        assert_eq!(equal(&sat, &sun), Some(false));
+        assert_eq!(order(&sat, &sun), None);
+    }
+
+    #[test]
+    fn a_weekday_has_a_key_and_a_local_time_none() {
+        assert_eq!(key(&Value::Enum(Type::Weekday, "mon")), Some(Key::Enum("mon")));
+        assert_eq!(read_key(Type::Weekday, "mon"), Ok(Key::Enum("mon")));
+        let shown = zones::local_time("UTC", TUESDAY_NIGHT).unwrap();
+        assert_eq!(key(&Value::local_time(shown)), None);
+    }
+
+    #[test]
+    fn a_zone_after_a_time_gives_a_local_time() {
+        assert_eq!(ty("timer", "time.zone(UTC)"), Ok(Type::LocalTime));
+        assert_eq!(ty("timer", "time.zone(+01:00).hour"), Ok(Type::Int));
+        assert_eq!(ty("timer", "time.zone(SLT).weekday"), Ok(Type::Weekday));
+        assert_eq!(ty("im", "sent_at.zone(UTC).day"), Ok(Type::Int));
+    }
+
+    #[test]
+    fn a_zone_after_anything_but_a_time_is_refused() {
+        let error = ty("im", "text.zone(UTC).hour").unwrap_err();
+        assert!(error.contains("`string`") && error.contains("`time`"), "{error}");
+        let error = ty("timer", "time.zone(UTC).zone(SLT).hour").unwrap_err();
+        assert!(error.contains("`localtime`") && error.contains("`time`"), "{error}");
+    }
+
+    #[test]
+    fn a_time_has_no_parts_of_its_own() {
+        let error = ty("timer", "time.hour").unwrap_err();
+        assert!(error.contains("a `time` has no `hour`") && error.contains("`zone()`"), "{error}");
+        assert!(error.contains("`$ev.time.zone(UTC).hour`"), "{error}");
+    }
+
+    #[test]
+    fn after_a_part_nothing_follows() {
+        let error = ty("timer", "time.zone(UTC).week").unwrap_err();
+        assert!(error.contains("`week`") && error.contains("`localtime`"), "{error}");
+        let error = ty("timer", "time.zone(UTC).hour.minute").unwrap_err();
+        assert!(error.contains("`minute`"), "{error}");
+        let error = ty("timer", "time.zone(UTC).quick()").unwrap_err();
+        assert!(error.contains("`quick()`"), "{error}");
+    }
+
+    #[test]
+    fn the_parts_are_read_off_the_moment() {
+        let timer = Event::Timer { time: TUESDAY_NIGHT };
+        assert_eq!(at(&timer, "time.zone(+01:00).hour"), Value::Int(0));
+        assert_eq!(at(&timer, "time.zone(+01:00).day"), Value::Int(9));
+        assert_eq!(at(&timer, "time.zone(+01:00).weekday"), Value::Enum(Type::Weekday, "wed"));
+        assert_eq!(at(&timer, "time.zone(UTC).weekday"), Value::Enum(Type::Weekday, "tue"));
+        let whole = at(&timer, "time.zone(UTC)");
+        assert!(matches!(&whole, Value::Record(record) if record.ty == Type::LocalTime), "{whole:?}");
+    }
+
+    #[test]
+    fn an_absent_moment_has_no_parts() {
+        let source = Source::Avatar {
+            id: jane(),
+            name: "Jane Doe".to_string(),
+        };
+        let event = im(&message(source, "now"), &nobody, TUESDAY_NIGHT);
+        assert_eq!(at(&event, "sent_at.zone(UTC)"), Value::Absent);
+        assert_eq!(at(&event, "sent_at.zone(UTC).hour"), Value::Absent);
+        // A zone off what is no `time` is absent too.
+        assert_eq!(at(&event, "text.zone(UTC).hour"), Value::Absent);
+    }
+
+    #[test]
+    fn a_zone_step_is_no_method() {
+        assert!(!is_method("zone(UTC)"));
+        assert!(!is_method("zone(+01:00)"));
+        assert_eq!(zone_of("zone(UTC)"), Some("UTC"));
+        assert_eq!(zone_of("zone()"), None);
+        assert_eq!(zone_of("hour"), None);
     }
 }

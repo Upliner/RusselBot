@@ -34,6 +34,7 @@ pub mod rt;
 pub mod scan;
 pub mod startup;
 pub mod txlog;
+pub mod zones;
 
 /// The operator log, which the whole bot writes through.
 pub use russel_protocol::log;

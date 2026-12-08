@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 description = "The bot's handlers: what it does by itself when an event fires"
 
+[features]
+# Time zones by name, which `russel-core` reads; its own tests ask for it.
+timezones = ["russel-core/timezones"]
+
 [dependencies]
 russel-core.workspace = true
 russel-protocol.workspace = true

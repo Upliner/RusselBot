@@ -4172,3 +4172,51 @@ handler written in Rust; and an object with no avatar behind it, as item
 the simulator. The run rezzed the two boxes of `Rig Alt` and deleted them
 at its end, leaving the asker boxes of `Rig Owner` in `Target`; nothing
 is saved. Nothing of this has been tried on Second Life.
+
+## The time of day
+
+Run on 2026-12-08 after `zone(ZONE)` came to a `time` (`add-local-time`):
+the parts of a moment in `UTC`, `SLT`, `local`, an offset or a zone by
+name, a `localtime` read through its fields, the enum `Weekday`, and the
+Cargo feature `timezones`, without which a build reads `UTC` and offsets
+only. The debug build was used on a simulator started fresh on a pipe,
+with `Rig Owner` as the second avatar through `listen.py 200`. The host
+is set to `Europe/Kiev` (+02:00). `ctl` is `rslbot ctl` on the run's own
+socket. The config is `login_url`, `user`, `password`, `region =
+"Target"`, `position = [128.0, 128.0, 25.0]` and `socket = true`, and a
+startup script that makes, each for `timer` with the pace `5s`, the
+parameters `h` and `m` of the type `int` and the action `say /5 NAME`:
+`clock` with the tests `$ev.time.zone(local).hour == $params.h` and
+`$ev.time.zone(local).minute == $params.m`, and `slt`, `warsaw` and
+`india` likewise on `zone(SLT)`, `zone("Europe/Warsaw")` and
+`zone(+05:30)`; and `days`, with the list `today` of the type `Weekday`
+and the test `$ev.time.zone(UTC).weekday in today`. `h` and `m` of each
+were written into the script as it was made, from `date`, `TZ=...
+date` of the zone, a minute ahead. The firings are read off the operator
+log, one `said on channel 5: NAME` line each.
+
+| # | Inject | Expected | Result (2026-12-08, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 938 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo test -p russel-core -p russel-handlers` and `cargo clippy` of the two, which build without `timezones`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web`, with `--features xmpp` and with `--no-default-features --features timezones`; `openspec validate add-local-time --strict` | All pass; the default build runs the tests of before and the new ones; the tests of the three refused forms run without the feature | Pass: 3258 tests in the default build (3204 before the change, 54 new: 1 in `log.rs`, 13 in `zones.rs`, 11 in `events.rs`, 25 in `scripted/tests/zones.rs` and 4 in `bot_tests/zones.rs`); no test of before changed. 2522 in `russel-core` and `russel-handlers` without the feature, among them `without_the_feature_the_database_zones_are_refused` of `zones.rs` and `without_the_feature` and `what_it_still_reads` of `scripted/tests/zones.rs`; 108, 126, 126 and 108 in `russel-bot` without the modules, with the web interface, with the gateway and with time zones alone; no warning of `clippy`; the change is valid |
+| 939 | The default build started with the script above at 20:23:07 UTC, `h` and `m` set to 22:24 (`local`), 12:24 (`SLT`), 21:24 (Warsaw) and 01:54 (India) | Each of `clock`, `slt`, `warsaw` and `india` says its line in that minute and in no other | Pass: every handler enabled before `logging in`, `connected` at 20:23:08; each of the four said its line twelve times, from 20:24:02 to 20:24:57, and at no other moment of the run, which went on to 20:26 |
+| 940 | `ctl list today add tue` (`date -u` gave Tuesday) at 20:23:22; `ctl list today clear` and `ctl list today add sat` twelve seconds later | `days` acts with `tue` and not with `sat` | Pass: `day` at 20:23:22, 27 and 32, and none after the list held `sat` |
+| 941 | `ctl handler warsaw show` | The test without quotes | Pass: `1. $ev.time.zone(Europe/Warsaw).hour == $params.h` and `2. ... .minute == $params.m` |
+| 942 | `ctl handler x filter add '$ev.time.zone(Mars/Olympus).hour' == 8`, the same with `zone(+1)` and with `zone()` | Each refused with its words when run | Pass: status 1 each; `` `Mars/Olympus` is no time zone the time zone database has: a zone is `UTC`, `SLT`, `local`, an offset such as `+01:00` or a name such as `Europe/Warsaw` ``; `` `+1` is no time zone: an offset is `+HH:MM` or `-HH:MM`, with HH from 00 to 23 and MM from 00 to 59, as `+01:00` ``; `` `zone()` takes a zone between its brackets, as `zone(UTC)`; ... ``, each after the value written out; `x` had no test |
+| 943 | `ctl handler x filter add '$ev.time.hour' == 8`, a pace, an action and `enable` | The test added, and `enable` refused naming `zone()` | Pass: `handler x: test 1: $ev.time.hour == 8`; status 1, ``test 1 of `x`: `$ev.time.hour`: a `time` has no `hour`: the parts of a moment are read in a time zone, with `zone()`, as in `$ev.time.zone(UTC).hour` `` |
+| 944 | `ctl handler x filter clear`, `filter add '$ev.time.zone(UTC)' == 8`, `enable` | `enable` refused naming `localtime` | Pass: ``test 1 of `x`: `$ev.time.zone(UTC)` is a `localtime`, which no test compares`` |
+| 945 | `ctl list today add monday` | Refused naming `Weekday` | Pass: status 1, `` `monday` is not a `Weekday`: the names are `mon`, `tue`, `wed`, `thu`, `fri`, `sat`, `sun` `` |
+| 946 | The bot stopped, and started again with `TZ=Asia/Tokyo` and `clock`'s `h` and `m` from `TZ=Asia/Tokyo date`, 05:27 | `clock` acts on the hour of Tokyo | Pass: `connected` at 20:26:12, and `clock` twelve times from 20:27:01 to 20:27:56 UTC, which is 05:27 in Tokyo; by the host's own zone it would have been 22:27 |
+| 947 | `rslbot` built with `--no-default-features`, the same script with `sleep 0` as its first line | The commands with `zone(local)`, `zone(SLT)` and `zone("Europe/Warsaw")` refused, each naming `timezones`, and the rest carried out | Pass, but not as the task had it: a refused command of the rest stops the startup script, as the README says of every command there (and of the head, where it is a config error with status 2; `sleep 0` was put first for that). The first such command, `clock`'s test on `zone(local)` in line 8, was refused with `` `$ev.time.zone(local).hour`: `local` needs the time zone database, and this `rslbot` was built without the feature `timezones`: it reads `UTC` and an offset such as `-08:00` only; the startup script stops here: 39 commands after it will not be carried out ``. The other two forms, and `local` again, through `ctl handler y filter add`, each gave status 1 with the same words naming `SLT` and `Europe/Warsaw`, the last written with its quotes as one shell word; `ctl handler y filter add '$ev.time.zone(UTC).weekday' == mon` was added. Item 949 has the script without the three |
+| 948 | `ctl handler x event timer`, `filter add '$ev.time.zone(-08:00).hour' == 8`, a pace, an action, `enable` | Added and enabled | Pass: `handler x: test 1: $ev.time.zone(-08:00).hour == 8`, `handler x: enabled` |
+| 949 | The same build started again with the script less the lines of `clock`, `slt` and `warsaw`, `india` at 01:59; `ctl list today add tue` | `india` and `days` act as in items 939 and 940 | Pass: `connected` at 20:28:52; `day` from 20:28:56 every five seconds, and `india` twelve times in the minute 20:29 UTC, 01:59 in India, and in no other |
+
+Not covered on this rig: the night the clock is put forward or back,
+which `second_life_time_is_los_angeles_all_year` of `zones.rs` stands for
+with the moments of 8 March and 1 November 2026 by the time of Second
+Life; a host without a time zone database, which
+`no_such_name_and_no_database_are_told_apart` stands for with an empty
+database of `jiff`; a host whose `local` is `Europe/Warsaw`, which
+`at_night` of `scripted/tests/zones.rs` reads off the host and names the
+zone where it is not; Windows, where `jiff` brings its own copy of the
+database; and Second Life. Nothing is saved; the simulator was stopped at
+the end.

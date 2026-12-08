@@ -8,9 +8,13 @@ description = "The bot: its main loop, its commands and what it keeps of its ava
 # The stand-ins and builders that the tests of the modules drive the bot
 # with.
 testing = ["russel-protocol/testing"]
+# The time zones of the world and summer time: `SLT`, `local` and a
+# zone by name. Without it a zone is `UTC` or an offset.
+timezones = ["dep:jiff"]
 
 [dependencies]
 russel-protocol.workspace = true
+jiff = { workspace = true, optional = true }
 ureq.workspace = true
 uuid.workspace = true
 

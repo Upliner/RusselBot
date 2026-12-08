@@ -1268,10 +1268,65 @@ Decided, and built:
   nothing of a filter that turned the event away, and the rate limit
   would count against ticks nobody asked for.
 
-Not built: a time of day or a day of the week, and the parts of a `time`
-as values a filter could read; a timer with a name, or one several
-handlers share; a timer an action starts, stops or sets, and one that
-fires once; a first event at `enable`; and a pace shorter than a second.
+Not built: a timer with a name, or one several handlers share; a timer
+an action starts, stops or sets, and one that fires once; a timer that
+fires at a time of day by itself; a first event at `enable`; and a pace
+shorter than a second.
+
+### The time of day
+
+A `time` is a moment, and its hour depends on where the clock stands. A
+handler reads it with `zone(ZONE)` after the `time`, which gives a
+`localtime`: `$ev.time.zone(SLT).hour`, `$ev.sent_at.zone(UTC).weekday`.
+
+In the code: `russel_core::zones` has `Zone`, read from the word, and
+`Zone::local_time`; `UTC` and an offset by `russel_protocol::log::civil`,
+the arithmetic `format_timestamp` is written on, and the rest through
+`jiff` behind the feature `timezones`. The step is the text `zone(SLT)`
+of a path (`events::zone_of`): `walk_to` gives `Type::LocalTime` for it
+after a `time`, and `Value::step` the record of `Value::local_time`.
+
+Decided, and built (`add-local-time`):
+
+- **The zone is written where the clock is read.** A `time` has no parts
+  of its own: `$ev.time.hour` is refused by `enable`, naming `zone()`.
+  The parts in UTC on a `time` itself were not taken: every handler that
+  thinks in another zone would get the wrong hour without a word, and
+  the logs' UTC is no one's wall clock.
+- **`localtime` is read through its fields**, as a `Vector` is: `year`,
+  `month`, `day`, `hour`, `minute`, `second`, each an `int`, and
+  `weekday`. It has no written form, no equality and no order; `is null`
+  takes it, and every other test, a pause key and an argument refuse it.
+  Its parts stand wherever a value of their type does.
+- **The day of the week by its names**, the enum `Weekday` (`mon` to
+  `sun`), so a list of the type `Weekday` holds working days. A number
+  for it was not taken: Monday as 0 or as 1, and Sunday as 0 or as 7,
+  are each somebody's surprise.
+- **Five forms of a zone**: `UTC`; `SLT`, which is `America/Los_Angeles`;
+  `local`, the host's zone; an offset `+HH:MM` or `-HH:MM`; and a name of
+  the time zone database. Written out between the brackets, with double
+  quotes or without, and never a `$` value. `SLT`, `local` and a name
+  follow summer time; `UTC` and an offset do not.
+- **The zone is checked where it is written**: the command that writes a
+  zone that is none is refused, in a test, a pause key and an action,
+  and changes nothing, as a method that is none is. What `zone()` follows
+  and what follows it are checked by `enable`, with the rest of a path.
+- **`local` is read off the host when the value is read**, through
+  `jiff`, which follows `TZ` and `/etc/localtime`. The command that
+  writes it is refused where the host names no zone the database has; a
+  host that loses its zone later gives an absent value.
+- **The time zone database is a Cargo feature**, `timezones` of
+  `russel-bot`, on by default: `jiff` with the host's `zoneinfo`, and a
+  bundled copy on Windows. A build without it has no trace of the crate,
+  reads `UTC` and offsets by the bot's own arithmetic, and refuses `SLT`,
+  `local` and a name where they are written, naming the feature. A host
+  with no database refuses them too, saying so.
+
+Not taken: a zone in the config that `local` or every path would mean,
+which hides what a handler reads in a file it does not show; `SLT` by
+the United States' rule written into the bot, which is wrong the day
+the law changes; and `chrono` with `chrono-tz`, two crates and a third
+for the host's zone, with the database compiled into every build.
 
 ## Candidates nothing raises yet
 
@@ -2073,11 +2128,15 @@ Decided to wait for later changes:
   positions, which need arithmetic. `state` is built for the `handler`
   command (`add-state-handlers`), and `moved` and `placement` with their
   types (`add-moved-placement-events`);
-- a time of day and the parts of a `time` as values; a timer with a name,
-  or one handlers share; a timer an action starts or stops, and one that
-  fires once; a first `timer` event at `enable`; and a pace shorter than
-  a second. `timer` is built, with the handler's pace as its period
-  (`add-timer-handlers`);
+- a zone as a `$` value or a parameter's value, and a zone in the config;
+  a `time` and a `localtime` written out, and so "before 08:30" as one
+  comparison; a moment as text, which waits with the casts; a week of the
+  year and a day of the year; arithmetic on a moment; a timer that fires
+  at a time of day by itself; a timer with a name, or one handlers share;
+  a timer an action starts or stops, and one that fires once; a first
+  `timer` event at `enable`; and a pace shorter than a second. `timer` is
+  built, with the handler's pace as its period (`add-timer-handlers`), and
+  the parts of a moment in a zone (`add-local-time`);
 - `session:logout`, which nothing could act on since the bot exits on
   it;
 - `removefriend`, which the bot does not have, in an action;
@@ -2172,4 +2231,14 @@ values and a list the bot keeps, with its methods as on the right of
 `in`; and `View::friend_count`, `group_count` and `nearby_count`. A
 `not` before the test of `filter add` is refused, naming `filter
 expression`. Nothing changed in `FilterOp`, the short forms, a pause key
+or an action.
+
+After that, `add-local-time`, which is built: `zone(ZONE)` after a
+`time`, giving a `localtime` of seven parts, `year` to `second` as `int`s
+and `weekday`; the enum `Weekday`; the zones `UTC`, `SLT`, `local`, an
+offset and a name of the time zone database, checked where they are
+written; and the Cargo feature `timezones` of `russel-bot`, on by
+default, which brings in `jiff` for all but `UTC` and an offset. A step
+with something between its brackets is read in `Word::read` and in the
+expression reader; nothing else changed in a path, a test, a pause key
 or an action.

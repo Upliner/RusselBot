@@ -26,6 +26,7 @@ use russel_core::handler::{Act, Job, Standing, View};
 use russel_core::perms;
 use russel_core::rt::{self, Task};
 use russel_core::startup;
+use russel_core::zones::{self, Zone};
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
@@ -129,26 +130,41 @@ impl Word {
         }
         let no_value = || format!("`{text}` is no value: a value is `$ev`, `$ev.FIELD`, `$params.PARAM`, `$me` or `$me.FIELD`");
         let named = |step: &str| !step.is_empty() && step.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        // A step of a path: a field, or a method, which has to be one of
-        // the four of a lazy field or `lower()`.
-        let step = |step: &str| match step.strip_suffix("()") {
-            Some(method) if named(method) => match events::METHODS.contains(&step) || step == events::LOWER {
-                true => Ok(()),
-                false => Err(format!("`{text}`: `{step}` is no method; the methods are {}", events::METHOD_NAMES)),
-            },
-            _ if named(step) => Ok(()),
-            _ => Err(no_value()),
+        // A step of a path: a field, `zone(ZONE)` with a zone that is one,
+        // or a method, which has to be one of the four of a lazy field or
+        // `lower()`. A step is kept as it is written, but for the quotes
+        // around a zone.
+        let step = |step: &str| -> Result<String, String> {
+            if step == "zone()" {
+                return Err(format!(
+                    "`{text}`: `zone()` takes a zone between its brackets, as `zone(UTC)`; {}",
+                    zones::ZONE_FORMS
+                ));
+            }
+            if let Some(zone) = step.strip_prefix("zone(").and_then(|zone| zone.strip_suffix(')')) {
+                let zone = zone.strip_prefix('"').and_then(|zone| zone.strip_suffix('"')).unwrap_or(zone);
+                if zone.starts_with('$') {
+                    return Err(format!(
+                        "`{text}`: a zone is written out between the brackets of `zone()`, and `{zone}` is a value; {}",
+                        zones::ZONE_FORMS
+                    ));
+                }
+                Zone::read(zone).map_err(|reason| format!("`{text}`: {reason}"))?;
+                return Ok(events::zone_step(zone));
+            }
+            match step.strip_suffix("()") {
+                Some(method) if named(method) => match events::METHODS.contains(&step) || step == events::LOWER {
+                    true => Ok(step.to_string()),
+                    false => Err(format!("`{text}`: `{step}` is no method; the methods are {}", events::METHOD_NAMES)),
+                },
+                _ if named(step) => Ok(step.to_string()),
+                _ => Err(no_value()),
+            }
         };
         // A root alone, or a root and a path of fields.
         let rooted = |root: &str| match text.strip_prefix(root)? {
             "" => Some(Ok(Vec::new())),
-            rest => {
-                let steps: Vec<&str> = rest.strip_prefix('.')?.split('.').collect();
-                Some(match steps.iter().try_for_each(|found| step(found)) {
-                    Ok(()) => Ok(steps.into_iter().map(str::to_string).collect()),
-                    Err(reason) => Err(reason),
-                })
-            }
+            rest => Some(path_steps(rest.strip_prefix('.')?).into_iter().map(step).collect()),
         };
         if let Some(path) = rooted("$ev") {
             return path.map(Word::Ev);
@@ -346,6 +362,26 @@ impl fmt::Display for Word {
             Word::Ready(list) => write!(f, "{list}.ready()"),
         }
     }
+}
+
+/// The steps of a path, split at each `.` that is not between brackets:
+/// `time.zone(UTC).hour` is three.
+fn path_steps(path: &str) -> Vec<&str> {
+    let mut steps = Vec::new();
+    let (mut depth, mut start) = (0usize, 0);
+    for (at, c) in path.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '.' if depth == 0 => {
+                steps.push(&path[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    steps.push(&path[start..]);
+    steps
 }
 
 /// A word as it has to be written to be one argument again.
@@ -846,12 +882,16 @@ impl Reader<'_> {
         let Some(word) = self.words.get(self.at) else {
             return Err(format!("the test `{}` ends too soon: a test is `LEFT OP RIGHT`", test.join(" ")));
         };
-        // A method at the end of a path, `$groups.quick()`, is no bracket.
+        // A method at the end of a path, `$groups.quick()`, is no
+        // bracket, and nor is `zone(UTC)`: `name(...)` is a step.
         let method = |word: &str| {
-            word.rsplit_once('.').is_some_and(|(_, last)| {
-                last.strip_suffix("()")
-                    .is_some_and(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-            })
+            let steps = path_steps(word);
+            steps.len() > 1
+                && steps.last().is_some_and(|last| {
+                    last.strip_suffix(')')
+                        .and_then(|last| last.split_once('('))
+                        .is_some_and(|(name, _)| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+                })
         };
         let edged = word.len() > 1 && (word.starts_with(['(', ')']) || (word.ends_with(['(', ')']) && !method(word)));
         if edged {
@@ -1618,6 +1658,10 @@ pub struct Handlers {
     /// more to do: one that another firing or filter waits for as well
     /// is given once.
     given: Vec<Lookup>,
+    /// The moment a test has the `timer` events carry, in place of the
+    /// wall clock.
+    #[cfg(test)]
+    wall: Option<u64>,
 }
 
 /// What the task of a firing is lent: the handlers, what the bot shows
@@ -3682,7 +3726,7 @@ impl Handlers {
             true => due,
             false => now,
         });
-        let event = Event::Timer { time: wall_clock() };
+        let event = Event::Timer { time: self.tick_time() };
         let fired = Fired {
             name: TIMED,
             values: Handlers::values(event.record(), Outcomes::default(), view),
@@ -3691,6 +3735,16 @@ impl Handlers {
         };
         self.hand(index, fired, view);
         true
+    }
+
+    /// The moment a `timer` event carries: the wall clock's, or in a test
+    /// the one the test gives.
+    fn tick_time(&self) -> u64 {
+        #[cfg(test)]
+        if let Some(time) = self.wall {
+            return time;
+        }
+        wall_clock()
     }
 
     /// Whether the filter of the handler at `index` holds for an event:

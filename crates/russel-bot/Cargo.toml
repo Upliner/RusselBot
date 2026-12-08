@@ -9,11 +9,14 @@ name = "rslbot"
 path = "src/main.rs"
 
 [features]
-default = ["web", "xmpp"]
+default = ["web", "xmpp", "timezones"]
 # The web interface: the `[web]` table of the config.
 web = ["dep:russel-web"]
 # The XMPP gateway: the `[xmpp]` table of the config.
 xmpp = ["dep:russel-xmpp"]
+# The time zones of the world and summer time: `SLT`, `local` and a zone
+# by name in `zone()`. Without it a zone is `UTC` or an offset.
+timezones = ["russel-core/timezones", "russel-handlers/timezones"]
 
 [dependencies]
 russel-core.workspace = true

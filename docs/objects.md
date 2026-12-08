@@ -175,7 +175,7 @@ shape and says which code it stands for.
 | `bool` | `true`, `false` | `true`, `false` | `bool` |
 | `uuid` | A UUID | `01234567-89ab-...` | `uuid::Uuid` |
 | `duration` | A span of time of at most 365 days | `90s`, `1h30m`, `0` | `autoreply::parse_duration` |
-| `time` | A moment, in seconds since 1970 | not written | `u64` in `Record`, `Transaction` |
+| `time` | A moment, in seconds since 1970. It has no parts of its own: `zone(ZONE)` reads it in a time zone, as a `localtime` (see "Local time") | not written | `u64` in `Record`, `Transaction` |
 | `amount` | A sum of L$, 0 to 2147483647 | `250` | `payments::MAX_AMOUNT` |
 | `channel` | A chat channel, 32 bits with a sign | `0`, `-5` | `i32` in `events::SentChat`, in `Dialog` |
 | an enum | One of a closed set of names; each set is a type with a name of its own (see "Enums") | `say` | the `name()` of a `Kind` enum |
@@ -203,6 +203,7 @@ type, and in a filter when the handler is checked.
 | `Sitting` | `object`, `ground`, `none` | `AvatarState.sitting` | `events::SitKind`; the name `Sitting` is taken in the code by what the session tells (`surroundings::Sitting`) |
 | `PlacementMode` | `holding`, `manual` | `mode` of the `placement` event | `events::PlacementMode` |
 | `HeldSit` | `object`, `ground`, `stand`, `unchanged` | `sit` of the `placement` event: the held sit state | `persist::SitState`, whose `Object` carries the seat's UUID, which the event gives as `seat` |
+| `Weekday` | `mon`, `tue`, `wed`, `thu`, `fri`, `sat`, `sun` | `weekday` of a `localtime` | `zones::WEEKDAYS` |
 
 The names of the types are decided as the table gives them.
 
@@ -425,6 +426,13 @@ before any other step, it is refused when the handler is checked. A
 literal with a letter `lower()` would change, against a side that ends
 with `lower()`, is refused by `==`, `!=`, `contains`, `starts` and `ends`;
 a `$` value and a list are read as they are.
+
+Built by `add-local-time`: a `time` has the step `zone(ZONE)`, which gives
+the moment as a `localtime` in the zone ZONE (see "Local time"). Like
+`lower()` it is no method of a lazy field: `events::is_method` does not
+take it, since it has its zone between the brackets, and it follows a
+`time` only. One field of the `localtime` follows it, and nothing after
+that. A `Weekday` has no order.
 
 Built, in `events::order` and `events::within`, beside `events::equal`.
 Each of the three says yes, no, or that it is not decided, and a test
@@ -786,6 +794,29 @@ an action, `tp $ev.old.position $ev.old.region`, and no other argument.
 `position` of an `AvatarState` is a place in the region; `raw` on a seat
 is not. It is shown as `X, Y, Z`.
 
+### Local time
+
+A moment as the calendar and the clock of one time zone show it: what
+`zone(ZONE)` after a `time` gives, `$ev.time.zone(SLT)`.
+
+| Field | Type | Notes |
+|---|---|---|
+| `year` | `int` | |
+| `month` | `int` | 1 to 12 |
+| `day` | `int` | 1 to 31 |
+| `hour` | `int` | 0 to 23 |
+| `minute`, `second` | `int` | 0 to 59 |
+| `weekday` | `Weekday` | |
+
+The type is named `localtime`, in lower case as `time` is. In the code:
+`Type::LocalTime`, a `Record` made by `Value::local_time` from
+`zones::LocalTime`. Read through its fields, as a `Vector` is: no
+written form, no equality, no order and no key, and taken by `is null`
+and `is not null` only. The calendar is the Gregorian one. ZONE is `UTC`,
+`SLT` (`America/Los_Angeles`), `local`, an offset `+HH:MM` or `-HH:MM`,
+or a name of the time zone database, written out (see `docs/events.md`,
+"The time of day").
+
 ### Object
 
 A scripted object: a prim or linkset in the region, or an attachment.
@@ -1056,8 +1087,10 @@ did not come. A count of a list and the length of a text as values,
 `count()`, wait too: `View` has the counts of the lists the bot keeps,
 and the language has no lazy `int` yet. So does `is empty` on a list the
 operator made, which would be the first bare name on the left of a test
-and which no handler can change. `docs/events.md` lists what is still
-open there.
+and which no handler can change. A zone as a value, a `time` and a
+`localtime` written out and a moment as text wait too (see
+`docs/events.md`, "The time of day"). `docs/events.md` lists what is
+still open there.
 
 Decided for text in lower case (`add-lower-method`):
 
