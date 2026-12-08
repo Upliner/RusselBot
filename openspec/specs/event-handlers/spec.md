@@ -556,7 +556,7 @@ For an event a handler is handed, the bot SHALL read the filter when the event a
 - **THEN** both act on it, in the order the handlers were made
 
 ### Requirement: What an action causes
-An event that a command of an action causes SHALL be handed to no handler of this capability, with these exceptions. A `sent` event, the `money` event of a payment that a `pay` of an action sent, the `dialog_closed` event of a dialog that a command of an action answered or ignored and the `moved` event of a movement that a command of an action began SHALL be handed on, each with `by` as `handler`, and a `moved` event with the handler's name as `handler`. A `placement` event SHALL be handed on whatever changed the mode or what is held. The `state` events that a command of an action causes SHALL fire as `bot-events` says, and SHALL be handed to the handlers for `state` as any other `state` event is, the handler that gave the command among them (see "The pace of a handler for state"). Of the avatar's own events (see `bot-events`, "The avatar's own events fire whatever caused them"), the `teleport`, `region` and `sit` events SHALL be held back as "Events of an action's movement" says, and the `session`, `attachment` and `friend` events and `alert` SHALL be handed on.
+An event that a command of an action causes SHALL be handed to no handler of this capability, with these exceptions. A `sent` event, the `money` event of a payment that a `pay` of an action sent, the `dialog_closed` event of a dialog that a command of an action answered or ignored and the `moved` event of a movement that a command of an action began SHALL be handed on, each with `by` as `handler`, and a `moved` event with the handler's name as `handler`. A `placement` event SHALL be handed on whatever changed the mode or what is held. The `state` events that a command of an action causes SHALL fire as `bot-events` says, and SHALL be handed to the handlers for `state` as any other `state` event is, the handler that gave the command among them (see "The pace of a handler for state"). Of the avatar's own events (see `bot-events`, "The avatar's own events fire whatever caused them"), the `teleport`, `region` and `sit` events SHALL be held back as "Events of an action's movement" says, and the `session`, `attachment` and `friend` events and `alert` SHALL be handed on. The `avatar` events of `bot-events` SHALL be handed on: an avatar comes and goes by its own doing, whatever a handler sent it before.
 
 #### Scenario: A handler's own message
 - **WHEN** `greet` answers Jane Doe with an instant message and `greet:pause` is for `sent:im`
@@ -589,6 +589,10 @@ An event that a command of an action causes SHALL be handed to no handler of thi
 #### Scenario: A state a handler brought about
 - **WHEN** `up` for `state` has the test `$ev.state.sitting == ground` and the action `stand`, and `seen` for `state` has the test `$ev.old.sitting == ground` and the action `im "Rig Owner" up`, and the avatar is sat on the ground
 - **THEN** `up` stands the avatar up, `seen` is handed the `state` event of that stand and Rig Owner receives `up`, and `up` is handed it too and does not act on it
+
+#### Scenario: An avatar a handler invited
+- **WHEN** `lift` offers Jane Doe a teleport with `sendtp $ev.sender`, she accepts and arrives in the region, and `greet` is for `avatar:arrived`
+- **THEN** `greet` is handed the `avatar:arrived` event of her arrival
 
 ### Requirement: Showing handlers
 `handler list` SHALL answer with one line for each handler, in the order they were made: its name, its event, and whether it is enabled, disabled, or disabled by its rate limit. `handler NAME show` SHALL answer with all of the handler: its state, event, parameters with their types and values, numbered tests and expressions, pause period, pause key and how many pauses are running, rate limit, the pace where the handler is for `state`, and action. Neither SHALL change anything.
@@ -2462,3 +2466,42 @@ A handler for `state` MAY move the avatar: `enable` SHALL accept `tp`, `tplm`, `
 #### Scenario: A handler that does not end
 - **WHEN** `flip` for `state` has no test, the action `sit ground`, the pace `1s` and the rate limit 50 in `1m`, `flop` for `state` has the test `$ev.state.sitting == ground` and the action `stand`, and the avatar is moved once
 - **THEN** each acts on the state the other brought about, no more often than its pace allows, until the operator disables one of them or one reaches its rate limit
+
+### Requirement: Handlers for avatars that come and go
+A handler for `avatar`, `avatar:arrived` or `avatar:left` SHALL be handed every event its name stands for that is raised while it is enabled. `$ev.avatar` SHALL be an `Avatar`: a filter reads its `uuid` and its lazy names, and it SHALL stand where an avatar is asked for, as the recipient of `im`, on the left of `in` and as a pause key. Each event SHALL count against the rate limit as any other.
+
+#### Scenario: A greeting
+- **WHEN** `greet` for `avatar:arrived` has the action `im $ev.avatar Welcome`, and Jane Doe arrives in the region
+- **THEN** Jane Doe receives `Welcome`
+
+#### Scenario: Once an hour
+- **WHEN** `greet` has the pause key `$ev.avatar` and a pause of `1h` besides, and Jane Doe arrives, leaves and arrives again within the hour
+- **THEN** she receives `Welcome` once
+
+#### Scenario: Friends only
+- **WHEN** `greet` has the test `$ev.avatar in $friends`, and Jane Doe, a friend, and Ann Poe, who is none, arrive
+- **THEN** Jane Doe receives `Welcome` and Ann Poe nothing
+
+#### Scenario: By name
+- **WHEN** `hello` for `avatar:arrived` has the action `say Welcome, $ev.avatar.name`, and Ann Poe, whose names the bot does not know, arrives
+- **THEN** the bot asks the grid for her names, and says `Welcome, Ann Poe` once they have come
+
+#### Scenario: Gone
+- **WHEN** `gone` for `avatar:left` has the test `$ev.avatar in staff` and the action `im "Rig Owner" $ev.avatar.name`, and Jane Doe, who is in the list `staff`, leaves the region
+- **THEN** Rig Owner receives `Jane Doe`
+
+#### Scenario: The family
+- **WHEN** `door` for `avatar` has the test `$ev.type == avatar:left`
+- **THEN** the test holds for an avatar that leaves and not for one that arrives
+
+#### Scenario: As the list has it
+- **WHEN** a handler for `avatar:arrived` has the test `$ev.avatar in $nearby.avatars`, and one for `avatar:left` the test `$ev.avatar not in $nearby.avatars`
+- **THEN** each test holds for its event
+
+#### Scenario: No state of another avatar
+- **WHEN** a handler for `avatar:arrived` has the test `$ev.avatar.state.sitting == none` and `handler NAME enable` is run
+- **THEN** the command is answered with an error naming `state` and `$me`
+
+#### Scenario: A crowd
+- **WHEN** `greet` has the rate limit of 50 in `1m`, and 60 avatars arrive in the region within a minute
+- **THEN** `greet` greets 50 of them and is disabled, as "Reaching the rate limit" says
