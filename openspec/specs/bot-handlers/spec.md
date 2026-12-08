@@ -140,7 +140,7 @@ A handler SHALL be able to give a command that no RLV restriction holds, or that
 - **THEN** the message is held back, whatever the handler is set to
 
 ### Requirement: What a handler can ask the bot
-When a handler is handed an event, asked for its next step or given a command, it SHALL be able to ask the bot: the avatar's state (see `bot-events`, "Avatar state"); the bot's own avatar, which it has from the first login on (see `event-handlers`, "The bot's own avatar"); the region an object is known to be in; whether forced RLV movements are followed (see `rlv-commands`, "RLV persist setting"); what RLV says of a teleport, a sit, a ground sit or a stand it means to give; whether an avatar is a friend of the avatar and whether a group is one the avatar is in, each answered with yes, no, or that the bot does not know (see `value-lists`, "A list the bot does not know"); what has come of a lookup it had the bot make (see "Looking a value up"); whether the request of a number still waits; and whether the dialog of a number still waits.
+When a handler is handed an event, asked for its next step or given a command, it SHALL be able to ask the bot: the avatar's state (see `bot-events`, "Avatar state"); the bot's own avatar, which it has from the first login on (see `event-handlers`, "The bot's own avatar"); the region an object is known to be in; whether forced RLV movements are followed (see `rlv-commands`, "RLV persist setting"); what RLV says of a teleport, a sit, a ground sit or a stand it means to give; whether an avatar is a friend of the avatar, whether a group is one the avatar is in and whether an avatar is in the region with the avatar, each answered with yes, no, or that the bot does not know (see `value-lists`, "A list the bot does not know" and "When the avatars nearby are known"); what has come of a lookup it had the bot make (see "Looking a value up"); whether the request of a number still waits; and whether the dialog of a number still waits.
 
 #### Scenario: State without an event
 - **WHEN** a handler is given the command `persist cur cur` while the avatar sits on a prim
@@ -173,6 +173,18 @@ When a handler is handed an event, asked for its next step or given a command, i
 #### Scenario: A dialog that was answered
 - **WHEN** dialog 6 was answered and a handler then asks whether dialog 6 waits
 - **THEN** it is told that it does not, and that dialog 7, which a script has just sent, does
+
+#### Scenario: Someone in the region
+- **WHEN** Jane Doe is in the region with the avatar, the simulator has listed the region's avatars, and a handler that is handed her message asks whether she is in the region
+- **THEN** it is told yes, and no for John Roe, who is in another region
+
+#### Scenario: The region not listed yet
+- **WHEN** a handler asks whether an avatar is in the region after an arrival and before the simulator has listed the region's avatars
+- **THEN** it is told that the bot does not know
+
+#### Scenario: Hidden by RLV
+- **WHEN** a collar holds `shownearby` and a handler asks whether Jane Doe, who is in the region, is in it
+- **THEN** it is told that the bot does not know
 
 ### Requirement: Asking about a step first
 For a step a handler means to give, the bot SHALL answer as `presence-reconciler`, "Steps that RLV restrictions forbid are held back", decides for a step of the bot's own: that nothing holds it; that a restriction would, naming it and a holder, and the persist override setting lets it through; or that a restriction holds it back, and whether only because the bot does not know how far the object is.
@@ -219,7 +231,7 @@ A handler SHALL be able to raise an event of `bot-events` in place of giving a c
 - **THEN** every handler that wants both is handed them in that order
 
 ### Requirement: Looking a value up
-A handler SHALL be able to have the bot look up the names of an avatar, the name of a group, the name of an experience and the owner of an object, as `bot-events`, "Lookups behind a lazy value", says, and the lists of the avatar's friends and of its groups, as `value-lists`, "The lookup behind a list the bot keeps", says. Asked what has come of a lookup, the bot SHALL say the value, or of a list that the bot has it, that there is none, or that it is still asking. The bot SHALL ask the grid once for a value that several handlers have it look up, and SHALL ask the handlers for their next step when a lookup has been answered or has failed.
+A handler SHALL be able to have the bot look up the names of an avatar, the name of a group, the name of an experience and the owner of an object, as `bot-events`, "Lookups behind a lazy value", says, and the lists of the avatar's friends, of its groups and of the avatars nearby, as `value-lists`, "The lookup behind a list the bot keeps" and "The lookup of the avatars nearby", say. Asked what has come of a lookup, the bot SHALL say the value, or of a list that the bot has it, that there is none, or that it is still asking. The bot SHALL ask the grid once for a value that several handlers have it look up, and SHALL ask the handlers for their next step when a lookup has been answered or has failed.
 
 #### Scenario: A name looked up for a handler
 - **WHEN** a handler has the bot look up the names of an avatar it knows by UUID, and the grid answers
@@ -243,4 +255,12 @@ A handler SHALL be able to have the bot look up the names of an avatar, the name
 
 #### Scenario: Friends without a session
 - **WHEN** a handler has the bot look the avatar's friends up while there is no session
+- **THEN** it is told that there is no value, without a wait
+
+#### Scenario: The avatars nearby looked up for a handler
+- **WHEN** a handler has the bot look the avatars nearby up after an arrival and before the simulator has listed the region's avatars, and the list comes
+- **THEN** the handler is asked for its next step, is told that the bot has the list, and is told yes or no when it then asks whether an avatar is in the region
+
+#### Scenario: The avatars nearby under a restriction
+- **WHEN** a collar holds `shownearby` and a handler has the bot look the avatars nearby up
 - **THEN** it is told that there is no value, without a wait
