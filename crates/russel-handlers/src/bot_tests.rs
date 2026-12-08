@@ -32,6 +32,7 @@ mod pace;
 mod pay;
 mod requests;
 mod state;
+mod timer;
 
 /// A bot that has not logged in, with the handlers `rslbot` gives its
 /// bot.

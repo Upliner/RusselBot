@@ -77,7 +77,9 @@ or an avatar in it makes the list unknown. The change
 handler for it reads `state` and `old` through their fields, and is
 handed the event at a pace of its own (`rate pace`), the changes in
 between folded into one. The change `add-avatar-arrival-events` has built
-`avatar:arrived` and `avatar:left`, read off `$nearby.avatars`.
+`avatar:arrived` and `avatar:left`, read off `$nearby.avatars`. The
+change `add-timer-handlers` has built `timer`, which the scripted
+handlers make for a handler for it each time its pace has passed.
 Everything else here is design, for later changes.
 
 Built:
@@ -134,6 +136,10 @@ Built:
   between folded into one and `old` the state it was last handed (see
   "`state`: where the avatar is and how it sits"). A handler for it may
   move the avatar.
+- The `timer` event, with `type` and `time` only, which the bot fires
+  for no handler: the scripted handlers make one for a handler for it
+  each time its pace has passed, `rate pace` as for `state`, and hand it
+  to that handler alone (see "`timer`: a handler's pace has passed").
 - The `moved:tp`, `moved:sit` and `moved:stand` events, with `by`,
   `handler`, `sender`, `to` and `object`, and the family `moved` that
   stands for them, for every handler: one for every movement command
@@ -186,7 +192,8 @@ Built:
   as `handler`, and that the events of the avatar and its session fire
   whatever caused them, as `state` does, but for the `teleport`,
   `region` and `sit` events of an action's movement, which are held back
-  from the scripted handlers (rule 5).
+  from the scripted handlers (rule 5), and that a `timer` event is
+  nobody's doing and is handed to its one handler.
 - `tp LOCATION`, `tp POSITION [REGION...]`, `tp X Y [Z] [REGION...]`,
   `sit OBJECT`, `sit ground`, `stand` and `home` in an action: carried
   out and answered as the operator's commands of those names, `tp` when
@@ -344,6 +351,7 @@ friend        begun | ended | online | offline
 avatar        arrived | left
 state
 alert
+timer
 ```
 
 What the bot itself sends is under `sent`, not under `im` and `chat`, and a
@@ -427,6 +435,9 @@ matches something the bot already does for the operator.
      answer is a new `dialog` event, which the rate limit bounds.
    - An event that a handler written in Rust raises goes to every handler
      that wants it. A scripted handler raises none.
+   - A `timer` event is nobody's doing: no action causes one, and none
+     is held back. The scripted handlers make it for the one handler
+     whose pace has passed and hand it to that handler alone.
 
 ## Messages
 
@@ -936,8 +947,9 @@ Decided:
   - **The pace.** A scripted handler for `state` is handed at most one
     `state` event within its pace, `1s` when it is made.
     `handler NAME rate pace DURATION` sets it, `0` or whole seconds up to
-    365 days, also while the handler is enabled; for a handler of another
-    event it is refused. `show` gives it for a handler for `state`. The
+    365 days, also while the handler is enabled; for a handler of an
+    event other than `state` and `timer` it is refused (see "`timer`: a
+    handler's pace has passed"). `show` gives it for a handler for `state`. The
     pace comes before the filter: what the filter turns away has been
     handed over.
   - **Folding.** A change within the pace is handed over when the pace
@@ -1165,6 +1177,93 @@ arithmetic or a threshold; where the avatar that arrived is, which waits
 with the state of another avatar; an event for each avatar already in a
 region; and a wait before an avatar counts as gone, or as come.
 
+## Time
+
+### `timer`: a handler's pace has passed
+
+| Type | Fires for | Fields | Status |
+|---|---|---|---|
+| `timer` | The pace of the one scripted handler it is made for has passed | none of its own | built (`Handlers::hand_tick`), for that handler only |
+
+It carries `type` and `time` and nothing else; `time` is the wall clock
+when it is handed over. The name has no `:` and nothing below it, and no
+family stands for it. The bot fires none: `Bot::fire` hands it nowhere,
+`Handlers::fire` turns away one that comes from outside, and a handler
+written in Rust that wants `timer` is handed nothing, since it keeps
+time through its deadline. It is in the table of events all the same,
+since that is where the names and the types of `$ev` live: `enable`
+checks a handler's paths against it, and the record is `Event::record`.
+
+In the code: `Event::Timer { time }`, made in `Handlers::hand_tick` for
+one handler and handed to it with `Handlers::hand`. `Handler::handed` is
+the moment its count runs from, kept by `Handlers::keep_count` at the
+start of `Handlers::act` and at the end of `Handlers::command`, and
+`Handlers::deadline` takes `Handler::tick_due` of each handler that acts
+and is free.
+
+Decided, and built:
+
+- **The handler's pace is the period.** `handler NAME rate pace
+  DURATION`, the form a handler for `state` has, sets it; a handler for
+  `timer` is handed an event each time it has passed, where one for
+  `state` is handed at most one within it. `rate pace` on a handler for
+  any other event names both. A form of its own, `handler NAME timer
+  DURATION`, was not taken: it would be a second way to say how often a
+  handler is handed its event, and the `handler` command's grammar would
+  change for it. Timers the bot keeps by name, which handlers then listen
+  to, were not taken either: a name to make, to delete and to share, for
+  what one handler wants in nearly every case.
+- **No pace until one is set.** A new handler for `state` has `1s`, a
+  limit that does no harm. For a timer any default is somebody's
+  surprise: a second disables the handler within a minute, a minute sends
+  sixty lines an hour for a handler whose pace was forgotten. So `enable`
+  refuses a handler for `timer` without a pace, naming `rate pace`, and
+  `show` gives `pace: none`. `0` is refused with words of its own, which
+  makes `1s` the shortest pace. A handler whose event is changed to
+  `timer`, or away from it, has the pace a new handler for its new event
+  has.
+- **The first event a pace after the handler began to act**, not at
+  `enable`: a startup script enables its handlers before the login, and
+  an operator who disables and enables a handler to change it would set
+  it off each time. `session:login`, `region:entered` and `placed` are
+  there for what is to be done at once. The count is forgotten whenever
+  the handler stops acting, by `disable`, by its rate limit or by a
+  disabled handler it depends on, and starts anew when it acts again;
+  nothing of it is kept over a restart.
+- **Time goes on without a session.** A timer counts before the first
+  login, over a lost session and over a login, and is handed its event
+  there, as a `sleep` of an action goes on. A handler that needs the
+  avatar tests `$me.online` or `$me.state`; an action that needs the grid
+  is refused as the control socket refuses it between logins, and the
+  operator log has the line. No event without a session was not taken: a
+  handler that only tells its owner over XMPP, or steers other handlers,
+  would lose its timer for a reason not its own, and a teleport under
+  way, with a session and no state, would need a rule of its own.
+- **One event at a time.** A handler is handed no `timer` event while one
+  it was handed waits for its filter, waits its turn or is carried out,
+  a `sleep` among it (`Handler::free`, as for `state`); a spawned command
+  that went on by itself does not count. Free again with its pace
+  passed, it is handed one event, not one for each pace that passed.
+- **The count goes on from an event a whole pace late.** An event handed
+  over less than a pace after it was due leaves the count where it was
+  due, so the events stay on the moments the first one set and the main
+  loop's lateness does not add up over a day. One handed over a whole
+  pace late or more, behind a slow action, a filter that waited or a
+  machine that slept, moves the count to the moment it was handed over:
+  no burst, and no event a moment after the one before it. Always
+  counting from the moment of handing over was not taken: each event
+  would be late by however long the main loop took to get there.
+- An event of the bot each second, or each minute, which a handler's
+  pause thins out, was not taken: every handler for it would be woken at
+  the bot's rhythm, a pause starts when an action succeeds and so says
+  nothing of a filter that turned the event away, and the rate limit
+  would count against ticks nobody asked for.
+
+Not built: a time of day or a day of the week, and the parts of a `time`
+as values a filter could read; a timer with a name, or one several
+handlers share; a timer an action starts, stops or sets, and one that
+fires once; a first event at `enable`; and a pace shorter than a second.
+
 ## Candidates nothing raises yet
 
 | Type | What it would be | Status |
@@ -1172,7 +1271,6 @@ region; and a wait before an avatar counts as gone, or as come.
 | `object:gone` | An object the simulator had described is gone | inside (`ObjectGone`, used by RLV only) |
 | `request_closed` | A waiting request was accepted, declined, replaced or dropped | inside (`module::Change::Requests` says only that the list changed) |
 | `rlv:restricted`, `rlv:released` | A restriction was set or lifted | inside (`rlv::Restrictions`) |
-| `timer` | A period ran out | new |
 
 ## Filters
 
@@ -1921,10 +2019,14 @@ Decided to wait for later changes:
   whether a list or a text is empty; `is` with a scalar type, an enum or
   an event's name;
 - a threshold in metres for `state`, and a distance between two
-  positions, which need arithmetic; a pace for any other event; a pace
-  shorter than a second. `state` is built for the `handler` command
-  (`add-state-handlers`), and `moved` and `placement` with their types
-  (`add-moved-placement-events`);
+  positions, which need arithmetic. `state` is built for the `handler`
+  command (`add-state-handlers`), and `moved` and `placement` with their
+  types (`add-moved-placement-events`);
+- a time of day and the parts of a `time` as values; a timer with a name,
+  or one handlers share; a timer an action starts or stops, and one that
+  fires once; a first `timer` event at `enable`; and a pace shorter than
+  a second. `timer` is built, with the handler's pace as its period
+  (`add-timer-handlers`);
 - `session:logout`, which nothing could act on since the bot exits on
   it;
 - `removefriend`, which the bot does not have, in an action;
@@ -1997,3 +2099,14 @@ is kept while it is unknown or hidden by RLV, and compared when it is
 known again. They are handed on whatever an action did (rule 5 of "What
 a handler sees"). Nothing changed in the scripted handlers, in
 `russel-protocol` or in `View`.
+
+After that, `add-timer-handlers`, which is built: `timer`, with `type`
+and `time` only, for the `handler` command, and no family. A handler for
+it is handed a `timer` event each time its pace has passed, `rate pace`
+setting it as for `state`: it has none until one is set, which `enable`
+asks for, and `0` is refused. The count starts when the handler begins
+to act and is forgotten when it stops; it goes on without a session; one
+event at a time; and the count goes on from an event that came a whole
+pace late. The bot fires none, and a handler written in Rust is handed
+none. `rate pace` for a handler of any other event names `state` and
+`timer`; nothing else changed for a handler that exists.

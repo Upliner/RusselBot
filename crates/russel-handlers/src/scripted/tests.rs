@@ -355,6 +355,7 @@ mod pay;
 mod requests;
 mod session;
 mod state;
+mod timer;
 
 const MINUTE: u64 = 60;
 const HOUR: u64 = 3600;

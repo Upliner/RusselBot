@@ -4033,3 +4033,65 @@ the border on foot, which the rig's helper cannot do; a list that the
 simulator cuts short, which needs more avatars than a
 `CoarseLocationUpdate` carries; and `paused` acting again once its ten
 minutes are over. Nothing of this has been tried on Second Life.
+
+## Timers
+
+Run on 2026-12-08 after `timer` became an event of the `handler` command
+(`add-timer-handlers`): a handler for it is handed a `timer` event each
+time its pace has passed, `rate pace` setting it, none until it is set;
+the count starts when the handler begins to act, goes on without a
+session, and hands one event at a time. The debug build was used on a
+simulator started fresh on a pipe, with `Rig Owner` as the second avatar
+through `listen.py 600`, whose output was stamped with the local time to
+the millisecond. `ctl` is `rslbot ctl` on the run's own socket. The config
+is `login_url`, `user`, `password`, `region = "Target"`, `position =
+[128.0, 128.0, 25.0]` and `socket = true`, and a startup script that
+makes, before the login: `tick` (pace `5s`, `say tick`), `online` (pace
+`5s`, `$me.online == true`, `say online`), `early` (pace `2s`,
+`$me.online == false`, `try say early`), `slow` (pace `5s`, `sleep 12s`
+and `say slow`) and `nopace` (no pace, `say nopace`), each for `timer`
+and enabled but `nopace`; then `sleep 0` and `handler nopace enable`, the
+last line. The handlers say their lines on channel 0, not on channel 5 as
+the task had it, since `listen.py` hears channel 0 only. The firings are
+read off the operator log, one `handler NAME: acting on timer` line each,
+and the moments of the lines off the helper's output.
+
+| # | Inject | Expected | Result (2026-12-08, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 914 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-timer-handlers --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 3132 tests in the default build (3096 before the change, 36 new: 2 in `events.rs`, 29 in `scripted/tests/timer.rs` and 5 in `bot_tests/timer.rs`); of the tests of before, the four that count the table's entries count 72, and two of `scripted/tests/pace.rs` expect the error of `rate pace` naming `state` and `timer`; 108, 126 and 126 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy`; the change is valid |
+| 915 | The bot started with `handler nopace enable` as the last line of the head instead, right after the lines that make `nopace` | Refused, naming `rate pace` | Pass, but not as the task had it: the head's refusal is a config error, as the README says of every setting command there, so the bot wrote ``rslbot: a.toml: `startup`: line 7: the handler `nopace` is for `timer` and has no pace; `handler nopace rate pace DURATION` gives it one`` and exited with status 2, before any login. The rest of the script cannot go on after a refused line of the head; item 916 has the `enable` in the rest |
+| 916 | The bot started with the startup script above | Every handler but `nopace` enabled before the login; `nopace`'s `enable` refused naming `rate pace`, and the rest goes on | Pass: `handler slow: enabled` at 19:34:08.38, `logging in` at 19:34:08.40; in the second of `connected, in region "Target"` the script's rest began, and ``startup: line 25 refused: the handler `nopace` is for `timer` and has no pace; `handler nopace rate pace DURATION` gives it one; it was the last command of the startup script``. `ctl handler nopace show` gave `pace: none`. The other handlers acted from 19:34:13 on |
+| 917 | `listen.py 600`; its output for 25 seconds | `tick` and `online` five seconds apart; `slow` twelve or more | Pass: `tick` at 19:34:28.300, 33.303, 38.304, 43.302, 48.302, 53.300 and 58.302, `online` 2 to 6 ms after each; `slow` at 19:34:25.302, 37.302 and 49.301, 12.0 seconds apart: its sleep ends a whole pace late, so it is handed its next event at once and the count goes on from then |
+| 918 | `ctl handler tick show`; `ctl handler tick rate pace 0` | `pace: 5s`; the second refused | Pass: `pace: 5s` after `rate limit: 50 in 1m`; status 1, ``rslbot: `0` is no pace for `tick`: the pace of a handler for `timer` is longer than `0`, `1s` or more`` |
+| 919 | `ctl handler tick rate pace 20s` | The next `tick` twenty seconds after the last | Pass: the command at 19:34:59.851, the last `tick` at 58.302, the next at 19:35:18.307 and 38.302 |
+| 920 | `ctl handler tick rate pace 5s`; `ctl handler tick disable` seven seconds later, and `ctl handler tick enable` four seconds after that | The next `tick` a whole pace after the `enable` | Pass: the pace set at 19:35:49.270, more than five seconds after the `tick` of 38.302, so `tick` was handed one at once (49.269) and the next at 54.268; `disable` at 19:35:56.290, `enable` at 19:36:00.308, and `tick` at 19:36:05.309, 5.0 seconds after it |
+| 921 | `ctl handler tick rate pace 1s` | `tick` disabled within a minute, with the line of the rate limit | Pass: the command at 19:36:12.368, and ``handler tick: disabled by its rate limit of 50 in 1m; `handler tick enable` switches it on again`` at 19:37:00.466, on its 51st firing in the period that began with its `tick` of 19:36:05; `handler list` gave `tick	timer	disabled by its rate limit of 50 in 1m` |
+| 922 | `ctl handler x event timer:hour` | Refused with the list of the events | Pass: status 1, ``rslbot: `timer:hour` is no event; the events are ...``, whose list ends with `avatar:left`, `alert`, `timer`; `x` was not made |
+| 923 | `ctl handler greet event im`; `ctl handler greet rate pace 5s` | Refused, naming `state` and `timer` | Pass: status 1, ``rslbot: the handler `greet` is for `im`: only a handler for `state` or `timer` has a pace`` |
+| 924 | `ctl handler tick rate pace 5s`, `ctl handler tick enable`; `kick user Sit Bot` on the simulator's console 19 seconds later | `online` does not act while there is no session; `tick` is refused with one line of the operator log a pace; both go on after the login | Pass: `session lost: kicked` at 19:37:55.449; `tick` at 55.976 and 19:38:00.974, each with `handler tick: say tick refused: the avatar is not connected to a region`; no `online` line in between, its events of 58.3 and 03.3 turned away by its test; `early` acted at 56.306 and every two seconds after, its `say` refused, and `slow`, kicked in its sleep, had its `say slow refused` at 19:38:01.307. The login at 19:38:05.646 was followed by `tick` at 05.976 and `online` at 08.303, every five seconds, and by no `early` |
+| 925 | The bot and the simulator stopped (`ctl quit`, `quit`); the bot started again with the same script, the simulator 18 seconds later | `early` acts before the first login and not after it; nothing of `online` until the login | Pass: `login failed (network): io: Connection refused` at 19:38:42.427, and `early` from 19:38:44.315 every two seconds, each with `say early refused: the avatar is not connected to a region`, `tick` every five seconds and `slow` every twelve, the same; the login at 19:39:12.327, `connected` at 19:39:14.009, the last `early` at 19:39:12.319 and none after; `online` acted first at 19:39:17.318, with `tick` |
+
+`early` did not act before the login of item 916: the login took 0.6
+seconds, less than its pace, and `$me.online` was true from the friends
+list of 19:34:08.634 on. Item 925 stands for the row, with the simulator
+stopped while the bot started; item 924 shows the same handler on a lost
+session.
+
+How the moments came out: the lines `listen.py` printed for `tick` were
+4.998 to 5.003 seconds apart for as long as the pace was `5s`, and those
+of `slow` 11.998 to 12.003, so the main loop's lateness, a few
+milliseconds a pass, did not add up over the run. One pair, the `online`
+and `slow` of 19:37:13, the helper printed at 19:37:15.07 and the
+stamping pipe wrote at 19:37:15.23, while the bot's own log has them in
+the second of 13: a stall of this machine outside the bot, after which
+`online` was back at 19:37:18.302. The stamps of the operator log are
+those of a pipe through `date`, some milliseconds behind; the helper's
+are nearer the simulator.
+
+Not covered on this rig: a pace of an hour or longer, and a day of ticks
+without drift, which the unit tests of `scripted/tests/timer.rs` drive on
+a clock the test moves (`every_hour_and_not_at_once`, `a_late_pass`); a
+machine that sleeps, which `the_bot_did_not_run` stands for with a pass
+four hours late; and a handler written in Rust that wants `timer`, which
+`bot_tests/timer.rs` drives. Nothing of this has been tried on Second
+Life.

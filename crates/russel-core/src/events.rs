@@ -761,9 +761,12 @@ const STATE: [Field; 4] = [
 /// The simulator's text.
 const ALERT: [Field; 3] = [has("type", Type::String), has("time", Type::Time), has("text", Type::String)];
 
+/// `timer` carries nothing but its time: a handler's pace has passed.
+const TIMER: [Field; 2] = [has("type", Type::String), has("time", Type::Time)];
+
 /// Every name a handler can be made for with the `handler` command: the
 /// events, and the families that stand for the events below them.
-static EVENTS: [EventDef; 71] = [
+static EVENTS: [EventDef; 72] = [
     plain("im", &IM),
     plain("im:avatar", &IM_AVATAR),
     plain("im:object", &IM_OBJECT),
@@ -835,6 +838,7 @@ static EVENTS: [EventDef; 71] = [
     plain("avatar:arrived", &NEARBY),
     plain("avatar:left", &NEARBY),
     plain("alert", &ALERT),
+    plain("timer", &TIMER),
 ];
 
 /// The event or family of this name.
@@ -2768,6 +2772,11 @@ pub enum Event {
     Friend(FriendChange),
     Nearby(NearbyChange),
     Alert(Alert),
+    /// A handler's pace has passed: `timer`. The bot fires none; the
+    /// scripted handlers make one for the one handler whose pace it is.
+    Timer {
+        time: u64,
+    },
 }
 
 impl Event {
@@ -2859,6 +2868,7 @@ impl Event {
                 NearbyKind::Left => "avatar:left",
             },
             Event::Alert(_) => "alert",
+            Event::Timer { .. } => "timer",
         }
     }
 
@@ -2887,6 +2897,7 @@ impl Event {
             Event::Friend(change) => change.time,
             Event::Nearby(change) => change.time,
             Event::Alert(alert) => alert.time,
+            Event::Timer { time } => *time,
         }
     }
 
@@ -2939,7 +2950,7 @@ impl Event {
                 ("auto", Value::Bool(false)),
                 ("by", Value::Enum(Type::SentBy, sent.by.name())),
             ],
-            Event::Placed { .. } => Vec::new(),
+            Event::Placed { .. } | Event::Timer { .. } => Vec::new(),
             Event::Request(request) => request.fields(),
             Event::Money(money) => vec![
                 ("kind", Value::Enum(Type::TransactionKind, money.kind.name())),
@@ -4483,7 +4494,7 @@ mod tests {
     fn the_state_event_is_in_the_table() {
         let def = super::event("state").expect("the state event");
         assert_eq!(def.ty, Type::Event);
-        assert_eq!(EVENTS.len(), 71);
+        assert_eq!(EVENTS.len(), 72);
         assert!(event_names().contains("`state`"));
         // A name of its own and no family: `state:position` names nothing.
         for name in ["state:position", "state:", "states"] {
@@ -4690,7 +4701,7 @@ mod tests {
             assert_eq!(super::event(name).map(|event| event.ty), Some(Type::Event), "{name}");
             assert!(listed.contains(&format!("`{name}`")), "{name}: {listed}");
         }
-        assert_eq!(EVENTS.len(), 71);
+        assert_eq!(EVENTS.len(), 72);
         // Scenarios "State is not for the handler command" and "Movements
         // are not for the handler command": neither names an event.
         for name in ["state:position", "moved:walk", "moved:", "move", "placements"] {
@@ -7063,7 +7074,7 @@ mod tests {
             assert!(listed.contains(&format!("`{name}`")), "{name}: {listed}");
             assert_eq!(super::event(name).map(|event| event.ty), Some(Type::Event), "{name}");
         }
-        assert_eq!(EVENTS.len(), 71);
+        assert_eq!(EVENTS.len(), 72);
         // Scenarios "Not an event yet" and "State is not for the handler
         // command".
         for name in [
@@ -7289,7 +7300,7 @@ mod tests {
             assert_eq!(super::event(name).map(|event| event.ty), Some(Type::Event), "{name}");
             assert!(listed.contains(&format!("`{name}`")), "{name}: {listed}");
         }
-        assert_eq!(EVENTS.len(), 71);
+        assert_eq!(EVENTS.len(), 72);
         // Scenario "No other event of an avatar".
         for name in ["avatar:near", "avatar:", "avatars", "avatar:arrive", "nearby:arrived"] {
             assert!(super::event(name).is_none(), "{name}");
@@ -7365,6 +7376,52 @@ mod tests {
         });
         assert_eq!(read_at(&known, "avatar.name", &[]), Read::Value(text("Jane Doe")));
         assert_eq!(read_at(&known, "avatar.display_name", &[]), Read::Value(text("JD")));
+    }
+
+    // ------------------------------------------------------------- timer
+
+    #[test]
+    fn the_timer_event_is_in_the_table() {
+        let listed = event_names();
+        assert_eq!(super::event("timer").map(|event| event.ty), Some(Type::Event));
+        assert!(listed.contains("`timer`"), "{listed}");
+        assert_eq!(EVENTS.len(), 72);
+        assert_eq!(EVENTS.last().map(|event| event.name), Some("timer"));
+        // Scenario "Nothing below a timer".
+        for name in ["timer:hour", "timer:", "timers", "time"] {
+            assert!(super::event(name).is_none(), "{name}");
+            assert!(!listed.contains(&format!("`{name}`")), "{name}: {listed}");
+        }
+        // It covers itself and nothing else, and no family covers it.
+        for event in &EVENTS {
+            assert_eq!(covers("timer", event.name), event.name == "timer", "{}", event.name);
+            assert_eq!(covers(event.name, "timer"), event.name == "timer", "{}", event.name);
+        }
+    }
+
+    #[test]
+    fn the_timer_event_carries_its_type_and_time_and_nothing_else() {
+        assert_eq!(ty("timer", "type"), Ok(Type::String));
+        assert_eq!(ty("timer", "time"), Ok(Type::Time));
+        assert_eq!(ty("timer", ""), Ok(Type::Event));
+        let def = super::event("timer").unwrap();
+        let declared: Vec<&str> = def.fields.iter().map(|field| field.name).collect();
+        assert_eq!(declared, ["type", "time"]);
+        // Scenario "Nothing but the time".
+        for at in ["sender", "text", "by"] {
+            let error = ty("timer", at).unwrap_err();
+            assert!(error.contains(&format!("`{at}`")), "{at}: {error}");
+        }
+        let timer = Event::Timer { time: 1_700_000_000 };
+        assert_eq!(timer.name(), "timer");
+        assert_eq!(timer.time(), 1_700_000_000);
+        let record = timer.record();
+        assert_eq!(record.ty, Type::Event);
+        assert_eq!(at(&timer, "type"), text("timer"));
+        assert_eq!(at(&timer, "time"), Value::Time(1_700_000_000));
+        let names: Vec<&str> = record.fields.iter().map(|(name, _)| *name).collect();
+        assert_eq!(names, declared);
+        assert_eq!(at(&timer, "sender"), Value::Absent);
     }
 
     // ------------------------------------------------------- lazy fields

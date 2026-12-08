@@ -267,7 +267,7 @@ fn what_rate_pace_refuses() {
     let before = rig.ok("greet show");
     assert_eq!(
         rig.err("greet rate pace 5s"),
-        "the handler `greet` is for `im:avatar`: only a handler for `state` has a pace"
+        "the handler `greet` is for `im:avatar`: only a handler for `state` or `timer` has a pace"
     );
     assert_eq!(rig.ok("greet show"), before);
     // Scenario "Not a duration": refused as `parse_duration` refuses it,

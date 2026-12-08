@@ -1641,6 +1641,9 @@ impl Bot {
             events::Event::Moved(moved) if moved.by != events::SentBy::Handler => {
                 self.give_up_script("the avatar was moved before it was in place");
             }
+            // Nobody's doing, and never fired by the bot: the scripted
+            // handlers make one for the handler whose pace has passed.
+            events::Event::Timer { .. } => {}
             _ => {}
         }
     }

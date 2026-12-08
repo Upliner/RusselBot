@@ -3077,7 +3077,7 @@ instant message, once in two hours for each avatar.
 | `handler NAME pause start [KEY...]`, `handler NAME pause reset` | Starts a pause by hand, or forgets every pause and says how many were running |
 | `handler NAME pause on EVENT [KEY...]` | Makes a handler that starts `NAME`'s pause when `EVENT` fires; see [Dependent handlers](#dependent-handlers) |
 | `handler NAME rate period DURATION`, `handler NAME rate limit NUMBER` | How often the handler may act; see [Rate limit](#rate-limit) |
-| `handler NAME rate pace DURATION` | For a handler for `state`: at most one `state` event within DURATION, `1s` unless set; see [The avatar's state as an event](#the-avatars-state-as-an-event) |
+| `handler NAME rate pace DURATION` | For a handler for `state`: at most one `state` event within DURATION, `1s` unless set; see [The avatar's state as an event](#the-avatars-state-as-an-event). For a handler for `timer`: one `timer` event each DURATION, `1s` or longer, and none until it is set; see [Timers](#timers) |
 | `handler NAME enable` | Checks the handler and switches it on |
 | `handler NAME disable` | Switches it off and keeps everything else: its values, its filter, its pauses |
 | `handler NAME delete` | Removes it, and the handlers that depend on it |
@@ -3091,7 +3091,8 @@ arrive between two commands, and a handler whose filter has just been
 cleared would act on everyone. `param set`, `pause period`, `rate period`,
 `rate limit` and `rate pace` work on an enabled handler and apply at once. `enable`
 checks what can be checked without an event: that there is an action,
-that every parameter has a value, that every field named exists, that
+that every parameter has a value, that a handler for `timer` has a pace,
+that every field named exists, that
 every value has the type its place asks for, and that every list a test
 names exists and has a type. What does not fit is named,
 and the handler stays disabled. In the startup script that is a config
@@ -3141,6 +3142,7 @@ rslbot ctl handler greet show
 | `avatar:arrived`, `avatar:left` | Another avatar came into the region the avatar is in; another avatar left it. See [Avatars that come and go](#avatars-that-come-and-go) |
 | `alert` | The simulator sent a text for the avatar's user to read, such as that the region restarts |
 | `state` | The avatar's state changed: its region, its position, how it sits or its seat. A handler is handed it at its pace; see [The avatar's state as an event](#the-avatars-state-as-an-event) |
+| `timer` | The handler's pace has passed. Nothing happened: each handler for it is handed its own, and no other handler; see [Timers](#timers) |
 
 `placed` fires once for each time the avatar comes to be in its place:
 after a login, after a `persist` or `home` that changed what is held, and
@@ -4195,9 +4197,11 @@ dependent handler has a limit of its own and is disabled alone.
 
 A handler for `state` has a pace beside its rate limit, `1s` unless
 `rate pace` sets another: it is handed at most one `state` event within
-it. The pace decides how often it is handed an event, the rate limit how
-often it may act. See [The avatar's state as an
-event](#the-avatars-state-as-an-event).
+it. A handler for `timer` has a pace too, and none until `rate pace`
+sets one: it is handed a `timer` event each time it has passed. For
+either, the pace decides how often it is handed an event, the rate limit
+how often it may act. See [The avatar's state as an
+event](#the-avatars-state-as-an-event) and [Timers](#timers).
 
 #### Actions
 
@@ -5134,7 +5138,8 @@ handed to it at once. The changes that come sooner are not lost: when
 the pace has passed, the handler is handed one event with the state as
 it then is, though no event fires then. `rate pace 0` hands it every
 event that fires while it is free. The command works on an enabled
-handler too, and is refused for a handler of another event:
+handler too, and is refused for a handler of an event that is neither
+`state` nor [`timer`](#timers):
 
 ```sh
 rslbot ctl handler fall rate pace 5s
@@ -5145,11 +5150,12 @@ handler fall: pace 5s
 ```
 
 ```
-the handler `greet` is for `im:avatar`: only a handler for `state` has a pace
+the handler `greet` is for `im:avatar`: only a handler for `state` or `timer` has a pace
 ```
 
 `handler NAME show` gives the pace of a handler for `state` after its
-rate limit, as `pace: 1s`, and none for a handler of another event.
+rate limit, as `pace: 1s`, and that of a handler for `timer`; it names
+none for a handler of another event.
 
 * **`old` is what the handler was last handed**, not the state of the
   bot's last look. The changes within a pace fold into one event, whose
@@ -5228,6 +5234,118 @@ the log. **With the defaults, a handler without a test acts on up to 60
 events a minute while the avatar keeps moving, so its rate limit of 50
 disables it within the minute.** Give it a filter, `rate pace 2s`, or a
 `rate limit` of its own.
+
+#### Timers
+
+`timer` fires because time has passed, and nothing else: a handler for it
+is handed a `timer` event each time its pace has passed. The pace is set
+with `rate pace`, as for a handler for `state`. This handler says a line
+every hour while the avatar is online:
+
+```toml
+startup = '''
+handler hourly event timer
+handler hourly rate pace 1h
+handler hourly filter add $me.online == true
+handler hourly action say Still here.
+handler hourly enable
+'''
+```
+
+The event carries `type` and `time` and nothing else: `enable` refuses
+`$ev.sender` in such a handler, naming `sender` and `timer`. The filter,
+the pause, the parameters, the lists and the action read `$me` and the
+rest as any handler's do, as they are when the event is handed over.
+
+* **The first event comes a pace after `enable`**, not at it: `hourly`
+  enabled at noon says its line at one, at two and at three o'clock. A
+  startup script enables its handlers before the login, and an operator
+  who disables and enables a handler would set it off each time. For
+  something done at once there are `session:login`, `region:entered` and
+  `placed`.
+* **No pace until one is set.** A handler made for `timer` has none,
+  `show` gives `pace: none`, and `enable` refuses it:
+
+  ```
+  the handler `hourly` is for `timer` and has no pace; `handler hourly rate pace DURATION` gives it one
+  ```
+
+  ```sh
+  rslbot ctl handler hourly rate pace 1h
+  ```
+
+  ```
+  handler hourly: pace 1h
+  ```
+
+  `0` is refused, and the shortest pace is `1s`:
+
+  ```
+  `0` is no pace for `hourly`: the pace of a handler for `timer` is longer than `0`, `1s` or more
+  ```
+
+  A pace set on an enabled handler applies at once: the next event comes
+  when the new pace has passed since the last one, or since the handler
+  began to act, and at once where that has passed already. A handler whose
+  event is changed to `timer`, or away from it, has the pace a new handler
+  for its new event has: none for `timer`, `1s` for `state`.
+* **Each handler has its own timer.** Two handlers with the same pace
+  count each from when it began to act; none is shared, and none has a
+  name.
+* **It counts without a session**: before the first login, while the
+  session is lost, and over a login. The event is handed over there too,
+  and an action that needs the avatar is refused as the control socket
+  refuses it between logins; the action has failed, the log says so, and
+  the next event comes a pace later:
+
+  ```
+  handler hourly: say Still here. refused: the avatar is not connected to a region
+  ```
+
+  That is what the test `$me.online == true` above is for; a test on
+  `$me.state` serves as well.
+* **What stops the count.** `disable`, its rate limit and a disabled
+  handler it depends on make it forget the count, and any event that
+  waits. Enabled again, it waits a whole pace: `hourly` enabled at noon,
+  disabled at 12:50 and enabled at 12:55 acts first at 13:55. Nothing of
+  it is kept when the bot stops: a restarted bot counts from when its
+  startup script enabled the handler.
+* **One event at a time.** While an event a handler was handed waits for
+  its filter, waits its turn or is carried out, a `sleep` of its action
+  among it, the handler is handed no other. Free again with its pace
+  passed, it is handed one event, not one for each pace that passed: the
+  missed ones are not made up. A command of its action that went on by
+  itself (`spawn`) does not keep it waiting. A pass of the bot that comes
+  a little late does not move the events after it: a handler enabled at
+  12:00:00 with the pace `1m` and handed its event at 12:01:02 is handed
+  the next at 12:02:00. One that comes a whole pace late or more, behind
+  a slow action or after the machine slept, is handed over once, and the
+  count goes on from then.
+* **Once a day where the avatar is**: a short pace, a test and a pause.
+  `daily` looks each minute whether the avatar is in `Club`, greets it on
+  the first event there, and not again for a day:
+
+  ```toml
+  startup = '''
+  handler daily event timer
+  handler daily rate pace 1m
+  handler daily pause period 1d
+  handler daily filter add $me.state.region == Club
+  handler daily action say Hello, Club.
+  handler daily enable
+  '''
+  ```
+
+* **The pace against the rate limit.** Each event the filter lets
+  through counts against the [rate limit](#rate-limit) as any firing
+  does. With the default limit of 50 in `1m`, a pace of `1s` disables the
+  handler on its 51st event, and the log names it and its limit. Give it
+  a longer pace or a `rate limit` of its own.
+* **There is no time of day.** `$ev.time` says when the event was handed
+  over, and no test reads its hour; a pace of `1d` counts from `enable`,
+  not from midnight.
+* A handler written in Rust is handed no `timer` event: it keeps time
+  through its deadline.
 
 #### Movement in an action
 

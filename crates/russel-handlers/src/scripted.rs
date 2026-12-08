@@ -14,6 +14,7 @@ mod rules;
 
 use lists::Lists;
 use russel_core::autoreply::{self, format_duration, parse_duration};
+use russel_core::bot::wall_clock;
 use russel_core::commands::{self, Origin, Prefix};
 use russel_core::config::Config;
 use russel_core::control::{
@@ -43,6 +44,10 @@ pub const DEFAULT_PACE: Duration = Duration::from_secs(1);
 
 /// The one event a handler is handed at its pace.
 const PACED: &str = "state";
+
+/// The event a handler is handed by its pace alone: one each time its
+/// pace has passed. Such a handler has no pace until one is set.
+const TIMED: &str = "timer";
 
 /// The handler the `autoreply` command sets up and steers.
 const AUTOREPLY: &str = "autoreply";
@@ -1267,12 +1272,16 @@ struct Handler {
     /// they are answered. They outlive a `disable`.
     detached: Vec<Flight>,
     /// For a handler for `state`: at most one `state` event is handed to
-    /// it within this.
+    /// it within this. For one for `timer`: it is handed a `timer` event
+    /// each time this has passed; `Duration::ZERO` while it has none.
     pace: Duration,
     /// The `state` of the `state` event it was last handed; the outer
     /// `None` until it is handed one after it began to act.
     seen: Option<Option<AvatarState>>,
-    /// When it was handed that event.
+    /// For a handler for `state`: when it was handed that event. For one
+    /// for `timer`: the moment its count runs from, when it began to act
+    /// and then the moment of its last event; `None` while it does not
+    /// act.
     handed: Option<Instant>,
     /// The state as the bot last told it, with the time of that event,
     /// where it differs from `seen` and was not handed over yet.
@@ -1301,16 +1310,40 @@ impl Handler {
             sifter: None,
             firing: None,
             detached: Vec::new(),
-            pace: DEFAULT_PACE,
+            pace: Handler::first_pace(event),
             seen: None,
             handed: None,
             owed: None,
         }
     }
 
+    /// The pace of a new handler for `event`: none for `timer`, whose
+    /// pace is somebody's choice, and `1s` for any other.
+    fn first_pace(event: &EventDef) -> Duration {
+        match event.name == TIMED {
+            true => Duration::ZERO,
+            false => DEFAULT_PACE,
+        }
+    }
+
     /// Whether it is for the event a handler is handed at its pace.
     fn paced(&self) -> bool {
         self.event.name == PACED
+    }
+
+    /// Whether it is for `timer`, handed an event each time its pace has
+    /// passed.
+    fn ticks(&self) -> bool {
+        self.event.name == TIMED
+    }
+
+    /// When its next `timer` event is due: a pace after the moment its
+    /// count runs from. None while it does not count or has no pace.
+    fn tick_due(&self) -> Option<Instant> {
+        match self.ticks() && !self.pace.is_zero() {
+            true => self.handed.map(|from| from + self.pace),
+            false => None,
+        }
     }
 
     /// Free to be handed a `state` event: no event it was handed waits
@@ -1765,8 +1798,16 @@ impl Handlers {
 
     // ---------------------------------------------------------- commands
 
-    /// Carries out a `handler` command; returns its answer.
+    /// Carries out a `handler` command; returns its answer. A timer that
+    /// began or stopped acting through it starts or forgets its count
+    /// here, in the same moment.
     pub fn command(&mut self, request: HandlerRequest, now: Instant) -> Result<String, String> {
+        let answer = self.carry_out(request, now);
+        self.keep_count(now);
+        answer
+    }
+
+    fn carry_out(&mut self, request: HandlerRequest, now: Instant) -> Result<String, String> {
         let (name, form) = match request {
             HandlerRequest::List => return Ok(self.list_text()),
             HandlerRequest::On { name, form } => (name, form),
@@ -1842,7 +1883,14 @@ impl Handlers {
         };
         let handler = &mut self.list[index];
         handler.open("its event")?;
-        handler.event = Handlers::event_named(event)?;
+        let event = Handlers::event_named(event)?;
+        // To `timer` or away from it, the handler has the pace a new one
+        // for the event has: neither a pace of `state` becomes a timer's,
+        // nor a timer's that of a handler for `state`.
+        if (handler.event.name == TIMED) != (event.name == TIMED) {
+            handler.pace = Handler::first_pace(event);
+        }
+        handler.event = event;
         Ok(format!("handler {name}: event {}", handler.event.name))
     }
 
@@ -2687,17 +2735,26 @@ impl Handlers {
         Ok(format!("handler {}: rate limit {}", handler.name, handler.rate_words()))
     }
 
-    /// `handler NAME rate pace DURATION`: for a handler for `state` only.
-    /// It applies at once, to the event the handler is owed too.
+    /// `handler NAME rate pace DURATION`: for a handler for `state` or
+    /// `timer` only. It applies at once: to the event a handler for
+    /// `state` is owed, and to when the next event of a timer comes,
+    /// counted from the moment its count runs from.
     fn rate_pace(&mut self, index: usize, pace: &str) -> Result<String, String> {
         let handler = &mut self.list[index];
-        if !handler.paced() {
+        if !handler.paced() && !handler.ticks() {
             return Err(format!(
-                "the handler `{}` is for `{}`: only a handler for `{PACED}` has a pace",
+                "the handler `{}` is for `{}`: only a handler for `{PACED}` or `{TIMED}` has a pace",
                 handler.name, handler.event.name
             ));
         }
-        handler.pace = parse_duration(pace)?;
+        let read = parse_duration(pace)?;
+        if handler.ticks() && read.is_zero() {
+            return Err(format!(
+                "`{pace}` is no pace for `{}`: the pace of a handler for `{TIMED}` is longer than `0`, `1s` or more",
+                handler.name
+            ));
+        }
+        handler.pace = read;
         Ok(format!("handler {}: pace {}", handler.name, format_duration(handler.pace)))
     }
 
@@ -2716,6 +2773,11 @@ impl Handlers {
             return Err(format!(
                 "the parameter `{0}` of `{name}` has no value; `handler {name} param set {0} VALUE` gives it one",
                 param.name
+            ));
+        }
+        if handler.ticks() && handler.pace.is_zero() {
+            return Err(format!(
+                "the handler `{name}` is for `{TIMED}` and has no pace; `handler {name} rate pace DURATION` gives it one"
             ));
         }
         let ty = |word: &Word| word.ty(handler.event, &handler.params);
@@ -3329,8 +3391,12 @@ impl Handlers {
             handler.paused(now)
         ));
         lines.push(format!("rate limit: {}", handler.rate_words()));
-        if handler.paced() {
-            lines.push(format!("pace: {}", format_duration(handler.pace)));
+        if handler.paced() || handler.ticks() {
+            let pace = match handler.pace.is_zero() && handler.ticks() {
+                true => "none".to_string(),
+                false => format_duration(handler.pace),
+            };
+            lines.push(format!("pace: {pace}"));
         }
         match handler.action.is_empty() {
             true => lines.push("action: none".to_string()),
@@ -3354,6 +3420,11 @@ impl Handlers {
         }
         if let Event::State(change) = event {
             self.fire_state(change, view, now);
+            return;
+        }
+        // Nothing raises one: a handler for `timer` is handed its events
+        // by its pace alone (`hand_tick`).
+        if let Event::Timer { .. } = event {
             return;
         }
         let record = event.record();
@@ -3482,6 +3553,52 @@ impl Handlers {
         let event = Event::State(StateChange { time, state, old });
         let fired = Fired {
             name: PACED,
+            values: Handlers::values(event.record(), Outcomes::default(), view),
+            request: None,
+            dialog: None,
+        };
+        self.hand(index, fired, view);
+        true
+    }
+
+    /// Keeps the count of every handler for `timer`: one that does not act
+    /// forgets it, and one that acts and has none starts it now.
+    fn keep_count(&mut self, now: Instant) {
+        for index in 0..self.list.len() {
+            if !self.list[index].ticks() {
+                continue;
+            }
+            let active = self.active(index);
+            let handler = &mut self.list[index];
+            match active {
+                false => handler.handed = None,
+                true => {
+                    handler.handed.get_or_insert(now);
+                }
+            }
+        }
+    }
+
+    /// Hands the handler at `index` a `timer` event, if it is for `timer`,
+    /// acts, is free and its pace has passed since the moment its count
+    /// runs from. The count goes on from when the event was due where it
+    /// came less than a pace late, and from now where it came later.
+    /// Whether it handed one over.
+    fn hand_tick(&mut self, index: usize, view: &dyn View, now: Instant) -> bool {
+        if !self.active(index) || !self.list[index].free() {
+            return false;
+        }
+        let handler = &mut self.list[index];
+        let Some(due) = handler.tick_due().filter(|due| now >= *due) else {
+            return false;
+        };
+        handler.handed = Some(match now - due < handler.pace {
+            true => due,
+            false => now,
+        });
+        let event = Event::Timer { time: wall_clock() };
+        let fired = Fired {
+            name: TIMED,
             values: Handlers::values(event.record(), Outcomes::default(), view),
             request: None,
             dialog: None,
@@ -3826,13 +3943,16 @@ impl Handlers {
     pub fn act(&mut self, view: &dyn View, now: Instant) -> Option<Act> {
         self.sweep();
         self.mailbox.set_clock(now);
+        self.keep_count(now);
         if let Some(lookup) = self.asked.pop_front() {
             return Some(Act::Lookup(lookup));
         }
         for index in 0..self.list.len() {
             // A handler for `state` that was owed an event is handed it
-            // before it goes on, and again when its firing ended here.
+            // before it goes on, and again when its firing ended here; so
+            // is one for `timer` whose pace has passed.
             self.hand_due(index, view, now);
+            self.hand_tick(index, view, now);
             loop {
                 self.sift_on(index, view, now);
                 if let Some(lookup) = self.asked.pop_front() {
@@ -3844,7 +3964,7 @@ impl Handlers {
                 if let Some(lookup) = self.asked.pop_front() {
                     return Some(Act::Lookup(lookup));
                 }
-                if !self.hand_due(index, view, now) {
+                if !self.hand_due(index, view, now) && !self.hand_tick(index, view, now) {
                     break;
                 }
             }
@@ -3854,13 +3974,18 @@ impl Handlers {
     }
 
     /// When the handlers are to go on by themselves: the end of the
-    /// earliest sleep of a firing, or of the earliest pace of a handler
-    /// for `state` that is owed an event and free.
+    /// earliest sleep of a firing, of the earliest pace of a handler for
+    /// `state` that is owed an event and free, or of a handler for
+    /// `timer` that is free. A busy one needs no time: what frees it has
+    /// the handlers go on.
     pub fn deadline(&self) -> Option<Instant> {
         let paces = (0..self.list.len())
             .filter(|index| self.active(*index))
             .filter_map(|index| self.list[index].pace_ends());
-        self.mailbox.earliest().into_iter().chain(paces).min()
+        let ticks = (0..self.list.len())
+            .filter(|index| self.active(*index) && self.list[*index].free())
+            .filter_map(|index| self.list[index].tick_due());
+        self.mailbox.earliest().into_iter().chain(paces).chain(ticks).min()
     }
 
     /// `act` for a test that looks for the commands only, where no
