@@ -738,10 +738,10 @@ fn an_animation_holds_nothing_back() {
     let mut rig = Rig::new();
     rig.made("dance", "im:avatar", &["action anim play Animations/Dance"]);
     rig.telling("worn", "attachment:attached");
-    rig.handlers.fire(&janes("dance"), &rig.sight);
+    rig.handlers.fire(&janes("dance"), &rig.sight, rig.now);
     let job = rig.handlers.next(&rig.sight, rig.now).expect("the anim is given");
     assert_eq!(job.handler, "dance");
-    rig.handlers.fire(&attached(collar_item(), 2), &rig.sight);
+    rig.handlers.fire(&attached(collar_item(), 2), &rig.sight, rig.now);
     let next = rig.handlers.next(&rig.sight, rig.now).expect("worn acts");
     assert_eq!(next.handler, "worn");
 }
@@ -994,7 +994,7 @@ fn a_delete_ends_a_sleep() {
 #[test]
 fn a_handler_disabled_while_its_message_is_under_way_ends_after_it() {
     let mut rig = sleeper(&["im $ev.sender one", "sleep 10s", "im $ev.sender two"]);
-    rig.handlers.fire(&janes("hi"), &rig.sight);
+    rig.handlers.fire(&janes("hi"), &rig.sight, rig.now);
     let first = rig.handlers.next(&rig.sight, rig.now).unwrap();
     rig.ok("greet disable");
     first.reply.send(Response::Ok(None)).unwrap();

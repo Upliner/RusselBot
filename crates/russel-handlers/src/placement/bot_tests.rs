@@ -1244,7 +1244,8 @@ fn a_scripted_handler_made_for_placed_acts_when_the_avatar_is_back_in_place() {
 fn the_readmes_handler_for_placed_sends_its_message() {
     // The three lines of the README's example, as a startup script.
     let readme = include_str!("../../../../README.md");
-    let lines: Vec<&str> = readme.lines().filter(|line| line.starts_with("handler back ")).collect();
+    let block = &readme[readme.find("handler back event placed\n").expect("the example")..];
+    let lines: Vec<&str> = block.lines().take_while(|line| line.starts_with("handler back ")).collect();
     assert_eq!(lines.len(), 3, "{lines:?}");
     let mut bot = started(Config {
         persist: PERSIST_CFG,

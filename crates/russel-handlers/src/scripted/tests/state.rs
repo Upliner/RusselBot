@@ -5,7 +5,6 @@
 
 use super::*;
 use russel_core::events::{avatar_state, AvatarState, Found, Lookup, Owner};
-use russel_core::handler::Handler as _;
 use russel_protocol::surroundings::Sitting;
 
 fn bench() -> Uuid {

@@ -226,7 +226,7 @@ fn decide(event: &str, test: &str, fired: &Event, outcomes: &[(Lookup, Outcome)]
     rig.sight.nearby = nearby.clone();
     let me = events::Avatar::new(me(), "Russel Bot", None);
     let values = Values {
-        record: fired.record().expect("an event with a record"),
+        record: fired.record(),
         me: me.value(),
         state: Value::Absent,
         online: true,

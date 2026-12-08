@@ -10,6 +10,8 @@ use uuid::Uuid;
 struct Rig {
     handlers: Handlers,
     now: Instant,
+    /// When the rig was made: `now` at first.
+    began: Instant,
     /// The instant messages carried out: the handler, the recipient,
     /// the text and the type.
     done: Vec<(String, String, String, ImType)>,
@@ -60,9 +62,11 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
+        let now = Instant::now();
         Rig {
             handlers: Handlers::default(),
-            now: Instant::now(),
+            now,
+            began: now,
             done: Vec::new(),
             said: Vec::new(),
             grouped: Vec::new(),
@@ -273,7 +277,7 @@ impl Rig {
     }
 
     fn fire(&mut self, event: &Event) {
-        self.handlers.fire(event, &self.sight);
+        self.handlers.fire(event, &self.sight, self.now);
         self.carry_out();
     }
 
@@ -345,6 +349,7 @@ mod money;
 mod moved;
 mod movement;
 mod nearby;
+mod pace;
 mod pay;
 mod requests;
 mod session;
@@ -466,12 +471,12 @@ fn placed_the_movements_and_the_placement_are_events_of_the_table() {
         rig.ok("list"),
         "back\tplaced\tdisabled\nmoved-tp\tmoved:tp\tdisabled\nmoved\tmoved\tdisabled\nplacement\tplacement\tdisabled"
     );
-    // `state` is for handlers written in Rust: refused with the list of
-    // the events, which does not name it.
-    let reason = rig.err("x event state");
-    assert!(reason.contains("`state`") && reason.contains("`placed`"), "{reason}");
+    // `state:position` is none: refused with the list of the events,
+    // which names `state`.
+    let reason = rig.err("x event state:position");
+    assert!(reason.contains("`state:position`") && reason.contains("`placed`"), "{reason}");
     let listed = reason.split_once("the events are").map_or(reason.as_str(), |(_, listed)| listed);
-    assert!(!listed.contains("`state`"), "{reason}");
+    assert!(listed.contains("`state`"), "{reason}");
     assert!(listed.contains("`moved`") && listed.contains("`placement`"), "{reason}");
 }
 
@@ -1210,7 +1215,7 @@ fn what_the_filter_or_a_pause_turns_away_is_not_counted() {
 fn the_firings_that_wait_are_dropped_with_the_limit() {
     let mut rig = greeting_with(&["greet rate limit 1"]);
     for number in 1..=4 {
-        rig.handlers.fire(&avatar(number), &rig.sight);
+        rig.handlers.fire(&avatar(number), &rig.sight, rig.now);
     }
     rig.carry_out();
     assert_eq!(rig.count(), 1);
@@ -1459,7 +1464,7 @@ fn a_refused_command_ends_the_action_unless_it_is_tried() {
 #[test]
 fn the_commands_of_an_action_run_one_at_a_time() {
     let mut rig = greeting_with(&["greet action \"im $ev.sender one\nim $ev.sender two\""]);
-    rig.handlers.fire(&janes("hi"), &rig.sight);
+    rig.handlers.fire(&janes("hi"), &rig.sight, rig.now);
     let first = rig.handlers.next(&rig.sight, rig.now).unwrap();
     assert!(matches!(&first.request, Request::Im { text, .. } if text == "one"));
     // The second waits for the answer to the first.
@@ -1479,9 +1484,9 @@ fn the_commands_of_an_action_run_one_at_a_time() {
 fn a_firing_looks_at_its_pause_when_its_turn_comes() {
     let mut rig = greeting_with(&["greet pause period 2h", "greet pause key $ev.sender"]);
     // Two messages before the action for the first has been answered.
-    rig.handlers.fire(&janes("hi"), &rig.sight);
-    rig.handlers.fire(&janes("hello?"), &rig.sight);
-    rig.handlers.fire(&johns("hi"), &rig.sight);
+    rig.handlers.fire(&janes("hi"), &rig.sight, rig.now);
+    rig.handlers.fire(&janes("hello?"), &rig.sight, rig.now);
+    rig.handlers.fire(&johns("hi"), &rig.sight, rig.now);
     let first = rig.handlers.next(&rig.sight, rig.now).unwrap();
     assert!(rig.handlers.next(&rig.sight, rig.now).is_none());
     first.reply.send(Response::Ok(None)).unwrap();
@@ -1556,8 +1561,8 @@ fn the_log_has_a_line_for_an_action_and_none_for_what_is_turned_away() {
 #[test]
 fn a_disabled_handler_ends_its_firing_after_the_command_in_flight() {
     let mut rig = greeting_with(&["greet action \"im $ev.sender one\nim $ev.sender two\""]);
-    rig.handlers.fire(&janes("hi"), &rig.sight);
-    rig.handlers.fire(&johns("hi"), &rig.sight);
+    rig.handlers.fire(&janes("hi"), &rig.sight, rig.now);
+    rig.handlers.fire(&johns("hi"), &rig.sight, rig.now);
     let first = rig.handlers.next(&rig.sight, rig.now).unwrap();
     rig.ok("greet disable");
     first.reply.send(Response::Ok(None)).unwrap();

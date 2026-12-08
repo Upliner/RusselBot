@@ -112,6 +112,7 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl handler NAME pause on EVENT [KEY...]
        rslbot ctl handler NAME rate period DURATION
        rslbot ctl handler NAME rate limit NUMBER
+       rslbot ctl handler NAME rate pace DURATION
        rslbot ctl handler NAME enable | disable | delete | show
        rslbot ctl list
        rslbot ctl list NAME type TYPE
@@ -1030,6 +1031,8 @@ pub enum HandlerForm {
     RatePeriod(String),
     /// `rate limit NUMBER`, still to be read.
     RateLimit(String),
+    /// `rate pace DURATION`, still to be read: for a handler for `state`.
+    RatePace(String),
     Enable,
     Disable,
     Delete,
@@ -1040,7 +1043,7 @@ pub enum HandlerForm {
 pub const HANDLER_FORMS: &str = "`handler` takes `list`, or a handler's name and one of `event EVENT`, `action COMMAND...`, \
      `param add PARAM [TYPE]`, `param set PARAM VALUE...`, `filter add LEFT ==|!=|in|not in|<|<=|>|>=|[not] contains|[not] starts|[not] ends|is|is not RIGHT`, \
      `filter expression EXPRESSION...`, `filter remove N`, `filter clear`, `pause period DURATION`, `pause key VALUE...`, `pause start [KEY...]`, `pause reset`, \
-     `pause on EVENT [KEY...]`, `rate period DURATION`, `rate limit NUMBER`, `enable`, `disable`, `delete` or `show`";
+     `pause on EVENT [KEY...]`, `rate period DURATION`, `rate limit NUMBER`, `rate pace DURATION`, `enable`, `disable`, `delete` or `show`";
 
 /// What `handler NAME filter add` takes, as an error says it.
 const FILTER_ADD: &str = "a test with one of the operators `==`, `!=`, `in`, `not in`, `<`, `<=`, `>`, `>=`, `contains`, `starts`, \
@@ -1145,7 +1148,9 @@ fn handler_request(mut fields: Vec<String>) -> Result<HandlerRequest, String> {
         ["rate", "period", ..] => return takes("rate period", "1 argument, a duration such as `1m`"),
         ["rate", "limit", limit] => HandlerForm::RateLimit(text(limit)),
         ["rate", "limit", ..] => return takes("rate limit", "1 argument, a number"),
-        ["rate", ..] => return takes("rate", "`period DURATION` or `limit NUMBER`"),
+        ["rate", "pace", pace] => HandlerForm::RatePace(text(pace)),
+        ["rate", "pace", ..] => return takes("rate pace", "1 argument, a duration such as `5s`, or `0`"),
+        ["rate", ..] => return takes("rate", "`period DURATION`, `limit NUMBER` or `pace DURATION`"),
         ["enable"] => HandlerForm::Enable,
         ["disable"] => HandlerForm::Disable,
         ["delete"] => HandlerForm::Delete,
@@ -3483,6 +3488,8 @@ mod tests {
             ),
             ("rate period 1m", HandlerForm::RatePeriod("1m".into())),
             ("rate limit 50", HandlerForm::RateLimit("50".into())),
+            ("rate pace 5s", HandlerForm::RatePace("5s".into())),
+            ("rate pace 0", HandlerForm::RatePace("0".into())),
             ("enable", HandlerForm::Enable),
             ("disable", HandlerForm::Disable),
             ("delete", HandlerForm::Delete),
@@ -3561,7 +3568,13 @@ mod tests {
             ("handler greet pause key", "one value or more"),
             ("handler greet pause reset now", "no arguments"),
             ("handler greet pause on", "`handler NAME pause on EVENT [KEY...]`"),
-            ("handler greet rate", "`period DURATION` or `limit NUMBER`"),
+            ("handler greet rate", "`period DURATION`, `limit NUMBER` or `pace DURATION`"),
+            ("handler greet rate soon", "`period DURATION`, `limit NUMBER` or `pace DURATION`"),
+            ("handler greet rate pace", "`handler NAME rate pace` takes 1 argument, a duration"),
+            (
+                "handler greet rate pace 1s 2s",
+                "`handler NAME rate pace` takes 1 argument, a duration",
+            ),
             ("handler greet rate period", "a duration"),
             ("handler greet rate limit", "a number"),
             ("handler greet enable now", "`handler NAME enable` takes no arguments"),
@@ -3594,6 +3607,7 @@ mod tests {
             "handler NAME pause on EVENT [KEY...]",
             "handler NAME rate period DURATION",
             "handler NAME rate limit NUMBER",
+            "handler NAME rate pace DURATION",
             "handler NAME enable | disable | delete | show",
             "im --type TYPE AVATAR MESSAGE...",
         ] {

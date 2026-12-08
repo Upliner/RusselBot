@@ -169,16 +169,6 @@ fn a_movement_that_is_no_event_is_refused_with_the_list() {
 }
 
 #[test]
-fn state_is_not_for_the_handler_command() {
-    // Scenario "State is not for the handler command".
-    let mut rig = Rig::new();
-    let reason = rig.err("x event state");
-    assert_eq!(reason, format!("`state` is no event; the events are {}", events::event_names()));
-    assert!(!reason.contains("`state`,") && !reason.contains("and `state`"), "{reason}");
-    assert_eq!(rig.ok("list"), "there are no handlers");
-}
-
-#[test]
 fn what_the_bot_holds_is_an_enum() {
     // Scenario "What the bot holds" of "Enum types".
     let mut rig = Rig::new();

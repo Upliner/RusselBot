@@ -3420,6 +3420,17 @@ pub mod testing {
             .collect()
     }
 
+    /// When the main loop would wake the bot next, whatever comes.
+    pub fn next_deadline(bot: &Bot) -> Option<Instant> {
+        bot.next_deadline()
+    }
+
+    /// What the main loop does at `now` about the attachments it is to
+    /// compare with the Current Outfit folder after a region entry.
+    pub fn attachments_due(bot: &mut Bot, now: Instant) {
+        bot.restore_attachments(now);
+    }
+
     /// What a pass of the main loop does at `now` with what came in
     /// meanwhile and did not come through `hear`: the requests that
     /// began to wait are handed to the handlers, and the handlers go on.
@@ -5607,7 +5618,7 @@ mod tests {
         assert_eq!(event.name(), "sent:group");
         assert_eq!((sent.to.uuid, sent.to.name.as_deref()), (builders, Some("Builders")));
         assert_eq!((sent.text.as_str(), sent.by), ("see you at eight", SentBy::Operator));
-        let record = event.record().expect("an event of the table");
+        let record = event.record();
         assert_eq!(record.at(&["auto".to_string()]), events::Value::Bool(false));
         // Scenario "Owner's line through XMPP": the gateway gives the
         // command as its interface, with the group by its UUID.
@@ -7637,7 +7648,7 @@ mod tests {
             ("hello there", 0, SentBy::Operator)
         );
         let event = events::Event::SentChat(fired[0].clone());
-        let record = event.record().expect("an event of the table");
+        let record = event.record();
         assert_eq!(record.at(&["auto".to_string()]), events::Value::Bool(false));
         assert_eq!(record.at(&["to".to_string()]), events::Value::Absent);
         // Scenario "On a channel".
@@ -8984,7 +8995,7 @@ mod tests {
             let fired = watched.fired();
             assert_eq!((fired[0].kind, fired[0].by), (txlog::Kind::Received, None));
             let event = events::Event::Money(fired[0].clone());
-            assert_eq!(event.record().unwrap().at(&["by".to_string()]), events::Value::Absent);
+            assert_eq!(event.record().at(&["by".to_string()]), events::Value::Absent);
         }
 
         #[test]

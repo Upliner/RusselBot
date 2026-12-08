@@ -72,7 +72,11 @@ capitals. The change `add-nearby-avatars` has built `$nearby.avatars`,
 the other avatars in the avatar's region, as a third list the bot keeps,
 with its lookup (`Lookup::Nearby`), `$nearby.avatars.ready()` and
 `View::nearby` for a handler written in Rust; RLV that hides the list
-or an avatar in it makes the list unknown.
+or an avatar in it makes the list unknown. The change
+`add-state-handlers` has opened `state` to the `handler` command: a
+handler for it reads `state` and `old` through their fields, and is
+handed the event at a pace of its own (`rate pace`), the changes in
+between folded into one.
 Everything else here is design, for later changes.
 
 Built:
@@ -122,9 +126,13 @@ Built:
   every dialog that is answered or ignored, whoever's command did it, and
   none for one that is replaced, dropped for the bound or lost with the
   session (see "`dialog_closed`: a dialog was answered or ignored").
-- The `state` event, for handlers written in Rust only: the `handler`
-  command does not accept its name, and no filter can read what it
-  carries (see "The avatar and its session").
+- The `state` event, with `state` and `old`, each an `AvatarState` or
+  absent, for every handler: a handler written in Rust is handed every
+  one, a scripted handler at most one within its pace, `1s` unless
+  `handler NAME rate pace DURATION` sets another, with the changes in
+  between folded into one and `old` the state it was last handed (see
+  "`state`: where the avatar is and how it sits"). A handler for it may
+  move the avatar.
 - The `moved:tp`, `moved:sit` and `moved:stand` events, with `by`,
   `handler`, `sender`, `to` and `object`, and the family `moved` that
   stands for them, for every handler: one for every movement command
@@ -271,8 +279,8 @@ Built:
   commands of an action, and `accept $ev` pays no fee.
 
 Not built: every other event of this document, a line of a conference
-as a `group:chat` event and `session:logout` among them; `state` for
-the `handler` command; a `Location` as an argument of a command;
+as a `group:chat` event and `session:logout` among them; a threshold or
+a distance for `state`; a `Location` as an argument of a command;
 a `float` as an argument of a command, as text and as the type of a list;
 the volume of a `sent:chat`; a notice's attachment as an `Item`;
 `state` and `online` of an avatar other than `$me`; any command but `im`, `say`, `shout`,
@@ -878,12 +886,12 @@ Not built: an attachment as an `Item` with its name, the seat as an
 
 | Type | Fires for | Status |
 |---|---|---|
-| `state` | The avatar's state is not what it was when the bot last looked | raised (`Bot::service_session`), for handlers written in Rust |
+| `state` | The avatar's state is not what it was when the bot last looked | raised (`Bot::service_session`); built for the `handler` command at its pace |
 
 | Field | Type | Notes |
 |---|---|---|
 | `state` | `AvatarState?` | The state as it is. Null while there is no session, and from a login until the avatar has entered a region |
-| `old` | `AvatarState?` | The state as it was at the last look. Null in the event of a login |
+| `old` | `AvatarState?` | The state as it was at the last look; for a scripted handler, the state of the event it was last handed. Null in the event of a login |
 
 In the code: `events::StateChange`, with `events::AvatarState` made from
 `Session::region`, `position`, `raw_position`, `sitting` and `seat_name`.
@@ -903,15 +911,49 @@ Decided:
   itself (rule 5 of "What a handler sees" does not hold it back).
 - **It fires on every change of position.** While the avatar moves, or
   its seat carries it, that is several events a second. A scripted
-  handler made for `state` would reach the rate limit of 50 in a minute
-  at once, so opening the event to the `handler` command needs a rate
-  limit of its own for it, or a threshold, beside the types below.
-- **Not for the `handler` command yet.** The types a filter on it needs,
-  `float` with its order, `Vector`, the enum `Sitting` and the record
-  `AvatarState`, are in the table of types since `add-me-state`, which
-  reads the same state as `$me.state`. What the event still needs is a
-  rate limit of its own, or a threshold (see above).
-  `handler x event state` is refused with the list of the events.
+  handler handed every one would reach the rate limit of 50 in a minute
+  at once, and its firings would wait behind a slow action without
+  bound.
+- **For the `handler` command at a pace** (`add-state-handlers`).
+  `handler x event state` makes a handler for it, which reads `$ev.state`
+  and `$ev.old` through their fields, as `$me.state` is read; neither is
+  compared as a whole or stands in a pause key. Since the event says
+  what is and not what happened, the changes can fold:
+  - **The pace.** A scripted handler for `state` is handed at most one
+    `state` event within its pace, `1s` when it is made.
+    `handler NAME rate pace DURATION` sets it, `0` or whole seconds up to
+    365 days, also while the handler is enabled; for a handler of another
+    event it is refused. `show` gives it for a handler for `state`. The
+    pace comes before the filter: what the filter turns away has been
+    handed over.
+  - **Folding.** A change within the pace is handed over when the pace
+    has passed, as one event with the state as it then is, though no
+    event fires then. Where the state is back to the one the handler was
+    last handed, nothing is handed over: a change that did not last is
+    not seen.
+  - **`old`.** It is the state of the event the handler was last handed,
+    so that a test of `$ev.old` against `$ev.state` sees every change
+    that lasted; the first event after the handler began to act carries
+    the bot's `old`. `time` is that of the last change folded in. A
+    handler written in Rust and a scripted one see different `old`
+    states for one change.
+  - **One event at a time.** While an event a handler was handed waits
+    for its filter, waits its turn or is carried out, it is handed no
+    other, so firings never pile up behind a slow action. A spawned
+    command that went on by itself does not count.
+  - **Movement is allowed.** Unlike one for `moved`, a handler for
+    `state` may `tp`, `tplm`, `requesttp`, `sit`, `stand` and `home`; it
+    is handed the state its own command brought about, and ends by its
+    filter. One that does not is stopped by its rate limit.
+  - **A handler that does not act forgets** what it was handed and what
+    it was owed: `disable`, its rate limit, `delete`, and a disabled
+    handler it depends on.
+
+  Three alternatives were not taken: a threshold in metres, which needs
+  a distance the language cannot name and still floods on a fast seat;
+  firing for a change of position only together with another change,
+  which would leave `$ev.state.position` untested; and the event as it
+  is, whose waiting firings have no bound.
 
 `state` says the same as `session:login`, `session:lost`,
 `region:entered`, `sit:seated` and `sit:stood` taken together, as what is
@@ -1351,6 +1393,11 @@ test such as `$ev.by == operator` narrows it.
 - Every handler has a rate limit: so many firings within a period.
 - `handler NAME rate period DURATION` and `handler NAME rate limit NUMBER`
   set the two.
+- A handler for `state` has a pace beside it, `1s` unless
+  `handler NAME rate pace DURATION` sets another: at most one `state`
+  event is handed to it within it (see "`state`: where the avatar is and
+  how it sits"). The rate limit still counts its firings and is the
+  breaker of a handler that keeps moving the avatar.
 - The defaults are `1m` and `50`. A handler where more events are expected
   is given its own.
 - A handler that reaches its limit is disabled, and stays so until the
@@ -1659,7 +1706,9 @@ fire whatever caused them and carry no `by`. The session says which
 friends a notice made online or offline; the bot keeps what tells a
 login, a stood-up avatar and a new attachment from what the session
 raises. With it the events of "The avatar and its session" are built,
-but for `session:logout`, `state`, `moved` and `placement`.
+but for `session:logout`, `state`, `moved` and `placement`; `moved` and
+`placement` came with `add-moved-placement-events`, and `state` with
+`add-state-handlers`.
 
 After that, `add-scripted-movement`, which is built: `tp`, `sit`,
 `stand` and `home` in an action, with the coordinates of `tp` written
@@ -1749,16 +1798,26 @@ other type and any step after it, and a written word with a capital
 against a side that ends with it. The operators, equality and the lists
 are unchanged.
 
+After that, `add-state-handlers`, which is built: `state` for the
+`handler` command, with `state` and `old` read through their fields; the
+pace of a handler for `state`, `1s` unless `rate pace` sets another,
+under which the changes fold into one event whose `old` is the state the
+handler was last handed; one `state` event at a time for each handler;
+movement allowed in its action; and what a handler forgets when it stops
+acting. Nothing changed in when the bot fires the event, nor for a
+handler written in Rust.
+
 Decided to wait for later changes:
 
 - `not` over an expression, and an expression in a pause key or an
   action; `null` on the right of any operator but `is`; a test on
   whether a list or a text is empty; `is` with a scalar type, an enum or
   an event's name;
-- further events for the `handler` command: `state`, with a rate limit
-  of its own (see "The avatar and its session"); `float` is built
-  (`add-me-state`), and `moved` and `placement` with their types are
-  built (`add-moved-placement-events`);
+- a threshold in metres for `state`, and a distance between two
+  positions, which need arithmetic; a pace for any other event; a pace
+  shorter than a second. `state` is built for the `handler` command
+  (`add-state-handlers`), and `moved` and `placement` with their types
+  (`add-moved-placement-events`);
 - `session:logout`, which nothing could act on since the bot exits on
   it;
 - `removefriend`, which the bot does not have, in an action;

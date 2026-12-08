@@ -955,7 +955,7 @@ fn a_request_answered_while_the_action_runs_is_refused_by_the_bot() {
     rig.ok("tp action \"\nim $ev.sender \\\"on my way\\\"\naccept $ev\n\"");
     rig.ok("tp enable");
     let offer = rig.waits(perms::Request::new(jane_doe(), tp()), &[]);
-    rig.handlers.fire(&offer, &rig.sight);
+    rig.handlers.fire(&offer, &rig.sight, rig.now);
     let message = rig.handlers.next(&rig.sight, rig.now).expect("the message");
     assert!(matches!(&message.request, Request::Im { text, .. } if text == "on my way"));
     // The operator declines the offer before the `accept` is carried out.

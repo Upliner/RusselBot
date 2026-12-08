@@ -53,7 +53,7 @@ fn balls() -> Event {
 /// Reads `word` in `event`, the lookups having come to `outcomes`.
 fn read(word: &str, event: &Event, outcomes: &[(Lookup, Outcome)]) -> Read {
     let values = Values {
-        record: event.record().expect("an event with a record"),
+        record: event.record(),
         me: Value::Absent,
         state: Value::Absent,
         online: true,
@@ -522,7 +522,7 @@ fn a_filter_with_no_lazy_field_is_read_when_the_event_arrives() {
         &["$ev.text == hi", "$ev.sender.name == \"Jane Doe\""],
         "im jane.doe seen",
     );
-    rig.handlers.fire(&janes("hi"), &rig.sight);
+    rig.handlers.fire(&janes("hi"), &rig.sight, rig.now);
     let handler = &rig.handlers.list[0];
     assert_eq!(handler.waiting.len(), 1);
     assert!(handler.filtering.is_empty() && handler.sifter.is_none());

@@ -3855,3 +3855,73 @@ than the two relays, which repeat every command, so that each was held
 twice. Each is unit-tested, through the handlers with a `View` whose
 lookups the tests answer, and through a bot on the stand-in grid. Nothing
 of this has been tried on Second Life.
+
+## Handlers for the state
+
+Run on 2026-12-08 after `state`, the event of a change of the bot's own
+avatar's state, became an event of the `handler` command
+(`add-state-handlers`): `$ev.state` and `$ev.old`, a pace for each
+handler for `state` (`rate pace`, 1 second unless set), changes within
+the pace folded into one event, and one event at a time for each
+handler. The debug build was used on a simulator started fresh on a
+pipe, with `Rig Owner` as the second avatar through `listen.py 1500
+prim`, which logs in to `Target` and rezzes the box `<the box>`
+(`9437a186-...`), deleted after the run. `ctl` is `rslbot ctl` on the
+run's own socket. The config is `login_url`, `user`, `password`,
+`region = "Target"`, `position = [128.0, 128.0, 25.0]` and `socket =
+true`, and a startup script that makes, before the login, these
+handlers for `state`, each saying its own name on channel 5 unless said
+otherwise: `first` (`$ev.old is null`); `gone` (`$ev.state is null`,
+`try say`); `ground` (`$ev.state.sitting == ground`); `region`
+(`$ev.state.region != $ev.old.region`, `im "Rig Owner"
+$ev.state.region`); `low` (`$ev.state.position.z < 100` and
+`$ev.old.position.z >= 100`); `watch` (no test, `rate limit 500`);
+`every` (no test, `rate pace 0`, `rate limit 5000`); `flood` (no test,
+`rate pace 0` and the limit of 50 in a minute); `slow` (`rate pace 1m`,
+`$ev.state.position.z < 30`); and `tell` (no test, `sleep 30s` and then
+the `say`). The firings are counted in the operator log, one `handler
+NAME: acting on state` line each; the worn `Relay` and the `Relay box`
+of earlier runs say back what they hear on channel 5, which the log
+shows too.
+
+| # | Inject | Expected | Result (2026-12-08, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 885 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-state-handlers --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 3029 tests in the default build (2988 before the change, 41 new: 37 in `scripted/tests/pace.rs`, 4 in `bot_tests/pace.rs`, and in `events.rs` two in place of the one that held `state` for Rust only, while `moved.rs` lost the one that expected `state` refused by the `handler` command); of the tests of before, those that expected `state` refused (`bot_tests.rs`, `scripted/tests.rs`, `scripted/tests/session.rs`) now expect it taken and `state:position` refused, the table's 67 entries are 68, every test that fires an event gives it the time, and the README's test of the handler for `placed` (`placement/bot_tests.rs`) reads its own block only, the README now having another `handler back`; 108, 126 and 126 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy`; the change is valid |
+| 886 | The bot started with the startup script above | Every handler enabled before the login; the login fires `first` once | Pass: `handler tell: enabled` in the second before `logging in as Sit Bot`; in the second of `connected, in region "Target"`, `first` acted once, and so did `watch`, `slow` and `tell`, while `every` and `flood` acted three times on the states of the login |
+| 887 | `ctl sit ground`; `ctl stand` four seconds later | `ground` acts once on the sit, and not on the stand | Pass: `handler ground: acting on state` once, after `control: sitting on the ground`; after `control: standing up` only `watch`, `every` and `flood` |
+| 888 | Handler `up` (`$ev.state.sitting == ground`, `stand`) made and enabled with `ctl`; `ctl sit ground`; `ctl status`; `ctl handler up disable` | The avatar is left standing; `up` has acted once | Pass: `handler up: acting on state` and `handler: standing up` in the second of the sit, and `seat: none` in `ctl status` five seconds later; `up` acted once |
+| 889 | Handler `back` (`$ev.old.sitting == object` and `$ev.state.sitting == none`, `sit $ev.old.seat`) made and enabled with `ctl`; `ctl sit <the box>`; `ctl stand`; `ctl status`; `ctl handler back disable` | The avatar is seated on the box again | Pass: `control: standing up`, then `handler back: acting on state`, `handler: sitting on <the box>` and `seated on <the box>` in that second; `ctl status` gave `seat: object <the box>` six seconds later. `back` did not act on the sit before it, nor on the sit it brought about |
+| 890 | `ctl tp 128 128 25 Home`, seated on the box | `Rig Owner` gets `Home` | Pass: `autoresponse Sit Bot ...: Home` in `listen.py`'s output, and `region` acted once, a second after `teleporting to "Home"`. The stand that the teleport begins with is a state too: `watch`, `every` and `flood` were handed it and their `say` refused as not connected; no handler was handed a state between the regions |
+| 891 | `ctl tp 128 128 250 Target`, with no firing of `slow` or `tell` running and none of `flood` in the minute before; the operator log for 75 seconds | `low` acts once; `watch` about once a second and `every` several times as often; `flood` disabled by its rate limit within the fall; `tell` acts at the start and once more after its sleep with no firing in between; `slow` acts once, a minute after the teleport | Pass: `ctl status` gave 232.91 m two seconds after the teleport and 27.35 six seconds later. `region` acted once (`Target` to `Rig Owner`); `low` once, at 11:23:22, six seconds after the teleport; `watch` nine times, once in each second from 11:23:16 to 11:23:24; `every` 73 times, 11 or 12 in each second of the fall; `flood` 50 times, and `handler flood: disabled by its rate limit of 50 in 1m` five seconds after the teleport; `tell` at 11:23:16 and 11:23:46, saying `tell` at 11:23:46 and at 11:24:16; `slow` once, at 11:24:16, sixty seconds after the teleport and forty-four after the avatar had landed. `first`, `gone` and `ground` did not act |
+| 892 | `ctl tp 128 128 250 Target` again; `ctl handler watch rate pace 5s` a second later; `ctl handler watch show` | `watch` slows to one firing in five seconds; `show` gives the pace | Pass: `watch` acted at 11:24:40 and 11:24:41, then at 11:24:46 and 11:24:51 after `handler watch: pace 5s`, and no more; `show` gave `pace: 5s` after `rate limit: 500 in 1m`. `every` acted 102 times in this fall |
+| 893 | `ctl handler greet event im:avatar`; `ctl handler greet rate pace 5s`; `ctl handler x event state:position` | Both refused with their errors | Pass, each with status 1: ``rslbot: the handler `greet` is for `im:avatar`: only a handler for `state` has a pace``, and ``rslbot: `state:position` is no event; the events are ...``, whose list has `state` between `sent:group` and `moved`; `x` was not made |
+| 894 | `kick user Sit Bot` on the simulator's console | `gone` acts, its `say` refused as not connected | Pass: `session lost: kicked: You have been logged out by an administrator.`, `handler gone: acting on state` and `handler gone: say /5 gone refused: the avatar is not connected to a region` in that second; the login ten seconds later fired `first` again, its `old` being absent after the lost session |
+
+How many `state` events the bot fired in the first fall (item 891), from
+the teleport at 11:23:16 to the landing at 11:23:23, beside how many
+each handler was handed: the operator log has no line for an event, nor
+for an event a filter turned away, so the count of events is read from
+`every`, whose pace is 0 and whose `say` is done before the next event,
+so that it was handed each one: 73, about eleven a second, as the
+simulator reports a falling avatar. The handlers without a test were
+handed: `watch` 9, at its pace of a second; `flood` 50, until its rate
+limit disabled it; `tell` 2, the arrival and then the states that came
+while it slept, folded into one. Of the handlers with a test, `region`
+was handed the arrival and acted on it; `low` about as many as `watch`,
+at the same pace, and acted on one; `slow` 2, the arrival, which its
+test turned away at 250 m, and a minute later the landed state into
+which all the others had folded. The second fall (item 892) gave 102.
+
+Not covered on this rig: a seat that carries the avatar, as no object
+here moves, which would make a state at every report of the seat's
+place, folded by the pace as the fall's are; a state that returns
+within the pace to what a handler was handed, so that the handler is
+handed nothing at the pace's end, which the handlers' unit test
+`back_where_it_was` drives with a sit on the ground and a stand within
+half a second; and a seat the simulator has not placed, whose state has
+no `position`, as OpenSim places the seat in the same message that
+seats the avatar. A handler written in Rust beside a scripted one, which
+is handed every state while the scripted one is handed its pace, is
+driven by the bot tests of `bot_tests/pace.rs`, and a handler for
+`state` with a `pause` by the unit tests of `scripted/tests/pace.rs`.
+Nothing of this has been tried on Second Life.

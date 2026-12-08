@@ -349,14 +349,14 @@ fn the_bot_is_asked_for_its_avatar_once_for_each_event() {
         sight: rig.sight.clone(),
         asked: Cell::new(0),
     };
-    rig.handlers.fire(&janes("hi"), &view);
+    rig.handlers.fire(&janes("hi"), &view, rig.now);
     assert_eq!(view.asked.get(), 1);
     // The pause key and the action read what the firing kept.
     while let Some(job) = rig.handlers.next(&view, rig.now) {
         let _ = job.reply.send(Response::Ok(None));
     }
     assert_eq!(view.asked.get(), 1);
-    rig.handlers.fire(&johns("hi"), &view);
+    rig.handlers.fire(&johns("hi"), &view, rig.now);
     assert_eq!(view.asked.get(), 2);
 }
 
@@ -373,7 +373,7 @@ fn a_firing_reads_the_avatar_as_it_was_when_its_event_arrived() {
     ]);
     // The event arrives, and the bot's avatar is another before the
     // firing's turn comes.
-    rig.handlers.fire(&janes("hi"), &rig.sight);
+    rig.handlers.fire(&janes("hi"), &rig.sight, rig.now);
     let other = Uuid::from_bytes([0xB7; 16]);
     rig.sight.me = Some(Avatar {
         uuid: other,

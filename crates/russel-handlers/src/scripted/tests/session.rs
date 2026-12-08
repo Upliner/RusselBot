@@ -147,10 +147,19 @@ fn session_logout_is_not_an_event_yet() {
     for name in ["`session:login`", "`session:lost`", "`friend:online`", "`alert`", "`teleport`"] {
         assert!(reason.contains(name), "{name}: {reason}");
     }
-    // Nor is `state`; the movements and the placement are listed.
-    let reason = rig.err("x event state");
-    assert!(reason.contains("`state` is no event"), "{reason}");
-    for name in ["`moved`", "`moved:tp`", "`moved:sit`", "`moved:stand`", "`placement`", "`placed`"] {
+    // Nor is `state:position`; `state`, the movements and the placement
+    // are listed.
+    let reason = rig.err("x event state:position");
+    assert!(reason.contains("`state:position` is no event"), "{reason}");
+    for name in [
+        "`state`",
+        "`moved`",
+        "`moved:tp`",
+        "`moved:sit`",
+        "`moved:stand`",
+        "`placement`",
+        "`placed`",
+    ] {
         assert!(reason.contains(name), "{name}: {reason}");
     }
 }

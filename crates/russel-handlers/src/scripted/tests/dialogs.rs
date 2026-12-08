@@ -631,7 +631,8 @@ fn the_second_of_two_handlers_leaves_an_answered_dialog_alone() {
     assert!(rig.ok("second show").contains("running: 0"));
     // A dialog that was replaced drops the firing too.
     rig.ok("first disable");
-    rig.handlers.fire(&dialog_of(&vendors(2, -7700, &["Yes", "No"])), &rig.sight);
+    rig.handlers
+        .fire(&dialog_of(&vendors(2, -7700, &["Yes", "No"])), &rig.sight, rig.now);
     rig.carry_out();
     assert_eq!(rig.closing(), []);
     assert_eq!(rig.log(), [] as [String; 0]);

@@ -589,9 +589,9 @@ fn a_message_a_payment_or_an_answer_in_flight_holds_nothing_back() {
     ];
     for event in events {
         // The command is given, and not answered yet.
-        rig.handlers.fire(&event, &rig.sight);
+        rig.handlers.fire(&event, &rig.sight, rig.now);
         let job = rig.handlers.next(&rig.sight, rig.now).expect("a command is given");
-        rig.handlers.fire(&entered("Club"), &rig.sight);
+        rig.handlers.fire(&entered("Club"), &rig.sight, rig.now);
         let next = rig.handlers.next(&rig.sight, rig.now).expect("log acts");
         assert_eq!(next.handler, "log", "{:?}", job.request);
         let _ = job.reply.send(Response::Ok(None));
@@ -645,7 +645,7 @@ fn a_spawned_teleport_refused_at_once_ends_the_action_unless_tried() {
     // "Spawn in an action".
     for (first, sent) in [("spawn", false), ("try spawn", true)] {
         let mut rig = leaving(first);
-        rig.handlers.fire(&janes("go club"), &rig.sight);
+        rig.handlers.fire(&janes("go club"), &rig.sight, rig.now);
         let job = rig.handlers.next(&rig.sight, rig.now).expect("the tp is given");
         assert_eq!(job.request, tp_to("128 128 25 Club"));
         let refusal = "refused by RLV: tploc, held by Collar";

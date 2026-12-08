@@ -20,7 +20,7 @@ use russel_core::control::{
     self, AutoreplyRequest, DialogRequest, FilterOp, GroupRequest, HandlerForm, HandlerRequest, ImType, ListRequest, OpKind, PayTo,
     Request, Response,
 };
-use russel_core::events::{self, Event, EventDef, Key, Lookup, Outcome, Place, Read, Record, Type, Value};
+use russel_core::events::{self, AvatarState, Event, EventDef, Key, Lookup, Outcome, Place, Read, Record, StateChange, Type, Value};
 use russel_core::handler::{Act, Job, Standing, View};
 use russel_core::perms;
 use russel_core::rt::{self, Task};
@@ -36,6 +36,13 @@ use std::time::{Duration, Instant};
 /// The rate limit of a new handler: so many firings within the period.
 pub const DEFAULT_RATE_LIMIT: u64 = 50;
 pub const DEFAULT_RATE_PERIOD: Duration = Duration::from_secs(60);
+
+/// The pace of a new handler for `state`: at most one `state` event is
+/// handed to it within it.
+pub const DEFAULT_PACE: Duration = Duration::from_secs(1);
+
+/// The one event a handler is handed at its pace.
+const PACED: &str = "state";
 
 /// The handler the `autoreply` command sets up and steers.
 const AUTOREPLY: &str = "autoreply";
@@ -1240,6 +1247,17 @@ struct Handler {
     /// Spawned commands of its actions that went on by themselves, until
     /// they are answered. They outlive a `disable`.
     detached: Vec<Flight>,
+    /// For a handler for `state`: at most one `state` event is handed to
+    /// it within this.
+    pace: Duration,
+    /// The `state` of the `state` event it was last handed; the outer
+    /// `None` until it is handed one after it began to act.
+    seen: Option<Option<AvatarState>>,
+    /// When it was handed that event.
+    handed: Option<Instant>,
+    /// The state as the bot last told it, with the time of that event,
+    /// where it differs from `seen` and was not handed over yet.
+    owed: Option<(Option<AvatarState>, u64)>,
 }
 
 impl Handler {
@@ -1264,7 +1282,47 @@ impl Handler {
             sifter: None,
             firing: None,
             detached: Vec::new(),
+            pace: DEFAULT_PACE,
+            seen: None,
+            handed: None,
+            owed: None,
         }
+    }
+
+    /// Whether it is for the event a handler is handed at its pace.
+    fn paced(&self) -> bool {
+        self.event.name == PACED
+    }
+
+    /// Free to be handed a `state` event: no event it was handed waits
+    /// for its filter or its turn, and no firing is under way. A spawned
+    /// command that went on by itself does not count.
+    fn free(&self) -> bool {
+        self.filtering.is_empty() && self.waiting.is_empty() && self.firing.is_none()
+    }
+
+    /// Whether it is to be handed the `state` event it is owed now: it is
+    /// free, and was handed none within its pace.
+    fn due(&self, now: Instant) -> bool {
+        self.owed.is_some() && self.free() && self.handed.is_none_or(|handed| now >= handed + self.pace)
+    }
+
+    /// When its pace ends, where it is owed a `state` event and free.
+    /// One that is busy needs no time: what frees it has the handlers go
+    /// on.
+    fn pace_ends(&self) -> Option<Instant> {
+        match self.owed.is_some() && self.free() {
+            true => self.handed.map(|handed| handed + self.pace),
+            false => None,
+        }
+    }
+
+    /// Forgets the state it was last handed and the event it is owed: it
+    /// no longer acts, and starts from nothing when it acts again.
+    fn forget_state(&mut self) {
+        self.seen = None;
+        self.handed = None;
+        self.owed = None;
     }
 
     fn in_pause(&self, start: Instant, now: Instant) -> bool {
@@ -1704,6 +1762,7 @@ impl Handlers {
                     HandlerForm::PauseReset => Ok(self.pause_reset(index, now)),
                     HandlerForm::RatePeriod(period) => self.rate_period(index, &period),
                     HandlerForm::RateLimit(limit) => self.rate_limit(index, &limit),
+                    HandlerForm::RatePace(pace) => self.rate_pace(index, &pace),
                     HandlerForm::Enable => self.enable(index),
                     HandlerForm::Disable => Ok(self.disable(index)),
                     HandlerForm::Delete => Ok(self.delete(index)),
@@ -2501,6 +2560,20 @@ impl Handlers {
         Ok(format!("handler {}: rate limit {}", handler.name, handler.rate_words()))
     }
 
+    /// `handler NAME rate pace DURATION`: for a handler for `state` only.
+    /// It applies at once, to the event the handler is owed too.
+    fn rate_pace(&mut self, index: usize, pace: &str) -> Result<String, String> {
+        let handler = &mut self.list[index];
+        if !handler.paced() {
+            return Err(format!(
+                "the handler `{}` is for `{}`: only a handler for `{PACED}` has a pace",
+                handler.name, handler.event.name
+            ));
+        }
+        handler.pace = parse_duration(pace)?;
+        Ok(format!("handler {}: pace {}", handler.name, format_duration(handler.pace)))
+    }
+
     /// Checks everything of a handler that `enable` asks for but its
     /// family: an action, values, fields that exist, types that fit.
     /// Returns its filter as it is read from now on.
@@ -3026,6 +3099,7 @@ impl Handlers {
         handler.enabled = true;
         handler.limited = false;
         handler.rate = None;
+        handler.forget_state();
         Ok(format!("handler {}: enabled", handler.name))
     }
 
@@ -3043,6 +3117,7 @@ impl Handlers {
                 handler.waiting.clear();
                 handler.filtering.clear();
                 handler.sifter = None;
+                handler.forget_state();
                 // A firing in its sleep, or waiting for a lookup, ends at
                 // once; one that waits for an answer ends after it.
                 if handler.firing.as_ref().is_some_and(|firing| firing.sleeping) {
@@ -3129,6 +3204,9 @@ impl Handlers {
             handler.paused(now)
         ));
         lines.push(format!("rate limit: {}", handler.rate_words()));
+        if handler.paced() {
+            lines.push(format!("pace: {}", format_duration(handler.pace)));
+        }
         match handler.action.is_empty() {
             true => lines.push("action: none".to_string()),
             false => lines.push("action:".to_string()),
@@ -3142,24 +3220,18 @@ impl Handlers {
     /// An event fired: the handlers it is for read their filters, in the
     /// order they were made, and a firing waits for each one it passed.
     /// A list is read as it is now, and one the bot keeps is asked of
-    /// `view`.
-    pub fn fire(&mut self, event: &Event, view: &dyn View) {
-        // An event without a record is none a handler can be made for.
-        let Some(record) = event.record() else {
-            return;
-        };
+    /// `view`. A `state` event goes to each handler for it at its pace
+    /// instead (`fire_state`).
+    pub fn fire(&mut self, event: &Event, view: &dyn View, now: Instant) {
         let name = event.name();
         if self.holds_back(name) {
             return;
         }
-        // The bot's own avatar as it is now: every test, pause key and
-        // action of this event reads this one; and what its lookups come
-        // to, for every handler it is handed to.
-        let me = view.me().map_or(Value::Absent, |me| me.value());
-        let state = view.state().map_or(Value::Absent, |state| state.value());
-        let online = view.friend(uuid::Uuid::nil()).is_some();
-        let groups_ready = view.member(uuid::Uuid::nil()).is_some();
-        let nearby_ready = view.nearby(uuid::Uuid::nil()).is_some();
+        if let Event::State(change) = event {
+            self.fire_state(change, view, now);
+            return;
+        }
+        let record = event.record();
         let outcomes = Outcomes::default();
         // A request waited for the names and the owner it carries, and
         // for the name of its experience, before it fired: what did not
@@ -3179,21 +3251,9 @@ impl Handlers {
                 }
             }
         }
-        let values = Values {
-            record,
-            me,
-            state,
-            online,
-            groups_ready,
-            nearby_ready,
-            outcomes,
-        };
+        let values = Handlers::values(record, outcomes, view);
         for index in 0..self.list.len() {
-            if !self.active(index) {
-                continue;
-            }
-            let handler = &self.list[index];
-            if !events::covers(handler.event.name, name) {
+            if !self.active(index) || !events::covers(self.list[index].event.name, name) {
                 continue;
             }
             let request = match event {
@@ -3215,28 +3275,94 @@ impl Handlers {
                 request,
                 dialog,
             };
-            // Read at once, unless an earlier event waits to be filtered
-            // or this one needs a lookup first.
-            if handler.filtering.is_empty() {
-                match self.filter_holds(index, &fired.values, view) {
-                    Got::Is(true) => {
-                        self.list[index].waiting.push_back(fired);
-                        continue;
-                    }
-                    Got::Is(false) => continue,
-                    Got::Must(word) => {
-                        self.turned_away(index, &fired, &word);
-                        continue;
-                    }
-                    Got::Needs(_) => {}
+            self.hand(index, fired, view);
+        }
+    }
+
+    /// What the tests, pause keys and actions of an event read: its
+    /// record, and the bot's own avatar and the ready flags of the lists
+    /// it keeps as they are now, with what its lookups come to, for every
+    /// handler it is handed to.
+    fn values(record: Record, outcomes: Outcomes, view: &dyn View) -> Values {
+        Values {
+            record,
+            me: view.me().map_or(Value::Absent, |me| me.value()),
+            state: view.state().map_or(Value::Absent, |state| state.value()),
+            online: view.friend(uuid::Uuid::nil()).is_some(),
+            groups_ready: view.member(uuid::Uuid::nil()).is_some(),
+            nearby_ready: view.nearby(uuid::Uuid::nil()).is_some(),
+            outcomes,
+        }
+    }
+
+    /// Hands an event to the handler at `index`: its filter is read at
+    /// once, unless an earlier event waits to be filtered or this one
+    /// needs a lookup first, and a firing waits if it passed.
+    fn hand(&mut self, index: usize, fired: Fired, view: &dyn View) {
+        if self.list[index].filtering.is_empty() {
+            match self.filter_holds(index, &fired.values, view) {
+                Got::Is(true) => {
+                    self.list[index].waiting.push_back(fired);
+                    return;
                 }
-            }
-            let handler = &mut self.list[index];
-            handler.filtering.push_back(fired);
-            if handler.sifter.is_none() {
-                handler.sifter = Some(Task::new(sifting(self.mailbox.cx())));
+                Got::Is(false) => return,
+                Got::Must(word) => {
+                    self.turned_away(index, &fired, &word);
+                    return;
+                }
+                Got::Needs(_) => {}
             }
         }
+        let handler = &mut self.list[index];
+        handler.filtering.push_back(fired);
+        if handler.sifter.is_none() {
+            handler.sifter = Some(Task::new(sifting(self.mailbox.cx())));
+        }
+    }
+
+    /// The avatar's state changed: each handler for `state` that acts is
+    /// owed the state as it is now, unless it is the one it was last
+    /// handed, and is handed it if its pace has passed and it is free.
+    /// One that does not act forgets what it was handed.
+    fn fire_state(&mut self, change: &StateChange, view: &dyn View, now: Instant) {
+        for index in 0..self.list.len() {
+            if !self.list[index].paced() {
+                continue;
+            }
+            if !self.active(index) {
+                self.list[index].forget_state();
+                continue;
+            }
+            let handler = &mut self.list[index];
+            // The first event it is handed carries the bot's `old`.
+            let seen = handler.seen.get_or_insert_with(|| change.old.clone());
+            handler.owed = (change.state != *seen).then(|| (change.state.clone(), change.time));
+            self.hand_due(index, view, now);
+        }
+    }
+
+    /// Hands the handler at `index` the `state` event it is owed, if it
+    /// is due: with the state as it is owed and, as `old`, the state it
+    /// was last handed. Whether it handed one over.
+    fn hand_due(&mut self, index: usize, view: &dyn View, now: Instant) -> bool {
+        if !self.list[index].due(now) || !self.active(index) {
+            return false;
+        }
+        let handler = &mut self.list[index];
+        let Some((state, time)) = handler.owed.take() else {
+            return false;
+        };
+        let old = handler.seen.replace(state.clone()).flatten();
+        handler.handed = Some(now);
+        let event = Event::State(StateChange { time, state, old });
+        let fired = Fired {
+            name: PACED,
+            values: Handlers::values(event.record(), Outcomes::default(), view),
+            request: None,
+            dialog: None,
+        };
+        self.hand(index, fired, view);
+        true
     }
 
     /// Whether the filter of the handler at `index` holds for an event:
@@ -3579,19 +3705,37 @@ impl Handlers {
             return Some(Act::Lookup(lookup));
         }
         for index in 0..self.list.len() {
-            self.sift_on(index, view, now);
-            if let Some(lookup) = self.asked.pop_front() {
-                return Some(Act::Lookup(lookup));
-            }
-            if let Some(job) = self.advance(index, view, now) {
-                return Some(Act::Command(job));
-            }
-            if let Some(lookup) = self.asked.pop_front() {
-                return Some(Act::Lookup(lookup));
+            // A handler for `state` that was owed an event is handed it
+            // before it goes on, and again when its firing ended here.
+            self.hand_due(index, view, now);
+            loop {
+                self.sift_on(index, view, now);
+                if let Some(lookup) = self.asked.pop_front() {
+                    return Some(Act::Lookup(lookup));
+                }
+                if let Some(job) = self.advance(index, view, now) {
+                    return Some(Act::Command(job));
+                }
+                if let Some(lookup) = self.asked.pop_front() {
+                    return Some(Act::Lookup(lookup));
+                }
+                if !self.hand_due(index, view, now) {
+                    break;
+                }
             }
         }
         self.given.clear();
         None
+    }
+
+    /// When the handlers are to go on by themselves: the end of the
+    /// earliest sleep of a firing, or of the earliest pace of a handler
+    /// for `state` that is owed an event and free.
+    pub fn deadline(&self) -> Option<Instant> {
+        let paces = (0..self.list.len())
+            .filter(|index| self.active(*index))
+            .filter_map(|index| self.list[index].pace_ends());
+        self.mailbox.earliest().into_iter().chain(paces).min()
     }
 
     /// `act` for a test that looks for the commands only, where no
@@ -3727,6 +3871,7 @@ impl Handlers {
             handler.waiting.clear();
             handler.filtering.clear();
             handler.sifter = None;
+            handler.forget_state();
             self.log.push(format!(
                 "handler {0}: disabled by its rate limit of {1}; `handler {0} enable` switches it on again",
                 handler.name,
@@ -4654,17 +4799,16 @@ impl russel_core::handler::Handler for Handlers {
         (0..self.list.len()).any(|index| self.active(index) && events::covers(self.list[index].event.name, event))
     }
 
-    fn fire(&mut self, event: &Event, view: &dyn View, _now: Instant) {
-        Handlers::fire(self, event, view);
+    fn fire(&mut self, event: &Event, view: &dyn View, now: Instant) {
+        Handlers::fire(self, event, view, now);
     }
 
     fn next(&mut self, view: &dyn View, now: Instant) -> Option<Act> {
         Handlers::act(self, view, now)
     }
 
-    /// The end of the earliest sleep of a firing.
     fn deadline(&self) -> Option<Instant> {
-        self.mailbox.earliest()
+        Handlers::deadline(self)
     }
 
     fn command(&mut self, request: &Request, _origin: Origin, _view: &dyn View, now: Instant) -> Option<Result<String, String>> {

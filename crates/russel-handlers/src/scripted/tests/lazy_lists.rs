@@ -273,7 +273,7 @@ fn decide(event: &str, test: &str, fired: &Event, outcomes: &[(Lookup, Outcome)]
     ]);
     rig.sight.groups = groups.clone();
     let values = Values {
-        record: fired.record().expect("an event with a record"),
+        record: fired.record(),
         me: Value::Absent,
         state: Value::Absent,
         online: true,
@@ -520,14 +520,14 @@ fn a_filter_on_a_list_the_bot_knows_is_read_as_the_event_fires() {
     let mut rig = after_login();
     rig.accepting("tp", "request:tp", &["$ev.sender in $friends"]);
     let offer = rig.waits(perms::Request::new(jane_doe(), super::requests::tp()), &[]);
-    rig.handlers.fire(&offer, &rig.sight);
+    rig.handlers.fire(&offer, &rig.sight, rig.now);
     assert!(rig.handlers.list[0].filtering.is_empty());
     assert_eq!(rig.handlers.list[0].waiting.len(), 1);
     let mut rig = after_login();
     rig.sight.groups = listed();
     rig.accepting("clubs", "request:group", &["$ev.group not in $groups"]);
     let into = invitation_into(dancers());
-    rig.handlers.fire(&into, &rig.sight);
+    rig.handlers.fire(&into, &rig.sight, rig.now);
     assert!(rig.handlers.list[0].filtering.is_empty());
     assert_eq!(rig.handlers.list[0].waiting.len(), 1);
 }

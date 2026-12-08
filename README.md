@@ -3077,6 +3077,7 @@ instant message, once in two hours for each avatar.
 | `handler NAME pause start [KEY...]`, `handler NAME pause reset` | Starts a pause by hand, or forgets every pause and says how many were running |
 | `handler NAME pause on EVENT [KEY...]` | Makes a handler that starts `NAME`'s pause when `EVENT` fires; see [Dependent handlers](#dependent-handlers) |
 | `handler NAME rate period DURATION`, `handler NAME rate limit NUMBER` | How often the handler may act; see [Rate limit](#rate-limit) |
+| `handler NAME rate pace DURATION` | For a handler for `state`: at most one `state` event within DURATION, `1s` unless set; see [The avatar's state as an event](#the-avatars-state-as-an-event) |
 | `handler NAME enable` | Checks the handler and switches it on |
 | `handler NAME disable` | Switches it off and keeps everything else: its values, its filter, its pauses |
 | `handler NAME delete` | Removes it, and the handlers that depend on it |
@@ -3087,8 +3088,8 @@ A name is 1 to 32 letters, digits, `_` and `-`, and not `list`.
 `event`, `action`, `param add`, `filter`, `pause key` and `pause on`
 change a disabled handler only: `handler greet disable` first. Events
 arrive between two commands, and a handler whose filter has just been
-cleared would act on everyone. `param set`, `pause period`, `rate period`
-and `rate limit` work on an enabled handler and apply at once. `enable`
+cleared would act on everyone. `param set`, `pause period`, `rate period`,
+`rate limit` and `rate pace` work on an enabled handler and apply at once. `enable`
 checks what can be checked without an event: that there is an action,
 that every parameter has a value, that every field named exists, that
 every value has the type its place asks for, and that every list a test
@@ -3138,6 +3139,7 @@ rslbot ctl handler greet show
 | `attachment:attached`, `attachment:detached` | An item came on the avatar; an item went from it |
 | `friend:begun`, `friend:ended`, `friend:online`, `friend:offline` | An avatar accepted the avatar's offer of friendship; a friend ended the friendship; a friend came online; a friend went offline |
 | `alert` | The simulator sent a text for the avatar's user to read, such as that the region restarts |
+| `state` | The avatar's state changed: its region, its position, how it sits or its seat. A handler is handed it at its pace; see [The avatar's state as an event](#the-avatars-state-as-an-event) |
 
 `placed` fires once for each time the avatar comes to be in its place:
 after a login, after a `persist` or `home` that changed what is held, and
@@ -3192,6 +3194,7 @@ to a hidden message fires no `sent:im`.
 | `by`, `handler`, `sender`, `to`, `object` | | `moved` | See [Movements and the placement](#movements-and-the-placement) |
 | `mode`, `location`, `sit`, `seat` | | `placement` | See [Movements and the placement](#movements-and-the-placement) |
 | `region`, `reason`, `object`, `requested`, `item`, `point`, `avatar`, `text` | | `session`, `region`, `teleport`, `sit`, `attachment`, `friend`, `alert` | See [The avatar and its session](#the-avatar-and-its-session) |
+| `state`, `old` | `AvatarState` | `state` | The avatar's state as it is and as it was; see [The avatar's state as an event](#the-avatars-state-as-an-event) |
 
 A handler for the family `sent` can read both `to` and `channel`: each is
 absent on the event that does not carry it. Its `to` is an `Avatar` or a
@@ -3655,7 +3658,8 @@ Lagoon`, and `high` answers only above a height of 100 metres.
   and then sends `$me.state.region` sends the region the avatar was in
   when the message came, wherever it is by then. An action that wants the
   state after its own `tp` cannot have it; a handler for
-  `teleport:arrived` or `region:entered` can.
+  `teleport:arrived`, `region:entered` or
+  [`state`](#the-avatars-state-as-an-event) can.
 * A state and a position are read through their fields. Neither is
   compared as a whole, stands in a pause key or fits an argument:
   `$me.state.position == $me.state.raw` is refused naming `Vector`, and
@@ -4181,6 +4185,12 @@ would be one too many is not carried out: the handler is disabled
 instead, the log says so, and `show` and `list` say `disabled by its rate
 limit`. It stays so until `enable`, which starts the count again. A
 dependent handler has a limit of its own and is disabled alone.
+
+A handler for `state` has a pace beside its rate limit, `1s` unless
+`rate pace` sets another: it is handed at most one `state` event within
+it. The pace decides how often it is handed an event, the rate limit how
+often it may act. See [The avatar's state as an
+event](#the-avatars-state-as-an-event).
 
 #### Actions
 
@@ -4997,6 +5007,130 @@ Cautions:
   or `detach` fire `attachment` events for the handlers while it waits,
   see [More commands in an action](#more-commands-in-an-action). No
   command of an action ends a friendship.
+
+#### The avatar's state as an event
+
+`state` fires each time the bot finds the avatar's state another than it
+was: another region, another position, sitting otherwise or on another
+seat. It says what is, not what happened, and fires several times a
+second while the avatar falls or a seat carries it. A handler is made for
+it as for any event, `handler fall event state`, and reads two fields,
+each an `AvatarState` as [`$me.state`](#the-bots-own-avatar) is, or
+absent:
+
+| Field | Holds |
+|---|---|
+| `state` | The avatar's state as it is. Absent when the session is lost |
+| `old` | The state of the event the handler was last handed. Absent on the event of a login |
+
+They are read through their fields: `$ev.state.sitting == ground`,
+`$ev.state.position.z < 20`, `$ev.state.region != $ev.old.region`,
+`$ev.state.seat.owner == $me`. As a whole they are compared with nothing
+and stand in no pause key: `$ev.state == $ev.old` and `pause key
+$ev.state` are refused by `enable` naming `AvatarState`, where `pause key
+$ev.state.region` is taken. `is null` and `is not null` test either.
+
+**The pace.** A handler for `state` is handed at most one `state` event
+within its pace, `1s` unless `handler NAME rate pace DURATION` sets
+another. An event that fires when it was handed none within its pace is
+handed to it at once. The changes that come sooner are not lost: when
+the pace has passed, the handler is handed one event with the state as
+it then is, though no event fires then. `rate pace 0` hands it every
+event that fires while it is free. The command works on an enabled
+handler too, and is refused for a handler of another event:
+
+```sh
+rslbot ctl handler fall rate pace 5s
+```
+
+```
+handler fall: pace 5s
+```
+
+```
+the handler `greet` is for `im:avatar`: only a handler for `state` has a pace
+```
+
+`handler NAME show` gives the pace of a handler for `state` after its
+rate limit, as `pace: 1s`, and none for a handler of another event.
+
+* **`old` is what the handler was last handed**, not the state of the
+  bot's last look. The changes within a pace fold into one event, whose
+  `old` is the state of the event before it, so a test of `$ev.old`
+  against `$ev.state` sees every change that lasted: a fall past 20
+  metres between two events is seen by `$ev.state.position.z < 20` with
+  `$ev.old.position.z >= 20`. `$ev.time` is when the bot saw the last
+  change the event tells of.
+* **A change that did not last is not seen.** When the state is back,
+  within the pace, to the one the handler was last handed, it is handed
+  nothing: a sit on the ground and a stand within a second are not seen.
+  `sit:seated`, `sit:stood` and `moved:sit` tell what happened.
+* **One event at a time.** While an event a handler was handed waits for
+  its filter, waits its turn or is carried out, a `sleep` of its action
+  among it, the handler is handed no other. It gets the state as it is
+  once it is free and its pace has passed, not every state on the way. A
+  command of its action that went on by itself (`spawn`) does not keep it
+  waiting.
+* **`$ev.state` and `$me.state` differ during a teleport**: `$me.state`
+  is absent while the avatar is between regions, and `$ev.state` is what
+  the event says. Read `$ev.state` in a handler for `state`.
+* **A test on a field of an absent state does not hold.**
+  `$ev.state.region != $ev.old.region` does not hold on the event of a
+  login, whose `old` is absent. `filter expression $ev.old is null or
+  $ev.state.region != $ev.old.region` holds there too.
+* **A handler that does not act forgets.** `disable`, its rate limit and
+  a disabled handler it depends on make it forget the state it was last
+  handed and the event it was owed. Enabled again, it is handed the next
+  event at once, with the bot's `old`, and nothing of what changed
+  meanwhile.
+* A handler written in Rust is handed every `state` event.
+
+These handlers tell Rig Owner when the avatar sits down on the ground and
+when it drops below 20 metres:
+
+```toml
+startup = '''
+handler ground event state
+handler ground filter add $ev.state.sitting == ground
+handler ground action im "Rig Owner" ground
+handler ground enable
+handler low event state
+handler low filter add $ev.state.position.z < 20
+handler low filter add $ev.old.position.z >= 20
+handler low action im "Rig Owner" low
+handler low enable
+'''
+```
+
+**A handler for `state` may move the avatar**: `tp`, `tplm`,
+`requesttp`, `sit`, `stand` and `home` are taken in its action, unlike in
+one for `moved`. It is handed the state its own command brought about,
+after its firing has ended, so it needs a filter on the state it wants
+to end. `up` stands the avatar up whenever it sits on the ground, and
+does not act on the state its stand brings about; `back` sits it again
+on the seat it was taken off:
+
+```toml
+startup = '''
+handler up event state
+handler up filter add $ev.state.sitting == ground
+handler up action stand
+handler up enable
+handler back event state
+handler back filter add $ev.old.sitting == object
+handler back filter add $ev.state.sitting == none
+handler back action sit $ev.old.seat
+handler back enable
+'''
+```
+
+Two handlers that undo each other, or one without such a filter, act for
+as long as they keep the avatar moving, at most once in a pace each,
+until you disable one or a rate limit does; each firing has its line in
+the log. **With the defaults, a handler without a test acts on up to 60
+events a minute while the avatar keeps moving, so its rate limit of 50
+disables it within the minute.** Give it a filter, `rate pace 2s`, or a
+`rate limit` of its own.
 
 #### Movement in an action
 

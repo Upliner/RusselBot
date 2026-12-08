@@ -28,6 +28,7 @@ mod movement;
 mod nearby;
 #[path = "bot_tests/session.rs"]
 mod own_events;
+mod pace;
 mod pay;
 mod requests;
 mod state;
@@ -447,18 +448,24 @@ fn handler_commands_work_between_logins_and_are_not_saved() {
 }
 
 #[test]
-fn state_is_not_for_the_handler_command() {
+fn state_is_for_the_handler_command_and_state_position_is_not() {
+    // Scenarios "State is for the handler command" and "State is not for
+    // the handler command" of "Event names", through the bot.
     let mut bot = rslbot(full());
-    let reason = refused(&mut bot, "handler\tx\tevent\tstate");
-    assert!(reason.starts_with("`state` is no event; the events are "), "{reason}");
-    assert!(reason.contains("`im:avatar`") && reason.contains("`sent:im`"), "{reason}");
-    assert_eq!(reason.matches("state").count(), 1, "{reason}");
+    let reason = refused(&mut bot, "handler\tx\tevent\tstate:position");
+    assert!(reason.starts_with("`state:position` is no event; the events are "), "{reason}");
+    assert!(reason.contains("`im:avatar`") && reason.contains("`state`,"), "{reason}");
     assert_eq!(ok(&mut bot, "handler\tlist"), "there are no handlers");
-    // Neither is it one an existing handler can be changed to.
-    ok(&mut bot, "handler\tx\tevent\tim");
-    assert!(refused(&mut bot, "handler\tx\tevent\tstate").contains("`state` is no event"));
-    assert!(refused(&mut bot, "handler\tx\tpause\ton\tstate").contains("`state` is no event"));
-    assert_eq!(ok(&mut bot, "handler\tlist"), "x\tim\tdisabled");
+    assert_eq!(ok(&mut bot, "handler\tx\tevent\tstate"), "handler x: made, disabled, for state");
+    assert_eq!(ok(&mut bot, "handler\tlist"), "x\tstate\tdisabled");
+    // An existing handler can be changed to it, and a dependent one made
+    // for it.
+    ok(&mut bot, "handler\ty\tevent\tim");
+    assert_eq!(ok(&mut bot, "handler\ty\tevent\tstate"), "handler y: event state");
+    ok(&mut bot, "handler\ty\tevent\tim");
+    ok(&mut bot, "handler\ty\taction\tim\tjane.doe\thi");
+    let made = ok(&mut bot, "handler\ty\tpause\ton\tstate");
+    assert!(made.starts_with("handler y:pause: made, enabled, for state"), "{made}");
 }
 
 const REQUEST_EVENTS: [&str; 7] = [

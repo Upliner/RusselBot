@@ -9,7 +9,9 @@ them.
 The change `add-event-handlers` has built the first part of it, specified
 in `openspec/specs/bot-events` and `openspec/specs/event-handlers`. The
 change `add-pluggable-handlers` has built what the `state` event carries,
-for handlers written in Rust (`openspec/specs/bot-handlers`), and the
+for handlers written in Rust (`openspec/specs/bot-handlers`), which
+`add-state-handlers` has opened to the `handler` command as `$ev.state`
+and `$ev.old`, and the
 change `add-placement-handler` what the `moved` and `placement` events
 carry, for the same handlers. The change `add-scripted-requests` has made the
 types of a request types a filter knows, and has built the lists. The
@@ -87,7 +89,8 @@ Built:
 - `AvatarState`, with `Vector` and the enum `Sitting`: as typed values
   for a handler written in Rust, as the `state` event carries them
   (`events::AvatarState`), and as types a filter knows, which
-  `$me.state` is. Neither an `AvatarState` nor a `Vector` is compared as
+  `$me.state` is, and `$ev.state` and `$ev.old` of a handler for `state`
+  (`add-state-handlers`). Neither an `AvatarState` nor a `Vector` is compared as
   a whole, stands in a pause key or fits an argument: they are read
   through their fields, and `is null` tests them. `$me.state.seat` is an
   `Object` as any other, whose `owner` is looked up by its UUID.
@@ -706,8 +709,9 @@ Decided for `online`, for later changes:
 ### AvatarState
 
 Where an avatar is and how it sits. Built for the bot's own avatar, as
-the `state` event carries it (see `docs/events.md`, "The avatar and its
-session"), and as a type a filter knows: `$me.state`. It is read through
+the `state` event carries it (see `docs/events.md`, "`state`: where the
+avatar is and how it sits"), and as a type a filter knows: `$me.state`,
+and `$ev.state` and `$ev.old` in a handler for `state`. It is read through
 its fields: not compared as a whole, in no pause key and no argument.
 
 | Field | Type | Notes |

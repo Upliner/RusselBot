@@ -746,13 +746,21 @@ const ATTACHMENT: [Field; 4] = [
 /// Every `friend` event has the friend.
 const FRIEND: [Field; 3] = [has("type", Type::String), has("time", Type::Time), has("avatar", Type::Avatar)];
 
+/// The avatar's state as it is and as it was: either is absent where
+/// the avatar has none, on a login and on a lost session.
+const STATE: [Field; 4] = [
+    has("type", Type::String),
+    has("time", Type::Time),
+    may("state", Type::AvatarState),
+    may("old", Type::AvatarState),
+];
+
 /// The simulator's text.
 const ALERT: [Field; 3] = [has("type", Type::String), has("time", Type::Time), has("text", Type::String)];
 
 /// Every name a handler can be made for with the `handler` command: the
-/// events, and the families that stand for the events below them. The
-/// `state` event is not among them: it is for handlers written in Rust.
-static EVENTS: [EventDef; 67] = [
+/// events, and the families that stand for the events below them.
+static EVENTS: [EventDef; 68] = [
     plain("im", &IM),
     plain("im:avatar", &IM_AVATAR),
     plain("im:object", &IM_OBJECT),
@@ -772,6 +780,7 @@ static EVENTS: [EventDef; 67] = [
     plain("sent:im", &SENT_IM),
     plain("sent:chat", &SENT_CHAT),
     plain("sent:group", &SENT_GROUP),
+    plain("state", &STATE),
     plain("moved", &MOVED),
     plain("moved:tp", &MOVED_TP),
     plain("moved:sit", &MOVED_SIT),
@@ -2851,9 +2860,9 @@ impl Event {
         }
     }
 
-    /// The event as a filter reads it: `None` for an event the `handler`
-    /// command does not accept.
-    pub fn record(&self) -> Option<Record> {
+    /// The event as a filter reads it. Every event has one: a handler
+    /// can be made for each of them with the `handler` command.
+    pub fn record(&self) -> Record {
         let fields = match self {
             Event::Im(im) => vec![
                 ("sender", im.sender.value()),
@@ -2971,9 +2980,10 @@ impl Event {
                     },
                 ),
             ],
-            // The state event is for handlers written in Rust: no filter
-            // reads it.
-            Event::State(_) => return None,
+            Event::State(change) => {
+                let state = |state: &Option<AvatarState>| state.as_ref().map_or(Value::Absent, AvatarState::value);
+                vec![("state", state(&change.state)), ("old", state(&change.old))]
+            }
         };
         let mut all = vec![("type", Value::Text(self.name().to_string())), ("time", Value::Time(self.time()))];
         all.extend(fields);
@@ -2982,7 +2992,7 @@ impl Event {
             Event::Dialog(_) => Type::Dialog,
             _ => Type::Event,
         };
-        Some(Record { ty, fields: all })
+        Record { ty, fields: all }
     }
 }
 
@@ -3702,7 +3712,7 @@ mod tests {
 
     /// The value at `at` of the event as a filter reads it.
     fn at(event: &Event, at: &str) -> Value {
-        event.record().expect("an event with a record").at(&path(at))
+        event.record().at(&path(at))
     }
 
     fn ty(event: &str, at: &str) -> Result<Type, String> {
@@ -4429,24 +4439,89 @@ mod tests {
     }
 
     #[test]
-    fn the_state_event_is_for_handlers_written_in_rust_only() {
-        let at = Some([128.0, 128.0, 25.0]);
-        let event = Event::State(StateChange {
+    fn the_state_event_is_in_the_table() {
+        let def = super::event("state").expect("the state event");
+        assert_eq!(def.ty, Type::Event);
+        assert_eq!(EVENTS.len(), 68);
+        assert!(event_names().contains("`state`"));
+        // A name of its own and no family: `state:position` names nothing.
+        for name in ["state:position", "state:", "states"] {
+            assert!(super::event(name).is_none(), "{name}");
+        }
+        assert!(covers("state", "state"));
+        for other in EVENTS.iter().map(|event| event.name).filter(|name| *name != "state") {
+            assert!(!covers("state", other) && !covers(other, "state"), "{other}");
+        }
+        // Its two fields are read as `$me.state` is.
+        let typed = |at: &str| def.resolve(&path(at));
+        assert_eq!(typed("type"), Ok(Type::String));
+        assert_eq!(typed("time"), Ok(Type::Time));
+        assert_eq!(typed("state"), Ok(Type::AvatarState));
+        assert_eq!(typed("old"), Ok(Type::AvatarState));
+        assert_eq!(typed("state.region"), Ok(Type::String));
+        assert_eq!(typed("old.region"), Ok(Type::String));
+        assert_eq!(typed("state.position.z"), Ok(Type::Float));
+        assert_eq!(typed("old.raw.x"), Ok(Type::Float));
+        assert_eq!(typed("old.sitting"), Ok(Type::Sitting));
+        assert_eq!(typed("state.seat"), Ok(Type::Object));
+        assert_eq!(def.declared(&path("state.seat.owner")), Ok(Type::Lazy(&Type::Owner)));
+        assert_eq!(typed("state.seat.owner"), Ok(Type::Owner));
+        let error = typed("state.height").unwrap_err();
+        assert!(error.contains("`height`") && error.contains("`AvatarState`"), "{error}");
+        let error = typed("position").unwrap_err();
+        assert!(error.contains("`state` event has no field `position`"), "{error}");
+    }
+
+    /// A `state` event at `time`, with the state as it is and as it was.
+    fn state_event(state: Option<AvatarState>, old: Option<AvatarState>) -> Event {
+        Event::State(StateChange {
             time: 1_700_000_000,
-            state: Some(avatar_state("Blue Lagoon", at, at, false, Sitting::Standing, "")),
-            old: None,
-        });
-        assert_eq!(event.name(), "state");
-        assert_eq!(event.time(), 1_700_000_000);
-        // No filter can read it, and no handler can be made for it.
-        assert_eq!(event.record(), None);
-        assert!(super::event("state").is_none());
-        assert!(!event_names().contains("state"));
-        assert!(!covers("im", "state") && !covers("sent", "state"));
-        assert_eq!(
-            [SitKind::Object, SitKind::Ground, SitKind::None].map(SitKind::name),
-            ["object", "ground", "none"]
-        );
+            state,
+            old,
+        })
+    }
+
+    #[test]
+    fn the_state_event_as_a_filter_reads_it() {
+        let here = Some([128.0, 128.0, 25.0]);
+        let there = Some([130.0, 128.0, 24.5]);
+        let standing = |at| avatar_state("Blue Lagoon", at, at, false, Sitting::Standing, "");
+        // A login: no state before it.
+        let login = state_event(Some(standing(here)), None);
+        assert_eq!(login.name(), "state");
+        assert_eq!(login.time(), 1_700_000_000);
+        let record = login.record();
+        assert_eq!(record.ty, Type::Event);
+        assert_eq!(at(&login, "type"), text("state"));
+        assert_eq!(at(&login, "time"), Value::Time(1_700_000_000));
+        assert_eq!(at(&login, "state"), standing(here).value());
+        assert_eq!(at(&login, "state.region"), text("Blue Lagoon"));
+        assert_eq!(at(&login, "old"), Value::Absent);
+        assert_eq!(at(&login, "old.region"), Value::Absent);
+        // A lost session: no state after it.
+        let lost = state_event(None, Some(standing(here)));
+        assert_eq!(at(&lost, "state"), Value::Absent);
+        assert_eq!(at(&lost, "old.region"), text("Blue Lagoon"));
+        assert_eq!(at(&lost, "old.sitting"), Value::Enum(Type::Sitting, "none"));
+        // A move: both, each position as the event has it.
+        let moved = state_event(Some(standing(there)), Some(standing(here)));
+        assert_eq!(at(&moved, "state.position.x"), Value::Float(130.0));
+        assert_eq!(at(&moved, "state.position.z"), Value::Float(24.5));
+        assert_eq!(at(&moved, "old.position.x"), Value::Float(128.0));
+        assert_eq!(at(&moved, "old.raw.z"), Value::Float(25.0));
+        // A sit on a prim: the seat is an `Object` with the prim's UUID.
+        let seated = avatar_state("Blue Lagoon", here, Some([0.0, 0.0, 0.5]), true, Sitting::Object(prim()), "Chair");
+        let sat = state_event(Some(seated), Some(standing(here)));
+        assert_eq!(at(&sat, "state.sitting"), Value::Enum(Type::Sitting, "object"));
+        assert_eq!(at(&sat, "state.seat.uuid"), Value::Uuid(prim()));
+        assert_eq!(at(&sat, "state.seat.name"), text("Chair"));
+        assert_eq!(at(&sat, "old.seat"), Value::Absent);
+        // Every field the row of the table declares is in the record, and
+        // nothing else.
+        let def = super::event("state").unwrap();
+        let names: Vec<&str> = sat.record().fields.iter().map(|(name, _)| *name).collect();
+        let declared: Vec<&str> = def.fields.iter().map(|field| field.name).collect();
+        assert_eq!(names, declared);
     }
 
     #[test]
@@ -4574,10 +4649,10 @@ mod tests {
             assert_eq!(super::event(name).map(|event| event.ty), Some(Type::Event), "{name}");
             assert!(listed.contains(&format!("`{name}`")), "{name}: {listed}");
         }
-        assert_eq!(EVENTS.len(), 67);
+        assert_eq!(EVENTS.len(), 68);
         // Scenarios "State is not for the handler command" and "Movements
         // are not for the handler command": neither names an event.
-        for name in ["state", "moved:walk", "moved:", "move", "placements"] {
+        for name in ["state:position", "moved:walk", "moved:", "move", "placements"] {
             assert!(super::event(name).is_none(), "{name}");
             assert!(!listed.contains(&format!("`{name}`")), "{name}: {listed}");
         }
@@ -4896,7 +4971,7 @@ mod tests {
         }
         assert!(!covers("request:tp", "request:tprequest") && !covers("request:tp", "request"));
         assert_eq!(super::event("request").map(|def| def.ty), Some(Type::Request));
-        assert_eq!(event.record().map(|record| record.ty), Some(Type::Request));
+        assert_eq!(event.record().ty, Type::Request);
     }
 
     #[test]
@@ -5472,7 +5547,7 @@ mod tests {
             assert_eq!(at(event, "time"), Value::Time(0), "{name}");
             assert_eq!(at(event, "number"), Value::Int(0), "{name}");
             assert_eq!(at(event, "kind"), kind(wanted), "{name}");
-            assert_eq!(event.record().unwrap().ty, Type::Request);
+            assert_eq!(event.record().ty, Type::Request);
             // Every field of the event's row that is not optional is there.
             let def = super::event(name).unwrap();
             for field in def.fields {
@@ -6783,7 +6858,7 @@ mod tests {
         // Scenario "A menu's fields" of "What a dialog event carries".
         let event = dialog_of(&vendors(6, -7700, &COLOURS));
         assert_eq!(event.name(), "dialog:buttons");
-        assert_eq!(event.record().map(|record| record.ty), Some(Type::Dialog));
+        assert_eq!(event.record().ty, Type::Dialog);
         assert_eq!(at(&event, "type"), text("dialog:buttons"));
         assert_eq!(at(&event, "time"), Value::Time(1_700_000_000));
         assert_eq!(at(&event, "number"), Value::Int(6));
@@ -6874,7 +6949,7 @@ mod tests {
         let dialog = vendors(6, -7700, &COLOURS);
         let event = closed(&dialog, Closing::Answered("Green".to_string()), SentBy::Operator);
         assert_eq!(event.name(), "dialog_closed:answered");
-        assert_eq!(event.record().map(|record| record.ty), Some(Type::Event));
+        assert_eq!(event.record().ty, Type::Event);
         assert_eq!(at(&event, "dialog.number"), Value::Int(6));
         assert_eq!(at(&event, "dialog.object.name"), text("Vendor"));
         assert_eq!(at(&event, "dialog.buttons"), texts(&COLOURS));
@@ -6947,10 +7022,17 @@ mod tests {
             assert!(listed.contains(&format!("`{name}`")), "{name}: {listed}");
             assert_eq!(super::event(name).map(|event| event.ty), Some(Type::Event), "{name}");
         }
-        assert_eq!(EVENTS.len(), 67);
+        assert_eq!(EVENTS.len(), 68);
         // Scenarios "Not an event yet" and "State is not for the handler
         // command".
-        for name in ["session:logout", "state", "session:", "sessions", "friend:request", "alerts"] {
+        for name in [
+            "session:logout",
+            "state:position",
+            "session:",
+            "sessions",
+            "friend:request",
+            "alerts",
+        ] {
             assert!(super::event(name).is_none(), "{name}");
             assert!(!listed.contains(&format!("`{name}`")), "{name}: {listed}");
         }
@@ -7099,7 +7181,7 @@ mod tests {
         assert_eq!(sorted, wanted_sorted);
         for event in &events {
             let name = event.name();
-            let record = event.record().unwrap_or_else(|| panic!("{name}: a record"));
+            let record = event.record();
             assert_eq!(record.ty, Type::Event, "{name}");
             assert_eq!(at(event, "type"), text(name));
             assert_eq!(at(event, "time"), Value::Time(1_700_000_000), "{name}");
@@ -7163,7 +7245,7 @@ mod tests {
     /// The value at `at` of the event, read after the lookups `outcomes`
     /// gives.
     fn read_at(event: &Event, at: &str, outcomes: &[(Lookup, Outcome)]) -> Read {
-        let record = event.record().expect("an event with a record");
+        let record = event.record();
         let found = |lookup: &Lookup| {
             outcomes
                 .iter()
@@ -7542,7 +7624,7 @@ mod tests {
             assert_eq!(read_at(event, "sender.person", &[]), Read::Value(Value::Absent));
             // `must()` gives the null it is ready with.
             assert_eq!(read_at(event, "sender.person.must()", &[]), Read::Value(Value::Absent));
-            let pending = event.record().map_or(vec![], |record| Value::Record(record).pending());
+            let pending = Value::Record(event.record()).pending();
             assert!(!pending.iter().any(|lookup| matches!(lookup, Lookup::Owner(_))), "{pending:?}");
         }
     }
