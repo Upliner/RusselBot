@@ -169,7 +169,7 @@ impl Word {
                 Some(param) => Ok(param.ty),
                 None => Err(format!("`{self}`: the handler has no parameter `{name}`")),
             },
-            Word::Me(path) => events::resolve(Type::Avatar, path).map_err(|reason| format!("`{self}`: {reason}")),
+            Word::Me(path) => events::own(path).map_err(|reason| format!("`{self}`: {reason}")),
             Word::Ready(_) => Ok(Type::Bool),
             Word::Literal(_) => Err(format!("`{self}` is a word and has no type")),
         }
@@ -191,7 +191,13 @@ impl Word {
         let outcome = |lookup: &Lookup| values.outcome(lookup);
         match self {
             Word::Ev(path) => Value::Record(values.record.clone()).read(path, &outcome),
-            Word::Me(path) => values.me.read(path, &outcome),
+            // `state` and `online` are kept beside the avatar, which is
+            // absent before the first login.
+            Word::Me(path) => match path.split_first() {
+                Some((first, rest)) if first == "state" => values.state.read(rest, &outcome),
+                Some((first, rest)) if first == "online" => Value::Bool(values.online).read(rest, &outcome),
+                _ => values.me.read(path, &outcome),
+            },
             Word::Param(name) => {
                 let param = params.iter().find(|param| param.name == *name);
                 Read::Value(param.and_then(|param| param.value.clone()).unwrap_or(Value::Absent))
@@ -217,16 +223,20 @@ impl Word {
 type Outcomes = Rc<RefCell<HashMap<Lookup, Outcome>>>;
 
 /// What a filter, a pause key and an action read the values of an event
-/// from: its record, the bot's own avatar and whether the lists the bot
-/// keeps were ready, as it was when the event arrived, and what the
-/// lookups of the event came to.
+/// from: its record, the bot's own avatar, its state, whether there was a
+/// session and whether the lists the bot keeps were ready, as it was
+/// when the event arrived, and what the lookups of the event came to.
 #[derive(Clone)]
 struct Values {
     record: Record,
     /// Absent before the first login.
     me: Value,
-    /// `$friends.ready()` and `$groups.ready()`.
-    friends_ready: bool,
+    /// `$me.state`: absent where the avatar has no state.
+    state: Value,
+    /// `$me.online`, and `$friends.ready()`: the bot has the friends
+    /// exactly while there is a session.
+    online: bool,
+    /// `$groups.ready()`.
     groups_ready: bool,
     outcomes: Outcomes,
 }
@@ -235,7 +245,7 @@ impl Values {
     /// Whether a list the bot keeps was ready as the event arrived.
     fn ready(&self, list: &Listed) -> bool {
         match list {
-            Listed::Friends => self.friends_ready,
+            Listed::Friends => self.online,
             Listed::Groups => self.groups_ready,
             Listed::Named(_) => true,
         }
@@ -2202,8 +2212,8 @@ impl Handlers {
             None => Type::Any,
             Some(word) => Type::parameter(word).ok_or_else(|| {
                 format!(
-                    "`{word}` is no type of a parameter; the types are `string`, `int`, `bool`, `duration`, `uuid`, `amount` \
-                     and `any`"
+                    "`{word}` is no type of a parameter; the types are `string`, `int`, `float`, `bool`, `duration`, `uuid`, \
+                     `amount` and `any`"
                 )
             })?,
         };
@@ -2748,7 +2758,8 @@ impl Handlers {
                 }
                 if !left.ordered() {
                     return Err(format!(
-                        "`{}` is {}, which has no order: `{op}` compares an `int`, an `amount`, a `duration` or a `time`",
+                        "`{}` is {}, which has no order: `{op}` compares an `int`, a `float`, an `amount`, a `channel`, a `duration` \
+                         or a `time`",
                         test.left,
                         a_type(left)
                     ));
@@ -3047,7 +3058,8 @@ impl Handlers {
         // action of this event reads this one; and what its lookups come
         // to, for every handler it is handed to.
         let me = view.me().map_or(Value::Absent, |me| me.value());
-        let friends_ready = view.friend(uuid::Uuid::nil()).is_some();
+        let state = view.state().map_or(Value::Absent, |state| state.value());
+        let online = view.friend(uuid::Uuid::nil()).is_some();
         let groups_ready = view.member(uuid::Uuid::nil()).is_some();
         let outcomes = Outcomes::default();
         // A request waited for the names and the owner it carries, and
@@ -3071,7 +3083,8 @@ impl Handlers {
         let values = Values {
             record,
             me,
-            friends_ready,
+            state,
+            online,
             groups_ready,
             outcomes,
         };

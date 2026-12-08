@@ -275,7 +275,8 @@ fn decide(event: &str, test: &str, fired: &Event, outcomes: &[(Lookup, Outcome)]
     let values = Values {
         record: fired.record().expect("an event with a record"),
         me: Value::Absent,
-        friends_ready: true,
+        state: Value::Absent,
+        online: true,
         groups_ready: groups.is_some(),
         outcomes: Rc::new(RefCell::new(outcomes.iter().cloned().collect())),
     };

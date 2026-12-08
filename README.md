@@ -3061,7 +3061,7 @@ instant message, once in two hours for each avatar.
 |---|---|
 | `handler NAME event EVENT` | Makes the handler `NAME`, disabled, when there is none, and sets the event it is for |
 | `handler NAME action COMMAND...` | Sets what it does: one command, or several, see [Actions](#actions) |
-| `handler NAME param add PARAM [TYPE]` | Gives it a parameter. `TYPE` is `string`, `int`, `bool`, `duration`, `uuid`, `amount`, or `any` when it is left out |
+| `handler NAME param add PARAM [TYPE]` | Gives it a parameter. `TYPE` is `string`, `int`, `float`, `bool`, `duration`, `uuid`, `amount`, or `any` when it is left out |
 | `handler NAME param set PARAM VALUE...` | Sets the parameter's value: the words joined with single spaces, read as its type |
 | `handler NAME filter add LEFT == RIGHT`, `handler NAME filter add LEFT != RIGHT` | Adds a test; see [Filters](#filters) |
 | `handler NAME filter add LEFT in LIST`, `handler NAME filter add LEFT not in LIST` | Adds a test against a [list](#lists); see [Membership tests](#membership-tests) |
@@ -3241,9 +3241,11 @@ place that asks for a type.
 the UUID the login gave, `$me.name` the name the bot logs in with, as the
 config writes it, and `$me.display_name` its display name, once the bot
 has looked its own avatar up. The bot knows its avatar from its first
-login on and keeps knowing it when a session ends. A test, a pause key
-and an action read `$me` as it was when their event arrived. See [The
-bot's own avatar](#the-bots-own-avatar).
+login on and keeps knowing it when a session ends. Beside these,
+`$me.state` is where the avatar is and how it sits, and `$me.online`
+whether there is a session. A test, a pause key and an action read `$me`,
+`$me.state` and `$me.online` as they were when their event arrived. See
+[The bot's own avatar](#the-bots-own-avatar).
 
 A value can be absent: the owner of an avatar, `$me` before the first
 login, a display name whose lookup failed (see [Lazy
@@ -3418,8 +3420,8 @@ handler greet:pause filter add $ev.by == operator
 #### Comparisons
 
 `<`, `<=`, `>` and `>=` compare two values of one type that has an order:
-an `int`, an `amount`, a `channel`, a `duration` or a `time`. Of two
-numbers the lesser
+an `int`, a `float`, an `amount`, a `channel`, a `duration` or a `time`.
+Of two numbers the lesser
 is the smaller, of two spans the shorter, of two moments the earlier.
 
 ```
@@ -3427,6 +3429,7 @@ handler club filter add $ev.fee > 100
 handler club filter add $ev.fee <= $params.limit
 handler late filter add $ev.sent_at < $ev.time
 handler late filter add $params.wait >= 2m
+handler high filter add $me.state.position.z > 100
 ```
 
 * The right side is a value of the left side's type, or a word, which is
@@ -3439,6 +3442,18 @@ handler late filter add $params.wait >= 2m
   `channel` is written in digits, with `-` in front of a negative one, and
   is no type of a parameter: a test writes the number out, as in
   `$ev.channel > 0`.
+* A `float` is a number that may have a fraction, such as a coordinate of
+  `$me.state.position`. It is written in digits, with `-` in front of a
+  negative one and a `.` before its fraction: `25`, `-0.5`, `100.5`; not
+  `1e3`, `.5`, `5.` or `+1`. An `int` is no `float`: a parameter that is
+  to stand beside a height has the type `float`, and
+  `$me.state.position.z > $params.floor` with `floor` an `int` is refused
+  with `` `$me.state.position.z` is a `float` and `$params.floor` an `int`;
+  the two sides of a test have one type ``.
+* **Two `float`s are compared exactly**, with no margin: `$me.state.position.z
+  == 25` holds at a height of 25 and not at 25.004, and a position the
+  simulator sends is rarely a round number. Compare a position with `<`
+  and `>`.
 * Nothing else has an order: `$ev.text < b` is refused by `enable`, and so
   is a comparison of a `bool`, a `uuid`, a kind or an avatar.
 * A comparison with an absent value does not hold: `$ev.fee >= 0` in a
@@ -3542,8 +3557,70 @@ itself.
   gives its firing up. `enable` does not need it, so the startup script
   can set such handlers up before the first login. A session that ends
   leaves `$me` as it is.
-* `$me` has the fields of an `Avatar` and no others: `$me.online` and
-  `$me.state` are refused by `enable`.
+
+`$me.state` is the state of the avatar, an `AvatarState` with five
+fields:
+
+| Field | Type | |
+|---|---|---|
+| `region` | `string` | The name of the region it is in, as the simulator gives it |
+| `position` | `Vector`, optional | Where it is in the region: `x`, `y` and `z`, each a `float`, metres east, north and up. Absent while it sits on an object the simulator has not placed yet |
+| `raw` | `Vector`, optional | The position as the simulator last reported it: relative to the seat while the avatar sits on an object |
+| `sitting` | `Sitting` | `object`, `ground` or `none` |
+| `seat` | `Object`, optional | What it sits on, while `sitting` is `object` |
+
+`$me.online` is a `bool`: `true` while there is a session, `false` while
+there is none, and never absent, not before the first login either.
+
+```toml
+startup = '''
+handler home event im:avatar
+handler home filter add $me.state.region == "Blue Lagoon"
+handler home filter add $me.state.sitting == none
+handler home action im $ev.sender $me.state.region
+handler home enable
+handler high event im:avatar
+handler high param add floor float
+handler high param set floor 100
+handler high filter add $me.state.position.z > $params.floor
+handler high action im $ev.sender above the floor
+handler high enable
+'''
+```
+
+`home` tells who writes to the bot where it is, while it stands in `Blue
+Lagoon`, and `high` answers only above a height of 100 metres.
+
+* `$me.state` is absent while there is no session, and while the avatar is
+  on its way out of a region: during a teleport, one inside the region
+  among them, and during a logout. `$me.online` is `true` then. So a
+  handler for `region:left` finds `$me.state is null`, and one that tests
+  `$me.state.region` acts only where its action can be carried out.
+* Both are read as the event arrived, as `$me` is: an action that sleeps
+  and then sends `$me.state.region` sends the region the avatar was in
+  when the message came, wherever it is by then. An action that wants the
+  state after its own `tp` cannot have it; a handler for
+  `teleport:arrived` or `region:entered` can.
+* A state and a position are read through their fields. Neither is
+  compared as a whole, stands in a pause key or fits an argument:
+  `$me.state.position == $me.state.raw` is refused naming `Vector`, and
+  `pause key $me.state` naming `AvatarState`, where `pause key
+  $me.state.region` is taken. `is null` and `is not null` test either.
+* A `float` stands in a test and in a pause key, and fits no argument of a
+  command yet: `im $ev.sender $me.state.position.z` is refused naming
+  `float` and `string`.
+* `$me.state.seat` is an `Object` as any other: `touch $me.state.seat`
+  clicks it, and a firing while the avatar stands is given up, since there
+  is no seat. Its `owner` is lazy and looked up by the seat's UUID, so
+  `$me.state.seat.owner == $ev.sender` waits for the lookup, and
+  `$me.state.seat.owner.quick() == $ev.sender` waits for nothing.
+* `state` and `online` are read of `$me` only. Of another avatar they are
+  refused by `enable`: `$ev.sender.state.region` with `` `$ev.sender.state.region`:
+  an `Avatar` has no field `state`; of the avatars only `$me` has `state`
+  and `online` ``. Beside them `$me` has the fields of an `Avatar` and no
+  others.
+* `$me.state.region` is compared letter for letter, while the grid takes a
+  region's name without regard to case: write it as `status` shows it.
 
 #### Membership tests
 
@@ -3896,9 +3973,13 @@ bot's.
 | `RequestKind` | `tp`, `tprequest`, `friend`, `inventory`, `group`, `anim`, `attach`, `controls`, `camera`, `experience` or `multiple` |
 | `ItemType` | `notecard`, `object`, `folder`, `landmark`, ... as [`inventory`](#inventory) prints the type |
 | `TransactionKind` | `paid`, `unconfirmed`, `failed`, `received`, `spent` |
+| `DialogKind`, `Sitting` | `buttons`, `text`; `object`, `ground`, `none` |
 | `EntityKind`, `SentBy` | `avatar`, `object`, `group`, `system`; `operator`, `handler`, `rlv`, `bot` |
 | `string`, `int`, `bool`, `uuid`, `duration`, `amount` | As on the right of `==`; an `amount` is a sum of L$ in digits |
 | `any` | Any word, kept as text. A new list has this type until `type` sets one, and no test takes such a list |
+
+A `float` is no type of a list: two of them are compared exactly, so a
+list of heights would rarely hold the one an event carries.
 
 * A value is read as the list's type when it is added. When one of them
   does not read, `add` is refused and adds none.

@@ -55,7 +55,8 @@ fn read(word: &str, event: &Event, outcomes: &[(Lookup, Outcome)]) -> Read {
     let values = Values {
         record: event.record().expect("an event with a record"),
         me: Value::Absent,
-        friends_ready: true,
+        state: Value::Absent,
+        online: true,
         groups_ready: true,
         outcomes: Rc::new(RefCell::new(outcomes.iter().cloned().collect())),
     };

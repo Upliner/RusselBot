@@ -247,7 +247,7 @@ fn a_startup_script_sets_the_handlers_up_before_the_first_login() {
 #[test]
 fn the_readmes_tests_are_ones_enable_takes() {
     let numbers = readme_block("handler club filter add $ev.fee > 100\n");
-    assert_eq!(numbers.len(), 4, "{numbers:?}");
+    assert_eq!(numbers.len(), 5, "{numbers:?}");
     let texts = readme_block("handler help filter add $ev.text starts \"!help\"\n");
     assert_eq!(texts.len(), 5, "{texts:?}");
     let mut rig = Rig::rslbot(full());
@@ -266,6 +266,7 @@ fn the_readmes_tests_are_ones_enable_takes() {
             "handler late param add wait duration",
             "handler late param set wait 5m",
             "handler help event im:avatar",
+            "handler high event im:avatar",
         ],
     );
     set(&mut rig, &numbers);
@@ -274,6 +275,7 @@ fn the_readmes_tests_are_ones_enable_takes() {
         ("club", "decline $ev"),
         ("late", "im jane.doe late"),
         ("help", "im $ev.sender hello"),
+        ("high", "im $ev.sender hello"),
     ] {
         ok(&mut rig.bot, &line(&format!("handler {name} action {action}")));
         ok(&mut rig.bot, &line(&format!("handler {name} enable")));
@@ -285,8 +287,8 @@ fn the_readmes_tests_are_ones_enable_takes() {
         ("$ev.text < b", "`string`"),
         ("$ev.sender starts Jane", "`string`"),
         ("$me == $ev.sender", "`Sender`"),
-        ("$me.online == true", "`online`"),
-        ("$me.state == x", "`state`"),
+        ("$ev.sender.online == true", "`$me`"),
+        ("$me.state == x", "`AvatarState`"),
         ("$ev.sender == \"Jane Doe\"", "`$ev.sender.person`"),
     ] {
         set(&mut rig, &["handler x filter clear", &format!("handler x filter add {test}")]);

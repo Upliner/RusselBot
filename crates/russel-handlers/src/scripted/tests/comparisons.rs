@@ -187,8 +187,9 @@ fn me_has_the_type_avatar_and_its_fields() {
     ]);
     assert_eq!(rig.ok("greet enable"), "handler greet: enabled");
     rig.set(&["greet disable", "greet filter clear"]);
-    // Scenario "A field of a later change".
-    for (field, value) in [("online", "true"), ("state", "x"), ("person", "x"), ("kind", "avatar")] {
+    // What an `Avatar` has not, `$me` has not either; `state` and
+    // `online` it has beside them (`scripted/tests/state.rs`).
+    for (field, value) in [("person", "x"), ("kind", "avatar")] {
         rig.ok(&format!("greet filter add $me.{field} == {value}"));
         let reason = rig.err("greet enable");
         assert!(

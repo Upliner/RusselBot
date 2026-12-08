@@ -75,6 +75,9 @@ fn a_list_has_the_type_it_is_given() {
         "SentBy",
         "RequestKind",
         "ItemType",
+        "TransactionKind",
+        "DialogKind",
+        "Sitting",
         "Avatar",
         "Object",
         "Group",
@@ -134,6 +137,33 @@ fn a_list_has_no_type_without_a_written_form() {
     }
     // A refused type makes no list.
     assert_eq!(rig.list_ok(""), "there are no lists");
+}
+
+#[test]
+fn every_enum_is_a_type_of_a_list_and_a_float_is_not() {
+    // `value-lists` gives a list every enum of `bot-events`: how the
+    // avatar sits and the kind of a dialog among them.
+    let mut rig = Rig::new();
+    assert_eq!(rig.list_ok("seats type Sitting"), "list seats: made, of the type Sitting");
+    assert_eq!(rig.list_ok("kinds type DialogKind"), "list kinds: made, of the type DialogKind");
+    assert_eq!(
+        rig.list_ok("seats add ground none"),
+        "list seats: added 2 values; it holds 2 values"
+    );
+    let reason = rig.list_err("seats add standing");
+    assert!(reason.contains("`standing`") && reason.contains("`Sitting`"), "{reason}");
+    assert_eq!(rig.list_ok("seats show"), "seats\tSitting\t2\nground\nnone");
+    rig.list_ok("kinds add text");
+    // A `float` is compared exactly, and is no type of a list; nor is a
+    // state or a position.
+    for ty in ["float", "Vector", "AvatarState"] {
+        let reason = rig.list_err(&format!("heights type {ty}"));
+        assert!(reason.contains(&format!("`{ty}` is no type of a list")), "{reason}");
+        for listed in ["`Sitting`", "`DialogKind`", "`amount`", "`Avatar`", "`any`"] {
+            assert!(reason.contains(listed), "{ty}: {reason}");
+        }
+        assert!(!reason.contains("`float`,"), "{reason}");
+    }
 }
 
 // ------------------------------------------------------- adding values

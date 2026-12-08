@@ -313,18 +313,20 @@ an action, a test and a
 pause key, `$ev.FIELD` stands for a value of the event, such as
 `$ev.sender` and `$ev.text`, `$me` for the bot's own avatar, with
 `$me.uuid`, `$me.name` and `$me.display_name`, which it knows from its
-first login on, and `$params.PARAM` for a parameter, which
-`param add` makes, with the TYPE `string`, `int`, `bool`, `duration`,
-`uuid`, `amount` or `any`, and `param set` gives a value. A value is one
-argument whatever it holds, and its type has to be the one the command
-takes. `filter add` adds a test every event has to pass, such as
+first login on, `$me.state` (`region`, `position`, `raw`, `sitting`,
+`seat`) and `$me.online`, and `$params.PARAM` for a parameter, which
+`param add` makes, with the TYPE `string`, `int`, `float`, `bool`,
+`duration`, `uuid`, `amount` or `any`, and `param set` gives a value. A
+value is one argument whatever it holds, and its type has to be the one
+the command takes. `filter add` adds a test every event has to pass, such as
 `$ev.offline == false`, `$ev.sender != jane.doe` or `$ev.sender != $me`.
 `LEFT in LIST` holds
 when the value is in a list, and `LEFT not in LIST` when it is not: LIST
 is a list made with `list`, `$friends` (the avatar's friends) or `$groups`
 (the groups it is in). `<`, `<=`, `>` and `>=` compare two values of one
-type that has an order, an `int`, an `amount`, a `channel`, a `duration`
-or a `time`, as in `$ev.fee > 100` and `$ev.channel > 0`. `contains`,
+type that has an order, an `int`, a `float`, an `amount`, a `channel`, a
+`duration` or a `time`, as in `$ev.fee > 100` and
+`$me.state.position.z > 100`. `contains`,
 `starts` and `ends`, each alone or
 after `not`, test a text letter for letter, as in
 `$ev.text starts \"!help\"`; anyone can send such a text, so a test on the

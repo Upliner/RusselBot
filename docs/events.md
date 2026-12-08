@@ -58,6 +58,11 @@ up. The change `add-lazy-kept-lists` has made the lists the bot keeps,
 `$friends` and `$groups`, lazy values: a test on one waits for the list
 where it is not ready, with `quick()`, `get()` and `must()` after the
 list, and `$friends.ready()` and `$groups.ready()` as `bool` values.
+The change `add-me-state` has built `$me.state` and `$me.online`, read
+as the event arrived as `$me` is, with the types the `state` event needs
+in the table of types: the scalar `float` with its order, `Vector`, the
+enum `Sitting` and `AvatarState`, whose `seat` is an `Object` with a lazy
+`owner`.
 Everything else here is design, for later changes.
 
 Built:
@@ -248,9 +253,9 @@ Built:
 Not built: every other event of this document, a line of a conference
 as a `group:chat` event and `session:logout` among them; `state`,
 `moved` and `placement` for the `handler` command;
-the type `float`, which no built event carries, and so its comparisons;
+a `float` as an argument of a command, as text and as the type of a list;
 the volume of a `sent:chat`; a notice's attachment as an `Item`;
-`$me.state` and `$me.online`; any command but `im`, `say`, `shout`,
+`state` and `online` of an avatar other than `$me`; any command but `im`, `say`, `shout`,
 `whisper`, `group chat`, `group invite`, `accept`, `decline`, `pay`,
 `dialog answer`, `dialog ignore`, `tp`, `tplm`, `sit`, `stand`, `home`,
 `requesttp`, `sendtp`, `addfriend`, `touch`, `attach`, `wear`, `detach`,
@@ -877,9 +882,11 @@ Decided:
   handler made for `state` would reach the rate limit of 50 in a minute
   at once, so opening the event to the `handler` command needs a rate
   limit of its own for it, or a threshold, beside the types below.
-- **Not for the `handler` command yet.** A filter on it needs `float`, a
-  `Vector`, the enum `Sitting` and the record `AvatarState` in the table
-  of types, and comparisons of numbers to be of any use.
+- **Not for the `handler` command yet.** The types a filter on it needs,
+  `float` with its order, `Vector`, the enum `Sitting` and the record
+  `AvatarState`, are in the table of types since `add-me-state`, which
+  reads the same state as `$me.state`. What the event still needs is a
+  rate limit of its own, or a threshold (see above).
   `handler x event state` is refused with the list of the events.
 
 `state` says the same as `session:login`, `session:lost`,
@@ -1659,6 +1666,14 @@ hold back the `attachment` events while they wait for their answer
 (rule 5 of "What a handler sees"). `group chat` and `group invite` are
 the forms of `group` an action uses.
 
+After that, `add-me-state`, which is built: `$me.state`, the state of the
+bot's own avatar, absent during a teleport and a logout, and
+`$me.online`, a `bool` that is never absent, both read as the event
+arrived; `float` as a scalar with its order, compared exactly, and as the
+type of a parameter; `Vector`, `Sitting` and `AvatarState` as types a
+filter knows, read through their fields; and `state` and `online` of
+another avatar refused by `enable`.
+
 Decided to wait for later changes:
 
 - `not` over an expression, and an expression in a pause key or an
@@ -1667,7 +1682,8 @@ Decided to wait for later changes:
   an event's name;
 - further events for the `handler` command: `state`, with a rate limit
   of its own, `moved` and `placement` (see "The avatar and its
-  session"), and with them `float` and `Location`;
+  session"), and with them `Location`, `PlacementMode` and the held sit
+  state as types a filter knows; `float` is built (`add-me-state`);
 - `session:logout`, which nothing could act on since the bot exits on
   it;
 - `removefriend`, which the bot does not have, in an action;
@@ -1678,10 +1694,11 @@ Decided to wait for later changes:
 - the commands that only answer with text, such as `inventory`, `scan`
   and `status`, in an action, which cannot read an answer;
 - a path or a body part as a value: a `string` is never read as one;
-- a coordinate of `tp` as a value, which needs `float`; and a teleport to
-  where an avatar or an object is, which needs `Location` and the state
-  of others;
-- an attachment as an `Item` with its name, and the seat as an `Object`;
+- a coordinate of `tp` as a value, which needs a `float` to fit an
+  argument; and a teleport to where an avatar or an object is, which
+  needs `Location` and the state of others;
+- an attachment as an `Item` with its name. The seat is an `Object`, as
+  `$me.state.seat` (`add-me-state`);
 - a share of an amount, or a sum worked out from one, in an action,
   which needs arithmetic the language does not have (question 9); a
   limit, a whitelist or a period for the handlers' payments alone; a fee
@@ -1702,7 +1719,9 @@ Decided to wait for later changes:
   another dialog than the event's; the label of a button by its place as
   a value, such as `$ev.buttons.0`; and an event for a dialog that was
   replaced or dropped;
-- `$me.state` and `$me.online`, and `$nearby` (`docs/objects.md`);
+- `state` and `online` of an avatar other than `$me`, and `$nearby`
+  (`docs/objects.md`); a margin for comparing two `float`s, and
+  arithmetic, with it a distance between two positions;
 - text compared without regard to case, and patterns;
 - explicit casts;
 - lazy fields of later events, such as `state` of another avatar and

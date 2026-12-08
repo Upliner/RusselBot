@@ -3660,3 +3660,53 @@ into a group of the list that is not, the line after the time limit, an
 event `must()` turns away, `quick()` deciding at once, one lookup for
 two handlers, and the short forms looking neither list up. Nothing of
 this has been tried on Second Life.
+
+## The avatar's state as a value
+
+Run on 2026-12-08 after the state of the bot's own avatar became a value
+a filter reads (`add-me-state`): `$me.state` with `region`, `position`,
+`raw`, `sitting` and `seat`, `$me.online`, and `float` as a scalar with
+its order. The debug build was used on a simulator started fresh on a
+pipe, with `Rig Owner` as the second avatar through `listen.py`. `ctl`
+is `rslbot ctl` on the run's own socket. The config is `login_url`,
+`user`, `password`, `region = "Target"`, `position = [128.0, 128.0,
+25.0]` and `socket = true`, and a startup script that makes, before the
+login, the handlers `reg` (`im:avatar`, `$me.state.region == Target`,
+`im $ev.sender $me.state.region`); `obj`, `gnd` and `none` (`im:avatar`,
+`$me.state.sitting == object`, `== ground` and `== none`, each answering
+its name); `high` (`im:avatar`, `$me.state.position.z > 100`); `owner`
+(`im:avatar`, `$me.state.seat.owner == $ev.sender`); `press`
+(`im:avatar`, `$me.state.sitting == object`, `touch $me.state.seat`);
+`left-null` (`region:left`, `$me.state is null` and `$me.online ==
+true`) and `left-some` (`region:left`, `$me.state is not null`);
+`arr-null` (`teleport:arrived`, `$me.state is null`) and `arr-some`
+(`teleport:arrived`, `$me.state is not null` and `$me.online == true`),
+each of these four with `try say` of its name; and `lost`
+(`session:lost`, `$me.online == false`, `try say lost`). Every message
+of the rows below is `Rig Owner`'s, sent by `listen.py ... im=T
+text=...`, and the answers are the helper's `autoresponse` lines.
+
+| # | Inject | Expected | Result (2026-12-08, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 843 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-me-state --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 2874 tests in the default build (2841 before the change, 33 new: 21 in `scripted/tests/state.rs`, 4 in `bot_tests/state.rs`, 7 in `events.rs` and 1 in `scripted/tests/lists.rs`); of the tests of before, the four that expected `$me.state` and `$me.online` refused, seven types of a parameter, the error that lists them, and four lines in the README's block of comparisons now expect what the change gives, and the two that build a `Values` by hand (`lazy.rs`, `lazy_lists.rs`) give it `state` and `online` for `friends_ready`; 108, 126 and 126 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy`; the change is valid |
+| 844 | The bot started with the startup script above | Every handler is made and enabled before the login | Pass: each `handler NAME: enabled` in the second before `connected, in region "Target"`, and `ctl handler list` lists the twelve as enabled |
+| 845 | A message in `Target`; `ctl tp 128 128 25 Home`; a message there | `reg` answers `Target` in `Target` and does not act in `Home` | Pass: `Target` and `none` the first time; only `none` in `Home` |
+| 846 | The two teleports of item 845, between the regions | `region:left` finds no state and a session; nothing else | `left-null` acted on both (`handler left-null: acting on region:left`, then `say left-null refused: the avatar is not connected to a region`); `left-some` never acted |
+| 847 | `listen.py 45 prim im=15,35 text=hi` and `ctl sit <the box>` on the helper's box, owned by `Rig Owner`; `ctl stand` before the second message | Seated: `obj`, `owner` and `press` act and the box is clicked; standing: `none` | Pass: `Target`, `object` and `owner`, `control: touched <the box>` and the box's `Touched.` in the second of the first `hi`; `Target` and `none` after the stand. `owner` waited for the lookup of the seat's owner and nothing failed |
+| 848 | Handler `seatname` (`im:avatar`, `$me.state.seat.name == ...`, `im $ev.sender "seat named"`) added with `ctl`; item 847 again | It acts while the avatar sits on a box of that name | Pass with `== Object`: `seat named` beside `object` and `owner`. The first try said `== Primitive`, and `seatname` did not act: `ctl status` gives the box's name as `Object`, as the test then held |
+| 849 | `ctl sit ground`; a message; `ctl stand` | `gnd` acts | Pass: `Target` and `ground` |
+| 850 | `ctl tp 128 128 250 Target`, a message two seconds later, and one after the avatar has landed | `high` acts above 100 metres and not at the ground | Pass: `ctl status` gave 239.59 a second and a half after the teleport, and the message got `Target`, `none` and `high`; twenty seconds later, at 27.35, `Target` and `none`. A first try sent the message eight seconds after the teleport, and `high` did not act: the avatar does not fly and falls from 245 to 56 metres in ten seconds |
+| 851 | The teleports inside `Target` of item 850 | `teleport:arrived` finds a state and a session | `arr-some` acted on both (`handler arr-some: acting on teleport:arrived`); `arr-null` never acted |
+| 852 | `kick user Sit Bot` on the simulator's console | `lost` acts on the lost session | Pass: `session lost: kicked: You have been logged out by an administrator.`, `handler lost: acting on session:lost` and `say lost refused: the avatar is not connected to a region` in that second; the login ten seconds later fired nothing of the run's handlers |
+
+Not covered on this rig: an event during a teleport to another region,
+other than `region:left`, which is the case where `$me.state` is absent
+while `$me.online` is `true` (the handlers' unit tests read it with a
+`View` that has a session and no state); a seat the simulator has not
+placed, which gives no `position`, as OpenSim places the seat in the
+same message that seats the avatar; a seat without a UUID; a state read
+after a `sleep` in another region, which is unit-tested with a `View`
+that moves the avatar while the firing sleeps; and `$me.online` before
+the first login. A position compared with `==` was not tried: the
+simulator's heights here were not round numbers. Nothing of this has
+been tried on Second Life.

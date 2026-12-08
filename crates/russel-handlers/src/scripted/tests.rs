@@ -345,6 +345,7 @@ mod movement;
 mod pay;
 mod requests;
 mod session;
+mod state;
 
 const MINUTE: u64 = 60;
 const HOUR: u64 = 3600;
@@ -532,7 +533,7 @@ fn parameters_that_exist_and_that_do_not() {
     assert!(reason.contains("`text`") && reason.contains("param add"), "{reason}");
     assert!(rig
         .err("greet param add when time")
-        .contains("`string`, `int`, `bool`, `duration`, `uuid`, `amount` and `any`"));
+        .contains("`string`, `int`, `float`, `bool`, `duration`, `uuid`, `amount` and `any`"));
     assert!(rig.err("greet param add a.b string").contains("letters, digits"));
     assert!(rig.ok("greet show").contains("\n  message (string): no value\n"));
 }

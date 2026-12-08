@@ -28,6 +28,7 @@ mod movement;
 mod own_events;
 mod pay;
 mod requests;
+mod state;
 
 /// A bot that has not logged in, with the handlers `rslbot` gives its
 /// bot.

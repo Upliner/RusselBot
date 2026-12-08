@@ -29,22 +29,27 @@ built `Dialog`, as `$ev` in a handler for a `dialog` event and as
 `add-session-events` has built no type: the events of the avatar and its
 session carry a `string`, a `uuid`, an `int` or an `Avatar`. The change
 `add-lazy-fields` has built `lazy<T>`, its four methods and the seven
-lazy fields (see "Lazy fields").
+lazy fields (see "Lazy fields"). The change `add-me-state` has built the
+scalar `float`, `Vector`, `Sitting` and `AvatarState` as types a filter
+knows, and `$me.state` and `$me.online`.
 Everything else here is design, for later changes.
 
 Built:
 
-- The scalars `string`, `int`, `bool`, `uuid`, `duration`, `time`,
-  `amount`, `channel` and `any`, with their written forms. An `amount` is
-  compared with an `amount` only, never with an `int`, and so is a
-  `channel`, which `sent:chat` carries. A `channel` is no type of a
-  handler parameter: no command of an action takes one as a value, and a
-  test writes the number out.
-- The type `amount` of a handler parameter, beside `string`, `int`,
-  `bool`, `duration`, `uuid` and `any`: what stands on the right of
-  `$ev.fee <= $params.limit`.
+- The scalars `string`, `int`, `float`, `bool`, `uuid`, `duration`,
+  `time`, `amount`, `channel` and `any`, with their written forms. An
+  `amount` is compared with an `amount` only, never with an `int`, and so
+  are a `channel`, which `sent:chat` carries, and a `float`, which
+  `$me.state` carries. A `channel` is no type of a handler parameter: no
+  command of an action takes one as a value, and a test writes the
+  number out.
+- The types `amount` and `float` of a handler parameter, beside
+  `string`, `int`, `bool`, `duration`, `uuid` and `any`: what stands on
+  the right of `$ev.fee <= $params.limit` and of
+  `$me.state.position.z > $params.floor`.
 - The enums `EntityKind`, `SentBy`, `RequestKind`, `ItemType`,
-  `TransactionKind` and `DialogKind`. The names of `RequestKind`,
+  `TransactionKind`, `DialogKind` and `Sitting`, each also a type of a
+  list. The names of `RequestKind`,
   `ItemType` and `TransactionKind` are read off `perms::Kind`,
   `inventory::type_name` and `txlog::Kind`.
 - `list<T>` as the type of a field: `kinds`, `permissions` and `granted`
@@ -61,8 +66,8 @@ Built:
   `Group` on `sent:group`; and `party` of a `money` event, which no
   subtype narrows (see "Unions and subtypes").
 - "Order and text" as it stands, for the types that are built: the order
-  of `int`, `amount`, `channel`, `duration` and `time`, and the three
-  tests on a `string` with their `not` forms.
+  of `int`, `float`, `amount`, `channel`, `duration` and `time`, and the
+  three tests on a `string` with their `not` forms.
 - Of "Literals and `$` values": `$ev` and `$params`, a value put in as
   one argument that is never read again as text, and its type checked
   against the argument's. `say` in an action reads its first written
@@ -70,14 +75,18 @@ Built:
   in an action takes a `Group` in the group's place and `string` values
   after it, and reads none of them for a group.
 - `$me`, the bot's own avatar, of the type `Avatar`, with `uuid`, `name`
-  and `display_name` (see "`$me`").
+  and `display_name`, and `$me.state` and `$me.online` beside them (see
+  "`$me`").
 - `Avatar`; `Object` with `uuid`, `name`, `owner` and `claimed_owner`;
   `Group`; `System`; and `Sender` with `kind`, `name`, `uuid` and
   `person`.
-- `AvatarState`, with `Vector` and the enum `Sitting`, as far as the
-  `state` event carries it: as typed values for a handler written in
-  Rust (`events::AvatarState`). No filter can read it, and no `$` value
-  stands for it.
+- `AvatarState`, with `Vector` and the enum `Sitting`: as typed values
+  for a handler written in Rust, as the `state` event carries them
+  (`events::AvatarState`), and as types a filter knows, which
+  `$me.state` is. Neither an `AvatarState` nor a `Vector` is compared as
+  a whole, stands in a pause key or fits an argument: they are read
+  through their fields, and `is null` tests them. `$me.state.seat` is an
+  `Object` as any other, whose `owner` is looked up by its UUID.
 - `Location`, as `to` of `moved:tp` and `location` of `placement` carry
   it, and the held placement with the enum `PlacementMode`, as the
   `placement` event carries them (see "The held placement"): likewise as
@@ -119,13 +128,12 @@ Built:
   a value up with `Act::Lookup` and `View::looked_up`. `lazy<T>` is no
   type of a list or of a handler parameter, and has no written form.
 
-Not built: `float`, and so its order;
-`channel` as the type of a
-parameter; a `list<T>` as a
+Not built: `channel` as the type of a
+parameter; a `float` as an argument of a command or as text; a
+`list<T>` as a
 handler parameter or as an argument of a command; the other enums; casts;
-`$me.state` and `$me.online`; `$nearby`; `state` and `online` of an
-`Avatar`; `AvatarState`,
-`Vector` and `Sitting` as types a filter knows; `placement` and
+`$nearby`; `state` and `online` of an
+`Avatar` other than `$me`; `placement` and
 `distance` of an `Object`; `Location`, the held placement and
 `PlacementMode` as types a filter knows; a `Dialog` written out, by its
 number or otherwise.
@@ -143,7 +151,7 @@ shape and says which code it stands for.
 |---|---|---|---|
 | `string` | Any text | A word, or `"quoted text"` | `String` |
 | `int` | A whole number of 64 bits | `7`, `-3` | the various integer types |
-| `float` | A number | `0.5` | `f32` |
+| `float` | A number of 32 bits that may have a fraction | `25`, `-0.5`, `100.5`: digits, `-` in front of a negative one, a `.` and digits for a fraction; not `1e3`, `.5`, `5.` or `+1` | `f32` |
 | `bool` | `true`, `false` | `true`, `false` | `bool` |
 | `uuid` | A UUID | `01234567-89ab-...` | `uuid::Uuid` |
 | `duration` | A span of time of at most 365 days | `90s`, `1h30m`, `0` | `autoreply::parse_duration` |
@@ -357,7 +365,8 @@ The two sides have one type. A literal reads as the left side's type, so
 different types are refused when the handler is checked, an `int` against
 a `float` included, until there are casts.
 
-No other type has an order: not a `string`, a `uuid`, a `bool` or an enum.
+No other type has an order: not a `string`, a `uuid`, a `bool` or an
+enum, nor a `Vector` or an `AvatarState`.
 
 Decided for text: `contains`, `starts` and `ends` take a `string` on both
 sides and compare letter for letter, as `==` does. An empty literal on
@@ -371,8 +380,11 @@ holds only on a yes or a no that its operator asks for. Not decided is an
 absent side, two values of different types, and for text an empty text on
 the right, which a `$` value can still give when an event arrives: so
 `not contains` on an absent text and on an empty parameter does not hold
-either. `channel` has its order since `sent:chat` carries one; `float`
-joins the types with an order when an event carries one.
+either. `channel` has its order since `sent:chat` carries one, and
+`float` since `$me.state` carries one. Two `float`s are compared exactly,
+as numbers: a number that is no number equals nothing and has no place
+in the order, so of the six comparisons only `!=` holds for it. A `float`
+in a pause key is kept by its bits, with `-0.0` as `0.0`.
 
 ### Literals and `$` values
 
@@ -408,8 +420,7 @@ of the type `Avatar`. It serves tests such as `$ev.sender != $me` and
 Decided: `$me.state` is where the avatar is and how it sits (see
 "AvatarState"): present whenever the avatar is in a region, and null
 otherwise. `$me.online` is true while there is a session and false
-otherwise, and never null. Both are for later changes; what is built of
-them is the `state` event, which carries the same `AvatarState`.
+otherwise, and never null.
 
 Built: `$me`, `$me.uuid`, `$me.name` and `$me.display_name`, wherever a
 value may stand: on either side of a test, in a pause key and in an
@@ -422,8 +433,19 @@ avatar's is (see "Lazy fields"). `$me` is null until the first
 login has succeeded and stays known when a session ends. The bot is
 asked for it once for each event (`handler::View::me`), and the tests,
 the pause key and the action of that event read that one value, as they
-read the event. `$me.state` and `$me.online` are refused by `enable` as
-fields an `Avatar` does not have.
+read the event.
+
+Built: `$me.state` and `$me.online`, read once for an event as `$me` is:
+`$me.state` from what a handler written in Rust is shown
+(`handler::View::state`), absent while there is no session and while the
+avatar is on its way out of a region, during a teleport and a logout;
+`$me.online` from whether the bot has the friend list
+(`handler::View::friend`), which it has exactly while there is a session,
+and which `$friends.ready()` reads too. Both are kept beside `$me` and not
+as its fields, since `$me` is null before the first login, where
+`$me.online` is false. A path from `$me` is typed by `events::own`:
+`state` and `online` are read of `$me` only, and of another avatar they
+are refused by `enable` with an error that names `$me`.
 
 ## Lists
 
@@ -573,8 +595,8 @@ An avatar other than the bot's own, or the bot's own where an event says so.
 | `uuid` | `uuid` | |
 | `name` | `lazy<string>` | The legacy name, `First Last`. Present at once where the grid's message carries it (instant messages, chat, offers), otherwise after a lookup |
 | `display_name` | `lazy<string>` | Present only after a name lookup has answered |
-| `state` | `AvatarState?` | Where the avatar is and how it sits. For later changes, but for what the `state` event carries of the bot's own |
-| `online` | `bool?` | Whether the avatar is online, as far as the bot can tell. For later changes |
+| `state` | `AvatarState?` | Where the avatar is and how it sits. Read of `$me` only for now (see "`$me`"); of another avatar for later changes |
+| `online` | `bool?` | Whether the avatar is online, as far as the bot can tell. Read of `$me` only for now, where it is a `bool` and never null; of another avatar for later changes |
 
 In the code: `session::Source::Avatar`, `perms::Sender::Avatar`,
 `names::Names` (`legacy`, `display`), the `avatar_name`, `display_name` and
@@ -621,7 +643,8 @@ Decided for `online`, for later changes:
 
 Where an avatar is and how it sits. Built for the bot's own avatar, as
 the `state` event carries it (see `docs/events.md`, "The avatar and its
-session").
+session"), and as a type a filter knows: `$me.state`. It is read through
+its fields: not compared as a whole, in no pause key and no argument.
 
 | Field | Type | Notes |
 |---|---|---|
@@ -629,11 +652,12 @@ session").
 | `position` | `Vector?` | Where the avatar is in the region. While it sits on an object this is worked out from where the object is and how it is turned, and is absent until the simulator has told where the object is |
 | `raw` | `Vector?` | The position as the simulator last reported it: in the region while the avatar stands or sits on the ground, relative to its seat while it sits on an object. Absent after a teleport and on a new seat, until the next report |
 | `sitting` | `Sitting` | `object`, `ground` or `none` |
-| `seat` | `Object?` | What the avatar sits on; present only while `sitting` is `object`. Its `uuid` is absent for a seat the simulator has not named, and its `name` is empty until the simulator has told it. Its `owner` is not known this way |
+| `seat` | `Object?` | What the avatar sits on; present only while `sitting` is `object`. Its `uuid` is absent for a seat the simulator has not named, and its `name` is empty until the simulator has told it. Its `owner` is not known this way: it is lazy, and looked up by the seat's UUID as any object's |
 
 In the code: `events::AvatarState`, made by `events::avatar_state` from
 `Session::region`, `position`, `raw_position`, `seat_frame_known`,
-`sitting` and `seat_name`.
+`sitting` and `seat_name`; `AvatarState::value` gives the record a filter
+reads.
 
 The avatar has no state while there is no session, and from a login until
 it has entered a region. `ground` is known only where the bot itself sat
@@ -648,7 +672,9 @@ Three numbers: a position in a region, or a place relative to a seat.
 | `x`, `y`, `z` | `float` | Metres east, north and up |
 
 In the code: `messages::Vector3`. A `Location` is a `Vector` with the
-region it is in.
+region it is in. A type a filter knows, read through its fields: not
+compared as a whole, in no pause key and no argument. It is shown as
+`X, Y, Z`.
 
 ### Object
 
@@ -905,6 +931,19 @@ the bot keeps anywhere but on the right of `in` and `not in`, the
 friends that are online as a list, and asking the grid for the avatar's
 groups again where the list did not come. `docs/events.md` lists what is
 still open there.
+
+Decided for `float` (`add-me-state`):
+
+- **A `float` is compared exactly**, with no margin, as the `state` event
+  compares positions. `==` on a position rarely holds; a handler
+  compares one with `<` and `>`. A margin is for a later change.
+- **A `float` fits no argument of a command**, a coordinate of `tp` among
+  them, and is no text in a message until there are casts.
+- **A `float` is no type of a list**: `in` over numbers compared exactly
+  is of no use.
+- **An `int` is not compared with a `float`**, as an `amount` is not with
+  an `int`. A `float` is an `f32`, as the numbers of the simulator are,
+  so that a written `0.1` and the simulator's `0.1` are equal.
 
 Decided for `lazy<T>` (see "Lazy fields"):
 

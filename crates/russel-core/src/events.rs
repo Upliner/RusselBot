@@ -32,6 +32,8 @@ use uuid::Uuid;
 pub enum Type {
     String,
     Int,
+    /// A number of 32 bits that may have a fraction.
+    Float,
     Bool,
     Uuid,
     Duration,
@@ -75,6 +77,12 @@ pub enum Type {
     /// `dialog ignore` of an action take, and the `dialog` of a
     /// `dialog_closed` event.
     Dialog,
+    /// A position: metres east, north and up, each a `float`.
+    Vector,
+    /// `object`, `ground` or `none`: how the avatar sits.
+    Sitting,
+    /// Where the bot's avatar is and how it sits.
+    AvatarState,
     /// Values of one type, in order.
     List(&'static Type),
     /// A value the bot may have to look up first: one it has as the
@@ -144,6 +152,14 @@ const GROUP: [Field; 2] = [has("uuid", Type::Uuid), may("name", LAZY_STRING)];
 const SYSTEM: [Field; 1] = [has("name", Type::String)];
 const ITEM: [Field; 3] = [may("uuid", Type::Uuid), has("name", Type::String), has("type", Type::ItemType)];
 const EXPERIENCE: [Field; 2] = [has("uuid", Type::Uuid), may("name", LAZY_STRING)];
+const VECTOR: [Field; 3] = [has("x", Type::Float), has("y", Type::Float), has("z", Type::Float)];
+const AVATAR_STATE: [Field; 5] = [
+    has("region", Type::String),
+    may("position", Type::Vector),
+    may("raw", Type::Vector),
+    has("sitting", Type::Sitting),
+    may("seat", Type::Object),
+];
 
 /// The methods of a lazy value, as a path writes them.
 pub const METHODS: [&str; 4] = ["quick()", "get()", "must()", "ready()"];
@@ -154,6 +170,8 @@ pub const METHOD_NAMES: &str = "`quick()`, `get()`, `must()` and `ready()`";
 const ENTITY_KINDS: [&str; 4] = ["avatar", "object", "group", "system"];
 const DIALOG_KINDS: [&str; 2] = ["buttons", "text"];
 const SENT_BY: [&str; 4] = ["operator", "handler", "rlv", "bot"];
+/// The names of `Sitting`, as `SitKind::name` gives them.
+const SITTING: [&str; 3] = ["object", "ground", "none"];
 
 /// The names of `RequestKind`: the kinds of `perms`, and `multiple`.
 fn request_kinds() -> &'static [&'static str] {
@@ -194,6 +212,7 @@ impl Type {
         match self {
             Type::String => "string",
             Type::Int => "int",
+            Type::Float => "float",
             Type::Bool => "bool",
             Type::Uuid => "uuid",
             Type::Duration => "duration",
@@ -218,6 +237,9 @@ impl Type {
             Type::Request => "Request",
             Type::DialogKind => "DialogKind",
             Type::Dialog => "Dialog",
+            Type::Vector => "Vector",
+            Type::Sitting => "Sitting",
+            Type::AvatarState => "AvatarState",
             // The only lists an event carries.
             Type::List(Type::RequestKind) => "list<RequestKind>",
             Type::List(Type::String) => "list<string>",
@@ -236,9 +258,10 @@ impl Type {
     }
 
     /// The types a handler parameter can have.
-    pub const PARAMETERS: [Type; 7] = [
+    pub const PARAMETERS: [Type; 8] = [
         Type::String,
         Type::Int,
+        Type::Float,
         Type::Bool,
         Type::Duration,
         Type::Uuid,
@@ -256,6 +279,8 @@ impl Type {
             Type::Item => &ITEM,
             Type::Experience => &EXPERIENCE,
             Type::Dialog => &DIALOG_VALUE,
+            Type::Vector => &VECTOR,
+            Type::AvatarState => &AVATAR_STATE,
             _ => &[],
         }
     }
@@ -278,6 +303,7 @@ impl Type {
             Type::ItemType => Some(item_types()),
             Type::TransactionKind => Some(transaction_kinds()),
             Type::DialogKind => Some(&DIALOG_KINDS),
+            Type::Sitting => Some(&SITTING),
             _ => None,
         }
     }
@@ -301,7 +327,8 @@ impl Type {
 
     /// Whether `==` and `!=` take a value of this type on their left, and
     /// a pause key one as a value: a scalar other than `any`, an enum, an
-    /// `Avatar`, an `Object`, a `Group` or an `Experience`.
+    /// `Avatar`, an `Object`, a `Group` or an `Experience`. A `Vector` and
+    /// an `AvatarState` are read through their fields.
     pub fn comparable(self) -> bool {
         !matches!(
             self,
@@ -313,6 +340,8 @@ impl Type {
                 | Type::Item
                 | Type::Request
                 | Type::Dialog
+                | Type::Vector
+                | Type::AvatarState
                 | Type::List(_)
                 | Type::Lazy(_)
         )
@@ -327,7 +356,10 @@ impl Type {
     /// Whether the values of this type have an order, which `<`, `<=`,
     /// `>` and `>=` compare by: numbers, sums, channels, spans and moments.
     pub fn ordered(self) -> bool {
-        matches!(self, Type::Int | Type::Amount | Type::Channel | Type::Duration | Type::Time)
+        matches!(
+            self,
+            Type::Int | Type::Float | Type::Amount | Type::Channel | Type::Duration | Type::Time
+        )
     }
 
     /// The type of the values of a list.
@@ -807,6 +839,18 @@ pub fn resolve(from: Type, path: &[String]) -> Result<Type, String> {
     }
 }
 
+/// The type of the value at `path` from `$me`, the bot's own avatar:
+/// `state` and `online` are read of it, and of no other avatar; any
+/// other path is a path from an `Avatar`.
+pub fn own(path: &[String]) -> Result<Type, String> {
+    let read = |ty: Type, first: &str, rest: &[String]| walk_to(ty, None, first, rest).map(|(ty, _)| ty.read_as());
+    match path.split_first() {
+        Some((first, rest)) if first == "state" => read(Type::AvatarState, first, rest),
+        Some((first, rest)) if first == "online" => read(Type::Bool, first, rest),
+        _ => resolve(Type::Avatar, path),
+    }
+}
+
 /// Whether a step of a path is a method of a lazy value: `quick()`,
 /// `get()`, `must()` or `ready()`.
 pub fn is_method(step: &str) -> bool {
@@ -833,6 +877,11 @@ fn step_type(ty: Type, of: Option<Type>, step: &str) -> Result<(Type, Option<Typ
     let union = if ty.union() { Some(ty) } else { of };
     match union.and_then(|union| union_step(union, step)) {
         Some(found) => Ok((found, None)),
+        // What `$me` has beside an avatar's fields.
+        None if matches!(step, "state" | "online") && (ty == Type::Avatar || ty.members().contains(&Type::Avatar)) => Err(format!(
+            "{} `{ty}` has no field `{step}`; of the avatars only `$me` has `state` and `online`",
+            article(ty)
+        )),
         None if fields.is_empty() && union.is_none() => Err(format!("{} `{ty}` has no fields, so no `{step}`", article(ty))),
         None => {
             let ty = union.unwrap_or(ty);
@@ -943,6 +992,7 @@ impl Record {
 pub enum Value {
     Text(String),
     Int(i64),
+    Float(f32),
     Bool(bool),
     Uuid(Uuid),
     Duration(Duration),
@@ -1319,6 +1369,7 @@ impl Value {
         match self {
             Value::Text(text) => text.clone(),
             Value::Int(number) => number.to_string(),
+            Value::Float(number) => number.to_string(),
             Value::Bool(truth) => truth.to_string(),
             Value::Uuid(uuid) => uuid.to_string(),
             Value::Duration(duration) => format_duration(*duration),
@@ -1330,6 +1381,11 @@ impl Value {
             Value::Lazy(lazy) => lazy.ready.show(),
             Value::Absent => "(absent)".to_string(),
             Value::List(values) => values.iter().map(Value::show).collect::<Vec<_>>().join(", "),
+            // `X, Y, Z`.
+            Value::Record(record) if record.ty == Type::Vector => {
+                let axes = ["x", "y", "z"].map(|axis| record.field(axis).show());
+                axes.join(", ")
+            }
             Value::Record(record) => {
                 let name = match record.ready("name") {
                     Value::Text(name) => name.as_str(),
@@ -1345,7 +1401,8 @@ impl Value {
 }
 
 /// Whether two values are equal: of one type and the same. Texts letter
-/// for letter; an avatar, an object, a group and an experience by UUID,
+/// for letter; two `float`s exactly, as numbers, so that a number that is
+/// no number equals nothing; an avatar, an object, a group and an experience by UUID,
 /// an object without a UUID being equal to nothing; an avatar written by name by
 /// its legacy name as `names::full_name` reads it. `None` when one of
 /// them is absent, or when an avatar is to be compared by a name the bot
@@ -1371,11 +1428,13 @@ pub fn equal(left: &Value, right: &Value) -> Option<bool> {
 
 /// Which of two values is the smaller: of two numbers, two sums and two
 /// channels the lesser, of two spans the shorter, of two moments the earlier. `None`
-/// when one of them is absent, when the two are of different types, and
-/// for a type that has no order: no comparison holds then.
+/// when one of them is absent, when the two are of different types, for
+/// a type that has no order, and for a `float` that is no number: no
+/// comparison holds then.
 pub fn order(left: &Value, right: &Value) -> Option<Ordering> {
     match (left, right) {
         (Value::Int(left), Value::Int(right)) => Some(left.cmp(right)),
+        (Value::Float(left), Value::Float(right)) => left.partial_cmp(right),
         (Value::Amount(left), Value::Amount(right)) => Some(left.cmp(right)),
         (Value::Channel(left), Value::Channel(right)) => Some(left.cmp(right)),
         (Value::Duration(left), Value::Duration(right)) => Some(left.cmp(right)),
@@ -1413,6 +1472,8 @@ pub fn within(text: &Value, part: &Value, place: Place) -> Option<bool> {
 pub enum Key {
     Text(String),
     Int(i64),
+    /// The bits of a `float`, with `-0.0` kept as `0.0`.
+    Float(u32),
     Bool(bool),
     Uuid(Uuid),
     Duration(Duration),
@@ -1427,6 +1488,7 @@ impl Key {
         match self {
             Key::Text(text) => text.clone(),
             Key::Int(number) => number.to_string(),
+            Key::Float(bits) => f32::from_bits(*bits).to_string(),
             Key::Bool(truth) => truth.to_string(),
             Key::Uuid(uuid) => uuid.to_string(),
             Key::Duration(duration) => format_duration(*duration),
@@ -1444,6 +1506,9 @@ pub fn key(value: &Value) -> Option<Key> {
     Some(match value {
         Value::Text(text) => Key::Text(text.clone()),
         Value::Int(number) => Key::Int(*number),
+        // `0.0` and `-0.0` are equal, and so one key.
+        Value::Float(number) if *number == 0.0 => Key::Float(0.0f32.to_bits()),
+        Value::Float(number) => Key::Float(number.to_bits()),
         Value::Bool(truth) => Key::Bool(*truth),
         Value::Uuid(uuid) => Key::Uuid(*uuid),
         Value::Duration(duration) => Key::Duration(*duration),
@@ -1467,6 +1532,20 @@ pub fn read(ty: Type, word: &str) -> Result<Value, String> {
     match ty {
         Type::String | Type::Any => Ok(Value::Text(word.to_string())),
         Type::Int => word.parse().map(Value::Int).map_err(|_| not("a whole number")),
+        Type::Float => {
+            // Digits, with `-` in front of a negative one and a `.` and
+            // digits after it for a fraction: no `+`, no exponent.
+            let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+            let unsigned = word.strip_prefix('-').unwrap_or(word);
+            let written = match unsigned.split_once('.') {
+                Some((whole, fraction)) => digits(whole) && digits(fraction),
+                None => digits(unsigned),
+            };
+            let number = word.parse::<f32>().ok().filter(|number| written && number.is_finite());
+            number.map(Value::Float).ok_or_else(|| {
+                not("a number in digits, with `-` in front of a negative one and a `.` before its fraction, as `-0.5` or `25`")
+            })
+        }
         Type::Bool => match word {
             "true" => Ok(Value::Bool(true)),
             "false" => Ok(Value::Bool(false)),
@@ -1490,7 +1569,7 @@ pub fn read(ty: Type, word: &str) -> Result<Value, String> {
                 .map(Value::Channel)
                 .ok_or_else(|| not(&format!("a channel in digits, from {} to {}", i32::MIN, i32::MAX)))
         }
-        Type::EntityKind | Type::SentBy | Type::RequestKind | Type::ItemType | Type::TransactionKind | Type::DialogKind => {
+        Type::EntityKind | Type::SentBy | Type::RequestKind | Type::ItemType | Type::TransactionKind | Type::DialogKind | Type::Sitting => {
             let names = ty.names().unwrap_or_default();
             match names.iter().find(|name| **name == word) {
                 Some(name) => Ok(Value::Enum(ty, name)),
@@ -1525,6 +1604,8 @@ pub fn read(ty: Type, word: &str) -> Result<Value, String> {
         | Type::Item
         | Type::Request
         | Type::Dialog
+        | Type::Vector
+        | Type::AvatarState
         | Type::List(_)
         | Type::Lazy(_) => Err(format!("{} `{ty}` has no written form", article(ty))),
     }
@@ -1552,7 +1633,8 @@ pub fn article(ty: Type) -> &'static str {
         | Type::Amount
         | Type::ItemType
         | Type::Item
-        | Type::Experience => "an",
+        | Type::Experience
+        | Type::AvatarState => "an",
         _ => "a",
     }
 }
@@ -1833,8 +1915,8 @@ pub struct SentGroup {
     pub by: SentBy,
 }
 
-/// How the avatar sits. The documents call the type `Sitting`; that name
-/// is taken here by what the session tells.
+/// How the avatar sits: the type `Sitting` of a filter. That name is
+/// taken here by what the session tells.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SitKind {
     /// On an object.
@@ -1872,6 +1954,33 @@ pub struct AvatarState {
     /// `uuid` for a seat the simulator has not named, and with an empty
     /// `name` until the simulator has told it.
     pub seat: Option<Object>,
+}
+
+impl AvatarState {
+    /// The state as the value a filter, a pause key and an action read:
+    /// a record with its positions as `Vector`s, and its seat an `Object`
+    /// whose owner is looked up by the seat's UUID.
+    pub fn value(&self) -> Value {
+        let vector = |position: Option<Vector3>| position.map_or(Value::Absent, vector);
+        Value::Record(Record {
+            ty: Type::AvatarState,
+            fields: vec![
+                ("region", Value::Text(self.region.clone())),
+                ("position", vector(self.position)),
+                ("raw", vector(self.raw)),
+                ("sitting", Value::Enum(Type::Sitting, self.sitting.name())),
+                ("seat", self.seat.as_ref().map_or(Value::Absent, Object::value)),
+            ],
+        })
+    }
+}
+
+/// A position as a `Vector`.
+fn vector([x, y, z]: Vector3) -> Value {
+    Value::Record(Record {
+        ty: Type::Vector,
+        fields: vec![("x", Value::Float(x)), ("y", Value::Float(y)), ("z", Value::Float(z))],
+    })
 }
 
 /// The avatar's state from what a session tells: the region, the position
@@ -3634,10 +3743,11 @@ mod tests {
     }
 
     #[test]
-    fn parameters_have_the_seven_types() {
+    fn parameters_have_the_eight_types() {
         for (word, ty) in [
             ("string", Type::String),
             ("int", Type::Int),
+            ("float", Type::Float),
             ("bool", Type::Bool),
             ("duration", Type::Duration),
             ("uuid", Type::Uuid),
@@ -3647,8 +3757,19 @@ mod tests {
             assert_eq!(Type::parameter(word), Some(ty));
             assert!(Type::PARAMETERS.contains(&ty), "{word}");
         }
-        assert_eq!(Type::PARAMETERS.len(), 7);
-        for word in ["time", "Avatar", "float", "channel", "Amount", "String", ""] {
+        assert_eq!(Type::PARAMETERS.len(), 8);
+        for word in [
+            "time",
+            "Avatar",
+            "Float",
+            "channel",
+            "Vector",
+            "Sitting",
+            "AvatarState",
+            "Amount",
+            "String",
+            "",
+        ] {
             assert_eq!(Type::parameter(word), None, "{word}");
         }
     }
@@ -3890,6 +4011,139 @@ mod tests {
         assert_eq!(state.sitting, SitKind::Object);
         assert_eq!(state.seat.expect("a seat").uuid, None);
         assert_eq!(state.position, None);
+    }
+
+    #[test]
+    fn a_state_is_read_through_its_fields() {
+        let state = |at: &str| resolve(Type::AvatarState, &path(at));
+        assert_eq!(state("region"), Ok(Type::String));
+        assert_eq!(state("position"), Ok(Type::Vector));
+        assert_eq!(state("position.x"), Ok(Type::Float));
+        assert_eq!(state("raw.z"), Ok(Type::Float));
+        assert_eq!(state("sitting"), Ok(Type::Sitting));
+        assert_eq!(state("seat"), Ok(Type::Object));
+        assert_eq!(state("seat.name"), Ok(Type::String));
+        assert_eq!(state("seat.owner"), Ok(Type::Owner));
+        let error = state("position.w").unwrap_err();
+        assert!(error.contains("`w`") && error.contains("`Vector`"), "{error}");
+        let error = state("seat.distance").unwrap_err();
+        assert!(error.contains("`distance`") && error.contains("`Object`"), "{error}");
+        assert_eq!(read(Type::Sitting, "ground"), Ok(Value::Enum(Type::Sitting, "ground")));
+        let error = read(Type::Sitting, "standing").unwrap_err();
+        for name in ["`standing`", "`Sitting`", "`object`", "`ground`", "`none`"] {
+            assert!(error.contains(name), "{name}: {error}");
+        }
+        // The names are those of `SitKind`.
+        assert_eq!(
+            Type::Sitting.names(),
+            Some(&[SitKind::Object, SitKind::Ground, SitKind::None].map(SitKind::name)[..])
+        );
+        // Neither a state nor a position is compared as a whole or has a
+        // written form; how the avatar sits is an enum, and is.
+        for ty in [Type::Vector, Type::AvatarState] {
+            assert!(!ty.comparable() && !ty.ordered(), "{ty}");
+            assert!(read(ty, "x").unwrap_err().contains("no written form"), "{ty}");
+        }
+        assert!(Type::Sitting.comparable() && !Type::Sitting.ordered());
+        assert_eq!(
+            [Type::Vector, Type::Sitting, Type::AvatarState].map(|ty| (ty.name(), article(ty))),
+            [("Vector", "a"), ("Sitting", "a"), ("AvatarState", "an")]
+        );
+    }
+
+    #[test]
+    fn a_path_from_me_has_state_and_online() {
+        assert_eq!(own(&[]), Ok(Type::Avatar));
+        assert_eq!(own(&path("uuid")), Ok(Type::Uuid));
+        assert_eq!(own(&path("display_name.must()")), Ok(Type::String));
+        assert_eq!(own(&path("state")), Ok(Type::AvatarState));
+        assert_eq!(own(&path("state.position.z")), Ok(Type::Float));
+        assert_eq!(own(&path("online")), Ok(Type::Bool));
+        assert!(own(&path("online.x")).unwrap_err().contains("`x`"));
+        assert!(own(&path("state.region.x")).unwrap_err().contains("`x`"));
+        let error = own(&path("state.quick()")).unwrap_err();
+        assert!(error.contains("`state` is no lazy field"), "{error}");
+        // Of another avatar neither is read, and the error says whose
+        // they are.
+        for at in ["state", "online", "state.region"] {
+            let error = resolve(Type::Avatar, &path(at)).unwrap_err();
+            let first = at.split('.').next().unwrap();
+            assert_eq!(
+                error,
+                format!("an `Avatar` has no field `{first}`; of the avatars only `$me` has `state` and `online`")
+            );
+        }
+        let error = resolve(Type::Sender, &path("state")).unwrap_err();
+        assert!(error.contains("`state`") && error.contains("`$me`"), "{error}");
+        let error = resolve(Type::Group, &path("state")).unwrap_err();
+        assert!(!error.contains("`$me`"), "{error}");
+    }
+
+    /// Reads `at` from `value`, with every lookup still to be made.
+    fn reading(value: &Value, at: &str) -> Read {
+        value.read(&path(at), &|_| None)
+    }
+
+    #[test]
+    fn a_state_as_a_value_standing() {
+        // Scenarios "Standing" and "The numbers of a position" of "Avatar
+        // state", read through the record.
+        let at = Some([128.0, 64.0, 25.5]);
+        let state = avatar_state("Blue Lagoon", at, at, false, Sitting::Standing, "").value();
+        let value = |at: &str| state.at(&path(at));
+        assert_eq!(value("region"), Value::Text("Blue Lagoon".to_string()));
+        assert_eq!(value("position.x"), Value::Float(128.0));
+        assert_eq!(value("position.y"), Value::Float(64.0));
+        assert_eq!(value("position.z"), Value::Float(25.5));
+        assert_eq!(value("raw.z"), Value::Float(25.5));
+        assert_eq!(value("sitting"), Value::Enum(Type::Sitting, "none"));
+        assert_eq!(value("seat"), Value::Absent);
+        assert_eq!(value("seat.name"), Value::Absent);
+        assert_eq!(value("position").show(), "128, 64, 25.5");
+        assert_eq!(state.pending(), [] as [Lookup; 0]);
+        // Neither is a key.
+        assert_eq!(key(&state), None);
+        assert_eq!(key(&value("position")), None);
+    }
+
+    #[test]
+    fn a_state_as_a_value_seated() {
+        // Scenario "Seated on an object" of "Avatar state".
+        let (place, on_seat) = (Some([131.0, 64.5, 23.0]), Some([0.0, 0.5, 0.75]));
+        let state = avatar_state("Blue Lagoon", place, on_seat, true, Sitting::Object(prim()), "Bench").value();
+        let value = |at: &str| state.at(&path(at));
+        assert_eq!(value("sitting"), Value::Enum(Type::Sitting, "object"));
+        assert_eq!(value("seat.uuid"), Value::Uuid(prim()));
+        assert_eq!(value("seat.name"), Value::Text("Bench".to_string()));
+        assert_eq!(value("position.x"), Value::Float(131.0));
+        assert_eq!(value("raw.z"), Value::Float(0.75));
+        // The seat is an `Object` as any other: its owner is not ready,
+        // and is looked up by the seat's UUID.
+        assert_eq!(value("seat"), Value::object(Some(prim()), "Bench", Value::Absent, ""));
+        assert_eq!(
+            reading(&state, "seat.owner"),
+            Read::Needs {
+                lookup: Lookup::Owner(prim()),
+                must: false
+            }
+        );
+        assert_eq!(reading(&state, "seat.owner.quick()"), Read::Value(Value::Absent));
+        assert_eq!(state.pending(), [Lookup::Owner(prim())]);
+        assert_eq!(key(&value("seat")), Some(Key::Uuid(prim())));
+        // A seat the simulator has not placed gives no position, and no
+        // height either.
+        let state = avatar_state("Blue Lagoon", place, on_seat, false, Sitting::Object(prim()), "").value();
+        assert_eq!(state.at(&path("position")), Value::Absent);
+        assert_eq!(state.at(&path("position.z")), Value::Absent);
+        // A seat without a UUID has no owner to look up.
+        let state = avatar_state("Blue Lagoon", None, on_seat, false, Sitting::Unnamed, "").value();
+        assert_eq!(state.at(&path("seat.uuid")), Value::Absent);
+        assert_eq!(reading(&state, "seat.owner"), Read::Value(Value::Absent));
+        assert_eq!(state.pending(), [] as [Lookup; 0]);
+        // Scenario "Seated on the ground".
+        let state = avatar_state("Blue Lagoon", place, place, false, Sitting::Ground, "").value();
+        assert_eq!(state.at(&path("sitting")), Value::Enum(Type::Sitting, "ground"));
+        assert_eq!(state.at(&path("seat")), Value::Absent);
     }
 
     #[test]
@@ -5104,6 +5358,80 @@ mod tests {
         assert!(!Type::Channel.fits(Type::Int) && !Type::Int.fits(Type::Channel));
         assert_eq!(order(&Value::Channel(5), &Value::Absent), None);
         assert_eq!(equal(&Value::Channel(5), &Value::Absent), None);
+    }
+
+    // --------------------------------------------------------------- floats
+
+    #[test]
+    fn a_float_is_written_in_digits_with_a_sign_and_a_fraction() {
+        // Scenario "A float" of "Scalar types", on the word alone.
+        for (word, number) in [("25", 25.0), ("-0.5", -0.5), ("100.5", 100.5)] {
+            assert_eq!(read(Type::Float, word), Ok(Value::Float(number)), "{word}");
+            assert_eq!(Value::Float(number).show(), word);
+        }
+        let forty = "1".repeat(40);
+        for word in [
+            "1e3",
+            ".5",
+            "5.",
+            "+1",
+            "inf",
+            "nan",
+            "",
+            forty.as_str(),
+            "-",
+            "-.5",
+            "1.2.3",
+            " 5",
+            "0x10",
+            "--5",
+            "NaN",
+        ] {
+            let error = read(Type::Float, word).unwrap_err();
+            assert!(error.contains(&format!("`{word}`")) && error.contains("`float`"), "{word}: {error}");
+        }
+        assert_eq!(Type::Float.to_string(), "float");
+        assert_eq!(article(Type::Float), "a");
+        assert_eq!(Type::parameter("float"), Some(Type::Float));
+        assert_eq!(read_key(Type::Float, "25"), Ok(Key::Float(25.0f32.to_bits())));
+        assert_eq!(Key::Float(100.5f32.to_bits()).show(), "100.5");
+    }
+
+    #[test]
+    fn two_floats_are_compared_exactly_as_numbers() {
+        use Ordering::{Equal, Greater, Less};
+        // Scenario "Floats" of "Order of values", on the values alone.
+        let (low, high) = (Value::Float(25.0), Value::Float(250.5));
+        assert_eq!(equal(&low, &Value::Float(25.0)), Some(true));
+        assert_eq!(equal(&low, &Value::Float(25.004)), Some(false));
+        assert_eq!(order(&high, &low), Some(Greater));
+        assert_eq!(order(&low, &high), Some(Less));
+        assert_eq!(order(&low, &Value::Float(25.0)), Some(Equal));
+        // Each of the four comparisons, as a test reads the order.
+        let ordering = order(&high, &low);
+        assert!(ordering.is_some_and(Ordering::is_gt) && ordering.is_some_and(Ordering::is_ge));
+        assert!(!ordering.is_some_and(Ordering::is_lt) && !ordering.is_some_and(Ordering::is_le));
+        // A number that is no number equals nothing and has no place in
+        // the order: `!=` holds for it, and nothing else does.
+        let nan = Value::Float(f32::NAN);
+        assert_eq!(equal(&nan, &nan), Some(false));
+        assert_eq!(equal(&nan, &low), Some(false));
+        assert_eq!(order(&nan, &low), None);
+        assert_eq!(order(&low, &nan), None);
+        // No number is cast to another: a float is no `int`.
+        assert_eq!(order(&low, &Value::Int(25)), None);
+        assert_eq!(equal(&low, &Value::Int(25)), Some(false));
+        assert!(!Type::Float.fits(Type::Int) && !Type::Int.fits(Type::Float));
+        assert_eq!(equal(&low, &Value::Absent), None);
+        assert!(Type::Float.comparable() && Type::Float.ordered());
+    }
+
+    #[test]
+    fn zero_and_minus_zero_are_one_key() {
+        assert_eq!(key(&Value::Float(0.0)), key(&Value::Float(-0.0)));
+        assert_eq!(key(&Value::Float(0.0)).map(|key| key.show()), Some("0".to_string()));
+        assert_eq!(key(&Value::Float(-0.5)), Some(Key::Float((-0.5f32).to_bits())));
+        assert_ne!(key(&Value::Float(25.0)), key(&Value::Float(25.004)));
     }
 
     // ---------------------------------------------------------- local chat
