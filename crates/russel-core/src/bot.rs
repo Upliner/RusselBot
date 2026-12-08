@@ -3047,6 +3047,10 @@ impl handler::View for Bot {
     fn looked_up(&self, lookup: &events::Lookup) -> Option<events::Outcome> {
         self.wanted.outcome(lookup)
     }
+
+    fn teleporting(&self) -> bool {
+        self.commands.teleporting()
+    }
 }
 
 /// The bot as a module sees it.

@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: The place of an action's teleport
-`tp` in an action SHALL name its place in one of three forms, picked by the first argument. `tp LOCATION`: one `$` value of the type `Location`, the region and the position, with nothing after it. `tp POSITION [REGION...]`: a `$` value of the type `Vector` as the position, then the region. `tp X Y [Z] [REGION...]`: X and Y each written out, as the `tp` command reads them, or a `$` value of the type `float`; the third argument SHALL be Z when it is a number written out or a `$` value of the type `float`, and SHALL start the region's name otherwise. The region SHALL be the words after the position, each written out or a `$` value of the type `string`, joined with single spaces; without one the avatar stays in the region it is in. A coordinate written out in the third form, with X written out, SHALL be checked when the action is set. `enable` SHALL refuse a `tp` whose values make none of the three forms, naming the value, its type and the type asked for there. A firing SHALL give the `tp` command the numbers as the values have them, and the command SHALL answer for them as it does for the same numbers written out.
+`tp` in an action SHALL name its place in one of three forms, picked by the first argument. `tp LOCATION`: one `$` value of the type `Location`, the region and the position, with nothing after it. `tp POSITION [REGION...]`: a `$` value of the type `Vector` as the position, then the region. `tp X Y [Z] [REGION...]`: X and Y each written out, as the `tp` command reads them, or a `$` value of the type `float`; the third argument SHALL be Z when it is a number written out or a `$` value of the type `float`, and SHALL start the region's name otherwise. The region SHALL be the words after the position, each written out or a `$` value of the type `string`, joined with single spaces; without one the avatar stays in the region it is in. A coordinate written out in the third form, with X written out, SHALL be checked when the action is set. `enable` SHALL refuse a `tp` whose values make none of the three forms, naming the value, its type and the type asked for there. A firing SHALL give the `tp` command the numbers as the values have them, and the command SHALL answer for them as it does for the same numbers written out. A firing that comes to a `tp` while a teleport is under way SHALL wait until that teleport has arrived or failed, and SHALL then read the place and hand the `tp` to the command.
 
 #### Scenario: A region from a parameter
 - **WHEN** `club` has the parameter `place` of the type `string` with the value `Blue Lagoon` and the action `tp 128 128 25 $params.place`
@@ -33,7 +33,7 @@
 
 #### Scenario: The held location
 - **WHEN** `keep` for `placement` has the test `$ev.mode == manual` and the action `tp $ev.location`, the bot holds 128, 128, 25 in `Home`, and the operator's `tp` to `Target` makes the mode `manual`
-- **THEN** `keep` teleports the avatar to 128, 128, 25 in `Home`
+- **THEN** `keep` teleports the avatar to 128, 128, 25 in `Home` once the operator's teleport has arrived in `Target`
 
 #### Scenario: Back where it was
 - **WHEN** `back` for `state` has the tests `$ev.old.region == Target` and `$ev.state.region != Target` and the action `tp $ev.old.position $ev.old.region`, the avatar stands at 100, 120, 25 in `Target`, and a script teleports it to `Home`
@@ -54,6 +54,10 @@
 #### Scenario: A value after the coordinates picks by its type
 - **WHEN** `club` has the parameter `place` and the action `tp 128 128 $params.place`
 - **THEN** with `place` of the type `float` and the value `25` a firing teleports to the height 25 in the region the avatar is in, and with `place` of the type `string` and the value `25` to the region named `25` at the avatar's height
+
+#### Scenario: A teleport under way
+- **WHEN** a handler for `im:avatar` has the action `tp 100 120 25 Target`, and Jane Doe's message comes while the operator's `tp` to `Home` is under way
+- **THEN** no teleport is asked for until the avatar has arrived in `Home` or the teleport has failed, and then the handler's `tp` is, and the firing writes no line while it waits
 
 #### Scenario: Something after a location
 - **WHEN** a handler for `placement` has the action `tp $ev.location Home` and is enabled

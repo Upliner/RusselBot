@@ -186,14 +186,20 @@ Built:
   whatever caused them, as `state` does, but for the `teleport`,
   `region` and `sit` events of an action's movement, which are held back
   from the scripted handlers (rule 5).
-- `tp X Y [Z] [REGION...]`, `sit OBJECT`, `sit ground`, `stand` and
-  `home` in an action: carried out and answered as the operator's
-  commands of those names, `tp` when the avatar has arrived or the
-  teleport has failed and `sit` on an object when the simulator has
-  seated the avatar or refused; held to RLV as what the bot does by
-  itself. The coordinates are written out, and the region is words
-  written out or `string` values; a region without a written Z goes at
-  the avatar's height. A seat is a UUID written out, `ground`, or an
+- `tp LOCATION`, `tp POSITION [REGION...]`, `tp X Y [Z] [REGION...]`,
+  `sit OBJECT`, `sit ground`, `stand` and `home` in an action: carried
+  out and answered as the operator's commands of those names, `tp` when
+  the avatar has arrived or the teleport has failed and `sit` on an
+  object when the simulator has seated the avatar or refused; held to
+  RLV as what the bot does by itself. The first argument of a `tp` picks
+  its form by its type: a `Location` value is the whole place, with
+  nothing after it; a `Vector` value is the position, then the region;
+  otherwise X and Y are each written out or a `float` value, and the
+  third argument is Z when it is a number written out or a `float`
+  value. `enable` checks the types (`add-tp-to-values`). The region is
+  words written out or `string` values; a region without Z goes at the
+  avatar's height. A `tp` that a firing comes to while a teleport is
+  under way waits until it has arrived or failed (`View::teleporting`). A seat is a UUID written out, `ground`, or an
   `Object` value. A `tp`, a `sit`, a `stand` and an `accept $ev` of a
   teleport offer of an action put the bot in manual mode; `home` puts it
   in holding mode, and is answered by the handler that holds the
@@ -280,15 +286,18 @@ Built:
 
 Not built: every other event of this document, a line of a conference
 as a `group:chat` event and `session:logout` among them; a threshold or
-a distance for `state`; a `Location` as an argument of a command;
-a `float` as an argument of a command, as text and as the type of a list;
+a distance for `state`; a `Location` and a `Vector` as an argument of a
+command but the place of a `tp`; a `float` as an argument of a command
+but a coordinate of a `tp`, as text and as the type of a list; a
+`Location` written out; an `AvatarState` as the place of a `tp`; an `int`
+as a coordinate;
 the volume of a `sent:chat`; a notice's attachment as an `Item`;
 `state` and `online` of an avatar other than `$me`; any command but `im`, `say`, `shout`,
 `whisper`, `group chat`, `group invite`, `accept`, `decline`, `pay`,
 `dialog answer`, `dialog ignore`, `tp`, `tplm`, `sit`, `stand`, `home`,
 `requesttp`, `sendtp`, `addfriend`, `touch`, `attach`, `wear`, `detach`,
-`anim`, `sound` and the two `handler` forms in an action; a coordinate
-of `tp` as a value; a dialog named in an action other than by `$ev`; and
+`anim`, `sound` and the two `handler` forms in an action; a dialog
+named in an action other than by `$ev`; and
 what "The changes" lists as waiting.
 
 One thing the built part settles that this document leaves open: an
@@ -1807,6 +1816,19 @@ movement allowed in its action; and what a handler forgets when it stops
 acting. Nothing changed in when the bot fires the event, nor for a
 handler written in Rust.
 
+After that, `add-tp-to-values`, which is built: the place of an
+action's `tp` from values, in three forms picked by the type of the
+first argument: `tp LOCATION`, a `Location` value with nothing after
+it; `tp POSITION [REGION...]`, a `Vector` value and the region; and `tp
+X Y [Z] [REGION...]` with each coordinate written out or a `float`
+value, the third argument read as Z or as the start of the region by
+its type. What is written out is checked when the action is set, the
+types by `enable`; a firing hands the `tp` command the numbers as the
+values have them, and the command answers for them. A `tp` waits for a
+teleport under way, the operator's among them, to arrive or fail before
+it is handed over: the handlers read it with `View::teleporting`, the
+one addition to `russel-core`. Nothing changed in the `tp` command.
+
 Decided to wait for later changes:
 
 - `not` over an expression, and an expression in a pause key or an
@@ -1828,10 +1850,13 @@ Decided to wait for later changes:
 - the commands that only answer with text, such as `inventory`, `scan`
   and `status`, in an action, which cannot read an answer;
 - a path or a body part as a value: a `string` is never read as one;
-- a coordinate of `tp` as a value, and a `Location` as the place of a
-  `tp`, which need a `float` and a `Location` to fit an argument; and a
-  teleport to where an avatar or an object is, which needs the state of
-  others; `persist` in an action; the object of a sit, the held seat and
+- a `Location` written out, as a parameter's value or the type of a
+  list; an `AvatarState` as the place of a `tp`, since a state is more
+  than where the avatar is; an `int` as a coordinate, which waits with
+  the casts; and a teleport to where an avatar or an object is, which
+  needs the state of others. A coordinate of `tp` as a value and a
+  `Location` or a `Vector` as its place are built (`add-tp-to-values`);
+  `persist` in an action; the object of a sit, the held seat and
   the sender of a forced command as an `Object`; and an event for the
   bot finding the avatar out of its place;
 - an attachment as an `Item` with its name. The seat is an `Object`, as

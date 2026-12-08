@@ -947,10 +947,11 @@ enum Command {
     DialogAnswer { dialog: Word, label: Word, index: Option<Word> },
     /// `dialog ignore DIALOG`
     DialogIgnore(Word),
-    /// `tp X Y [Z] [REGION...]`: the coordinates written out, X, Y and Z
-    /// when it was written, and the words of the region, each written
-    /// out or a value that is a `string`.
-    Tp { place: Vec<String>, region: Vec<Word> },
+    /// `tp LOCATION`, `tp POSITION [REGION...]` or `tp X Y [Z]
+    /// [REGION...]`: the words as they were written. Which form they make
+    /// depends on the types of their values, which `Handlers::tp_place`
+    /// reads.
+    Tp(Vec<Word>),
     /// `sit OBJECT` or `sit ground`.
     Sit(Seat),
     /// `stand`
@@ -998,7 +999,7 @@ impl Command {
     /// `moved` event.
     fn moves(&self) -> bool {
         match self {
-            Command::Tp { .. } | Command::Tplm(_) | Command::Sit(_) | Command::Stand | Command::Home => true,
+            Command::Tp(_) | Command::Tplm(_) | Command::Sit(_) | Command::Stand | Command::Home => true,
             Command::ToAvatar { name, .. } => *name == "requesttp",
             _ => false,
         }
@@ -1012,7 +1013,7 @@ impl Command {
                 words.push(to);
                 words.extend(text);
             }
-            Command::Say { text, .. } | Command::Tp { region: text, .. } | Command::Detach(text) => words.extend(text),
+            Command::Say { text, .. } | Command::Tp(text) | Command::Detach(text) => words.extend(text),
             Command::GroupChat { group, text } => {
                 words.push(group);
                 words.extend(text);
@@ -1051,6 +1052,25 @@ impl Command {
         }
         words
     }
+}
+
+/// The place of a `tp` of an action, in the form its words make with the
+/// types of their values.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TpPlace<'a> {
+    /// `tp LOCATION`: a value that is a `Location`.
+    Location(&'a Word),
+    /// `tp POSITION [REGION...]`: a value that is a `Vector`, and the
+    /// words of the region.
+    Position { at: &'a Word, region: &'a [Word] },
+    /// `tp X Y [Z] [REGION...]`: each coordinate written out or a value
+    /// that is a `float`, and the words of the region.
+    Coordinates {
+        x: &'a Word,
+        y: &'a Word,
+        z: Option<&'a Word>,
+        region: &'a [Word],
+    },
 }
 
 /// What a `sit` of an action sits on.
@@ -1129,8 +1149,7 @@ impl fmt::Display for Step {
                 }
             }
             Command::DialogIgnore(dialog) => write!(f, "dialog ignore {dialog}"),
-            Command::Tp { place, region } if region.is_empty() => write!(f, "tp {}", place.join(" ")),
-            Command::Tp { place, region } => write!(f, "tp {} {}", place.join(" "), words(region)),
+            Command::Tp(place) => write!(f, "tp {}", words(place)),
             Command::Sit(Seat::Object(object)) => write!(f, "sit {object}"),
             Command::Sit(Seat::Ground(ground)) => write!(f, "sit {ground}"),
             Command::Stand => f.write_str("stand"),
@@ -1569,6 +1588,15 @@ async fn firing(cx: rt::Cx<ForHandlers>) {
     let mut at = 0;
     loop {
         resolve(&cx, Some(at)).await;
+        // A `tp` waits for a teleport under way to end, whoever began it:
+        // handed over meanwhile, it would be refused while the avatar is
+        // between regions, or take the place of that teleport.
+        while cx
+            .with(move |lent| lent.handlers.waits_for_teleport(lent.index, at, lent.view))
+            .await
+        {
+            cx.later().await;
+        }
         let turn = cx.with(move |lent| lent.handlers.turn(lent.index, at, lent.view, lent.now)).await;
         let go_on = match turn {
             Turn::Over => return,
@@ -2213,33 +2241,132 @@ impl Handlers {
         Ok(Command::Pay { amount, to, description })
     }
 
-    /// Reads `tp X Y [Z] [REGION...]` of an action. The coordinates are
-    /// written out and read as the `tp` command reads them, so that a
-    /// mistake shows when the action is set; the first value ends them
-    /// and starts the region's name.
+    /// Reads `tp` of an action, and checks what can be known before the
+    /// types of its values are: that it has an argument, and, where the
+    /// first one is written out, that it is X and that what is written of
+    /// the coordinates is read as the `tp` command reads it. With a value
+    /// first, `enable` judges the rest (`Handlers::tp_place`).
     fn read_tp(rest: &[&str]) -> Result<Command, String> {
         let words = rest.iter().map(|word| Word::read(word)).collect::<Result<Vec<Word>, String>>()?;
-        if let Some(value) = words.iter().take(2).find(|word| !matches!(word, Word::Literal(_))) {
-            return Err(format!(
-                "`{value}` cannot be a coordinate: a coordinate is written out, as in `tp 128 128 25 REGION...`, and a \
-                 value can be the region's name only"
-            ));
+        match words.as_slice() {
+            [] => {
+                commands::parse_tp(&[])?;
+            }
+            [Word::Literal(_), Word::Literal(_), ..] | [Word::Literal(_)] => {
+                // The coordinates written out from the start, as the
+                // command reads them: the first value ends them.
+                let written: Vec<String> = rest
+                    .iter()
+                    .zip(&words)
+                    .take_while(|(_, word)| matches!(word, Word::Literal(_)))
+                    .map(|(text, _)| text.to_string())
+                    .collect();
+                commands::parse_tp(&written)?;
+            }
+            [Word::Literal(x), ..] => {
+                // Y is a value: X alone is checked, beside a number.
+                commands::parse_tp(&[x.clone(), "0".to_string()])?;
+            }
+            _ => {}
         }
-        let written: Vec<String> = rest
-            .iter()
-            .zip(&words)
-            .take_while(|(_, word)| matches!(word, Word::Literal(_)))
-            .map(|(text, _)| text.to_string())
-            .collect();
-        let read = commands::parse_tp(&written)?;
-        let place = match read.z {
-            Some(_) => 3,
-            None => 2,
+        Ok(Command::Tp(words))
+    }
+
+    /// The form the words of a `tp` make, read by the types of their
+    /// values: `ty` gives the type of a value in the handler. Refuses
+    /// words that make none, naming the value, its type and what is asked
+    /// for there.
+    fn tp_place<'a>(words: &'a [Word], ty: impl Fn(&Word) -> Result<Type, String>) -> Result<TpPlace<'a>, String> {
+        let Some((first, rest)) = words.split_first() else {
+            return Err(commands::parse_tp(&[]).err().unwrap_or_default());
         };
-        Ok(Command::Tp {
-            place: written[..place].to_vec(),
-            region: words[place..].to_vec(),
-        })
+        let first_ty = match first {
+            Word::Literal(_) => None,
+            value => Some(ty(value)?),
+        };
+        match first_ty {
+            Some(Type::Location) => {
+                if !rest.is_empty() {
+                    return Err(format!("a `Location` is the whole place of a `tp`: nothing follows `{first}`"));
+                }
+                return Ok(TpPlace::Location(first));
+            }
+            Some(Type::Vector) => {
+                Handlers::tp_region(rest, &ty)?;
+                return Ok(TpPlace::Position { at: first, region: rest });
+            }
+            Some(Type::Float) | None => {}
+            // A parameter without a type, and an `int`, stand where a
+            // coordinate would: what they need is the type `float`.
+            Some(found @ (Type::Any | Type::Int)) => Handlers::fits(first, found, Type::Float)?,
+            Some(found) => {
+                return Err(format!(
+                    "`{first}` is {}, and a place is asked for there: a `tp` starts with a `Location`, a `Vector`, or X \
+                     and Y as numbers or `float` values",
+                    a_type(found)
+                ))
+            }
+        }
+        // X and Y, written out or `float` values, then Z or the region.
+        let coordinate = |word: &Word| -> Result<String, String> {
+            match word {
+                Word::Literal(text) => Ok(text.clone()),
+                value => {
+                    Handlers::fits(value, ty(value)?, Type::Float)?;
+                    Ok("0".to_string())
+                }
+            }
+        };
+        let x = first;
+        let mut read = vec![coordinate(x)?];
+        let Some((y, rest)) = rest.split_first() else {
+            return Err(commands::parse_tp(&read).err().unwrap_or_default());
+        };
+        read.push(coordinate(y)?);
+        let z = match rest.first() {
+            Some(word @ Word::Literal(text)) if text.parse::<f32>().is_ok_and(f32::is_finite) => {
+                read.push(text.clone());
+                Some(word)
+            }
+            Some(Word::Literal(_)) | None => None,
+            Some(value) => match ty(value)? {
+                Type::Float => {
+                    read.push("0".to_string());
+                    Some(value)
+                }
+                Type::String => None,
+                found => {
+                    let name = match value {
+                        Word::Param { name, .. } if found == Type::Any => name,
+                        _ => {
+                            return Err(format!(
+                                "`{value}` is {}, and a `float`, the height, or a `string`, the region, is asked for \
+                                 there",
+                                a_type(found)
+                            ))
+                        }
+                    };
+                    return Err(format!(
+                        "the parameter `{name}` has no type, and a `float`, the height, or a `string`, the region, is \
+                         asked for there: `{name}` needs the type `float` or `string`"
+                    ));
+                }
+            },
+        };
+        // What is written of the coordinates, as the command reads it,
+        // with a number in the place of each value.
+        commands::parse_tp(&read)?;
+        let region = &rest[usize::from(z.is_some())..];
+        Handlers::tp_region(region, &ty)?;
+        Ok(TpPlace::Coordinates { x, y, z, region })
+    }
+
+    /// Checks the words of a `tp`'s region: each value is a `string`.
+    fn tp_region(region: &[Word], ty: impl Fn(&Word) -> Result<Type, String>) -> Result<(), String> {
+        for word in region.iter().filter(|word| !matches!(word, Word::Literal(_))) {
+            Handlers::fits(word, ty(word)?, Type::String)?;
+        }
+        Ok(())
     }
 
     /// Reads `sit OBJECT` or `sit ground` of an action: a UUID or
@@ -2708,10 +2835,8 @@ impl Handlers {
                         }
                     }
                 }
-                Command::Tp { region, .. } => {
-                    for word in region.iter().filter(|word| !matches!(word, Word::Literal(_))) {
-                        Handlers::fits(word, ty(word).map_err(fail)?, Type::String).map_err(fail)?;
-                    }
+                Command::Tp(words) => {
+                    Handlers::tp_place(words, ty).map_err(fail)?;
                 }
                 Command::Sit(Seat::Object(object)) if !matches!(object, Word::Literal(_)) => {
                     Handlers::fits(object, ty(object).map_err(fail)?, Type::Object).map_err(fail)?;
@@ -3932,6 +4057,26 @@ impl Handlers {
         self.lookup_line(index, &need, &kept);
     }
 
+    /// Whether the `at`-th command of the firing at `index` is a `tp`
+    /// that waits for a teleport under way to end. While it waits, the
+    /// firing is one that `disable` ends at once, as in a `sleep`.
+    fn waits_for_teleport(&mut self, index: usize, at: usize, view: &dyn View) -> bool {
+        let handler = &mut self.list[index];
+        let is_tp = matches!(
+            handler.action.get(at),
+            Some(Step {
+                command: Command::Tp(_),
+                ..
+            })
+        );
+        let Some(firing) = handler.firing.as_mut() else {
+            return false;
+        };
+        let waits = is_tp && view.teleporting();
+        firing.sleeping = waits;
+        waits
+    }
+
     /// The `at`-th command of the action of the firing at `index`, as
     /// far as it gets here: one for the bot is put where `next` takes it,
     /// and the firing waits for its answer.
@@ -4356,30 +4501,88 @@ impl Handlers {
                     flight,
                 )
             }
-            Command::Tp { place, region } => {
-                // The words of the region joined into one name, as the
-                // `tp` command joins them.
-                let mut parts = Vec::new();
-                for word in region {
-                    match word.get(&values, &handler.params) {
-                        Value::Text(part) => parts.push(part),
-                        _ => return self.give_up(index, &absent(word)),
+            Command::Tp(words) => {
+                // The form, as `enable` read it: the event and the
+                // parameters have not changed since.
+                let place = match Handlers::tp_place(words, |word| word.ty(handler.event, &handler.params)) {
+                    Ok(place) => place,
+                    Err(reason) => return self.give_up(index, &reason),
+                };
+                // A number as the text that reads back as it, and a
+                // field of a record by its name.
+                let number = |value: Value| match value {
+                    Value::Float(number) => Some(number.to_string()),
+                    _ => None,
+                };
+                let field = |value: &Value, name: &str| value.at(&[name.to_string()]);
+                let xyz =
+                    |value: &Value| -> Option<Vec<String>> { ["x", "y", "z"].iter().map(|name| number(field(value, name))).collect() };
+                // The words of a region joined into one name, as the `tp`
+                // command joins them; the first absent value, if any.
+                let joined = |region: &[Word]| -> Result<String, String> {
+                    let mut parts = Vec::new();
+                    for word in region {
+                        match word.get(&values, &handler.params) {
+                            Value::Text(part) => parts.push(part),
+                            _ => return Err(absent(word)),
+                        }
                     }
-                }
-                let region = parts.join(" ");
-                let mut args = place.clone();
-                if !region.trim().is_empty() {
-                    // Without a written height, the one the avatar has, as
-                    // the command itself would take: a region whose name
-                    // reads like a number is never read as the height.
-                    // Without a state the command answers that the avatar
-                    // is not in a region.
-                    let height = view.state().and_then(|state| state.position).map(|position| position[2]);
-                    if let (2, Some(height)) = (place.len(), height) {
-                        args.push(height.to_string());
+                    Ok(parts.join(" "))
+                };
+                let args = match place {
+                    TpPlace::Location(word) => {
+                        let value = word.get(&values, &handler.params);
+                        match (xyz(&value), field(&value, "region")) {
+                            (Some(mut args), Value::Text(region)) => {
+                                args.push(region);
+                                args
+                            }
+                            _ => return self.give_up(index, &absent(word)),
+                        }
                     }
-                    args.push(region);
-                }
+                    TpPlace::Position { at, region } => {
+                        let Some(mut args) = xyz(&at.get(&values, &handler.params)) else {
+                            return self.give_up(index, &absent(at));
+                        };
+                        let region = match joined(region) {
+                            Ok(region) => region,
+                            Err(why) => return self.give_up(index, &why),
+                        };
+                        if !region.trim().is_empty() {
+                            args.push(region);
+                        }
+                        args
+                    }
+                    TpPlace::Coordinates { x, y, z, region } => {
+                        let mut args = Vec::new();
+                        for word in [Some(x), Some(y), z].into_iter().flatten() {
+                            match word {
+                                Word::Literal(text) => args.push(text.clone()),
+                                value => match number(value.get(&values, &handler.params)) {
+                                    Some(text) => args.push(text),
+                                    None => return self.give_up(index, &absent(value)),
+                                },
+                            }
+                        }
+                        let region = match joined(region) {
+                            Ok(region) => region,
+                            Err(why) => return self.give_up(index, &why),
+                        };
+                        if !region.trim().is_empty() {
+                            // Without a height, the one the avatar has, as
+                            // the command itself would take: a region whose
+                            // name reads like a number is never read as the
+                            // height. Without a state the command answers
+                            // that the avatar is not in a region.
+                            let height = view.state().and_then(|state| state.position).map(|position| position[2]);
+                            if let (None, Some(height)) = (z, height) {
+                                args.push(height.to_string());
+                            }
+                            args.push(region);
+                        }
+                        args
+                    }
+                };
                 let described = format!("tp {}", args.join(" "));
                 self.fly(index, Request::Tp(args), view, |answer| Flight {
                     answer,

@@ -3925,3 +3925,58 @@ is handed every state while the scripted one is handed its pace, is
 driven by the bot tests of `bot_tests/pace.rs`, and a handler for
 `state` with a `pause` by the unit tests of `scripted/tests/pace.rs`.
 Nothing of this has been tried on Second Life.
+
+## A teleport to a value
+
+Run on 2026-12-08 after the place of an action's `tp` could be a value
+(`add-tp-to-values`): `tp LOCATION`, `tp POSITION [REGION...]` and `tp X
+Y [Z] [REGION...]` with `float` values among the coordinates, the form
+picked by the type of the first argument and checked by `enable`; and a
+`tp` that waits for a teleport under way. The debug build was used on a
+simulator started fresh on a pipe, with `Rig Owner` as the second avatar
+through `listen.py`, which sends the bot an instant message. `ctl` is
+`rslbot ctl` on the run's own socket. The config is `login_url`, `user`,
+`password`, `region = "Target"`, `position = [128.0, 128.0, 25.0]` and
+`socket = true`; `persist` is off, so the bot starts in manual mode with
+`Target/128/128/25` held, and `ctl home` makes it hold that place. The
+startup script makes, before the login, `keep` (`placement`, `$ev.mode
+== manual`, `tp $ev.location`); `back` (`state`, `$ev.old.region ==
+Target` and `$ev.state.region != Target`, `tp $ev.old.position
+$ev.old.region`); `floor` (`im:avatar`, the `float` parameters `x`, `y`
+and `z` as 100, 120 and 30, `tp $params.x $params.y $params.z`); `named`
+(`im:avatar`, the `string` parameter `place` as `Home`, `tp 128 128
+$params.place`); and `first` (`state`, `$ev.old is null`, `tp
+$ev.old.position`), of which only `first` is enabled; each of the others
+is enabled with `ctl` for its row only. Where the avatar is, is read with
+`ctl status`.
+
+The first run, without the wait, found item 897 failing: `keep` acted and
+handed over `tp 128 128 25 Target`, which was refused with `the avatar is
+not connected to a region`, the `placement` event of the operator's `tp`
+coming as that teleport begins. With `sleep 12s` before its `tp` the same
+handler brought the avatar back. The change then made a `tp` wait for a
+teleport under way (`View::teleporting`), and every row below was run
+again on that build.
+
+| # | Inject | Expected | Result (2026-12-08, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 895 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-tp-to-values --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 3061 tests in the default build (3029 before, 32 new: 23 in `scripted/tests/movement.rs`, besides "A location in a teleport", which moved there from `moved.rs` and now expects success, and the test that takes the place of the one that refused a value among the coordinates; 8 in `bot_tests/movement.rs`; 1 in `commands.rs` for `teleporting`); 108, 126 and 126 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy`; the change is valid |
+| 896 | The bot started with the startup script above | The login gives `first` up with its line, and no teleport | Pass: `handler first: acting on state` and ``handler first: gave up on state: `$ev.old.position` is absent`` in the second of `connected, in region "Target"`, and no `teleporting` after it; on both runs |
+| 897 | `ctl home`; `keep` enabled; `ctl tp 128 128 25 Home`; `ctl status` 15 seconds later | The avatar ends at 128, 128, 25 in `Target` | Pass on the build with the wait: `handler keep: acting on placement` in the second of `control: teleporting to "Home"`, then `connected, in region "Home"` and `handler: teleporting to "Target" at 128, 128, 25` in that second, and `connected, in region "Target"` four seconds later; `ctl status` gave `Target`, 128, 128, 27.35 (the ground), `mode: manual`. No refusal |
+| 898 | `back` enabled; `ctl tp 100 120 25 Target`; `ctl tp 128 128 25 Home` six seconds later | The avatar ends near 100, 120 in `Target`; `back` has acted once | Pass: `handler back: acting on state` a second after `control: teleporting to "Home"`, and `handler: teleporting to "Target" at 100, 120, 17.56`, the height where the first teleport had landed it; `ctl status` gave `Target`, 100, 120, 17.55. `back` acted once, not on the event of the teleport to `Target` before, nor on that of its own arrival |
+| 899 | `floor` enabled; `listen.py 45 im=10,30 text=up`; `ctl handler floor param set z 250` between the two messages; `ctl status` a second after each firing | 100, 120, 30, then 100, 120, 250 | Pass: `handler: teleporting to "Target" at 100, 120, 30`, and 25.51 a second later, falling; after `handler floor: z = 250`, `handler: teleporting to "Target" at 100, 120, 250`, and 246.97 a second later. A parameter's value is set while the handler is enabled |
+| 900 | `named` enabled, the avatar landed at 100, 120, 17.55; `listen.py 25 im=10 text=go` | The avatar goes to `Home` at the height it had | Pass: `handler: teleporting to "Home" at 128, 128, 17.55`; `ctl status` gave `Home`, 128, 128, 26.03, the ground there |
+| 901 | `ctl handler keep action tp '$ev.location' Home` and `ctl handler keep enable`; `who` for `im:avatar` with `tp '$ev.sender'`, enabled; `floor` made again with `x` of the type `int`, enabled | The action is set; each `enable` refused with its error | Pass: `handler keep: action: tp $ev.location Home`, then, each with status 1, ``rslbot: the action of `keep`: `tp $ev.location Home`: a `Location` is the whole place of a `tp`: nothing follows `$ev.location` ``, ``rslbot: the action of `who`: `tp $ev.sender`: `$ev.sender` is an `Avatar`, and a place is asked for there: a `tp` starts with a `Location`, a `Vector`, or X and Y as numbers or `float` values`` and ``rslbot: the action of `floor`: `tp $params.x $params.y $params.z`: `$params.x` is an `int`, and a `float` is asked for there`` |
+
+Not covered on this rig: a placement with nothing held, as the config
+names a region and the bot holds it from the start, which the unit test
+`nowhere_to_go` drives; a position the simulator would not take, as
+OpenSim keeps the avatar above its ground and a `state` event therefore
+never carries a negative height here, which the unit test
+`a_coordinate_the_command_refuses` and the bot test
+`a_position_below_the_ground_is_refused_by_the_command` drive; and a
+seat the simulator has not placed, whose state has no `position`, as
+OpenSim places the seat in the same message that seats the avatar. A
+`tp` that waits for a teleport that fails is driven by the bot test
+`a_teleport_under_way_is_waited_for_until_it_fails`. Nothing of this has
+been tried on Second Life.

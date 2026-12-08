@@ -18,7 +18,7 @@ The types of the values of an action are known when the handler is enabled, not 
 
 - `tp $ev.location`, `tp $ev.old.position $ev.old.region` and `tp $params.x $params.y 25 Home`.
 - Every action that is accepted today is read as it was.
-- No change to the `tp` command, to `Request::Tp` or to anything in `russel-core`.
+- No change to the `tp` command or to `Request::Tp`; in `russel-core` only `View::teleporting`, which says whether a teleport is under way (see "A `tp` waits for a teleport under way").
 
 **Non-Goals:**
 
@@ -98,6 +98,16 @@ The command answers for the numbers. `parse_tp` refuses a negative coordinate an
 
 The line of a refused or failed command names the place as it was handed over, `tp 100 120 25 Target`, as it does today for a region from a value.
 
+### A `tp` waits for a teleport under way
+
+The rig (task 3.2) showed `keep` refused: `handler keep: tp 128 128 25 Target refused: the avatar is not connected to a region`. The `placement` event of the operator's `tp` fires as that teleport begins, and a `tp` handed to the bot while the avatar is between regions is refused. On a session that is still in a region it would instead supersede the teleport under way, as the stand-in for the grid showed. With `sleep 12s` before the `tp` the same handler brought the avatar back, so the timing is the whole cause.
+
+A firing that comes to a `tp` while a teleport is under way waits until that teleport has ended, arrived or failed, and then hands its `tp` to the bot. A teleport is under way while the bot's slot for one is taken: by the operator's `tp`, a `tplm`, an accepted offer, RLV, or a handler's own spawned `tp`. The bot ends it on the arrival, on a failure, after 60 seconds without an answer, and with the session, so the wait has an end. The handlers read it through a new method of the view, `View::teleporting`; `Request::Tp`, `parse_tp` and the `tp` command are not changed.
+
+The place is read once the wait is over, so a `tp` without Z and with a region takes the height the avatar has in the region it arrived in. The wait writes no line and holds back no event: the events of the teleport it waits for are the operator's, or another handler's, and are handed on as they would be.
+
+Only `tp` waits. `tplm`, `sit`, `stand`, `home` and `requesttp` are handed over as before; the same wait for them is a later change.
+
 ### Everything else about the three types stays
 
 `AvatarState` stays refused as an argument everywhere, `tp $ev.old` among it, with the error that names the type. A `Location` and a `Vector` are refused in every argument but the first of a `tp`, a `float` in every argument but a coordinate of one: the checks of the other commands are not touched, and `fits` goes on refusing them there. None of them is text: `im "Rig Owner" $ev.location` stays refused.
@@ -117,5 +127,7 @@ A handler for `moved` is refused `tp` whatever its place, by the check that is t
 None. No action that is accepted today is read differently.
 
 ## Open Questions
+
+- Whether `tplm`, `sit`, `stand`, `home` and `requesttp` of an action should wait for a teleport under way too.
 
 - Whether an `int` should fit a coordinate after all. It is refused here, as an `int` against a `float` is in a test.

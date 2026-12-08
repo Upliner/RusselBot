@@ -290,6 +290,9 @@ struct Counting {
 }
 
 impl View for Counting {
+    fn teleporting(&self) -> bool {
+        self.sight.teleporting()
+    }
     fn state(&self) -> Option<&events::AvatarState> {
         self.sight.state()
     }

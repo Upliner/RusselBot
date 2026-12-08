@@ -2905,6 +2905,13 @@ impl Commands {
         origin
     }
 
+    /// Whether a teleport is under way: one that a command, an accepted
+    /// offer or RLV began has not arrived, failed, run out of time or
+    /// ended with the session.
+    pub fn teleporting(&self) -> bool {
+        self.teleport.mark().is_some()
+    }
+
     /// A teleport ended with the avatar in `region`.
     pub fn arrived(&mut self, region: &str) {
         self.teleport.send(TeleportEnd::Arrived(region.to_string()));
@@ -5679,6 +5686,32 @@ mod tests {
         assert_eq!(ok(&rig.command(Request::Stand)), None);
         assert!(error(&second).contains("stand"));
         rig.commands.seated(jane());
+    }
+
+    #[test]
+    fn a_teleport_is_under_way_until_it_arrives_fails_or_the_session_ends() {
+        let mut rig = Rig::new();
+        take_refusals();
+        assert!(!rig.commands.teleporting());
+        let tp = |rig: &mut Rig| rig.command(Request::Tp(Rig::words(&["128", "128", "25", "Elsewhere"])));
+        let answer = tp(&mut rig);
+        assert!(rig.commands.teleporting());
+        rig.commands.arrived("Elsewhere");
+        assert!(!rig.commands.teleporting());
+        assert_eq!(ok(&answer), Some("arrived in Elsewhere".to_string()));
+        let answer = tp(&mut rig);
+        assert!(rig.commands.teleporting());
+        rig.commands.teleport_failed("no answer within 60 s");
+        assert!(!rig.commands.teleporting());
+        assert_eq!(error(&answer), "no answer within 60 s");
+        let answer = tp(&mut rig);
+        rig.commands.session_lost();
+        assert!(!rig.commands.teleporting());
+        assert_eq!(error(&answer), "the session was lost");
+        // A refused one is never under way.
+        assert!(error(&rig.command(Request::Tp(Rig::words(&["north", "1"])))).contains("`x`"));
+        assert!(!rig.commands.teleporting());
+        take_refusals();
     }
 
     #[test]

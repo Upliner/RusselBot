@@ -3661,13 +3661,18 @@ Lagoon`, and `high` answers only above a height of 100 metres.
   `teleport:arrived`, `region:entered` or
   [`state`](#the-avatars-state-as-an-event) can.
 * A state and a position are read through their fields. Neither is
-  compared as a whole, stands in a pause key or fits an argument:
+  compared as a whole or stands in a pause key:
   `$me.state.position == $me.state.raw` is refused naming `Vector`, and
   `pause key $me.state` naming `AvatarState`, where `pause key
-  $me.state.region` is taken. `is null` and `is not null` test either.
-* A `float` stands in a test and in a pause key, and fits no argument of a
-  command yet: `im $ev.sender $me.state.position.z` is refused naming
-  `float` and `string`.
+  $me.state.region` is taken. `is null` and `is not null` test either. A
+  position is the place of a `tp` in an action, see [Movement in an
+  action](#movement-in-an-action), and fits no other argument: `sit
+  $ev.old.position` is refused naming `Vector` and `Object`. A state fits
+  none.
+* A `float` stands in a test, in a pause key and as a coordinate of a
+  `tp` in an action, and fits no other argument of a command: `im
+  $ev.sender $me.state.position.z` is refused naming `float` and
+  `string`.
 * `$me.state.seat` is an `Object` as any other: `touch $me.state.seat`
   clicks it, and a firing while the avatar stands is given up, since there
   is no seat. Its `owner` is lazy and looked up by the seat's UUID, so
@@ -4229,7 +4234,7 @@ An action may use:
 | `accept $ev`, `decline $ev` | In a handler for a `request` event: accepts or declines the request the event tells of. See [Requests](#requests) |
 | `pay AMOUNT avatar AVATAR [-d DESCRIPTION...]`, `pay AMOUNT object OBJECT` | Pays as `rslbot ctl pay` does, when `payments.perms` lists `handler`. See [Pay in an action](#pay-in-an-action) |
 | `dialog answer $ev LABEL [INDEX]`, `dialog ignore $ev` | In a handler for a `dialog` event: answers or ignores the dialog the event tells of. See [Dialogs](#dialogs) |
-| `tp X Y [Z] [REGION...]`, `sit OBJECT`, `sit ground`, `stand`, `home` | Moves the avatar as the command of that name does, and waits for where it ends up. See [Movement in an action](#movement-in-an-action) |
+| `tp LOCATION`, `tp POSITION [REGION...]`, `tp X Y [Z] [REGION...]`, `sit OBJECT`, `sit ground`, `stand`, `home` | Moves the avatar as the command of that name does, and waits for where it ends up. See [Movement in an action](#movement-in-an-action) |
 | `tplm`, `requesttp`, `sendtp`, `addfriend`, `group invite`, `touch` | Teleports by a landmark, asks for or offers a teleport, offers friendship, invites into a group, or clicks an object, as the command of that name does. See [More commands in an action](#more-commands-in-an-action) |
 | `attach`, `wear`, `detach`, `anim play`, `anim stop`, `sound` | Changes what the avatar wears, plays or stops an animation, or plays a sound, as the command of that name does. See [More commands in an action](#more-commands-in-an-action) |
 | `sleep DURATION` | Lets the time pass before the next command: written out, `3s` or `1h30m`, or a value of the type `duration`, such as `$params.delay`. See [Sleep and spawn in an action](#sleep-and-spawn-in-an-action) |
@@ -5140,9 +5145,67 @@ put](#moving-and-staying-put) and [Holding a place](#holding-a-place):
 
 | Command | In an action |
 |---|---|
-| `tp X Y [Z] [REGION...]` | X, Y and Z are written out, and read as `rslbot ctl tp` reads them: `tp north 128` is refused when the action is set. A value is never a coordinate. The region is the words after them, each written out or a `string` value, joined with single spaces: `tp 128 128 25 $params.place`. Without a region the avatar stays in the one it is in. A region without Z is reached at the height the avatar has, so that a region named `25` is never taken for a height |
+| `tp LOCATION` | A value of the type `Location`, such as `$ev.location` of `placement`: the region and the position. It is the whole place, and nothing follows it |
+| `tp POSITION [REGION...]` | A value of the type `Vector`, such as `$ev.old.position` of `state`, as X, Y and Z, then the region |
+| `tp X Y [Z] [REGION...]` | X and Y each written out, and read as `rslbot ctl tp` reads them, or a value of the type `float`, such as `$params.x`. The third argument is Z when it is a number written out or a `float` value, and starts the region's name otherwise, a `string` value among it. A region without Z is reached at the height the avatar has |
 | `sit OBJECT`, `sit ground` | The object is a UUID written out or a value of the type `Object`, such as `$ev.sender` of `im:object`. A name, and a `uuid` value such as `$ev.object` of `sit:seated`, are refused. An object that does not say its UUID gives the firing up |
 | `stand`, `home` | Take no argument |
+
+**The first argument of a `tp` picks its form, by its type.** In each
+form the region is the words after the position, each written out or a
+`string` value, joined with single spaces: `tp 128 128 25 $params.place`,
+`tp $ev.old.position $ev.old.region`. Without a region the avatar stays
+in the one it is in. The value after X and Y is read by its type, never
+by what it holds: with `place` a `float` of `25`, `tp 128 128
+$params.place` goes to the height 25 in the region the avatar is in; with
+`place` a `string` of `25`, to the region named `25` at the height the
+avatar has.
+
+What is written out is checked when the action is set, where X is
+written out: `tp north 128`, `tp 128` and `tp` are refused there with the
+error `rslbot ctl tp` gives. The types of the values are known when the
+handler is enabled, and `enable` checks them: it refuses a `tp` whose
+values make none of the three forms, naming the value, its type and what
+is asked for there.
+
+```
+$ rslbot ctl handler keep action tp '$ev.location' Home
+handler keep: action: tp $ev.location Home
+$ rslbot ctl handler keep enable
+rslbot: the action of `keep`: `tp $ev.location Home`: a `Location` is the whole place of a `tp`: nothing follows `$ev.location`
+```
+
+An `int` is no coordinate: `tp $params.x 128 25` with `x` of the type
+`int` is refused with `` `$params.x` is an `int`, and a `float` is asked
+for there ``. `tp $ev.sender` in a handler for `im:avatar` is refused
+with `` `$ev.sender` is an `Avatar`, and a place is asked for there: a
+`tp` starts with a `Location`, a `Vector`, or X and Y as numbers or
+`float` values ``, and `tp $ev.old`, a whole state, naming
+`AvatarState`.
+
+`position` of a state is the place in the region; `raw` is not: on a
+seat it is relative to the seat, and `tp $me.state.raw` would go to that
+place read as a place in the region. Take `position`.
+
+A value that is absent gives the firing up, as everywhere:
+`$ev.location` while the bot holds no place, `$ev.old.position` on the
+event of a login, which has no old state, and on a seat the simulator has
+not placed. The log names the handler and the value: `` handler first:
+gave up on state: `$ev.old.position` is absent ``. The numbers are
+handed to the `tp` command as the values have them, and it answers for
+them as it does for the same numbers written out: a position below the
+ground fails the action with its error, `` handler step: tp 128 128 -3
+refused: `z` must be a number that is not negative, not "-3" ``.
+
+**A `tp` waits for a teleport under way.** When a firing comes to a
+`tp` while the avatar is being teleported, by your `tp`, another
+handler's, an accepted offer or RLV, it waits until that teleport has
+arrived or failed, 60 seconds at most, and then hands its own over; the
+place, and the height of a `tp` without Z, are read then. A `placement`
+event of your `tp` comes as that teleport begins, so `keep` below takes
+the avatar back once it has arrived. The wait writes no line, and
+`disable` ends it. `tplm`, `sit`, `stand`, `home` and `requesttp` do not
+wait.
 
 The next command of the action waits for where the avatar ends up:
 after a `tp` until it has arrived or the teleport has failed, 60 seconds
@@ -5213,6 +5276,38 @@ handler leave action tp 128 128 25 Home
 handler leave enable
 '''
 ```
+
+This one takes the avatar to the place the bot holds whenever something
+puts the bot in manual mode, your own `tp` among it:
+
+```toml
+startup = '''
+handler keep event placement
+handler keep filter add $ev.mode == manual
+handler keep action tp $ev.location
+handler keep enable
+'''
+```
+
+This one takes it back to where it stood in `Target` whenever it leaves
+the region:
+
+```toml
+startup = '''
+handler back event state
+handler back filter add $ev.old.region == Target
+handler back filter add $ev.state.region != Target
+handler back action tp $ev.old.position $ev.old.region
+handler back enable
+'''
+```
+
+**Test a handler that goes back to an old state against a written
+region.** With `$ev.state.region != $ev.old.region` in place of the two
+tests, `back` would act on the event of its own teleport too, since that
+changes the region again, and send the avatar back where it was before
+it. Written out as above, the event of its arrival in `Target` does not
+pass the second test.
 
 And this one sits on the sofa whenever the avatar arrives in `Home`:
 
@@ -5285,8 +5380,10 @@ and `z`, each a `float`, metres east, north and up. It is read through
 its fields, as a `Vector` is: `$ev.location == Home/128/128/25` is
 refused naming `Location`, and so is `pause key $ev.location`, where
 `$ev.location.region == Home` and `pause key $ev.location.region` are
-taken. It fits no argument: `tp $ev.location` is refused, since a
-coordinate is written out. `is null` and `is not null` test it.
+taken. It is the whole place of a `tp` in an action, `tp $ev.location`
+(see [Movement in an action](#movement-in-an-action)), and fits no other
+argument: `im "Rig Owner" $ev.location` is refused naming `Location` and
+`string`. `is null` and `is not null` test it.
 
 ```toml
 startup = '''

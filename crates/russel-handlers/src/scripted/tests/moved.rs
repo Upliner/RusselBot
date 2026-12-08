@@ -457,15 +457,6 @@ fn a_location_as_a_whole() {
 }
 
 #[test]
-fn a_location_in_a_teleport() {
-    // Scenario "A location in a teleport".
-    let mut rig = Rig::new();
-    rig.ok("keep event placement");
-    let reason = rig.err("keep action tp $ev.location");
-    assert!(reason.contains("a coordinate is written out"), "{reason}");
-}
-
-#[test]
 fn a_location_is_no_pause_key() {
     let mut rig = Rig::new();
     rig.set(&[

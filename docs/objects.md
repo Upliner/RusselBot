@@ -91,15 +91,18 @@ Built:
   (`events::AvatarState`), and as types a filter knows, which
   `$me.state` is, and `$ev.state` and `$ev.old` of a handler for `state`
   (`add-state-handlers`). Neither an `AvatarState` nor a `Vector` is compared as
-  a whole, stands in a pause key or fits an argument: they are read
-  through their fields, and `is null` tests them. `$me.state.seat` is an
+  a whole or stands in a pause key: they are read through their fields,
+  and `is null` tests them. A `Vector` is the position of a `tp` in an
+  action and fits no other argument; an `AvatarState` fits none
+  (`add-tp-to-values`). `$me.state.seat` is an
   `Object` as any other, whose `owner` is looked up by its UUID.
 - `Location`, with `region` and `x`, `y` and `z`, as `to` of `moved:tp`
   and `location` of `placement` carry it: as typed values for a handler
   written in Rust (`surroundings::Location`), and as a type a filter
   knows, read through its fields as a `Vector` is. It is not compared as
-  a whole, stands in no pause key and fits no argument, and `is null`
-  tests it. It is shown as `Region/X/Y/Z`.
+  a whole and stands in no pause key, and `is null` tests it. It is the
+  whole place of a `tp` in an action and fits no other argument
+  (`add-tp-to-values`). It is shown as `Region/X/Y/Z`.
 - The held placement as the `placement` event carries it (see "The held
   placement"): `mode`, a `PlacementMode`; `location`, a `Location`; and
   the held sit state as two fields, `sit`, a `HeldSit`, and `seat`, a
@@ -151,7 +154,8 @@ handler parameter or as an argument of a command; the other enums; casts;
 value; `state` and `online` of an
 `Avatar` other than `$me`, an element of `$nearby.avatars` among them; `placement` and
 `distance` of an `Object`, with the enum `Placement`; a `Location` as an
-argument of a command; the held placement as a type; a `Dialog` written
+argument of a command but the place of a `tp`, and a `Location` written
+out; the held placement as a type; a `Dialog` written
 out, by its number or otherwise.
 
 The types follow what the bot already keeps, not the handler examples of
@@ -712,7 +716,9 @@ Where an avatar is and how it sits. Built for the bot's own avatar, as
 the `state` event carries it (see `docs/events.md`, "`state`: where the
 avatar is and how it sits"), and as a type a filter knows: `$me.state`,
 and `$ev.state` and `$ev.old` in a handler for `state`. It is read through
-its fields: not compared as a whole, in no pause key and no argument.
+its fields: not compared as a whole, in no pause key and no argument,
+the place of a `tp` among them: `tp $ev.old` is refused naming
+`AvatarState`, where `tp $ev.old.position $ev.old.region` is taken.
 
 | Field | Type | Notes |
 |---|---|---|
@@ -741,8 +747,10 @@ Three numbers: a position in a region, or a place relative to a seat.
 
 In the code: `messages::Vector3`. A `Location` is a `Vector` with the
 region it is in. A type a filter knows, read through its fields: not
-compared as a whole, in no pause key and no argument. It is shown as
-`X, Y, Z`.
+compared as a whole and in no pause key. It is the position of a `tp` in
+an action, `tp $ev.old.position $ev.old.region`, and no other argument.
+`position` of an `AvatarState` is a place in the region; `raw` on a seat
+is not. It is shown as `X, Y, Z`.
 
 ### Object
 
@@ -821,8 +829,9 @@ form `persist` takes.
 Built: `to` of a `moved:tp` event and `location` of a `placement` event
 are such values, for handlers written in Rust and for a filter. Flat, as
 the table has it: `$ev.to.z`, not a `Vector` under a field. A type a
-filter knows, read through its fields: not compared as a whole, in no
-pause key and no argument. `region` is the name as the command or the
+filter knows, read through its fields: not compared as a whole and in no
+pause key. It is the whole place of a `tp` in an action, `tp
+$ev.location`, and no other argument. `region` is the name as the command or the
 config wrote it, which can differ in letter case from the one the
 simulator gives in `$me.state.region`: `$ev.to.region.lower() ==
 $me.state.region.lower()` compares the two without regard to it.
@@ -1036,17 +1045,22 @@ Decided for the `moved` and `placement` events
   UUID written out or with `$me.state.seat.uuid`. An `Object` made from
   a UUID alone would have an empty `name`, which reads as a name the
   simulator gave.
-- **A `Location` fits no argument**: not the place of a `tp`, and no
-  text in a message. A coordinate of `tp` as a value waits with the
-  `float` as an argument.
+- **A `Location` is the whole place of a `tp`, and fits no other
+  argument** (`add-tp-to-values`): `tp $ev.location`, with nothing after
+  it, since a second region would have to win or lose silently. It is no
+  text in a message, and it is not written out.
 
 Decided for `float` (`add-me-state`):
 
 - **A `float` is compared exactly**, with no margin, as the `state` event
   compares positions. `==` on a position rarely holds; a handler
   compares one with `<` and `>`. A margin is for a later change.
-- **A `float` fits no argument of a command**, a coordinate of `tp` among
-  them, and is no text in a message until there are casts.
+- **A `float` is a coordinate of a `tp`, and fits no other argument of a
+  command** (`add-tp-to-values`): X, Y and Z of `tp X Y [Z]
+  [REGION...]`, where the third argument is Z when it is a `float` and
+  starts the region when it is a `string`. It is no text in a message
+  until there are casts. An `int` is no coordinate, as it is not
+  compared with a `float`.
 - **A `float` is no type of a list**: `in` over numbers compared exactly
   is of no use.
 - **An `int` is not compared with a `float`**, as an `amount` is not with

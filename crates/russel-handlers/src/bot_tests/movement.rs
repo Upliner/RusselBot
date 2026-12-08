@@ -5,8 +5,8 @@
 //! stands it up or sends it back. What the simulator tells comes as
 //! session events and as the avatar's surroundings.
 
-use super::{acted, jane_id, janes};
-use russel_core::bot::testing::{asked, collar, hear, looks, ok, says, send, serve, Around};
+use super::{acted, handling, jane_id, janes};
+use russel_core::bot::testing::{asked, collar, hear, looks, ok, pass, says, send, serve, Around};
 use russel_core::bot::Bot;
 use russel_core::commands::testing::{Call, FakeGrid};
 use russel_core::config::testing::{full, rlv_on, script, OBJECT, PERSIST_CFG};
@@ -16,7 +16,7 @@ use russel_core::handler::testing::{recording, Recording};
 use russel_core::handler::View;
 use russel_protocol::session::{self, SessionEvent};
 use russel_protocol::udp::messages::Vector3;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 /// Where the avatar stands after it arrived somewhere.
@@ -517,4 +517,206 @@ fn the_readmes_sofa_seats_the_avatar_on_arrival() {
     asked(&mut bot);
     teleported(&mut bot, "Club");
     assert_eq!(asked(&mut bot), []);
+}
+
+// ---------------------------------------------------- a teleport to a value
+
+/// The avatar stands at `position` in `region`, where it already was.
+fn stands_at(bot: &mut Bot, region: &str, position: Vector3) {
+    looks(bot, Some(Around::standing(region, position)));
+}
+
+/// A pass of the main loop `seconds` after `start`, past the pace of a
+/// handler for `state`.
+fn after(bot: &mut Bot, start: Instant, seconds: u64) {
+    pass(bot, start + Duration::from_secs(seconds));
+}
+
+#[test]
+fn the_held_location_after_the_operators_teleport() {
+    // Scenario "The held location" of "The place of an action's
+    // teleport".
+    let script = [
+        "handler keep event placement",
+        "handler keep filter add $ev.mode == manual",
+        "handler keep action tp $ev.location",
+        "handler keep enable",
+    ];
+    let mut bot = seated(&lines(&script, &[]));
+    operator_tp(&mut bot, "Home");
+    assert_eq!(mode(&mut bot), "manual");
+    assert_eq!(acted(&mut bot), ["keep on placement"]);
+    // The `placement` event comes as the operator's teleport begins:
+    // `keep` waits for it to end.
+    assert_eq!(asked(&mut bot), [teleport("Home", HERE)]);
+    teleported(&mut bot, "Home");
+    assert_eq!(asked(&mut bot), [teleport("Target", HERE)]);
+    teleported(&mut bot, "Target");
+    assert_eq!(refusals(&mut bot), [] as [String; 0]);
+    assert_eq!(acted(&mut bot), [] as [String; 0]);
+}
+
+/// `go` takes the avatar to 100, 120, 25 in `Target` when Jane asks.
+const GO: [&str; 3] = [
+    "handler go event im:avatar",
+    "handler go action tp 100 120 25 Target",
+    "handler go enable",
+];
+
+#[test]
+fn a_teleport_under_way_is_waited_for_until_it_arrives() {
+    // Scenario "A teleport under way", the arrival.
+    let mut bot = seated(&lines(&GO, &[]));
+    operator_tp(&mut bot, "Home");
+    assert_eq!(asked(&mut bot), [teleport("Home", HERE)]);
+    hear(&mut bot, janes("go"));
+    assert_eq!(asked(&mut bot), []);
+    teleported(&mut bot, "Home");
+    assert_eq!(asked(&mut bot), [teleport("Target", [100.0, 120.0, 25.0])]);
+    // No line of `go` but the one of the firing while it waited.
+    let lines = bot.take_handler_lines();
+    let own: Vec<&String> = lines.iter().filter(|line| line.starts_with("handler go:")).collect();
+    assert_eq!(own, ["handler go: acting on im:avatar"]);
+}
+
+#[test]
+fn a_teleport_under_way_is_waited_for_until_it_fails() {
+    // Scenario "A teleport under way", the failure.
+    let mut bot = seated(&lines(&GO, &[]));
+    operator_tp(&mut bot, "Club");
+    assert_eq!(asked(&mut bot), [teleport("Club", HERE)]);
+    hear(&mut bot, janes("go"));
+    assert_eq!(asked(&mut bot), []);
+    hear(&mut bot, SessionEvent::TeleportFailed("region \"Club\" not found".to_string()));
+    assert_eq!(asked(&mut bot), [teleport("Target", [100.0, 120.0, 25.0])]);
+    assert_eq!(acted(&mut bot), ["go on im:avatar"]);
+}
+
+#[test]
+fn back_where_it_was_and_not_after_its_own_teleport() {
+    // Scenario "Back where it was".
+    let mut bot = handling(
+        full(),
+        "handler back event state\n\
+         handler back filter add $ev.old.region == Target\n\
+         handler back filter add $ev.state.region != Target\n\
+         handler back action tp $ev.old.position $ev.old.region\n\
+         handler back enable",
+    );
+    let start = Instant::now();
+    arrive(&mut bot, "Target");
+    stands_at(&mut bot, "Target", [100.0, 120.0, 25.0]);
+    asked(&mut bot);
+    after(&mut bot, start, 2);
+    acted(&mut bot);
+    operator_tp(&mut bot, "Home");
+    assert_eq!(asked(&mut bot), [teleport("Home", HERE)]);
+    teleported(&mut bot, "Home");
+    asked(&mut bot);
+    after(&mut bot, start, 4);
+    assert_eq!(acted(&mut bot), ["back on state"]);
+    assert_eq!(asked(&mut bot), [teleport("Target", [100.0, 120.0, 25.0])]);
+    // Its own arrival: `state.region` is `Target`.
+    hear(&mut bot, SessionEvent::RegionLeft { worn: Vec::new() });
+    looks(&mut bot, None);
+    hear(&mut bot, SessionEvent::RegionEntered("Target".to_string()));
+    stands_at(&mut bot, "Target", [100.0, 120.0, 25.0]);
+    after(&mut bot, start, 6);
+    after(&mut bot, start, 10);
+    assert_eq!(acted(&mut bot), [] as [String; 0]);
+    assert_eq!(asked(&mut bot), []);
+    assert_eq!(refusals(&mut bot), [] as [String; 0]);
+}
+
+#[test]
+fn three_floats_move_it_inside_the_region() {
+    let script = [
+        "handler floor event im:avatar",
+        "handler floor param add x float",
+        "handler floor param add y float",
+        "handler floor param add floor float",
+        "handler floor param set x 100",
+        "handler floor param set y 120",
+        "handler floor param set floor 30",
+        "handler floor action tp $params.x $params.y $params.floor",
+        "handler floor enable",
+    ];
+    let mut bot = seated(&lines(&script, &[]));
+    hear(&mut bot, janes("up"));
+    assert_eq!(acted(&mut bot), ["floor on im:avatar"]);
+    // Without a region the command fills in the one the avatar is in,
+    // which the stand-in for the grid calls `Home`.
+    assert_eq!(asked(&mut bot), [teleport("Home", [100.0, 120.0, 30.0])]);
+    assert_eq!(mode(&mut bot), "manual");
+}
+
+#[test]
+fn a_position_below_the_ground_is_refused_by_the_command() {
+    // Scenario "A coordinate the command refuses".
+    let mut bot = handling(
+        full(),
+        "handler step event state\n\
+         handler step filter add $ev.old.position.z < 0\n\
+         handler step action tp $ev.old.position\n\
+         handler step enable",
+    );
+    let start = Instant::now();
+    arrive(&mut bot, "Target");
+    asked(&mut bot);
+    after(&mut bot, start, 2);
+    acted(&mut bot);
+    stands_at(&mut bot, "Target", [128.0, 128.0, -3.0]);
+    after(&mut bot, start, 4);
+    assert_eq!(acted(&mut bot), [] as [String; 0]);
+    stands_at(&mut bot, "Target", [128.0, 128.0, 25.0]);
+    after(&mut bot, start, 6);
+    assert_eq!(asked(&mut bot), []);
+    // The handler's line, and the `tp` command's error in the line of
+    // the refusal.
+    let refusal = russel_core::commands::parse_tp(&["128".into(), "128".into(), "-3".into()]).unwrap_err();
+    assert_eq!(
+        bot.take_handler_lines(),
+        [
+            "handler step: acting on state".to_string(),
+            format!("handler step: tp 128 128 -3 refused: {refusal}")
+        ]
+    );
+}
+
+#[test]
+fn the_readmes_keep_takes_the_avatar_to_the_held_place() {
+    let lines = readme("startup = '''\nhandler keep event placement\n");
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    let mut bot = seated(&lines);
+    operator_tp(&mut bot, "Home");
+    assert_eq!(acted(&mut bot), ["keep on placement"]);
+    assert_eq!(asked(&mut bot), [teleport("Home", HERE)]);
+    teleported(&mut bot, "Home");
+    assert_eq!(asked(&mut bot), [teleport("Target", HERE)]);
+}
+
+#[test]
+fn the_readmes_back_takes_the_avatar_back_once() {
+    let lines = readme("startup = '''\nhandler back event state\nhandler back filter add $ev.old.region == Target\n");
+    assert_eq!(lines.len(), 5, "{lines:?}");
+    let mut bot = handling(full(), &lines.join("\n"));
+    let start = Instant::now();
+    arrive(&mut bot, "Target");
+    stands_at(&mut bot, "Target", [100.0, 120.0, 25.0]);
+    asked(&mut bot);
+    after(&mut bot, start, 2);
+    acted(&mut bot);
+    operator_tp(&mut bot, "Home");
+    asked(&mut bot);
+    teleported(&mut bot, "Home");
+    asked(&mut bot);
+    after(&mut bot, start, 4);
+    assert_eq!(acted(&mut bot), ["back on state"]);
+    assert_eq!(asked(&mut bot), [teleport("Target", [100.0, 120.0, 25.0])]);
+    teleported(&mut bot, "Target");
+    stands_at(&mut bot, "Target", [100.0, 120.0, 25.0]);
+    after(&mut bot, start, 10);
+    assert_eq!(acted(&mut bot), [] as [String; 0]);
+    let calls = asked(&mut bot);
+    assert!(!calls.iter().any(|call| matches!(call, Call::Teleport(..))), "{calls:?}");
 }

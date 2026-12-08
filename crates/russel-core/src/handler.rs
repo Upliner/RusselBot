@@ -132,6 +132,10 @@ pub trait View {
     /// (`Act::Lookup`): what it found, or why it failed. `None` while the
     /// bot is still asking.
     fn looked_up(&self, lookup: &Lookup) -> Option<Outcome>;
+    /// Whether a teleport is under way: one that a command, whoever gave
+    /// it, an accepted offer or RLV began, until it has arrived or failed.
+    /// The bot ends every one within 60 seconds, or with the session.
+    fn teleporting(&self) -> bool;
 }
 
 /// A handler of the bot.
@@ -572,6 +576,8 @@ pub mod testing {
         /// What has come of the lookups the test answered; one it has not
         /// answered is still being asked.
         pub looked_up: Vec<(Lookup, Outcome)>,
+        /// A teleport is under way.
+        pub teleporting: bool,
     }
 
     impl View for Sight {
@@ -630,6 +636,10 @@ pub mod testing {
         fn looked_up(&self, lookup: &Lookup) -> Option<Outcome> {
             let found = self.looked_up.iter().find(|(asked, _)| asked == lookup);
             found.map(|(_, outcome)| outcome.clone())
+        }
+
+        fn teleporting(&self) -> bool {
+            self.teleporting
         }
     }
 }
