@@ -3980,3 +3980,56 @@ OpenSim places the seat in the same message that seats the avatar. A
 `tp` that waits for a teleport that fails is driven by the bot test
 `a_teleport_under_way_is_waited_for_until_it_fails`. Nothing of this has
 been tried on Second Life.
+
+## Avatars that come and go
+
+Run on 2026-12-08 after `avatar:arrived` and `avatar:left` became events
+of the `handler` command (`add-avatar-arrival-events`): read off
+`$nearby.avatars` between two looks, the first list after an arrival of
+the bot's avatar in a region taken in without an event, and the list
+kept while RLV hides it. The debug build was used on a simulator started
+fresh on a pipe, with `Rig Owner` as the second avatar through
+`listen.py`, which logs in to `Target` at 124, 128 and logs out when its
+time is up. `ctl` is `rslbot ctl` on the run's own socket. The config is
+`login_url`, `user`, `password`, `region = "Target"`, `position = [128.0,
+128.0, 25.0]` and `socket = true`, and a startup script that makes,
+before the login, `greet` (`avatar:arrived`, `im $ev.avatar Welcome`),
+`named` (`avatar:arrived`, `say /5 came $ev.avatar.name`), `bye`
+(`avatar:left`, `say /5 left $ev.avatar.name`), `door` (`avatar`, `say /5
+$ev.type`), `friends` (`avatar:arrived`, `$ev.avatar in $friends`, `say
+/5 friend`), `paused` (`avatar:arrived`, pause key `$ev.avatar`, pause
+`10m`, `say /5 once`) and `agree` (`avatar:arrived`, `$ev.avatar in
+$nearby.avatars`, `say /5 agree`), and then `rlv mode on`. The firings are
+read off the operator log, one `handler NAME: acting on ...` line each,
+with what the handler said; the RLV restrictions of items 910 to 913 are
+held by the worn `Relay` of earlier runs, the bot's avatar being at 10,
+10 by then, out of the `Relay box`'s hearing.
+
+| # | Inject | Expected | Result (2026-12-08, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 902 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-avatar-arrival-events --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 3096 tests in the default build (3061 before the change, 35 new: 3 in `events.rs`, 18 in the module `nearby` of `bot.rs`, 9 in `scripted/tests/arrivals.rs` and 5 in `bot_tests/nearby.rs`); of the tests of before, the three that count the table's entries count 71; 108, 126 and 126 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy`; the change is valid |
+| 903 | `listen.py 100`, and the bot started while `Rig Owner` is in `Target` | Every handler enabled before the login; none acts on the login | Pass: `connected, in region "Target"` at 14:54:47 and no `acting on` line until `Rig Owner` left |
+| 904 | `listen.py` ends, logging `Rig Owner` out | `bye` with `Rig Owner` and `door` with `avatar:left` | Pass: the helper ended at 14:56:23, and `handler bye: acting on avatar:left`, `said on channel 5: left Rig Owner`, `handler door: acting on avatar:left` and `said on channel 5: avatar:left` at 14:56:25 |
+| 905 | `listen.py 30`: `Rig Owner` logs in, and out 30 seconds later | `greet`, whose `Welcome` the helper prints; `named` with `Rig Owner`; `door` with `avatar:arrived`; `agree`; `paused`; `friends` if the two are friends on this grid. On the logout `bye` and `door` | Pass but for the helper's print: in the second of `Rig Owner`'s `Complete movement` (14:56:36) `greet`, `named` (`came Rig Owner`), `door` (`avatar:arrived`), `friends` (`friend`: the grid lists `Rig Owner` as the bot's one friend), `paused` (`once`) and `agree` acted, and the log has `im [im_auto] Rig Owner (Rig Owner): Welcome`; the helper printed nothing of it. `listen.py` keeps nothing but object updates of what it hears before it prints `listening`, and the IM comes within that second. A handler `late` with `sleep 4s` before the same `im`, made with `ctl` for item 907, had its `Welcome late` printed by the helper as `autoresponse Sit Bot ...`, as did the `Welcome` of item 910, which came 8 seconds after the login. The logout at 14:57:08 fired `bye` and `door` at 14:57:11 |
+| 906 | `listen.py 20` again, within the ten minutes | `greet` again, and not `paused` | Pass: at 14:57:24 `greet`, `named`, `door`, `friends` and `agree`, no `paused`; the logout at 14:57:46 fired `bye` and `door` at 14:57:47 |
+| 907 | `listen.py 80`; `ctl tp 128 128 25 Home` 8 seconds after it listens, and `ctl tp 128 128 25 Target` 15 seconds after that, `Rig Owner` staying in `Target` | No handler acts in either region | Pass: the login fired the handlers of item 906 and `late`; then `connected, in region "Home"` at 14:58:24 and `connected, in region "Target"` at 14:58:39, with no `acting on` line until the helper's logout at 14:59:36, which fired `bye` and `door` in that second |
+| 908 | `ctl tp 10 10 25`, and `listen.py 15` started at once | `greet` acts after the teleport has ended | Pass on the second try: `control: teleporting to "Target" at 10, 10, 25` and `teleport arrived` at 15:00:22, then the handlers of item 906, `greet` first, in that second. The simulator's log has `Complete movement of Rig Owner` between the start of the bot's teleport (its neighbour told of the agent) and its end (`Completed inform Sit Bot`). On the first try, with the helper started 0.2 s before the `tp`, the login was complete before the teleport began |
+| 909 | `ctl handler x event avatar:near` | Refused with the list of the events | Pass: status 1, ``rslbot: `avatar:near` is no event; the events are ...``, whose list ends with `friend:offline`, `avatar`, `avatar:arrived`, `avatar:left`, `alert`; `x` was not made |
+| 910 | `ctl say /77 @shownearby=n`; `listen.py 30`; `ctl say /77 @clear` 8 seconds after it listens | Nothing acts on the login; `greet` acts on the `@clear` | Pass: `rlv: Relay <cd4b8aef-...>: shownearby=n: set` at 15:00:51, the login at 15:00:55 and no `acting on` line; `clear: lifted 1 restriction` at 15:01:03 and in that second `greet`, `named`, `door`, `friends` and `agree`, and the helper printed `Welcome`. The logout at 15:01:25 fired `bye` and `door` in that second |
+| 911 | `ctl say /77 @shownearby=n`; `listen.py 10`, a login and a logout; `ctl say /77 @clear` 6 seconds after | Nothing acts | Pass: no `acting on` line from 15:01:31 to after `clear: lifted 1 restriction` at 15:01:51 |
+| 912 | `ctl say /77 @shownames=n`; `listen.py 12`; `ctl say /77 @shownames:<Rig Owner>=add`; `listen.py 12`; `ctl say /77 @clear` | Nothing acts for the first login; `greet` acts for the second | Pass: no `acting on` line for the first login and logout; `rlv status` listed `shownames` and `shownames:7e570000-...-0000000000aa` of the `Relay`, and the second login fired `greet`, `named`, `door`, `friends` and `agree` at 15:02:28, its logout `bye` and `door` at 15:02:42 |
+| 913 | `ctl say /77 @shownearby=n`; `ctl rlv mode override`; `listen.py 12`; `ctl rlv status`; `ctl say /77 @clear` | Nothing acts | Pass: no `acting on` line; `rlv status` still said `rlv: override` after the logout, and the `say` of the `@clear` then gave `rlv: on again; `say` was exempt` |
+
+How long after the helper's login and logout the events fired: an
+arrival in the second of the simulator's `Complete movement` of `Rig
+Owner`, the first list that names it coming within that second; a
+leaving from the same second to three seconds after the helper ended,
+as the simulator drops the avatar from its list.
+
+Not covered on this rig: a third avatar, and so two arrivals in one
+look, the four steps of "One hidden avatar" and a crowd, which the bot
+tests and the module `nearby` of `bot.rs` drive; an avatar that crosses
+the border on foot, which the rig's helper cannot do; a list that the
+simulator cuts short, which needs more avatars than a
+`CoarseLocationUpdate` carries; and `paused` acting again once its ten
+minutes are over. Nothing of this has been tried on Second Life.

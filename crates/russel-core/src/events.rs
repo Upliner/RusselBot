@@ -746,6 +746,9 @@ const ATTACHMENT: [Field; 4] = [
 /// Every `friend` event has the friend.
 const FRIEND: [Field; 3] = [has("type", Type::String), has("time", Type::Time), has("avatar", Type::Avatar)];
 
+/// Every `avatar` event has the other avatar that came or went.
+const NEARBY: [Field; 3] = [has("type", Type::String), has("time", Type::Time), has("avatar", Type::Avatar)];
+
 /// The avatar's state as it is and as it was: either is absent where
 /// the avatar has none, on a login and on a lost session.
 const STATE: [Field; 4] = [
@@ -760,7 +763,7 @@ const ALERT: [Field; 3] = [has("type", Type::String), has("time", Type::Time), h
 
 /// Every name a handler can be made for with the `handler` command: the
 /// events, and the families that stand for the events below them.
-static EVENTS: [EventDef; 68] = [
+static EVENTS: [EventDef; 71] = [
     plain("im", &IM),
     plain("im:avatar", &IM_AVATAR),
     plain("im:object", &IM_OBJECT),
@@ -828,6 +831,9 @@ static EVENTS: [EventDef; 68] = [
     plain("friend:ended", &FRIEND),
     plain("friend:online", &FRIEND),
     plain("friend:offline", &FRIEND),
+    plain("avatar", &NEARBY),
+    plain("avatar:arrived", &NEARBY),
+    plain("avatar:left", &NEARBY),
     plain("alert", &ALERT),
 ];
 
@@ -2344,6 +2350,24 @@ pub struct FriendChange {
     pub avatar: Avatar,
 }
 
+/// Whether another avatar came into the region or went out of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NearbyKind {
+    /// The list of the region's avatars came to hold it.
+    Arrived,
+    /// The list held it and holds it no longer.
+    Left,
+}
+
+/// `avatar:arrived` or `avatar:left`: another avatar, read off
+/// `$nearby.avatars`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NearbyChange {
+    pub time: u64,
+    pub kind: NearbyKind,
+    pub avatar: Avatar,
+}
+
 /// Text the simulator sent for the avatar's user to read: `alert`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Alert {
@@ -2742,6 +2766,7 @@ pub enum Event {
     Sit(SitChange),
     Attachment(AttachmentChange),
     Friend(FriendChange),
+    Nearby(NearbyChange),
     Alert(Alert),
 }
 
@@ -2829,6 +2854,10 @@ impl Event {
                 FriendKind::Online => "friend:online",
                 FriendKind::Offline => "friend:offline",
             },
+            Event::Nearby(change) => match change.kind {
+                NearbyKind::Arrived => "avatar:arrived",
+                NearbyKind::Left => "avatar:left",
+            },
             Event::Alert(_) => "alert",
         }
     }
@@ -2856,6 +2885,7 @@ impl Event {
             Event::Sit(change) => change.time,
             Event::Attachment(change) => change.time,
             Event::Friend(change) => change.time,
+            Event::Nearby(change) => change.time,
             Event::Alert(alert) => alert.time,
         }
     }
@@ -2949,6 +2979,7 @@ impl Event {
             },
             Event::Attachment(change) => vec![("item", Value::Uuid(change.item)), ("point", Value::Int(i64::from(change.point)))],
             Event::Friend(change) => vec![("avatar", change.avatar.value())],
+            Event::Nearby(change) => vec![("avatar", change.avatar.value())],
             Event::Alert(alert) => vec![("text", Value::Text(alert.text.clone()))],
             Event::Moved(moved) => {
                 // The operator's own `rlv cmd` has no sender.
@@ -3686,6 +3717,16 @@ pub mod testing {
     /// does not know.
     pub fn friend_event(kind: FriendKind, avatar: Uuid) -> Event {
         Event::Friend(FriendChange {
+            time: 1_700_000_000,
+            kind,
+            avatar: Avatar::new(avatar, "", None),
+        })
+    }
+
+    /// An `avatar` event of this kind for `avatar`, whose names the bot
+    /// does not know.
+    pub fn nearby_event(kind: NearbyKind, avatar: Uuid) -> Event {
+        Event::Nearby(NearbyChange {
             time: 1_700_000_000,
             kind,
             avatar: Avatar::new(avatar, "", None),
@@ -4442,7 +4483,7 @@ mod tests {
     fn the_state_event_is_in_the_table() {
         let def = super::event("state").expect("the state event");
         assert_eq!(def.ty, Type::Event);
-        assert_eq!(EVENTS.len(), 68);
+        assert_eq!(EVENTS.len(), 71);
         assert!(event_names().contains("`state`"));
         // A name of its own and no family: `state:position` names nothing.
         for name in ["state:position", "state:", "states"] {
@@ -4649,7 +4690,7 @@ mod tests {
             assert_eq!(super::event(name).map(|event| event.ty), Some(Type::Event), "{name}");
             assert!(listed.contains(&format!("`{name}`")), "{name}: {listed}");
         }
-        assert_eq!(EVENTS.len(), 68);
+        assert_eq!(EVENTS.len(), 71);
         // Scenarios "State is not for the handler command" and "Movements
         // are not for the handler command": neither names an event.
         for name in ["state:position", "moved:walk", "moved:", "move", "placements"] {
@@ -7022,7 +7063,7 @@ mod tests {
             assert!(listed.contains(&format!("`{name}`")), "{name}: {listed}");
             assert_eq!(super::event(name).map(|event| event.ty), Some(Type::Event), "{name}");
         }
-        assert_eq!(EVENTS.len(), 68);
+        assert_eq!(EVENTS.len(), 71);
         // Scenarios "Not an event yet" and "State is not for the handler
         // command".
         for name in [
@@ -7234,6 +7275,96 @@ mod tests {
         assert_eq!(at(&known, "avatar.name"), text("Jane Doe"));
         assert_eq!(at(&known, "avatar.display_name"), text("JD"));
         assert_eq!(at(events.last().unwrap(), "text"), text("Region restarting in 5 minutes"));
+    }
+
+    // ------------------------------------------ avatars that come and go
+
+    /// The events of `add-avatar-arrival-events`, the family first.
+    const NEARBY_EVENTS: [&str; 3] = ["avatar", "avatar:arrived", "avatar:left"];
+
+    #[test]
+    fn the_avatar_events_are_in_the_table() {
+        let listed = event_names();
+        for name in NEARBY_EVENTS {
+            assert_eq!(super::event(name).map(|event| event.ty), Some(Type::Event), "{name}");
+            assert!(listed.contains(&format!("`{name}`")), "{name}: {listed}");
+        }
+        assert_eq!(EVENTS.len(), 71);
+        // Scenario "No other event of an avatar".
+        for name in ["avatar:near", "avatar:", "avatars", "avatar:arrive", "nearby:arrived"] {
+            assert!(super::event(name).is_none(), "{name}");
+            assert!(!listed.contains(&format!("`{name}`")), "{name}: {listed}");
+        }
+        // Scenario "Avatars that come and go are for the handler command":
+        // the family stands for both, and neither for the other.
+        assert!(covers("avatar", "avatar:arrived") && covers("avatar", "avatar:left"));
+        assert!(covers("avatar:arrived", "avatar:arrived") && covers("avatar:left", "avatar:left"));
+        assert!(!covers("avatar:arrived", "avatar:left") && !covers("avatar:left", "avatar:arrived"));
+        for other in EVENTS.iter().map(|event| event.name).filter(|name| !name.starts_with("avatar")) {
+            for name in NEARBY_EVENTS {
+                assert!(!covers(other, name) && !covers(name, other), "{other} {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_field_of_the_avatar_events_has_its_type() {
+        let lazy_string = Type::Lazy(&Type::String);
+        for name in NEARBY_EVENTS {
+            assert_eq!(ty(name, ""), Ok(Type::Event), "{name}");
+            assert_eq!(ty(name, "type"), Ok(Type::String), "{name}");
+            assert_eq!(ty(name, "time"), Ok(Type::Time), "{name}");
+            assert_eq!(ty(name, "avatar"), Ok(Type::Avatar), "{name}");
+            assert_eq!(ty(name, "avatar.uuid"), Ok(Type::Uuid), "{name}");
+            assert_eq!(declared(name, "avatar.name"), Ok(lazy_string), "{name}");
+            assert_eq!(declared(name, "avatar.display_name"), Ok(lazy_string), "{name}");
+            assert!(!field(name, "avatar").optional, "{name}");
+            // Scenario "No state of another avatar".
+            let error = ty(name, "avatar.state.sitting").unwrap_err();
+            assert!(error.contains("`state`") && error.contains("`$me`"), "{name}: {error}");
+            // Nothing says whose doing it was.
+            let error = ty(name, "by").unwrap_err();
+            assert!(error.contains("`by`") && error.contains(&format!("`{name}`")), "{name}: {error}");
+            assert_eq!(super::event(name).unwrap().fields.len(), 3, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_avatar_events_are_named_and_read() {
+        let arrived = nearby_event(NearbyKind::Arrived, jane());
+        let left = nearby_event(NearbyKind::Left, john());
+        assert_eq!(arrived.name(), "avatar:arrived");
+        assert_eq!(left.name(), "avatar:left");
+        for (event, who) in [(&arrived, jane()), (&left, john())] {
+            let name = event.name();
+            assert_eq!(event.record().ty, Type::Event, "{name}");
+            assert_eq!(at(event, "type"), text(name));
+            assert_eq!(at(event, "time"), Value::Time(1_700_000_000));
+            assert_eq!(event.time(), 1_700_000_000);
+            assert_eq!(at(event, "avatar.uuid"), Value::Uuid(who));
+            assert_eq!(at(event, "avatar.kind"), Value::Enum(Type::EntityKind, "avatar"));
+            assert_eq!(at(event, "by"), Value::Absent);
+            let fields: Vec<&str> = event.record().fields.iter().map(|(name, _)| *name).collect();
+            assert_eq!(fields, ["type", "time", "avatar"], "{name}");
+        }
+        // Scenario "Names": ready where the bot knows them, not otherwise.
+        let needs = Read::Needs {
+            lookup: Lookup::Names(jane()),
+            must: false,
+        };
+        assert_eq!(read_at(&arrived, "avatar.name", &[]), needs);
+        assert_eq!(read_at(&arrived, "avatar.display_name", &[]), needs);
+        let names = Names {
+            legacy: "Jane Doe".to_string(),
+            display: "JD".to_string(),
+        };
+        let known = Event::Nearby(NearbyChange {
+            time: 0,
+            kind: NearbyKind::Arrived,
+            avatar: Avatar::new(jane(), "", Some(&names)),
+        });
+        assert_eq!(read_at(&known, "avatar.name", &[]), Read::Value(text("Jane Doe")));
+        assert_eq!(read_at(&known, "avatar.display_name", &[]), Read::Value(text("JD")));
     }
 
     // ------------------------------------------------------- lazy fields

@@ -76,7 +76,8 @@ or an avatar in it makes the list unknown. The change
 `add-state-handlers` has opened `state` to the `handler` command: a
 handler for it reads `state` and `old` through their fields, and is
 handed the event at a pace of its own (`rate pace`), the changes in
-between folded into one.
+between folded into one. The change `add-avatar-arrival-events` has built
+`avatar:arrived` and `avatar:left`, read off `$nearby.avatars`.
 Everything else here is design, for later changes.
 
 Built:
@@ -340,6 +341,7 @@ teleport      arrived | failed
 sit           seated | stood | failed
 attachment    attached | detached
 friend        begun | ended | online | offline
+avatar        arrived | left
 state
 alert
 ```
@@ -410,7 +412,10 @@ matches something the bot already does for the operator.
      is handed them all: the one that holds the placement has to see
      every movement. What comes after a command was answered is handed
      on: the teleport that follows a `requesttp`, the dialog a touched
-     object shows. No command of an action ends a friendship.
+     object shows. No command of an action ends a friendship. The
+     `avatar` events always fire too: another avatar comes and goes by
+     its own doing, whatever a handler sent it before, a teleport offer
+     among it.
    - The `money` event of a payment that a handler's `pay` made fires,
      with `by` as `handler`. A handler for a `money` event other than
      `money:received` may not pay, so that no payment fires a payment
@@ -1079,11 +1084,91 @@ Decided:
   next step, at the end of the first command of the script's head, and a
   scripted handler needs three commands to be enabled.
 
+## Other avatars
+
+### `avatar`: another avatar came or went
+
+| Type | Fires for | Fields | Status |
+|---|---|---|---|
+| `avatar:arrived` | The list of the region's avatars, `$nearby.avatars`, holds another avatar it did not hold when the bot last knew it | `avatar: Avatar` | built (`Bot::look_at_nearby`), for every handler |
+| `avatar:left` | That list held another avatar then and holds it no longer | `avatar: Avatar` | built (`Bot::look_at_nearby`), for every handler |
+
+Both have `type` and `time`, and so does the family `avatar`, which has no
+optional field. `avatar` has the UUID, and its names are lazy, ready only
+where the bot knows them already, as a friend's are; `enable` refuses its
+`state`, which only `$me` has, and `$ev.by`. Everywhere else in these
+documents "the avatar" is the bot's own; the event is named for the other
+one, and the README says "another avatar" in each row.
+
+In the code: `events::NearbyChange` with `NearbyKind::Arrived` and
+`Left`, `Event::Nearby`. `Bot::around` keeps the list as the bot last
+knew it, and `Bot::look_at_nearby` runs in `Bot::service_session` after
+`look_at_state`: it compares `Bot::nearby_avatars` with `around`, fires
+the leavings and then the arrivals, each kind in the order of the UUIDs,
+and lets the handlers go on once after the last. The names come from
+`Bot::avatar_known`, which `Bot::fire_friend` uses too.
+
+Decided, and built:
+
+- **Read off the list.** An avatar counts as in the region exactly when
+  `$nearby.avatars` holds it: anywhere in the region, however far from
+  the bot's avatar, and never in a region next to it. The bot's own
+  avatar fires neither event. The names `avatar:arrived` and
+  `avatar:left` were reserved here among the candidates;
+  `nearby:arrived`, to match `$nearby.avatars`, was considered, and
+  would leave no room for `$nearby.objects` beside `object:gone`.
+- **A stay is from `RegionEntered` to `RegionLeft` or the end of the
+  session.** `around` is forgotten in the arms `RegionEntered` and
+  `RegionLeft` of `Bot::apply` and in `Bot::drop_session`, each before
+  the look of its pass, and is kept while the list is unknown. Forgetting
+  it whenever the list is unknown was not taken: a teleport inside the
+  region makes the list unknown for its few seconds, and the hand-over
+  to a new simulator and its first list can come in one pass, so the
+  look would never see the unknown list between two regions and would
+  fire a `left` and an `arrived` for every avatar of both.
+- **The first list of a stay fires nothing.** The avatars already in a
+  region the bot's avatar arrives in, by a login, a teleport or a
+  crossing, are taken in; those of a region it leaves, or of the one it
+  was in when the session was lost, fire no `avatar:left`. An event for
+  each avatar already there, with or without a field to tell it apart,
+  was not taken: an arrival among 60 avatars would fire 60 events in one
+  pass, and disable a greeter at the rate limit; and `avatar:arrived`
+  would no longer say that the avatar came.
+- **Under RLV the list is kept, not started anew.** While RLV hides the
+  list nothing fires (rule 1). When it is known again the look compares
+  it with `around`, the list from before it was hidden: an avatar that
+  came or went meanwhile fires then, and one that came and went fires
+  nothing. A new start after every hiding was not taken: `shownames`
+  with exceptions hides the list only while one of the hidden is in the
+  region, and a new start would drop the leaving of an avatar a handler
+  was told had come. A list hidden from the moment the bot's avatar
+  arrives leaves `around` at `None`, so the first known list is a first
+  list. `rlv mode override` exempts nothing, as for the list.
+- **Handed on whatever an action did** (rule 5): an avatar comes and
+  goes by its own doing, an avatar a handler offered a teleport among
+  them.
+- **No guard against a border, nor against a list cut short.** An avatar
+  that walks back and forth over the border, or whose viewer crashes and
+  logs in again, fires each time; a pause keyed by `$ev.avatar` is the
+  handler's answer, and the rate limit the breaker. A region with more
+  avatars than one `CoarseLocationUpdate` carries (OpenSimulator appears
+  to cap it at 60) may drop those at the cut from the list and bring
+  them back; not handled, and the rig cannot make it.
+
+The look costs one `Session::avatars` in each pass of the main loop. If a
+region with many prims shows it in a profile, the session can count the
+changes to its avatars and the look skip a pass in which the count and
+the restrictions are as they were. Not built without that measurement.
+
+Not built: an arrival within a distance of the bot's avatar, which needs
+arithmetic or a threshold; where the avatar that arrived is, which waits
+with the state of another avatar; an event for each avatar already in a
+region; and a wait before an avatar counts as gone, or as come.
+
 ## Candidates nothing raises yet
 
 | Type | What it would be | Status |
 |---|---|---|
-| `avatar:arrived`, `avatar:left` | An avatar came into, or left, the region or a distance | new: `scan avatars` reads `surroundings::Seen` on demand, nothing watches it |
 | `object:gone` | An object the simulator had described is gone | inside (`ObjectGone`, used by RLV only) |
 | `request_closed` | A waiting request was accepted, declined, replaced or dropped | inside (`module::Change::Requests` says only that the list changed) |
 | `rlv:restricted`, `rlv:released` | A restriction was set or lifted | inside (`rlv::Restrictions`) |
@@ -1885,7 +1970,11 @@ Decided to wait for later changes:
   `$nearby.avatars` among them, and `$nearby.objects`
   (`docs/objects.md`); a margin for comparing two `float`s, and
   arithmetic, with it a distance between two positions and the avatars
-  within some distance;
+  within some distance, and an arrival within a distance of the bot's
+  avatar;
+- an `avatar:arrived` for each avatar already in a region the bot's
+  avatar arrives in, and a wait before an avatar counts as gone, or as
+  come (see "Other avatars");
 - patterns; `upper()` and other methods of a text; `lower()` of a list
   of values; and text compared without regard to accents or width;
 - explicit casts;
@@ -1897,3 +1986,14 @@ Decided to wait for later changes:
   configured time limit among it, and a list the bot keeps as a value,
   the friends that are online as a list and asking the grid for the
   groups again.
+
+After that, `add-avatar-arrival-events`, which is built: `avatar:arrived`
+and `avatar:left`, with the family `avatar`, for every handler, each
+carrying the other avatar as an `Avatar` whose names are ready where the
+bot knows them. They are read off `$nearby.avatars` between two looks:
+the list as last known in a stay, from `RegionEntered` to `RegionLeft` or
+the end of the session; the first list of a stay fires nothing; the list
+is kept while it is unknown or hidden by RLV, and compared when it is
+known again. They are handed on whatever an action did (rule 5 of "What
+a handler sees"). Nothing changed in the scripted handlers, in
+`russel-protocol` or in `View`.

@@ -3138,6 +3138,7 @@ rslbot ctl handler greet show
 | `sit:seated`, `sit:stood`, `sit:failed` | The simulator confirmed a sit on an object; the avatar, seated before, stood up; a sit the bot asked for failed |
 | `attachment:attached`, `attachment:detached` | An item came on the avatar; an item went from it |
 | `friend:begun`, `friend:ended`, `friend:online`, `friend:offline` | An avatar accepted the avatar's offer of friendship; a friend ended the friendship; a friend came online; a friend went offline |
+| `avatar:arrived`, `avatar:left` | Another avatar came into the region the avatar is in; another avatar left it. See [Avatars that come and go](#avatars-that-come-and-go) |
 | `alert` | The simulator sent a text for the avatar's user to read, such as that the region restarts |
 | `state` | The avatar's state changed: its region, its position, how it sits or its seat. A handler is handed it at its pace; see [The avatar's state as an event](#the-avatars-state-as-an-event) |
 
@@ -3163,8 +3164,8 @@ seven, `group` for `group:chat` and `group:notice`, `sent` for `sent:im`,
 `moved:stand`, `request` for the seven
 that start with it, `money` for the five, `dialog` for `dialog:buttons`
 and `dialog:text`, and `dialog_closed` for its two, which are no `dialog`
-events. `session`, `region`, `teleport`, `sit`, `attachment` and `friend`
-each stand for the events that start with them. An `im` event fires for every message the bot records as `im`
+events. `session`, `region`, `teleport`, `sit`, `attachment`, `friend`
+and `avatar` each stand for the events that start with them. An `im` event fires for every message the bot records as `im`
 or `object` in the [IM log](#chat-and-im-logs), at once, without waiting
 for a name. It does not fire for a message RLV `recvim` hides, nor for
 what is not recorded there: group chat, which has events of its own,
@@ -3194,6 +3195,7 @@ to a hidden message fires no `sent:im`.
 | `by`, `handler`, `sender`, `to`, `object` | | `moved` | See [Movements and the placement](#movements-and-the-placement) |
 | `mode`, `location`, `sit`, `seat` | | `placement` | See [Movements and the placement](#movements-and-the-placement) |
 | `region`, `reason`, `object`, `requested`, `item`, `point`, `avatar`, `text` | | `session`, `region`, `teleport`, `sit`, `attachment`, `friend`, `alert` | See [The avatar and its session](#the-avatar-and-its-session) |
+| `avatar` | `Avatar` | `avatar` | Another avatar that came or went; see [Avatars that come and go](#avatars-that-come-and-go) |
 | `state`, `old` | `AvatarState` | `state` | The avatar's state as it is and as it was; see [The avatar's state as an event](#the-avatars-state-as-an-event) |
 
 A handler for the family `sent` can read both `to` and `channel`: each is
@@ -5012,6 +5014,96 @@ Cautions:
   or `detach` fire `attachment` events for the handlers while it waits,
   see [More commands in an action](#more-commands-in-an-action). No
   command of an action ends a friendship.
+
+#### Avatars that come and go
+
+These two events tell of the other avatars in the region. They are read
+off [`$nearby.avatars`](#lists-the-bot-keeps): an avatar has arrived when
+that list has come to hold it, and has left when it holds it no longer.
+
+| Event | Fires | Fields |
+|---|---|---|
+| `avatar:arrived` | When another avatar is in the list of the region's avatars and was not when the bot last knew the list | `avatar`, an `Avatar`: the avatar that came |
+| `avatar:left` | When another avatar was in that list and is no longer: it left the region or logged out | `avatar`: the avatar that went |
+
+`avatar` stands for both. As the list is, they are for the whole region,
+however far from the avatar, and for no region next to it; the bot's own
+avatar fires neither. `$ev.avatar.name` and `$ev.avatar.display_name` are
+ready when the bot knows the avatar's names already. Otherwise a handler
+that reads them waits for the grid, as for any [lazy
+field](#lazy-fields), and gives the firing up when the lookup fails. Of
+another avatar there is no state: `enable` refuses `$ev.avatar.state`,
+which only `$me` has. Since the events agree with the list,
+`$ev.avatar in $nearby.avatars` holds on `avatar:arrived`, and
+`$ev.avatar not in $nearby.avatars` on `avatar:left`.
+
+The avatars already in a region when the avatar arrives there, by a
+login, a teleport to another region or a crossing, fire nothing: the
+first list the bot learns there is only taken in. Those it leaves behind
+fire no `avatar:left`, and neither do those of the region it was in when
+its session was lost. A teleport inside the region starts nothing anew:
+who came or went while it was under way fires once it has ended.
+
+While [RLV](#rlv) hides the list, by `shownearby` or by a `shownames`,
+`shownames_sec` or `shownametags` that hides an avatar in the region,
+neither event fires, and an [override](#override) exempts nothing of it.
+Once the list is known again in the same region, the bot compares it with
+the list it knew last: an avatar that came meanwhile fires
+`avatar:arrived` then, which may be minutes after it came, and one that
+went fires `avatar:left`. One that came and went meanwhile fires
+nothing. Under RLV the event tells when the bot was let know, not when
+the avatar came.
+
+This handler greets each avatar that arrives, at most once an hour for
+each:
+
+```toml
+startup = '''
+handler greet event avatar:arrived
+handler greet pause key $ev.avatar
+handler greet pause period 1h
+handler greet action im $ev.avatar Welcome
+handler greet enable
+'''
+```
+
+The pause matters: an avatar that walks back and forth over the border of
+the region arrives each time it comes back, and so does one whose viewer
+crashed and logged in again. `handler greet filter add $ev.avatar in
+$friends` greets your friends only, and an action that names the avatar
+waits for its name:
+
+```
+handler hello event avatar:arrived
+handler hello action say Welcome, $ev.avatar.name
+handler hello enable
+```
+
+asks the grid for the names of an avatar the bot does not know, and says
+`Welcome, Ann Poe` once they have come. This one tells your own account
+when a member of staff, in the [list](#lists) `staff`, leaves the region:
+
+```
+list staff type Avatar
+list staff add jane.doe
+handler gone event avatar:left
+handler gone filter add $ev.avatar in staff
+handler gone action im "Rig Owner" $ev.avatar.name
+handler gone enable
+```
+
+Cautions:
+
+* **Many arrivals at once count against the [rate limit](#rate-limit)**:
+  each avatar is an event of its own. A greeter without a pause that 60
+  avatars arrive for within a minute greets 50 of them and is disabled,
+  and the log says
+  `handler greet: disabled by its rate limit of 50 in 1m; ...`.
+* **An avatar that walks over the border fires each time**, as above; a
+  pause keyed by `$ev.avatar` is the answer.
+* **They fire whatever a handler did before**: an avatar a handler offered
+  a teleport with `sendtp` fires `avatar:arrived` when it comes, and a
+  handler for it acts on it.
 
 #### The avatar's state as an event
 

@@ -351,3 +351,127 @@ fn the_readmes_nearby_lines_are_what_the_bot_does() {
     assert_eq!(sent(&mut bot), []);
     assert_eq!(failures(&mut bot), [] as [String; 0]);
 }
+
+// ------------------------------------------- avatars that come and go
+
+fn ann() -> Uuid {
+    Uuid::from_bytes([0xa1; 16])
+}
+
+/// A bot as `among` makes it, which has looked once: that list was the
+/// first of the stay, and fired nothing.
+fn watching(avatars: &[Uuid], lines: &[&str]) -> Bot {
+    let mut bot = among(avatars, lines);
+    looks(&mut bot, None);
+    assert_eq!(sent(&mut bot), [], "the first list fires nothing");
+    assert_eq!(acted(&mut bot), [] as [String; 0]);
+    bot
+}
+
+/// The stand-in lists these avatars now, and the bot looks.
+fn lists(bot: &mut Bot, avatars: &[Uuid]) {
+    bot.grid_mut().avatars = avatars.iter().copied().map(listed).collect();
+    looks(bot, None);
+}
+
+/// The handlers that acted since the last look, with the event each
+/// acted on.
+fn acted(bot: &mut Bot) -> Vec<String> {
+    let lines = bot.take_handler_lines();
+    let acting = lines
+        .iter()
+        .filter_map(|line| line.strip_prefix("handler ")?.split_once(": acting on "));
+    acting.map(|(handler, event)| format!("{handler} on {event}")).collect()
+}
+
+/// `greet`, which welcomes the avatar that arrived.
+const GREET: [&str; 3] = [
+    "handler greet event avatar:arrived",
+    "handler greet action im $ev.avatar Welcome",
+    "handler greet enable",
+];
+
+#[test]
+fn a_greeting_goes_to_the_avatar_that_arrived() {
+    // Scenario "A greeting" of "Handlers for avatars that come and go".
+    let mut bot = watching(&[john_id()], &GREET);
+    lists(&mut bot, &[john_id(), jane_id()]);
+    assert_eq!(sent(&mut bot), [(jane_id(), "Welcome".to_string())]);
+    assert_eq!(acted(&mut bot), ["greet on avatar:arrived"]);
+    lists(&mut bot, &[jane_id()]);
+    assert_eq!(sent(&mut bot), [], "a leaving is no arrival");
+}
+
+#[test]
+fn the_events_agree_with_the_list() {
+    // Scenario "As the list has it".
+    let lines = [
+        "handler in event avatar:arrived",
+        "handler in filter add $ev.avatar in $nearby.avatars",
+        "handler in action im $ev.avatar in",
+        "handler in enable",
+        "handler out event avatar:left",
+        "handler out filter add $ev.avatar not in $nearby.avatars",
+        "handler out action im $ev.avatar out",
+        "handler out enable",
+    ];
+    let mut bot = watching(&[], &lines);
+    lists(&mut bot, &[jane_id()]);
+    assert_eq!(sent(&mut bot), [(jane_id(), "in".to_string())]);
+    lists(&mut bot, &[]);
+    assert_eq!(sent(&mut bot), [(jane_id(), "out".to_string())]);
+    assert_eq!(failures(&mut bot), [] as [String; 0]);
+}
+
+#[test]
+fn a_crowd_reaches_the_rate_limit() {
+    // Scenario "A crowd": 60 avatars in one look.
+    let mut bot = watching(&[], &GREET);
+    let crowd: Vec<Uuid> = (1..=60).map(Uuid::from_u128).collect();
+    lists(&mut bot, &crowd);
+    let greeted = sent(&mut bot);
+    assert_eq!(greeted.len(), 50);
+    assert!(greeted.iter().all(|(_, text)| text == "Welcome"));
+    let lines = bot.take_handler_lines();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("handler greet: disabled by its rate limit of 50 in 1m")),
+        "{lines:?}"
+    );
+    assert!(ok(&mut bot, "handler\tlist").contains("disabled by its rate limit"));
+}
+
+#[test]
+fn an_avatar_a_handler_invited_is_greeted() {
+    // Scenario "An avatar a handler invited" of "What an action causes".
+    let mut lines = vec![
+        "handler lift event im:avatar",
+        "handler lift action sendtp $ev.sender",
+        "handler lift enable",
+    ];
+    lines.extend(GREET);
+    let mut bot = watching(&[], &lines);
+    hear(&mut bot, janes("lift me"));
+    assert!(asked(&mut bot)
+        .iter()
+        .any(|call| matches!(call, Call::OfferTp(to, _) if *to == jane_id())));
+    assert_eq!(acted(&mut bot), ["lift on im:avatar"]);
+    // She accepts, and arrives.
+    lists(&mut bot, &[jane_id()]);
+    assert_eq!(sent(&mut bot), [(jane_id(), "Welcome".to_string())]);
+    assert_eq!(acted(&mut bot), ["greet on avatar:arrived"]);
+}
+
+#[test]
+fn the_first_list_after_a_region_entered_is_handed_to_nobody() {
+    let mut bot = watching(&[jane_id()], &GREET);
+    hear(&mut bot, SessionEvent::RegionLeft { worn: Vec::new() });
+    hear(&mut bot, SessionEvent::RegionEntered("Home".to_string()));
+    asked(&mut bot);
+    lists(&mut bot, &[john_id(), ann()]);
+    assert_eq!(sent(&mut bot), []);
+    assert_eq!(acted(&mut bot), [] as [String; 0]);
+    lists(&mut bot, &[jane_id(), john_id(), ann()]);
+    assert_eq!(sent(&mut bot), [(jane_id(), "Welcome".to_string())]);
+}

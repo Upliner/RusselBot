@@ -652,6 +652,14 @@ The restrictions are every holder's, as for what the bot does by itself:
 change it. Its lookup fails at once under RLV, with the restriction in
 the line.
 
+The events `avatar:arrived` and `avatar:left` (`add-avatar-arrival-events`)
+are read off this list: an avatar has arrived when the list has come to
+hold it, and left when it holds it no longer, compared with the list as
+the bot last knew it since its avatar entered the region. While the list
+is unknown or hidden, nothing fires and the list last known is kept; the
+first list after an arrival in a region fires nothing. See
+`docs/events.md`, "Other avatars".
+
 Each element's `state` and `online` wait for a later change, as "Avatar"
 says.
 

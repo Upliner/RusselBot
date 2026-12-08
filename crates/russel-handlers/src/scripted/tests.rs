@@ -332,6 +332,7 @@ impl Rig {
     }
 }
 
+mod arrivals;
 mod autoaccept;
 mod chat;
 mod commands;

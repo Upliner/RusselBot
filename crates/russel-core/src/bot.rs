@@ -105,6 +105,10 @@ pub struct Bot {
     /// The avatar's state as it was when the bot last looked: what the
     /// `state` event carries as `old` the next time it fires.
     state: Option<events::AvatarState>,
+    /// The avatars in the region as the bot last knew them since its avatar
+    /// entered it: what `avatar:arrived` and `avatar:left` are read off.
+    /// `None` until the first list of a stay, which fires nothing.
+    around: Option<Vec<Uuid>>,
     /// A teleport inside the region has arrived, and the simulator has
     /// not reported the avatar since: it stands where it arrived, whatever
     /// its last report said of a seat.
@@ -537,6 +541,7 @@ impl Bot {
             grid: None,
             modules,
             state: None,
+            around: None,
             landed: false,
             logging_in: true,
             seated: false,
@@ -797,6 +802,9 @@ impl Bot {
         self.wanted.fail_all("the session was lost", Instant::now());
         self.wanted.forget_lists();
         self.told = events::Told::default();
+        // Those left behind fire no `avatar:left`, and the first list
+        // after the next login fires nothing.
+        self.around = None;
         // What the bot knew of the avatar ends with the session, without
         // an event: the next arrival is a login.
         self.logging_in = true;
@@ -2229,6 +2237,9 @@ impl Bot {
         match event {
             SessionEvent::RegionEntered(name) => {
                 self.landed = false;
+                // A stay begins: the first list of it fires nothing, even
+                // one heard in this same pass.
+                self.around = None;
                 self.reconciler.region_entered(now);
                 let held = self.placement.location.as_ref();
                 match held.map(|held| reconciler::same_region(&held.region, &name)) {
@@ -2388,6 +2399,8 @@ impl Bot {
             SessionEvent::ObjectGone(object) => self.rlv.object_gone(object),
             SessionEvent::RegionLeft { worn } => {
                 self.rlv.region_left(&worn);
+                // The avatars of the region left fire no `avatar:left`.
+                self.around = None;
                 let time = wall_clock();
                 let left = events::RegionChange {
                     time,
@@ -2534,13 +2547,19 @@ impl Bot {
     /// offline. The event does not wait for a name the grid has yet to
     /// give.
     fn fire_friend(&mut self, kind: events::FriendKind, id: Uuid, now: Instant) {
-        let known = self.recorder.known(id, now).or_else(|| self.commands.names_of(id));
         let change = events::FriendChange {
             time: wall_clock(),
             kind,
-            avatar: events::Avatar::new(id, "", known.as_ref()),
+            avatar: self.avatar_known(id, now),
         };
         self.fire_own(events::Event::Friend(change), now);
+    }
+
+    /// Another avatar, with the names the bot knows of it already: an
+    /// event that carries it does not wait for the grid to give them.
+    fn avatar_known(&self, id: Uuid, now: Instant) -> events::Avatar {
+        let known = self.recorder.known(id, now).or_else(|| self.commands.names_of(id));
+        events::Avatar::new(id, "", known.as_ref())
     }
 
     /// A teleport ended, whoever asked for it: inside the region when it
@@ -2637,6 +2656,7 @@ impl Bot {
         // The requests that began to wait with what the session told.
         self.take_arrivals(now);
         self.look_at_state(now);
+        self.look_at_nearby(now);
         // The simulator may have listed the region's avatars, which a
         // handler may wait for.
         if self.settle_nearby(now) {
@@ -2693,6 +2713,43 @@ impl Bot {
         let time = wall_clock();
         let event = events::Event::State(events::StateChange { time, state, old });
         self.fire(&event, now);
+        self.service_handlers(now);
+    }
+
+    /// Fires `avatar:left` for each avatar that the list of the region's
+    /// avatars held when the bot last knew it in this stay and holds no
+    /// longer, then `avatar:arrived` for each it holds now and did not
+    /// then, each kind in the order of the UUIDs. While the list is
+    /// unknown or hidden by RLV the one last known is kept, and the first
+    /// list of a stay is only taken in.
+    fn look_at_nearby(&mut self, now: Instant) {
+        let Nearby::Known(mut listed) = self.nearby_avatars() else {
+            return;
+        };
+        let own = self.own_id();
+        listed.retain(|id| Some(*id) != own);
+        listed.sort();
+        listed.dedup();
+        let Some(before) = self.around.replace(listed.clone()) else {
+            return;
+        };
+        let left = before
+            .iter()
+            .filter(|id| !listed.contains(id))
+            .map(|id| (events::NearbyKind::Left, *id));
+        let arrived = listed
+            .iter()
+            .filter(|id| !before.contains(id))
+            .map(|id| (events::NearbyKind::Arrived, *id));
+        let changes: Vec<_> = left.chain(arrived).collect();
+        if changes.is_empty() {
+            return;
+        }
+        let time = wall_clock();
+        for (kind, id) in changes {
+            let avatar = self.avatar_known(id, now);
+            self.fire(&events::Event::Nearby(events::NearbyChange { time, kind, avatar }), now);
+        }
         self.service_handlers(now);
     }
 
@@ -10492,6 +10549,328 @@ mod tests {
             pass(&mut bot, now + Duration::from_secs(3));
             assert_eq!(got.seen().looked_up, [Some(Ok(Found::Listed))]);
             assert_eq!(told(&got), [Some(false), Some(true)]);
+        }
+
+        // ------------------------------------- avatars that come and go
+
+        fn ann() -> Uuid {
+            Uuid::from_bytes([0xa1; 16])
+        }
+
+        /// A bot with RLV on, on a stand-in simulator that lists these
+        /// avatars in the region, and a handler that records the
+        /// `avatar` events. The bot has looked once: that list was the
+        /// first of the stay.
+        fn watching(avatars: &[Uuid]) -> (Bot, Recording) {
+            let (mut bot, got) = recorded_by(rlv_on(), &["avatar:arrived", "avatar:left"]);
+            let grid = bot.grid_mut();
+            grid.avatars = avatars.iter().copied().map(listed).collect();
+            grid.avatars_known = true;
+            looks(&mut bot, None);
+            (bot, got)
+        }
+
+        /// The stand-in lists these avatars now, and the bot looks.
+        fn lists(bot: &mut Bot, avatars: &[Uuid]) {
+            bot.grid_mut().avatars = avatars.iter().copied().map(listed).collect();
+            looks(bot, None);
+        }
+
+        /// The `avatar` events the handler was handed since the last
+        /// call: the name and the avatar of each, in the order they came.
+        fn came(got: &Recording) -> Vec<(&'static str, Uuid)> {
+            got.events()
+                .iter()
+                .map(|event| match event {
+                    events::Event::Nearby(change) => (event.name(), change.avatar.uuid),
+                    other => panic!("not an `avatar` event: {}", other.name()),
+                })
+                .collect()
+        }
+
+        const ARRIVED: &str = "avatar:arrived";
+        const LEFT: &str = "avatar:left";
+
+        #[test]
+        fn someone_arrives_and_leaves() {
+            // Scenarios "Someone arrives" and "Someone leaves".
+            let (mut bot, got) = watching(&[]);
+            assert_eq!(came(&got), []);
+            lists(&mut bot, &[jane_id()]);
+            assert_eq!(came(&got), [(ARRIVED, jane_id())]);
+            // A look at the same list fires nothing again.
+            looks(&mut bot, None);
+            assert_eq!(came(&got), []);
+            lists(&mut bot, &[]);
+            assert_eq!(came(&got), [(LEFT, jane_id())]);
+        }
+
+        #[test]
+        fn two_at_once_in_the_order_of_their_uuids() {
+            // Scenario "Two at once".
+            let (mut bot, got) = watching(&[]);
+            lists(&mut bot, &[john_id(), jane_id()]);
+            assert_eq!(came(&got), [(ARRIVED, jane_id()), (ARRIVED, john_id())]);
+            // The leavings of a look before its arrivals.
+            lists(&mut bot, &[ann()]);
+            assert_eq!(came(&got), [(LEFT, jane_id()), (LEFT, john_id()), (ARRIVED, ann())]);
+        }
+
+        #[test]
+        fn far_away_arrives_and_the_same_avatars_elsewhere_do_not() {
+            // Scenarios "Far away" and "Nothing changed".
+            let (mut bot, got) = watching(&[john_id()]);
+            let far = avatars::Seen {
+                id: jane_id(),
+                position: [250.0, 250.0],
+                height: Some(3000.0),
+                hidden: false,
+            };
+            bot.grid_mut().avatars = vec![listed(john_id()), far];
+            looks(&mut bot, None);
+            assert_eq!(came(&got), [(ARRIVED, jane_id())]);
+            bot.grid_mut().avatars = [jane_id(), john_id()]
+                .into_iter()
+                .enumerate()
+                .map(|(at, id)| avatars::Seen {
+                    id,
+                    position: [10.0 * at as f32, 5.0],
+                    height: Some(22.0),
+                    hidden: false,
+                })
+                .collect();
+            looks(&mut bot, None);
+            assert_eq!(came(&got), []);
+        }
+
+        #[test]
+        fn the_bots_own_avatar_fires_nothing() {
+            // Scenario "The bot's own avatar": the stand-in lists it, as a
+            // session never does.
+            let (mut bot, got) = watching(&[]);
+            let own = bot.grid_mut().own;
+            lists(&mut bot, &[own, jane_id()]);
+            assert_eq!(came(&got), [(ARRIVED, jane_id())]);
+            lists(&mut bot, &[jane_id()]);
+            assert_eq!(came(&got), []);
+        }
+
+        #[test]
+        fn an_avatar_carries_the_names_the_bot_knows() {
+            // Scenario "Names".
+            let (mut bot, got) = watching(&[]);
+            let names = names::Names {
+                legacy: "Jane Doe".to_string(),
+                display: "JD".to_string(),
+            };
+            bot.names_resolved(vec![(jane_id(), names)], Vec::new(), Instant::now());
+            lists(&mut bot, &[jane_id()]);
+            lists(&mut bot, &[jane_id(), ann()]);
+            let avatars: Vec<events::Avatar> = got
+                .events()
+                .into_iter()
+                .map(|event| match event {
+                    events::Event::Nearby(change) => change.avatar,
+                    other => panic!("{}", other.name()),
+                })
+                .collect();
+            let [jane, ann_poe] = &avatars[..] else {
+                panic!("{avatars:?}");
+            };
+            assert_eq!((jane.uuid, jane.name.as_deref()), (jane_id(), Some("Jane Doe")));
+            assert_eq!(jane.display_name.as_deref(), Some("JD"));
+            assert_eq!((ann_poe.uuid, ann_poe.name.as_deref()), (ann(), None));
+            assert_eq!(ann_poe.display_name, None);
+            // Nothing is looked up for the event itself.
+            assert_eq!(name_lookups(&mut bot), Vec::<Uuid>::new());
+        }
+
+        // ------------------------------- avatars already in a region
+
+        #[test]
+        fn the_first_list_after_a_login_fires_nothing() {
+            // Scenario "After a login".
+            let (mut bot, got) = watching(&[jane_id()]);
+            assert_eq!(came(&got), []);
+            lists(&mut bot, &[jane_id(), john_id()]);
+            assert_eq!(came(&got), [(ARRIVED, john_id())]);
+        }
+
+        #[test]
+        fn another_region_starts_anew_and_so_does_a_return() {
+            // Scenarios "To another region" and "Back again".
+            let (mut bot, got) = watching(&[jane_id()]);
+            hear(&mut bot, SessionEvent::RegionLeft { worn: Vec::new() });
+            bot.grid_mut().avatars_known = false;
+            looks(&mut bot, None);
+            hear(&mut bot, SessionEvent::RegionEntered("Home".to_string()));
+            bot.grid_mut().avatars_known = true;
+            lists(&mut bot, &[john_id()]);
+            assert_eq!(came(&got), [], "neither Jane Doe left nor John Roe arrived");
+            hear(&mut bot, SessionEvent::RegionLeft { worn: Vec::new() });
+            hear(&mut bot, SessionEvent::RegionEntered("Target".to_string()));
+            lists(&mut bot, &[jane_id()]);
+            assert_eq!(came(&got), []);
+            // The stay goes on from there.
+            lists(&mut bot, &[]);
+            assert_eq!(came(&got), [(LEFT, jane_id())]);
+        }
+
+        #[test]
+        fn a_region_entered_in_the_pass_of_its_list_fires_nothing() {
+            // The hand-over and the new simulator's first list in one
+            // pass: the look after it sees no unknown list between them.
+            let (mut bot, got) = watching(&[jane_id()]);
+            bot.grid_mut().avatars = vec![listed(john_id())];
+            hear(&mut bot, SessionEvent::RegionLeft { worn: Vec::new() });
+            hear(&mut bot, SessionEvent::RegionEntered("Home".to_string()));
+            looks(&mut bot, None);
+            assert_eq!(came(&got), []);
+            // Nor does `RegionEntered` alone, as after a crossing.
+            bot.grid_mut().avatars = vec![listed(ann())];
+            hear(&mut bot, SessionEvent::RegionEntered("Target".to_string()));
+            looks(&mut bot, None);
+            assert_eq!(came(&got), []);
+        }
+
+        #[test]
+        fn a_lost_session_fires_no_leaving_and_the_next_login_no_arrival() {
+            // Scenario "Session lost".
+            let (mut bot, got) = watching(&[jane_id()]);
+            hear(&mut bot, SessionEvent::Lost("kicked".to_string()));
+            bot.grid_mut().offline = true;
+            looks(&mut bot, None);
+            assert_eq!(came(&got), []);
+            // The next login, with Jane Doe still there and Ann Poe, who
+            // came meanwhile: the first list of the stay.
+            bot.grid_mut().offline = false;
+            lists(&mut bot, &[jane_id(), ann()]);
+            assert_eq!(came(&got), []);
+            lists(&mut bot, &[jane_id(), john_id(), ann()]);
+            assert_eq!(came(&got), [(ARRIVED, john_id())]);
+        }
+
+        #[test]
+        fn a_dropped_session_alone_forgets_the_list() {
+            let (mut bot, got) = watching(&[jane_id()]);
+            bot.drop_session();
+            lists(&mut bot, &[john_id()]);
+            assert_eq!(came(&got), []);
+        }
+
+        #[test]
+        fn nothing_fires_before_the_first_list() {
+            // Scenario "Before the first list": the simulator has described
+            // Jane Doe and has not listed the region's avatars.
+            let (mut bot, got) = recorded_by(rlv_on(), &["avatar:arrived", "avatar:left"]);
+            let grid = bot.grid_mut();
+            grid.avatars = vec![listed(jane_id())];
+            grid.avatars_known = false;
+            looks(&mut bot, None);
+            assert_eq!(came(&got), []);
+            bot.grid_mut().avatars_known = true;
+            looks(&mut bot, None);
+            assert_eq!(came(&got), [], "the list that comes is the first");
+            lists(&mut bot, &[]);
+            assert_eq!(came(&got), [(LEFT, jane_id())]);
+        }
+
+        #[test]
+        fn a_teleport_inside_the_region_starts_nothing_anew() {
+            // Scenario "Inside the region".
+            let (mut bot, got) = watching(&[]);
+            let _answer = send(&mut bot, "tp\t10\t10\t25");
+            pass(&mut bot, Instant::now());
+            assert!(!bot.grid_mut().avatars_known, "the stand-in is not present");
+            lists(&mut bot, &[jane_id()]);
+            assert_eq!(came(&got), [], "nothing while the teleport is under way");
+            // It has ended, in the same region.
+            bot.grid_mut().avatars_known = true;
+            looks(&mut bot, None);
+            assert_eq!(came(&got), [(ARRIVED, jane_id())]);
+        }
+
+        // ------------------------------------------------------- under RLV
+
+        #[test]
+        fn nothing_fires_while_the_list_is_hidden_and_what_came_fires_after() {
+            // Scenarios "Hidden" and "Shown again".
+            let (mut bot, got) = watching(&[]);
+            says(&mut bot, &collar(), "@shownearby=n");
+            lists(&mut bot, &[jane_id()]);
+            assert_eq!(came(&got), []);
+            says(&mut bot, &collar(), "@shownearby=y");
+            looks(&mut bot, None);
+            assert_eq!(came(&got), [(ARRIVED, jane_id())]);
+            // And a leaving under it fires once the list is known again.
+            says(&mut bot, &collar(), "@shownearby=n");
+            lists(&mut bot, &[]);
+            assert_eq!(came(&got), []);
+            says(&mut bot, &collar(), "@shownearby=y");
+            looks(&mut bot, None);
+            assert_eq!(came(&got), [(LEFT, jane_id())]);
+        }
+
+        #[test]
+        fn come_and_gone_under_the_restriction_fires_nothing() {
+            // Scenario "Come and gone meanwhile".
+            let (mut bot, got) = watching(&[]);
+            says(&mut bot, &collar(), "@shownearby=n");
+            lists(&mut bot, &[jane_id()]);
+            lists(&mut bot, &[]);
+            says(&mut bot, &collar(), "@shownearby=y");
+            looks(&mut bot, None);
+            assert_eq!(came(&got), []);
+        }
+
+        #[test]
+        fn a_region_arrived_in_under_the_restriction_has_its_first_list_later() {
+            // Scenario "Arrived under the restriction".
+            let (mut bot, got) = watching(&[ann()]);
+            says(&mut bot, &collar(), "@shownearby=n");
+            hear(&mut bot, SessionEvent::RegionLeft { worn: Vec::new() });
+            hear(&mut bot, SessionEvent::RegionEntered("Home".to_string()));
+            lists(&mut bot, &[jane_id()]);
+            says(&mut bot, &collar(), "@shownearby=y");
+            looks(&mut bot, None);
+            assert_eq!(came(&got), [], "nothing for Jane Doe, nor for Ann Poe left behind");
+            lists(&mut bot, &[jane_id(), john_id()]);
+            assert_eq!(came(&got), [(ARRIVED, john_id())]);
+        }
+
+        #[test]
+        fn one_hidden_avatar_holds_back_the_events_of_the_others() {
+            // Scenario "One hidden avatar": Jane Doe is an exception.
+            let (mut bot, got) = watching(&[]);
+            says(&mut bot, &collar(), &format!("@shownames=n,shownames:{}=add", jane_id()));
+            lists(&mut bot, &[jane_id()]);
+            assert_eq!(came(&got), [(ARRIVED, jane_id())], "Jane Doe arrives");
+            lists(&mut bot, &[jane_id(), john_id()]);
+            assert_eq!(came(&got), [], "John Roe arrives");
+            lists(&mut bot, &[john_id()]);
+            assert_eq!(came(&got), [], "Jane Doe leaves");
+            lists(&mut bot, &[]);
+            assert_eq!(came(&got), [(LEFT, jane_id())], "John Roe leaves");
+        }
+
+        #[test]
+        fn the_override_exempts_nothing() {
+            // Scenario "Override exempts nothing".
+            let (mut bot, got) = watching(&[]);
+            says(&mut bot, &collar(), "@shownearby=n");
+            ok(&mut bot, "rlv\tmode\toverride");
+            lists(&mut bot, &[jane_id()]);
+            assert_eq!(came(&got), []);
+        }
+
+        #[test]
+        fn rlv_off_hides_no_arrival() {
+            // Scenario "RLV off".
+            let (mut bot, got) = watching(&[]);
+            says(&mut bot, &collar(), "@shownearby=n,shownames=n");
+            ok(&mut bot, "rlv\tmode\toff");
+            lists(&mut bot, &[jane_id()]);
+            assert_eq!(came(&got), [(ARRIVED, jane_id())]);
         }
     }
 }
