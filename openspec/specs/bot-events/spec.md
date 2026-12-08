@@ -7,7 +7,7 @@ Defines the events the bot hands to event handlers: their names and how the name
 ## Requirements
 
 ### Requirement: Event names
-An event's name SHALL be a path of words joined with `:`, from its family to its most specific type. The events of this capability are `im:avatar`, `im:object`, `im:system`, `chat:whisper`, `chat:say`, `chat:shout`, `chat:debug`, `chat:region`, `chat:owner`, `chat:direct`, `group:chat`, `group:notice`, `sent:im`, `sent:chat`, `sent:group`, `state`, `moved:tp`, `moved:sit`, `moved:stand`, `teleport:arrived`, `teleport:failed`, `placement`, `placed`, `request:tp`, `request:tprequest`, `request:friend`, `request:inventory`, `request:group`, `request:script`, `request:experience`, `money:received`, `money:spent`, `money:paid`, `money:failed`, `money:unconfirmed`, `dialog:buttons`, `dialog:text`, `dialog_closed:answered`, `dialog_closed:ignored`, `session:login`, `session:lost`, `region:entered`, `region:left`, `sit:seated`, `sit:stood`, `sit:failed`, `attachment:attached`, `attachment:detached`, `friend:begun`, `friend:ended`, `friend:online`, `friend:offline` and `alert`. A name that is the beginning of others, `im`, `chat`, `group`, `sent`, `moved`, `teleport`, `request`, `money`, `dialog`, `dialog_closed`, `session`, `region`, `sit`, `attachment` or `friend`, SHALL stand for every event whose name starts with it and a `:`. No other name SHALL be an event. The `handler` command (see `event-handlers`) SHALL accept `im`, `chat`, `group`, `sent`, `moved`, `request`, `money`, `dialog`, `dialog_closed`, `teleport`, `session`, `region`, `sit`, `attachment`, `friend` and the names they stand for, and `placement`, `placed` and `alert`; `state` is for the handlers of `bot-handlers` only.
+An event's name SHALL be a path of words joined with `:`, from its family to its most specific type. The events of this capability are `im:avatar`, `im:object`, `im:system`, `chat:whisper`, `chat:say`, `chat:shout`, `chat:debug`, `chat:region`, `chat:owner`, `chat:direct`, `group:chat`, `group:notice`, `sent:im`, `sent:chat`, `sent:group`, `state`, `moved:tp`, `moved:sit`, `moved:stand`, `teleport:arrived`, `teleport:failed`, `placement`, `placed`, `request:tp`, `request:tprequest`, `request:friend`, `request:inventory`, `request:group`, `request:script`, `request:experience`, `money:received`, `money:spent`, `money:paid`, `money:failed`, `money:unconfirmed`, `dialog:buttons`, `dialog:text`, `dialog_closed:answered`, `dialog_closed:ignored`, `session:login`, `session:lost`, `region:entered`, `region:left`, `sit:seated`, `sit:stood`, `sit:failed`, `attachment:attached`, `attachment:detached`, `friend:begun`, `friend:ended`, `friend:online`, `friend:offline` and `alert`. A name that is the beginning of others, `im`, `chat`, `group`, `sent`, `moved`, `teleport`, `request`, `money`, `dialog`, `dialog_closed`, `session`, `region`, `sit`, `attachment` or `friend`, SHALL stand for every event whose name starts with it and a `:`. No other name SHALL be an event. The `handler` command (see `event-handlers`) SHALL accept `im`, `chat`, `group`, `sent`, `moved`, `request`, `money`, `dialog`, `dialog_closed`, `teleport`, `session`, `region`, `sit`, `attachment`, `friend` and the names they stand for, and `state`, `placement`, `placed` and `alert`. A handler made with it for `state` SHALL be handed the `state` events at its pace (see `event-handlers`, "The pace of a handler for state").
 
 #### Scenario: A family
 - **WHEN** a handler is made for the event `im`
@@ -30,8 +30,8 @@ An event's name SHALL be a path of words joined with `:`, from its family to its
 - **THEN** each exits with status 0, `x` is handed teleport offers only, and `y` every request that begins to wait
 
 #### Scenario: State is not for the handler command
-- **WHEN** `rslbot ctl handler x event state` is run
-- **THEN** the command exits with status 1 with a text that lists the events, and `state` is not among them
+- **WHEN** `rslbot ctl handler x event state:position` is run, which names no event
+- **THEN** the command exits with status 1 with a text that lists the events, `state` among them
 
 #### Scenario: Placed is for the handler command
 - **WHEN** `rslbot ctl handler back event placed` is run
@@ -68,6 +68,10 @@ An event's name SHALL be a path of words joined with `:`, from its family to its
 #### Scenario: Movements are for the handler command
 - **WHEN** `rslbot ctl handler x event moved:tp`, `rslbot ctl handler y event moved` and `rslbot ctl handler z event placement` are run
 - **THEN** each exits with status 0, `x` is handed teleports only, `y` every movement, and `z` every `placement` event
+
+#### Scenario: State is for the handler command
+- **WHEN** `rslbot ctl handler x event state` is run
+- **THEN** the command exits with status 0 and the handler `x` is made for `state`
 
 ### Requirement: What every event carries
 Every event SHALL carry `type`, a `string` that holds its full name, and `time`, a `time`: the moment the bot learned of what happened.
@@ -1078,6 +1082,7 @@ A `money` event of a payment of the bot SHALL carry `by`, a `SentBy`: `handler` 
 #### Scenario: A failed payment of a viewer
 - **WHEN** the grid reports as failed a payment that a viewer made on the same account
 - **THEN** the `money:failed` event's `by` is absent
+
 ### Requirement: Dialog events
 The bot SHALL fire one `dialog` event for every dialog it reads (see `script-dialogs`, "Read script dialogs"), when the dialog begins to wait: `dialog:buttons` for a menu and `dialog:text` for a text box. It SHALL fire whatever RLV restrictions are in force, and SHALL ask the grid nothing before it fires.
 
