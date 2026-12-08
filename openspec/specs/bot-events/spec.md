@@ -7,7 +7,7 @@ Defines the events the bot hands to event handlers: their names and how the name
 ## Requirements
 
 ### Requirement: Event names
-An event's name SHALL be a path of words joined with `:`, from its family to its most specific type. The events of this capability are `im:avatar`, `im:object`, `im:system`, `chat:whisper`, `chat:say`, `chat:shout`, `chat:debug`, `chat:region`, `chat:owner`, `chat:direct`, `group:chat`, `group:notice`, `sent:im`, `sent:chat`, `sent:group`, `state`, `moved:tp`, `moved:sit`, `moved:stand`, `teleport:arrived`, `teleport:failed`, `placement`, `placed`, `request:tp`, `request:tprequest`, `request:friend`, `request:inventory`, `request:group`, `request:script`, `request:experience`, `money:received`, `money:spent`, `money:paid`, `money:failed`, `money:unconfirmed`, `dialog:buttons`, `dialog:text`, `dialog_closed:answered`, `dialog_closed:ignored`, `session:login`, `session:lost`, `region:entered`, `region:left`, `sit:seated`, `sit:stood`, `sit:failed`, `attachment:attached`, `attachment:detached`, `friend:begun`, `friend:ended`, `friend:online`, `friend:offline` and `alert`. A name that is the beginning of others, `im`, `chat`, `group`, `sent`, `moved`, `teleport`, `request`, `money`, `dialog`, `dialog_closed`, `session`, `region`, `sit`, `attachment` or `friend`, SHALL stand for every event whose name starts with it and a `:`. No other name SHALL be an event. The `handler` command (see `event-handlers`) SHALL accept `im`, `chat`, `group`, `sent`, `request`, `money`, `dialog`, `dialog_closed`, `teleport`, `session`, `region`, `sit`, `attachment`, `friend` and the names they stand for, and `placed` and `alert`; the other names are for the handlers of `bot-handlers` only.
+An event's name SHALL be a path of words joined with `:`, from its family to its most specific type. The events of this capability are `im:avatar`, `im:object`, `im:system`, `chat:whisper`, `chat:say`, `chat:shout`, `chat:debug`, `chat:region`, `chat:owner`, `chat:direct`, `group:chat`, `group:notice`, `sent:im`, `sent:chat`, `sent:group`, `state`, `moved:tp`, `moved:sit`, `moved:stand`, `teleport:arrived`, `teleport:failed`, `placement`, `placed`, `request:tp`, `request:tprequest`, `request:friend`, `request:inventory`, `request:group`, `request:script`, `request:experience`, `money:received`, `money:spent`, `money:paid`, `money:failed`, `money:unconfirmed`, `dialog:buttons`, `dialog:text`, `dialog_closed:answered`, `dialog_closed:ignored`, `session:login`, `session:lost`, `region:entered`, `region:left`, `sit:seated`, `sit:stood`, `sit:failed`, `attachment:attached`, `attachment:detached`, `friend:begun`, `friend:ended`, `friend:online`, `friend:offline` and `alert`. A name that is the beginning of others, `im`, `chat`, `group`, `sent`, `moved`, `teleport`, `request`, `money`, `dialog`, `dialog_closed`, `session`, `region`, `sit`, `attachment` or `friend`, SHALL stand for every event whose name starts with it and a `:`. No other name SHALL be an event. The `handler` command (see `event-handlers`) SHALL accept `im`, `chat`, `group`, `sent`, `moved`, `request`, `money`, `dialog`, `dialog_closed`, `teleport`, `session`, `region`, `sit`, `attachment`, `friend` and the names they stand for, and `placement`, `placed` and `alert`; `state` is for the handlers of `bot-handlers` only.
 
 #### Scenario: A family
 - **WHEN** a handler is made for the event `im`
@@ -38,8 +38,8 @@ An event's name SHALL be a path of words joined with `:`, from its family to its
 - **THEN** the command exits with status 0 and the handler `back` is made for `placed`
 
 #### Scenario: Movements are not for the handler command
-- **WHEN** `rslbot ctl handler x event moved:tp` and `rslbot ctl handler x event placement` are run
-- **THEN** each exits with status 1 with a text that lists the events, `placed` among them and neither `moved` nor `placement`
+- **WHEN** `rslbot ctl handler x event moved:walk` is run, which names no event
+- **THEN** the command exits with status 1 with a text that lists the events, the three `moved` events and `placement` among them
 
 #### Scenario: Chat is for the handler command
 - **WHEN** `rslbot ctl handler x event chat:say` and `rslbot ctl handler y event chat` are run
@@ -64,6 +64,10 @@ An event's name SHALL be a path of words joined with `:`, from its family to its
 #### Scenario: Teleports are for the handler command
 - **WHEN** `rslbot ctl handler x event teleport:failed` and `rslbot ctl handler y event teleport` are run
 - **THEN** each exits with status 0, `x` reads `$ev.reason`, and for `y` that field is absent on a `teleport:arrived` event
+
+#### Scenario: Movements are for the handler command
+- **WHEN** `rslbot ctl handler x event moved:tp`, `rslbot ctl handler y event moved` and `rslbot ctl handler z event placement` are run
+- **THEN** each exits with status 0, `x` is handed teleports only, `y` every movement, and `z` every `placement` event
 
 ### Requirement: What every event carries
 Every event SHALL carry `type`, a `string` that holds its full name, and `time`, a `time`: the moment the bot learned of what happened.
@@ -152,7 +156,7 @@ A value SHALL have one of these types or one of the types the other requirements
 - **THEN** both values are accepted, and `1e3`, `.5`, `5.`, `+1` and `inf` are each answered with an error naming `float`
 
 ### Requirement: Enum types
-A closed set of names SHALL be a type with a name of its own, and its written form SHALL be the bare name. `EntityKind` SHALL hold `avatar`, `object`, `group` and `system`. `SentBy` SHALL hold `operator`, `handler`, `rlv` and `bot`; a `sent:im` event gives `operator` or `handler`, and a `moved` event any of the four. `RequestKind` SHALL hold the kinds of `permission-requests`, "Kinds of request", and `multiple`. `ItemType` SHALL hold the names `inventory-list` gives the types of items and folders, `other` among them. `TransactionKind` SHALL hold the kinds of `transaction-log`, "Kinds of transaction": `paid`, `unconfirmed`, `failed`, `received` and `spent`. `DialogKind` SHALL hold `buttons` and `text`. `Sitting` SHALL hold `object`, `ground` and `none`. A name outside the set SHALL NOT read as a value of the type.
+A closed set of names SHALL be a type with a name of its own, and its written form SHALL be the bare name. `EntityKind` SHALL hold `avatar`, `object`, `group` and `system`. `SentBy` SHALL hold `operator`, `handler`, `rlv` and `bot`; a `sent:im` event gives `operator` or `handler`, and a `moved` event any of the four. `RequestKind` SHALL hold the kinds of `permission-requests`, "Kinds of request", and `multiple`. `ItemType` SHALL hold the names `inventory-list` gives the types of items and folders, `other` among them. `TransactionKind` SHALL hold the kinds of `transaction-log`, "Kinds of transaction": `paid`, `unconfirmed`, `failed`, `received` and `spent`. `DialogKind` SHALL hold `buttons` and `text`. `Sitting` SHALL hold `object`, `ground` and `none`. `PlacementMode` SHALL hold `holding` and `manual`. `HeldSit` SHALL hold `object`, `ground`, `stand` and `unchanged`. A name outside the set SHALL NOT read as a value of the type.
 
 #### Scenario: A name of the set
 - **WHEN** a handler for `sent:im` gets the filter test `$ev.by == operator`
@@ -181,6 +185,10 @@ A closed set of names SHALL be a type with a name of its own, and its written fo
 #### Scenario: How an avatar sits
 - **WHEN** a handler gets the filter test `$me.state.sitting == ground` and is enabled
 - **THEN** `enable` succeeds, and with `$me.state.sitting == standing` it is answered with an error naming `standing` and `Sitting`
+
+#### Scenario: What the bot holds
+- **WHEN** a handler for `placement` gets the filter test `$ev.mode == manual` and is enabled
+- **THEN** `enable` succeeds, and with `$ev.sit == sitting` it is answered with an error naming `sitting` and `HeldSit`
 
 ### Requirement: Who and what
 An `Avatar` SHALL have `uuid`, `name` (the legacy name; lazy) and `display_name` (lazy). An `Object` SHALL have `uuid` (optional), `name`, `owner` (an `Avatar` or a `Group`; lazy, ready only when the grid has said who owns the object) and `claimed_owner` (a `string`; optional). A `Group` SHALL have `uuid` and `name` (lazy). A `System` SHALL have `name`. An `Item` SHALL have `uuid` (optional), `name` and `type`, an `ItemType`. An `Experience` SHALL have `uuid` and `name` (lazy). "Lazy values" says what a lazy field is.
@@ -375,7 +383,7 @@ A `requesttp` moves nothing by itself. Its `moved:tp` SHALL fire when the reques
 - **THEN** no further `moved` event fires
 
 ### Requirement: Whose movement it was
-A `moved` event SHALL carry `by`, a `SentBy`: `operator` for a command of the operator or a module, `rlv` for a forced RLV command, `handler` for a command of a handler, `bot` for what the bot does by itself. With `handler` it SHALL name the handler, and with `rlv` the sender of the forced command.
+A `moved` event SHALL carry `by`, a `SentBy`: `operator` for a command of the operator or a module, `rlv` for a forced RLV command, `handler` for a command of a handler, `bot` for what the bot does by itself. With `handler` it SHALL carry `handler`, a `string`: the name of the handler that gave the command, which is `placement` for the handler that holds the placement. With `rlv` it SHALL carry `sender`, a `uuid`: the object that sent the forced command, absent for the operator's own `rlv cmd`. Neither SHALL be there otherwise.
 
 #### Scenario: Whose command
 - **WHEN** an object the avatar owns says `@unsit=force` to its owner and the stand is handed to the simulator
@@ -397,8 +405,20 @@ A `moved` event SHALL carry `by`, a `SentBy`: `operator` for a command of the op
 - **WHEN** a collar holds `accepttp`, Jane Doe offers the avatar a teleport, and the acceptance is handed to the simulator
 - **THEN** a `moved:tp` event fires with `by` as `bot`
 
+#### Scenario: No handler and no sender
+- **WHEN** `rslbot ctl tp 128 128 25 Home` is handed to the simulator
+- **THEN** the `moved:tp` event has `by` as `operator`, no `handler` and no `sender`
+
+#### Scenario: The name of the handler that holds the placement
+- **WHEN** the bot holds a chair, the avatar is unseated, and the bot's sit on the chair is handed to the simulator
+- **THEN** the `moved:sit` event has `by` as `handler` and `handler` as `placement`
+
+#### Scenario: The operator's forced command
+- **WHEN** the operator's own `rlv cmd` forces a stand and it is handed to the simulator
+- **THEN** the `moved:stand` event has `by` as `rlv` and no `sender`
+
 ### Requirement: Where a movement goes
-A `moved:tp` of a `tp` command SHALL carry `to`, the region and position the command resolved to; any other `moved:tp` SHALL carry none. A `moved:sit` SHALL carry `object`, a `uuid`, absent for a sit on the ground.
+A `moved:tp` of a `tp` command SHALL carry `to`, a `Location` (see "Location"): the region and position the command resolved to; any other `moved:tp` SHALL carry none. A `moved:sit` SHALL carry `object`, a `uuid`, absent for a sit on the ground.
 
 #### Scenario: Object of a sit
 - **WHEN** `rslbot ctl sit <uuid>` is handed to the simulator
@@ -420,6 +440,10 @@ A `moved:tp` of a `tp` command SHALL carry `to`, the region and position the com
 - **WHEN** `rslbot ctl sit ground` is handed to the simulator
 - **THEN** the `moved:sit` event has no `object`
 
+#### Scenario: The parts of a destination
+- **WHEN** `rslbot ctl tp 100 120 30.5 Home` is handed to the simulator
+- **THEN** the `moved:tp` event's `to.region` is `Home`, its `to.x` 100, its `to.y` 120 and its `to.z` 30.5
+
 ### Requirement: Teleport outcome events
 The bot SHALL fire `teleport:arrived` when a teleport inside the region the avatar is in has finished, and `teleport:failed`, with `reason`, a `string`, when the grid reports that a teleport failed, whoever asked for the teleport. An arrival in another region SHALL show as a `state` event and fire no `teleport:arrived`.
 
@@ -436,7 +460,7 @@ The bot SHALL fire `teleport:arrived` when a teleport inside the region the avat
 - **THEN** a `state` event fires whose `state.region` is `Home`, and no `teleport:arrived`
 
 ### Requirement: Placement event
-A `placement` event SHALL be raised, by the handler that holds the placement, when the placement mode or the held placement is not what the last such event said (see `placement-persist`, "Held placement"). It SHALL carry `mode`, `holding` or `manual`; `location`, a region and position, absent while none is held; and `sit`, the held sit state. The first SHALL be raised before the bot's first login.
+A `placement` event SHALL be raised, by the handler that holds the placement, when the placement mode or the held placement is not what the last such event said (see `placement-persist`, "Held placement"). It SHALL carry `mode`, a `PlacementMode`; `location`, a `Location`, absent while none is held; `sit`, a `HeldSit`, the held sit state: `object`, `ground`, `stand` or `unchanged`; and `seat`, a `uuid`, the object of a `sit` that is `object`, absent otherwise. The first SHALL be raised before the bot's first login.
 
 #### Scenario: At the start
 - **WHEN** the bot starts with a configured region, position and seat
@@ -453,6 +477,14 @@ A `placement` event SHALL be raised, by the handler that holds the placement, wh
 #### Scenario: Nothing changed
 - **WHEN** `rslbot ctl home` is run while the bot holds its placement and the avatar is in place
 - **THEN** no `placement` event is raised
+
+#### Scenario: A held seat
+- **WHEN** the bot starts with a configured region, position and seat
+- **THEN** the `placement` event raised before the first login has `sit` as `object` and `seat` as the seat's UUID
+
+#### Scenario: No seat held
+- **WHEN** `rslbot ctl persist cur stand` is carried out while the bot holds a chair
+- **THEN** the `placement` event has `sit` as `stand` and no `seat`
 
 ### Requirement: Placed event
 A `placed` event SHALL be raised when the bot, holding a placement, finds the avatar where it holds it: in the held region, and seated as the held sit state says. It SHALL be raised once for each time the avatar comes to be there: after a login, after the held placement changed, or after the bot had found it elsewhere. While the avatar has just sat on an object, the event SHALL wait until the seated position is known or 10 seconds have passed. It SHALL carry nothing beside `type` and `time`.
@@ -1420,3 +1452,14 @@ What a `request` event waited for before it fired and did not get, the names of 
 #### Scenario: What a request did not get
 - **WHEN** the list `trusted` holds `Jane Doe` by name, a handler for `request:inventory` has the test `$ev.sender.person in trusted`, and an object the simulator says Jane Doe owns offers the avatar a notecard while the grid does not give her name in the time the request waits
 - **THEN** the grid is not asked for her name again, and the test does not hold
+
+### Requirement: Location
+A `Location` SHALL be a place in a region: `region`, a `string`, the region's name as the command or the config gave it, and `x`, `y` and `z`, each a `float`: metres east, north and up inside the region. It SHALL have no written form and no order, and two of them SHALL NOT be compared as a whole.
+
+#### Scenario: A held location
+- **WHEN** the bot holds 128, 64, 25.5 in `Blue Lagoon`
+- **THEN** the `location` of the `placement` event has `region` as `Blue Lagoon`, `x` as 128, `y` as 64 and `z` as 25.5
+
+#### Scenario: Nothing held
+- **WHEN** the config names no region and no login has succeeded yet
+- **THEN** the `placement` event has no `location`, and its `location.region` is absent
