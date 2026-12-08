@@ -339,6 +339,7 @@ mod is;
 mod lazy;
 mod lazy_lists;
 mod lists;
+mod lower;
 mod measure;
 mod money;
 mod moved;
@@ -621,7 +622,13 @@ fn a_dollar_word_is_one_of_the_forms() {
     assert_eq!(Word::read("$me.display_name"), Ok(Word::Me(path("display_name"))));
     assert_eq!(Word::read("$ev"), Ok(Word::Ev(vec![])));
     assert_eq!(Word::read("$ev.sender.person.uuid"), Ok(Word::Ev(path("sender.person.uuid"))));
-    assert_eq!(Word::read("$params.message"), Ok(Word::Param("message".to_string())));
+    assert_eq!(
+        Word::read("$params.message"),
+        Ok(Word::Param {
+            name: "message".to_string(),
+            lower: false
+        })
+    );
     for word in ["hello", "$5", "$", "$$ev", "ev.sender", "5$ev", "$ 1"] {
         assert_eq!(Word::read(word), Ok(Word::Literal(word.to_string())), "{word}");
     }

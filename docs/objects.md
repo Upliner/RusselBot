@@ -269,6 +269,13 @@ The lazy fields, each with the lookup that stands behind it:
 A field of a lazy field's value is reached through the conversion:
 `$ev.sender.owner.name` asks for the owner and then for the owner's name.
 
+Built by `add-lower-method`: `lower()`, the method of a `string` (see
+"Order and text"), follows a `lazy<string>` and its methods. After the
+field alone it reads it as `get()` does, so
+`$ev.sender.display_name.lower()` waits for the name; after `quick()`,
+`get()` or `must()` it takes what that method gives. It does not follow
+`ready()`.
+
 The lists the bot keeps, `$friends` and `$groups`, are lazy too, built by
 `add-lazy-kept-lists`: see "Lists the bot keeps". They are no fields, and
 take three of the methods, on the right of `in` and `not in`.
@@ -385,6 +392,19 @@ the right is refused, since every text contains it. They are for no other
 type. A name is tested as text through its field,
 `$ev.sender.name starts "Jane "`, not on the `Avatar`.
 
+Built by `add-lower-method`: a `string` has the method `lower()`, which
+gives the text with every letter in lower case (`str::to_lowercase`, the
+lower case of Unicode without a locale), and null for null. It is a
+`string`, and stands wherever a value may: after a field, after a method
+of a lazy field and after `$params.NAME`, on either side of a test, in a
+pause key and in an argument. So `$ev.text.lower() starts "!help"` and
+`$ev.to.region.lower() == $me.state.region.lower()` compare without
+regard to case with the operators as they are. After any other type, and
+before any other step, it is refused when the handler is checked. A
+literal with a letter `lower()` would change, against a side that ends
+with `lower()`, is refused by `==`, `!=`, `contains`, `starts` and `ends`;
+a `$` value and a list are read as they are.
+
 Built, in `events::order` and `events::within`, beside `events::equal`.
 Each of the three says yes, no, or that it is not decided, and a test
 holds only on a yes or a no that its operator asks for. Not decided is an
@@ -438,7 +458,8 @@ value may stand: on either side of a test, in a pause key and in an
 action. `uuid` is the one the login gave. `name` is the name the bot logs
 in with, as the config writes it, so it is there before any lookup;
 `$me` is compared by UUID, and only a test on the text of the name sees
-a difference in letter case from the grid's. `display_name` is present
+a difference in letter case from the grid's, which `$me.name.lower()`
+leaves out. `display_name` is present
 when the bot has looked its own avatar up, and is lazy as every
 avatar's is (see "Lazy fields"). `$me` is null until the first
 login has succeeded and stays known when a session ends. The bot is
@@ -755,7 +776,7 @@ an avatar and never the owner of an object.
 
 | Field | Type | Notes |
 |---|---|---|
-| `region` | `string` | Grids compare region names without regard to case |
+| `region` | `string` | Grids compare region names without regard to case; a filter does with `region.lower()` |
 | `x`, `y`, `z` | `float` | Metres inside the region |
 
 In the code: `surroundings::Location`. As text it is `Region/X/Y/Z`, the
@@ -767,7 +788,8 @@ the table has it: `$ev.to.z`, not a `Vector` under a field. A type a
 filter knows, read through its fields: not compared as a whole, in no
 pause key and no argument. `region` is the name as the command or the
 config wrote it, which can differ in letter case from the one the
-simulator gives in `$me.state.region`.
+simulator gives in `$me.state.region`: `$ev.to.region.lower() ==
+$me.state.region.lower()` compares the two without regard to it.
 
 ### The held placement
 
@@ -952,6 +974,23 @@ the bot keeps anywhere but on the right of `in` and `not in`, the
 friends that are online as a list, and asking the grid for the avatar's
 groups again where the list did not come. `docs/events.md` lists what is
 still open there.
+
+Decided for text in lower case (`add-lower-method`):
+
+- **A method, not an operator.** `lower()` gives a text in lower case,
+  and the operators stay letter for letter: one method serves `==`,
+  `!=`, `contains`, `starts`, `ends`, `in` and `not in`, a pause key and
+  an action, where operators that disregard case would add a second form
+  of each and leave the key and the action without it.
+- **A written capital is refused at `enable`.** A literal against a side
+  that ends with `lower()` could never match with a capital in it, so
+  the check names the literal in lower case. It is made where every other
+  error of a test's two sides is.
+- **A list and a parameter are read as they are.** A `$` value on the
+  right changes with the event or with `param set`, and a list with
+  `add` at any time, so neither is checked; a parameter takes `lower()`
+  itself, and a list tested against a text in lower case is kept so by
+  the operator. `lower()` of a list of values waits.
 
 Decided for the `moved` and `placement` events
 (`add-moved-placement-events`):

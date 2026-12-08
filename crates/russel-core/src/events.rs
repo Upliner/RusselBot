@@ -179,8 +179,12 @@ const LOCATION: [Field; 4] = [
 /// The methods of a lazy value, as a path writes them.
 pub const METHODS: [&str; 4] = ["quick()", "get()", "must()", "ready()"];
 
-/// The methods in words, as an error lists them.
-pub const METHOD_NAMES: &str = "`quick()`, `get()`, `must()` and `ready()`";
+/// The method of a text: the text in lower case.
+pub const LOWER: &str = "lower()";
+
+/// The methods in words, as an error lists them: those of a lazy value,
+/// and that of a text.
+pub const METHOD_NAMES: &str = "`quick()`, `get()`, `must()` and `ready()` of a lazy field, and `lower()` of a text";
 
 const ENTITY_KINDS: [&str; 4] = ["avatar", "object", "group", "system"];
 const DIALOG_KINDS: [&str; 2] = ["buttons", "text"];
@@ -921,19 +925,42 @@ pub fn own(path: &[String]) -> Result<Type, String> {
     }
 }
 
-/// Whether a step of a path is a method of a lazy value: `quick()`,
-/// `get()`, `must()` or `ready()`.
+/// Whether a step of a path is a method: one of a lazy value,
+/// `quick()`, `get()`, `must()` or `ready()`, or `lower()` of a text.
 pub fn is_method(step: &str) -> bool {
     step.ends_with("()")
+}
+
+/// Whether a step of a path is a method of a lazy value.
+fn is_lazy_method(step: &str) -> bool {
+    is_method(step) && step != LOWER
 }
 
 /// The error for a method after a field that is not lazy, or at the
 /// start of a path.
 fn no_lazy_field(field: Option<&str>, method: &str) -> String {
-    match field {
-        Some(field) => format!("`{field}` is no lazy field, and `{method}` is a method of a lazy field only"),
-        None => format!("`{method}` follows no field: it is a method of a lazy field only"),
+    match (field, method) {
+        (None, LOWER) => format!("`{LOWER}` follows no field: it is a method of a text, written after a `string`"),
+        (Some(field), _) => format!("`{field}` is no lazy field, and `{method}` is a method of a lazy field only"),
+        (None, _) => format!("`{method}` follows no field: it is a method of a lazy field only"),
     }
+}
+
+/// The type of `lower()` after `field`, a value of the type `ty`: a
+/// `string`, where `ty` is one or a `lazy<string>`.
+pub fn lower_of(field: &str, ty: Type) -> Result<Type, String> {
+    match ty.read_as() {
+        Type::String => Ok(Type::String),
+        _ => Err(format!(
+            "`{LOWER}` gives a text in lower case, and `{field}` is {}, not a `string`",
+            a_type(ty.read_as())
+        )),
+    }
+}
+
+/// A type with its article, as an error names it: an `Avatar`.
+fn a_type(ty: Type) -> String {
+    format!("{} `{ty}`", article(ty))
 }
 
 /// The type one field further from a value of the type `ty`, which an
@@ -965,13 +992,23 @@ fn step_type(ty: Type, of: Option<Type>, step: &str) -> Result<(Type, Option<Typ
 /// its end with the union an event narrowed it from. A lazy field is
 /// read as its `T` where a method or a field follows it; at the end of
 /// the path it stays `lazy<T>`. A method follows a lazy field only, and
-/// nothing follows `ready()`.
+/// nothing follows `ready()`; `lower()` follows a `string`, lazy or not,
+/// and nothing follows it either.
 fn walk_to(from: Type, of: Option<Type>, field: &str, path: &[String]) -> Result<(Type, Option<Type>), String> {
     let mut at = (from, of);
     let mut field = field.to_string();
     let mut steps = path.iter().peekable();
     while let Some(step) = steps.next() {
         let (ty, of) = at;
+        if step == LOWER {
+            let lowered = lower_of(&field, ty)?;
+            if let Some(next) = steps.next() {
+                return Err(format!(
+                    "`{LOWER}` gives a `string`, which has no `{next}`: nothing follows `{LOWER}`"
+                ));
+            }
+            return Ok((lowered, None));
+        }
         if is_method(step) {
             let Type::Lazy(value) = ty else {
                 return Err(no_lazy_field(Some(&field), step));
@@ -1341,6 +1378,15 @@ impl Value {
         matches!(self, Value::Absent)
     }
 
+    /// The value of `lower()`: a text with every letter in lower case,
+    /// and an absent value as it is.
+    pub fn lower(&self) -> Value {
+        match self {
+            Value::Text(text) => Value::Text(text.to_lowercase()),
+            value => value.clone(),
+        }
+    }
+
     /// The value one step further along a path. A field of an absent
     /// value is absent too.
     fn step(&self, name: &str) -> Value {
@@ -1375,9 +1421,15 @@ impl Value {
         };
         let mut steps = path.iter().peekable();
         while let Some(step) = steps.next() {
+            // `lower()` maps the value at hand: a lazy field before it
+            // was read already, with its method or as `get()`.
+            if step == LOWER {
+                value = value.lower();
+                continue;
+            }
             value = value.step(step);
             if let Value::Lazy(lazy) = &value {
-                let method = steps.next_if(|step| is_method(step));
+                let method = steps.next_if(|step| is_lazy_method(step));
                 value = match lazy.read(method.map(String::as_str), outcomes) {
                     Read::Value(value) => value,
                     other => return other,
@@ -1722,7 +1774,8 @@ pub fn article(ty: Type) -> &'static str {
         | Type::ItemType
         | Type::Item
         | Type::Experience
-        | Type::AvatarState => "an",
+        | Type::AvatarState
+        | Type::Any => "an",
         _ => "a",
     }
 }
@@ -7210,6 +7263,121 @@ mod tests {
         assert!(error.contains("no lazy field"), "{error}");
         let error = resolve(Type::Avatar, &path("uuid.quick()")).unwrap_err();
         assert!(error.contains("`uuid` is no lazy field"), "{error}");
+    }
+
+    // -------------------------------------------------- lower()
+
+    #[test]
+    fn lower_after_a_text_is_a_text() {
+        assert_eq!(ty("im", "text.lower()"), Ok(Type::String));
+        assert_eq!(ty("im:avatar", "sender.display_name.lower()"), Ok(Type::String));
+        assert_eq!(ty("im:avatar", "sender.display_name.quick().lower()"), Ok(Type::String));
+        assert_eq!(ty("im:avatar", "sender.display_name.get().lower()"), Ok(Type::String));
+        assert_eq!(ty("im:avatar", "sender.display_name.must().lower()"), Ok(Type::String));
+        assert_eq!(ty("moved:tp", "to.region.lower()"), Ok(Type::String));
+        // Not lazy, though it follows a lazy field.
+        assert_eq!(declared("im:avatar", "sender.display_name.lower()"), Ok(Type::String));
+        assert_eq!(resolve(Type::Avatar, &path("name.lower()")), Ok(Type::String));
+        assert_eq!(own(&path("state.region.lower()")), Ok(Type::String));
+    }
+
+    #[test]
+    fn lower_after_anything_but_a_text_is_refused() {
+        let refused = |event: &str, at: &str, error: &str| assert_eq!(ty(event, at), Err(error.to_string()), "{at}");
+        refused(
+            "im:avatar",
+            "sender.lower()",
+            "`lower()` gives a text in lower case, and `sender` is an `Avatar`, not a `string`",
+        );
+        refused(
+            "request:group",
+            "fee.lower()",
+            "`lower()` gives a text in lower case, and `fee` is an `amount`, not a `string`",
+        );
+        refused(
+            "dialog",
+            "buttons.lower()",
+            "`lower()` gives a text in lower case, and `buttons` is a `list<string>`, not a `string`",
+        );
+        refused(
+            "im",
+            "text.lower().lower()",
+            "`lower()` gives a `string`, which has no `lower()`: nothing follows `lower()`",
+        );
+        refused(
+            "im",
+            "text.lower().get()",
+            "`lower()` gives a `string`, which has no `get()`: nothing follows `lower()`",
+        );
+        refused(
+            "im",
+            "text.lower().length",
+            "`lower()` gives a `string`, which has no `length`: nothing follows `lower()`",
+        );
+        refused(
+            "im:avatar",
+            "sender.display_name.ready().lower()",
+            "`ready()` gives a `bool`, which has no `lower()`: nothing follows `ready()`",
+        );
+        refused(
+            "im",
+            "lower()",
+            "`lower()` follows no field: it is a method of a text, written after a `string`",
+        );
+        assert_eq!(
+            resolve(Type::Avatar, &path("lower()")),
+            Err("`lower()` follows no field: it is a method of a text, written after a `string`".to_string())
+        );
+        assert!(METHOD_NAMES.contains("`lower()`") && METHODS.iter().all(|method| METHOD_NAMES.contains(method)));
+    }
+
+    #[test]
+    fn lower_gives_a_text_in_lower_case() {
+        let event = janes("Come HOME, Привіт ΣΟΦΊΑ");
+        assert_eq!(read_at(&event, "text.lower()", &[]), Read::Value(text("come home, привіт σοφία")));
+        assert_eq!(read_at(&event, "sender.name.lower()", &[]), Read::Value(text("jane doe")));
+        assert_eq!(at(&event, "text.lower()"), text("come home, привіт σοφία"));
+        // An absent value stays absent.
+        assert_eq!(Value::Absent.lower(), Value::Absent);
+        let failed = [(Lookup::Names(jane()), Err("no answer".to_string()))];
+        assert_eq!(read_at(&event, "sender.display_name.lower()", &failed), Read::Value(Value::Absent));
+    }
+
+    #[test]
+    fn lower_after_a_lazy_text_reads_it_as_its_method_does() {
+        let event = janes("hi");
+        let needs = |must| Read::Needs {
+            lookup: Lookup::Names(jane()),
+            must,
+        };
+        // Not ready: alone and after `get()`, the lookup is needed.
+        assert_eq!(read_at(&event, "sender.display_name.lower()", &[]), needs(false));
+        assert_eq!(read_at(&event, "sender.display_name.get().lower()", &[]), needs(false));
+        assert_eq!(read_at(&event, "sender.display_name.must().lower()", &[]), needs(true));
+        assert_eq!(
+            read_at(&event, "sender.display_name.quick().lower()", &[]),
+            Read::Value(Value::Absent)
+        );
+        // Where the lookup failed.
+        let failed = [(Lookup::Names(jane()), Err("no answer".to_string()))];
+        assert_eq!(
+            read_at(&event, "sender.display_name.get().lower()", &failed),
+            Read::Value(Value::Absent)
+        );
+        assert_eq!(read_at(&event, "sender.display_name.must().lower()", &failed), Read::Must);
+        // Once the outcome is there.
+        let answered = [(Lookup::Names(jane()), Ok(names("Jane Doe", "Jane DOE")))];
+        for method in ["", ".get()", ".must()"] {
+            assert_eq!(
+                read_at(&event, &format!("sender.display_name{method}.lower()"), &answered),
+                Read::Value(text("jane doe")),
+                "{method}"
+            );
+        }
+        assert_eq!(
+            read_at(&event, "sender.display_name.quick().lower()", &answered),
+            Read::Value(Value::Absent)
+        );
     }
 
     #[test]

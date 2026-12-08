@@ -3761,3 +3761,46 @@ movement and the `placement` it brings about, and a handler for
 in another letter case than the simulator's; and the forced stand of
 `@unsit=force` from an object, which item 109 shows as a stand. Nothing
 of this has been tried on Second Life.
+
+## Text in lower case
+
+Run on 2026-12-08 after a `string` got the method `lower()`
+(`add-lower-method`), which gives the text in lower case wherever a value
+may stand. The debug build was used on a simulator started fresh on a
+pipe, with `Rig Owner` as the second avatar through `listen.py`. `ctl` is
+`rslbot ctl` on the run's own socket. The config is `login_url`, `user`,
+`password`, `region = "Target"`, `position = [128.0, 128.0, 25.0]` and
+`socket = true`, and a startup script that makes, before the login, the
+list `words` of the type `string` holding `help`, and the handlers `help`
+(`im:avatar`, `$ev.text.lower() starts "!help"`, `im $ev.sender
+$ev.text.lower()`); `dn` (`im:avatar`, `$ev.sender.display_name.lower()
+contains rig`, `im $ev.sender dn`); `hi` (`im:avatar`, `$ev.text.lower()
+== hello`, the pause `1m` with the key `$ev.text.lower()`, `im $ev.sender
+hi`); `home` (`moved:tp`, the parameter `home` of the type `string` set
+to `TARGET`, `$ev.to.region.lower() == $params.home.lower()`, `try say
+home`); and `words` (`im:avatar`, `$ev.text.lower() in words`, `im
+$ev.sender listed`). Every message of the rows below is `Rig Owner`'s,
+sent by `listen.py 7 im=2 text=...`, a run of the helper for each, and
+the answers are the helper's `autoresponse` lines.
+
+| # | Inject | Expected | Result (2026-12-08, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 866 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-lower-method --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 2937 tests in the default build (2915 before the change, 22 new: 18 in `scripted/tests/lower.rs` and 4 in `events.rs`); of the tests of before, the one that reads `$params.message` (`scripted/tests.rs`) now expects a parameter without `lower()`; 108, 126 and 126 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy`; the change is valid |
+| 867 | The bot started with the startup script above | The list and every handler made and enabled before the login | Pass: `handler words: enabled` in the second before `logging in as Sit Bot`, and `ctl handler list` lists the five as enabled |
+| 868 | `!HELP Me`, the first message of the run | `help` answers `!help me`; `dn` acts after the lookup of the name | Pass: `!help me` and `dn`, with `handler help: acting on im:avatar` and `handler dn: acting on im:avatar` in the second of the message. That `dn` waited for the name is item 874 |
+| 869 | `please !help` | `help` does not act | Pass: `dn` alone |
+| 870 | `Hello`, and `HELLO` nine seconds later | `hi` acts on the first and not on the second | Pass: `hi` for `Hello`; for `HELLO` only `dn`, and `ctl handler hi show` gives `pause: 1m, key: $ev.text.lower(), running: 1` |
+| 871 | `HELP` | `words` acts: `help` is in the list | Pass: `listed` beside `dn` |
+| 872 | `ctl tp 128 128 25 target` | `home` acts | Pass: `control: teleporting to "target" at 128, 128, 25`, then `handler home: acting on moved:tp` and `handler home: say home refused: the avatar is not connected to a region` in that second; `arrived in Target` |
+| 873 | `ctl handler x event im`; `ctl handler x action say x`; `ctl handler x filter add '$ev.text.lower()' contains Help`; `ctl handler x enable` | `enable` refused naming `help` | Pass: ``rslbot: test 1 of `x`: `$ev.text.lower()` is in lower case, so it never has `Help`: write `help` `` with status 1; `ctl handler list` gives `x` as disabled |
+| 874 | `ctl quit`; the bot started again with, beside the handlers above, `dq` (`im:avatar`, `$ev.sender.display_name.quick().lower() contains rig`, `im $ev.sender dq`); `first`, and then `second` | `dn` acts on both, `dq` on the second only: the bot does not have the display name at the first message of a run | Pass: `dn` alone for `first`, `dn` and `dq` for `second` |
+
+Not covered on this rig: a lookup of a name that fails, so `must().lower()`
+giving its firing up, which the handlers' unit tests drive with a `View`
+whose lookups they answer; letters of other alphabets, which the unit
+tests have in Cyrillic and Greek; `$me.state.region.lower()` against a
+region the simulator gives in other capitals than a command wrote, as
+`enable` is the only thing tried with it here; a parameter of the type
+`any` with `lower()`, refused by `enable` in the unit tests; and a list
+that holds a capital against a text in lower case, which the unit tests
+show holding for nothing. Nothing of this has been tried on Second Life.

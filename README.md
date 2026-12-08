@@ -3227,6 +3227,15 @@ values but lists the bot keeps: they stand on the right of `in` and
 `$friends.ready()` and `$groups.ready()` are values, of the type `bool`
 (see [Lists the bot keeps](#lists-the-bot-keeps)).
 
+A value that is a `string` takes `lower()`, which gives the text with
+every letter in lower case: `$ev.text.lower()`,
+`$ev.sender.display_name.lower()`, `$params.word.lower()`. It stands
+wherever a value does, and nothing follows it. `enable` refuses it after
+any other type, an `Avatar`, a number, a list of values or a parameter
+without a type among them: `` `$ev.sender.lower()`: `lower()` gives a text
+in lower case, and `sender` is an `Avatar`, not a `string` ``. See [Tests on
+text](#tests-on-text).
+
 A value goes into a command as one argument whatever it holds, and is
 never read again as text: not split at its spaces, and not read for an
 option, a channel or a name. An avatar who sends the bot `--type regular
@@ -3294,6 +3303,13 @@ A lazy field takes one of four methods, written after it with `()`:
   where the bot knows there is no person: a group's object and the grid.
   A lookup that fails or runs out of time leaves it `false`.
 
+`lower()`, the method of a text, follows a lazy field whose value is a
+`string`, and the methods above: `$ev.sender.display_name.lower()` reads
+the name as `get()` does and waits for it,
+`$ev.sender.display_name.quick().lower()` takes it as it is, and
+`must().lower()` gives the firing up where `must()` does. It does not
+follow `ready()`, which gives a `bool`.
+
 `$ev.sender.person` is a `lazy<Avatar?>`: null, and ready, for a group's
 object and the grid, so that `quick()`, `get()` and `must()` give null
 for them without a lookup, and `$ev.sender.person.must() is null` holds
@@ -3306,8 +3322,10 @@ pause key and an action, and where a path goes on through it, so that
 grid for the owner's name. `$ev.sender.owner.quick().name` takes the
 owner as it is and looks up its name. A method stands after a lazy field
 only: `enable` refuses `$ev.text.get()` and a field after `ready()`, and
-`filter add` refuses a name before `()` that is none of the four. `show`
-gives a path back as it was written.
+`filter add` refuses a name before `()` that is none of the four and
+`lower()`: `` `$ev.sender.display_name.fetch()`: `fetch()` is no method; the
+methods are `quick()`, `get()`, `must()` and `ready()` of a lazy field, and
+`lower()` of a text ``. `show` gives a path back as it was written.
 
 This handler greets an avatar by its display name, waiting for the name
 where the bot has not looked the avatar up:
@@ -3399,8 +3417,9 @@ handler greet:pause filter add $ev.by == operator
   avatar is written as a UUID or a name (`"Jane Doe"`, `jane.doe`, one
   word for the last name `Resident`), an object and a group as a UUID. A
   `time` has no written form.
-* Text is compared letter for letter. An avatar, an object and a group are
-  compared by UUID; an avatar written by name by the name the event
+* Text is compared letter for letter; `$ev.text.lower() == "come home"`
+  holds whatever the capitals (see [Tests on text](#tests-on-text)). An
+  avatar, an object and a group are compared by UUID; an avatar written by name by the name the event
   carries, in any letter case. An object without a UUID equals nothing.
 * A `Sender` is not compared with a word: `$ev.sender == "Jane Doe"` in a
   handler for `im` is refused by `enable`. `$ev.sender.Avatar` is Jane Doe
@@ -3498,7 +3517,7 @@ handler help filter add $ev.sender.name starts "Jane "
   starts "Jane "`, and not `$ev.sender starts Jane`, which `enable`
   refuses.
 * Text is compared letter for letter: `$ev.text contains Help` does not
-  hold for `help me`.
+  hold for `help me`. To disregard capitals, write the text with `lower()`.
 * Every text contains the empty text, so `filter add` refuses one written
   on the right: `$ev.text contains ""`. A value on the right that is empty
   when the event arrives, such as a parameter set to `""`, holds under
@@ -3527,6 +3546,33 @@ handler help enable
 
 This handler answers Jane Doe's `!help me`, and neither her `hi` nor John
 Roe's `!help`.
+
+**`lower()` compares text whatever its capitals.** It gives a text with
+every letter in lower case, Cyrillic and Greek among them, and an absent
+text stays absent:
+
+```
+handler help filter add $ev.text.lower() starts "!help"
+handler home filter add $ev.text.lower() == "come home"
+handler away filter add $ev.to.region.lower() == $params.home.lower()
+handler echo action im $ev.sender $ev.text.lower()
+```
+
+The first holds for `!help me`, `!Help` and `!HELP ME`, and not for
+`please !help`. `echo` answers `Hello THERE` with `hello there`.
+
+* A word written against a text in lower case has to be in lower case:
+  with a capital the test could never hold, and `enable` refuses it for
+  `==`, `!=`, `contains`, `starts` and `ends`, with `not` or without:
+  `` `$ev.text.lower()` is in lower case, so it never has `Help`: write
+  `help` ``.
+* A value on the right is read as it is. With the parameter `word` set to
+  `Help`, `$ev.text.lower() contains $params.word` holds for no message,
+  and `enable` cannot see it; write `$params.word.lower()`, as a
+  parameter takes `lower()` itself.
+* A list on the right of `in` is read as it is too, and has no
+  `lower()`: keep a list that a text in lower case is tested against in
+  lower case yourself (see [Membership tests](#membership-tests)).
 
 #### The bot's own avatar
 
@@ -3625,7 +3671,8 @@ Lagoon`, and `high` answers only above a height of 100 metres.
   and `online` ``. Beside them `$me` has the fields of an `Avatar` and no
   others.
 * `$me.state.region` is compared letter for letter, while the grid takes a
-  region's name without regard to case: write it as `status` shows it.
+  region's name without regard to case: write it as `status` shows it, or
+  compare `$me.state.region.lower()` with a name in lower case.
 
 #### Membership tests
 
@@ -3642,6 +3689,14 @@ handler scripts filter add $ev.permissions in harmless
 handler tp filter add $ev.sender in $friends
 handler deeded filter add $ev.sender.owner in $groups
 handler clubs filter add $ev.group not in $groups
+```
+
+A list is read as it is, so one that a text in lower case is tested
+against is kept in lower case. Where the list `words`, of the type
+`string`, holds `help`, this test holds for `HELP`:
+
+```
+handler help filter add $ev.text.lower() in words
 ```
 
 | Left | Right | `in` holds when | `not in` holds when |
@@ -4012,7 +4067,9 @@ list of heights would rarely hold the one an event carries. Nor are a
 
 While a pause is running the handler does not act. Without a pause key it
 has one pause; with a key it has one for each key it met:
-`pause key $ev.sender` gives every sender a pause of its own.
+`pause key $ev.sender` gives every sender a pause of its own, and
+`pause key $ev.text.lower()` one for each text whatever its capitals, so
+`Hello` and `HELLO` share one.
 
 * A pause starts when an action has succeeded, and when `pause start`
   names it. An action that was refused starts none, and neither does an
@@ -5112,7 +5169,8 @@ Cautions:
   the command or the config wrote it**, and `$me.state.region` the name
   the simulator gives. They can differ in letter case, and a test that
   compares them sees that: write the region in the config and in commands
-  as `status` shows it.
+  as `status` shows it, or compare both with `lower()`:
+  `$ev.to.region.lower() == $me.state.region.lower()`.
 * **A scripted handler named `placement`** gives movements that read as
   the bot's own. Give your handlers other names.
 

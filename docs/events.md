@@ -65,7 +65,10 @@ enum `Sitting` and `AvatarState`, whose `seat` is an `Object` with a lazy
 `owner`. The change `add-moved-placement-events` has opened the `moved`
 events and `placement` to the `handler` command, with `Location`, the
 enums `PlacementMode` and `HeldSit` in the table of types, and the
-movement commands refused to a handler for `moved`.
+movement commands refused to a handler for `moved`. The change
+`add-lower-method` has given a `string` the method `lower()`, so that a
+test, a pause key and an action read a text without regard to its
+capitals.
 Everything else here is design, for later changes.
 
 Built:
@@ -230,6 +233,10 @@ Built:
   looked at when the firing's turn comes; the checks of `enable`, those
   of a list among them; a handler's structure changed only while it is
   disabled.
+- `lower()`, the method of a `string`, on either side of a test, in a
+  pause key and in an action, after a field, a method of a lazy field and
+  `$params.NAME`; a written word with a capital against a side that ends
+  with it refused by `enable` (`docs/objects.md`, "Order and text").
 - The `list` command and the lists (`docs/objects.md`, "Lists").
 - `$me`, the bot's own avatar, with the fields of an `Avatar`
   (`docs/objects.md`, "`$me`"), and `amount` as a type of a parameter.
@@ -1114,6 +1121,14 @@ handler balls filter expression $ev.sender in balls or $ev.sender.person in trus
 A list on the right is one the operator made with `list`, written by its
 name, or one the bot keeps, written with `$`.
 
+Every operator compares text letter for letter. A side written with
+`lower()`, the method of a `string` (`add-lower-method`, see
+`docs/objects.md`, "Order and text"), is the text in lower case, so
+`$ev.text.lower() starts "!help"` holds for `!HELP me`; a literal with a
+capital against such a side is refused by `enable` for `==`, `!=` and the
+three tests on text, and a `$` value or a list on the right is read as it
+is.
+
 With a list on the left, `not in` is not the opposite of `in`: it is the
 reading under which `$ev.permissions not in dangerous` is safe.
 
@@ -1721,6 +1736,14 @@ handed over while the teleport is under way; and `tp`, `tplm`,
 `requesttp`, `sit`, `stand` and `home` refused by `enable` to a handler
 for `moved`. Nothing changed in when the two events fire.
 
+After that, `add-lower-method`, which is built: `lower()`, the method of
+a `string`, which gives it in lower case, wherever a value may stand,
+after a field, a method of a lazy field and `$params.NAME`; after a lazy
+field alone it reads it as `get()` does. `enable` refuses it after any
+other type and any step after it, and a written word with a capital
+against a side that ends with it. The operators, equality and the lists
+are unchanged.
+
 Decided to wait for later changes:
 
 - `not` over an expression, and an expression in a pause key or an
@@ -1772,7 +1795,8 @@ Decided to wait for later changes:
 - `state` and `online` of an avatar other than `$me`, and `$nearby`
   (`docs/objects.md`); a margin for comparing two `float`s, and
   arithmetic, with it a distance between two positions;
-- text compared without regard to case, and patterns;
+- patterns; `upper()` and other methods of a text; `lower()` of a list
+  of values; and text compared without regard to accents or width;
 - explicit casts;
 - lazy fields of later events, such as `state` of another avatar and
   `placement` and `distance` of an object, when an event carries them,

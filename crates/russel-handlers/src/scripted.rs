@@ -81,8 +81,8 @@ enum Word {
     Literal(String),
     /// `$ev` and the path of fields after it.
     Ev(Vec<String>),
-    /// `$params.NAME`
-    Param(String),
+    /// `$params.NAME`, and with `lower()` after it where `lower` says so.
+    Param { name: String, lower: bool },
     /// `$me`, the bot's own avatar, and the path of fields after it.
     Me(Vec<String>),
     /// `$friends.ready()` or `$groups.ready()`: whether the list the bot
@@ -109,15 +109,12 @@ impl Word {
             return Ok(Word::Ready(kept));
         }
         let named = |step: &str| !step.is_empty() && step.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        // A step of a path: a field, or a method of a lazy field, which
-        // has to be one of the four.
+        // A step of a path: a field, or a method, which has to be one of
+        // the four of a lazy field or `lower()`.
         let step = |step: &str| match step.strip_suffix("()") {
-            Some(method) if named(method) => match events::METHODS.contains(&step) {
+            Some(method) if named(method) => match events::METHODS.contains(&step) || step == events::LOWER {
                 true => Ok(()),
-                false => Err(format!(
-                    "`{text}`: `{step}` is no method; the methods of a lazy field are {}",
-                    events::METHOD_NAMES
-                )),
+                false => Err(format!("`{text}`: `{step}` is no method; the methods are {}", events::METHOD_NAMES)),
             },
             _ if named(step) => Ok(()),
             _ => Err(no_value()),
@@ -140,8 +137,15 @@ impl Word {
             return path.map(Word::Me);
         }
         if let Some(name) = text.strip_prefix("$params.") {
+            let (name, lower) = match name.strip_suffix(".lower()") {
+                Some(name) => (name, true),
+                None => (name, false),
+            };
             return match named(name) {
-                true => Ok(Word::Param(name.to_string())),
+                true => Ok(Word::Param {
+                    name: name.to_string(),
+                    lower,
+                }),
                 false => Err(no_value()),
             };
         }
@@ -149,6 +153,16 @@ impl Word {
         match (chars.next(), chars.next()) {
             (Some('$'), Some(letter)) if letter.is_alphabetic() => Err(no_value()),
             _ => Ok(Word::Literal(text.to_string())),
+        }
+    }
+
+    /// Whether this value ends with `lower()`, so that it is a text in
+    /// lower case.
+    fn lowered(&self) -> bool {
+        match self {
+            Word::Ev(path) | Word::Me(path) => path.last().is_some_and(|step| step == events::LOWER),
+            Word::Param { lower, .. } => *lower,
+            Word::Literal(_) | Word::Ready(_) => false,
         }
     }
 
@@ -165,7 +179,8 @@ impl Word {
     fn ty(&self, event: &EventDef, params: &[Param]) -> Result<Type, String> {
         match self {
             Word::Ev(path) => event.resolve(path).map_err(|reason| format!("`{self}`: {reason}")),
-            Word::Param(name) => match params.iter().find(|param| param.name == *name) {
+            Word::Param { name, lower } => match params.iter().find(|param| param.name == *name) {
+                Some(param) if *lower => events::lower_of(name, param.ty).map_err(|reason| format!("`{self}`: {reason}")),
                 Some(param) => Ok(param.ty),
                 None => Err(format!("`{self}`: the handler has no parameter `{name}`")),
             },
@@ -198,9 +213,13 @@ impl Word {
                 Some((first, rest)) if first == "online" => Value::Bool(values.online).read(rest, &outcome),
                 _ => values.me.read(path, &outcome),
             },
-            Word::Param(name) => {
+            Word::Param { name, lower } => {
                 let param = params.iter().find(|param| param.name == *name);
-                Read::Value(param.and_then(|param| param.value.clone()).unwrap_or(Value::Absent))
+                let value = param.and_then(|param| param.value.clone()).unwrap_or(Value::Absent);
+                Read::Value(match lower {
+                    true => value.lower(),
+                    false => value,
+                })
             }
             Word::Literal(text) => Read::Value(Value::Text(text.clone())),
             Word::Ready(list) => Read::Value(Value::Bool(values.ready(list))),
@@ -297,7 +316,8 @@ impl fmt::Display for Word {
             Word::Literal(text) => f.write_str(&quote(text)),
             Word::Ev(path) if path.is_empty() => f.write_str("$ev"),
             Word::Ev(path) => write!(f, "$ev.{}", path.join(".")),
-            Word::Param(name) => write!(f, "$params.{name}"),
+            Word::Param { name, lower: false } => write!(f, "$params.{name}"),
+            Word::Param { name, lower: true } => write!(f, "$params.{name}.{}", events::LOWER),
             Word::Me(path) if path.is_empty() => f.write_str("$me"),
             Word::Me(path) => write!(f, "$me.{}", path.join(".")),
             Word::Ready(list) => write!(f, "{list}.ready()"),
@@ -2632,7 +2652,7 @@ impl Handlers {
             return Ok(());
         }
         match word {
-            Word::Param(name) if ty == Type::Any => Err(format!(
+            Word::Param { name, .. } if ty == Type::Any => Err(format!(
                 "the parameter `{name}` has no type, and a `uuid` or an `Item` is asked for there: `{name}` needs the \
                  type `uuid`"
             )),
@@ -2710,6 +2730,19 @@ impl Handlers {
                  `is` and `is not` only",
                 test.left
             ));
+        }
+        // A written word against a text in lower case: with a capital it
+        // could never be equal, nor be in it.
+        if let (Word::Literal(text), true) = (word, test.left.lowered()) {
+            let lowered = text.to_lowercase();
+            if matches!(test.op.kind(), OpKind::Equality | OpKind::Text) && lowered != *text {
+                return Err(format!(
+                    "`{}` is in lower case, so it never has `{}`: write `{}`",
+                    test.left,
+                    quote(text),
+                    quote(&lowered)
+                ));
+            }
         }
         let op = test.op.name();
         // A value on the right goes in as it is; a word is read as a type.
@@ -2885,7 +2918,7 @@ impl Handlers {
     fn fits(word: &Word, ty: Type, wanted: Type) -> Result<(), String> {
         match (ty.fits(wanted), word) {
             (true, _) => Ok(()),
-            (false, Word::Param(name)) if ty == Type::Any => Err(format!(
+            (false, Word::Param { name, .. }) if ty == Type::Any => Err(format!(
                 "the parameter `{name}` has no type, and {} is asked for there: `{name}` needs the type `{wanted}`",
                 a_type(wanted)
             )),
