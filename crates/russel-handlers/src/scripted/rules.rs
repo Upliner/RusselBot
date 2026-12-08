@@ -13,7 +13,7 @@
 //! not `all`: the request does not ask for it, RLV grants it, or the
 //! sender is in its lists.
 
-use super::{Entry as Part, Expr, Handlers, Is, Listed, Right, Test, Word};
+use super::{Entry as Part, Expr, Handlers, Is, ListSide, Listed, Right, Test, Word};
 use russel_core::control::{FilterOp, PermsRequest};
 use russel_core::events::{self, Type, Value};
 use russel_core::perms::{self, Entry, Kind, Rule, Rules};
@@ -129,7 +129,11 @@ fn test(left: &str, op: FilterOp, right: Right) -> Test {
 }
 
 fn member(left: &str, op: FilterOp, list: &str) -> Test {
-    test(left, op, Right::List(Listed::Named(list.to_string())))
+    let list = ListSide {
+        list: Listed::Named(list.to_string()),
+        method: None,
+    };
+    test(left, op, Right::List(list))
 }
 
 fn written(left: &str, op: FilterOp, word: &str) -> Test {

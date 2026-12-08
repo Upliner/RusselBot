@@ -85,17 +85,29 @@ enum Word {
     Param(String),
     /// `$me`, the bot's own avatar, and the path of fields after it.
     Me(Vec<String>),
+    /// `$friends.ready()` or `$groups.ready()`: whether the list the bot
+    /// keeps was ready as the event arrived.
+    Ready(Listed),
 }
 
 impl Word {
     /// Reads an argument. One that starts with `$` and a letter is a
     /// value, and has to be one of the forms.
     fn read(text: &str) -> Result<Word, String> {
-        let no_value = || match Listed::kept(text) {
+        // A list the bot keeps, alone or with a method or a field after
+        // it, but for `ready()`.
+        let base = text.split('.').next().unwrap_or(text);
+        let no_value = || match Listed::kept(base) {
             // A list is no value: no command takes one.
-            Some(_) => format!("`{text}` is a list the bot keeps and no value: it stands on the right of `in` and `not in` only"),
+            Some(_) => format!(
+                "`{base}` is a list the bot keeps and no value: it stands on the right of `in` and `not in` only, \
+                 and `{base}.ready()` is a `bool`"
+            ),
             None => format!("`{text}` is no value: a value is `$ev`, `$ev.FIELD`, `$params.PARAM`, `$me` or `$me.FIELD`"),
         };
+        if let (Some(kept), Some("ready()")) = (Listed::kept(base), text.strip_prefix(base).and_then(|rest| rest.strip_prefix('.'))) {
+            return Ok(Word::Ready(kept));
+        }
         let named = |step: &str| !step.is_empty() && step.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         // A step of a path: a field, or a method of a lazy field, which
         // has to be one of the four.
@@ -158,6 +170,7 @@ impl Word {
                 None => Err(format!("`{self}`: the handler has no parameter `{name}`")),
             },
             Word::Me(path) => events::resolve(Type::Avatar, path).map_err(|reason| format!("`{self}`: {reason}")),
+            Word::Ready(_) => Ok(Type::Bool),
             Word::Literal(_) => Err(format!("`{self}` is a word and has no type")),
         }
     }
@@ -184,6 +197,7 @@ impl Word {
                 Read::Value(param.and_then(|param| param.value.clone()).unwrap_or(Value::Absent))
             }
             Word::Literal(text) => Read::Value(Value::Text(text.clone())),
+            Word::Ready(list) => Read::Value(Value::Bool(values.ready(list))),
         }
     }
 
@@ -203,17 +217,30 @@ impl Word {
 type Outcomes = Rc<RefCell<HashMap<Lookup, Outcome>>>;
 
 /// What a filter, a pause key and an action read the values of an event
-/// from: its record, the bot's own avatar as it was when the event
-/// arrived, and what the lookups of the event came to.
+/// from: its record, the bot's own avatar and whether the lists the bot
+/// keeps were ready, as it was when the event arrived, and what the
+/// lookups of the event came to.
 #[derive(Clone)]
 struct Values {
     record: Record,
     /// Absent before the first login.
     me: Value,
+    /// `$friends.ready()` and `$groups.ready()`.
+    friends_ready: bool,
+    groups_ready: bool,
     outcomes: Outcomes,
 }
 
 impl Values {
+    /// Whether a list the bot keeps was ready as the event arrived.
+    fn ready(&self, list: &Listed) -> bool {
+        match list {
+            Listed::Friends => self.friends_ready,
+            Listed::Groups => self.groups_ready,
+            Listed::Named(_) => true,
+        }
+    }
+
     fn outcome(&self, lookup: &Lookup) -> Option<Outcome> {
         self.outcomes.borrow().get(lookup).cloned()
     }
@@ -263,6 +290,7 @@ impl fmt::Display for Word {
             Word::Param(name) => write!(f, "$params.{name}"),
             Word::Me(path) if path.is_empty() => f.write_str("$me"),
             Word::Me(path) => write!(f, "$me.{}", path.join(".")),
+            Word::Ready(list) => write!(f, "{list}.ready()"),
         }
     }
 }
@@ -302,6 +330,56 @@ enum Listed {
     Groups,
 }
 
+/// The methods of a list the bot keeps on the right of `in` and `not
+/// in`, as an error lists them.
+const LIST_METHODS: &str = "`quick()`, `get()` and `must()`";
+
+/// A method after a list the bot keeps: `quick()` reads it as it is,
+/// `get()` waits for it where it is not ready, and `must()` does too and
+/// turns the event away where it does not come.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ListMethod {
+    Quick,
+    Get,
+    Must,
+}
+
+impl ListMethod {
+    fn read(method: &str) -> Option<ListMethod> {
+        match method {
+            "quick()" => Some(ListMethod::Quick),
+            "get()" => Some(ListMethod::Get),
+            "must()" => Some(ListMethod::Must),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            ListMethod::Quick => "quick()",
+            ListMethod::Get => "get()",
+            ListMethod::Must => "must()",
+        }
+    }
+}
+
+/// The right side of a membership test as it was written: the list, and
+/// the method after a list the bot keeps.
+#[derive(Debug, Clone, PartialEq)]
+struct ListSide {
+    list: Listed,
+    method: Option<ListMethod>,
+}
+
+impl fmt::Display for ListSide {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.method {
+            Some(method) => write!(f, "{}.{}", self.list, method.name()),
+            None => write!(f, "{}", self.list),
+        }
+    }
+}
+
 impl Listed {
     /// The list of the bot's that is written so.
     fn kept(text: &str) -> Option<Listed> {
@@ -312,13 +390,60 @@ impl Listed {
         }
     }
 
-    /// Reads the right side of a membership test.
-    fn read(text: &str) -> Result<Listed, String> {
-        match Listed::kept(text) {
-            Some(kept) => Ok(kept),
-            None if lists::is_name(text) => Ok(Listed::Named(text.to_string())),
-            None => Err(format!("`{text}` is no list: {LIST_SIDE}")),
+    /// The lookup behind a list the bot keeps.
+    fn lookup(&self) -> Option<Lookup> {
+        match self {
+            Listed::Friends => Some(Lookup::Friends),
+            Listed::Groups => Some(Lookup::Groups),
+            Listed::Named(_) => None,
         }
+    }
+
+    /// Reads the right side of a membership test: a list, and after one
+    /// the bot keeps, `quick()`, `get()` or `must()`.
+    fn read(text: &str) -> Result<ListSide, String> {
+        let (base, rest) = match text.split_once('.') {
+            Some((base, rest)) => (base, Some(rest)),
+            None => (text, None),
+        };
+        let list = match Listed::kept(base) {
+            Some(kept) => kept,
+            None if lists::is_name(base) && rest.is_some_and(|rest| rest.split('.').next().is_some_and(events::is_method)) => {
+                return Err(format!(
+                    "`{text}`: only `$friends` and `$groups` take a method; `{base}` is a list the operator made, \
+                     and is read as it is"
+                ))
+            }
+            None if lists::is_name(text) => Listed::Named(text.to_string()),
+            None => return Err(format!("`{text}` is no list: {LIST_SIDE}")),
+        };
+        let Some(rest) = rest else {
+            return Ok(ListSide { list, method: None });
+        };
+        if let Some(method) = ListMethod::read(rest) {
+            return Ok(ListSide {
+                list,
+                method: Some(method),
+            });
+        }
+        let (step, after) = match rest.split_once('.') {
+            Some((step, after)) => (step, Some(after)),
+            None => (rest, None),
+        };
+        Err(match (step, after) {
+            ("ready()", None) => format!(
+                "`{text}`: `ready()` gives a `bool`, and the right of `in` and `not in` is a list: `{base}` alone, \
+                 or with {LIST_METHODS}"
+            ),
+            (step, Some(_)) if ListMethod::read(step).is_some() || step == "ready()" => {
+                format!("`{text}`: nothing follows the method of a list")
+            }
+            (step, _) if events::is_method(step) => format!(
+                "`{text}`: `{}` is no method of a list; the methods of a list the bot keeps are {LIST_METHODS}",
+                step.trim_end_matches("()")
+            ),
+            _ => format!("`{text}`: a list the bot keeps has no fields; it takes {LIST_METHODS}"),
+        })
     }
 }
 
@@ -391,7 +516,7 @@ enum Right {
     /// Of every other operator: a word or a value.
     Word(Word),
     /// Of `in` and `not in`.
-    List(Listed),
+    List(ListSide),
     /// Of `is` and `is not`.
     Is(Is),
 }
@@ -432,7 +557,9 @@ impl Test {
     /// The list the test names, if it names one the operator made.
     fn named_list(&self) -> Option<&str> {
         match &self.right {
-            Right::List(Listed::Named(name)) => Some(name),
+            Right::List(ListSide {
+                list: Listed::Named(name), ..
+            }) => Some(name),
             _ => None,
         }
     }
@@ -574,7 +701,14 @@ impl Reader<'_> {
         let Some(word) = self.words.get(self.at) else {
             return Err(format!("the test `{}` ends too soon: a test is `LEFT OP RIGHT`", test.join(" ")));
         };
-        let edged = word.len() > 1 && (word.starts_with(['(', ')']) || word.ends_with(['(', ')']));
+        // A method at the end of a path, `$groups.quick()`, is no bracket.
+        let method = |word: &str| {
+            word.rsplit_once('.').is_some_and(|(_, last)| {
+                last.strip_suffix("()")
+                    .is_some_and(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            })
+        };
+        let edged = word.len() > 1 && (word.starts_with(['(', ')']) || (word.ends_with(['(', ')']) && !method(word)));
         if edged {
             return Err(format!(
                 "`{word}`: a bracket is a word of its own, with a space on each side; a text with a bracket at its \
@@ -662,8 +796,8 @@ enum Against {
     Written(Value),
     /// A value of the event, a parameter or the bot's own avatar.
     Value(Word),
-    /// A list, read when the event arrives.
-    List(Listed),
+    /// A list, read when the event arrives, as it was written.
+    List(ListSide),
     /// `null` or a type, after `is` and `is not`.
     Is(Is),
 }
@@ -2487,9 +2621,9 @@ impl Handlers {
         let ty = |word: &Word| word.ty(handler.event, &handler.params);
         let left = ty(&test.left)?;
         let right = match &test.right {
-            Right::List(list) => {
-                self.check_member(&test.left, left, list)?;
-                Against::List(list.clone())
+            Right::List(side) => {
+                self.check_member(&test.left, left, &side.list)?;
+                Against::List(side.clone())
             }
             // Any value may be absent, or not: nothing is asked of its
             // type. A type has to be one the value can be.
@@ -2913,6 +3047,8 @@ impl Handlers {
         // action of this event reads this one; and what its lookups come
         // to, for every handler it is handed to.
         let me = view.me().map_or(Value::Absent, |me| me.value());
+        let friends_ready = view.friend(uuid::Uuid::nil()).is_some();
+        let groups_ready = view.member(uuid::Uuid::nil()).is_some();
         let outcomes = Outcomes::default();
         // A request waited for the names and the owner it carries, and
         // for the name of its experience, before it fired: what did not
@@ -2920,13 +3056,25 @@ impl Handlers {
         // again.
         if let Event::Request(_) = event {
             for lookup in Value::Record(record.clone()).pending() {
-                if !matches!(lookup, Lookup::Group(_)) {
+                // A field is never a kept list: `pending` gives no list
+                // lookup.
+                let waited = match lookup {
+                    Lookup::Names(_) | Lookup::Experience(_) | Lookup::Owner(_) => true,
+                    Lookup::Group(_) | Lookup::Friends | Lookup::Groups => false,
+                };
+                if waited {
                     let why = "the request waited for it and it did not come".to_string();
                     outcomes.borrow_mut().insert(lookup, Err(why));
                 }
             }
         }
-        let values = Values { record, me, outcomes };
+        let values = Values {
+            record,
+            me,
+            friends_ready,
+            groups_ready,
+            outcomes,
+        };
         for index in 0..self.list.len() {
             if !self.active(index) {
                 continue;
@@ -3108,7 +3256,11 @@ impl Handlers {
                 Got::Needs(need) => return Got::Needs(need),
                 Got::Must(word) => return Got::Must(word),
             },
-            Against::List(list) => {
+            Against::List(side) => {
+                if let Some(got) = Handlers::kept_list(&left, side, values, view) {
+                    return got;
+                }
+                let list = &side.list;
                 return self.is_member(&left, &check.left.to_string(), list, check.op == FilterOp::In, values, view);
             }
             // The one test an absent value can pass, `is null`.
@@ -3166,6 +3318,54 @@ impl Handlers {
             }
             _ => false,
         }
+    }
+
+    /// Whether the bot knows a list it keeps now.
+    fn kept_known(list: &Listed, view: &dyn View) -> bool {
+        match list {
+            Listed::Friends => view.friend(uuid::Uuid::nil()).is_some(),
+            Listed::Groups => view.member(uuid::Uuid::nil()).is_some(),
+            Listed::Named(_) => true,
+        }
+    }
+
+    /// What a membership test on a list the bot keeps comes to before its
+    /// elements are read: `None` where they are to be read, which is where
+    /// the bot knows the list. In this order: an absent left side is not
+    /// decided, and nothing is looked up for it; a lookup of the list that
+    /// failed for the event is not made again; a list the bot knows is
+    /// read, whatever the method; `quick()` does not wait; and otherwise
+    /// the list is looked up, unless it was for this event and the bot no
+    /// longer knows it since, as when the session ended. Where the test is
+    /// not decided, `must()` turns the event away.
+    fn kept_list(left: &Value, side: &ListSide, values: &Values, view: &dyn View) -> Option<Got<bool>> {
+        let lookup = side.list.lookup()?;
+        let must = side.method == Some(ListMethod::Must);
+        let undecided = || match must {
+            true => Got::Must(side.to_string()),
+            false => Got::Is(false),
+        };
+        if left.is_absent() {
+            return Some(Got::Is(false));
+        }
+        let outcome = values.outcome(&lookup);
+        if let Some(Err(_)) = outcome {
+            return Some(undecided());
+        }
+        if Handlers::kept_known(&side.list, view) {
+            return None;
+        }
+        if side.method == Some(ListMethod::Quick) {
+            return Some(Got::Is(false));
+        }
+        Some(match outcome {
+            None => Got::Needs(Need {
+                lookup,
+                word: side.to_string(),
+                must,
+            }),
+            Some(_) => undecided(),
+        })
     }
 
     /// Whether `value` is in `list`: yes, no, or not decided. It is not

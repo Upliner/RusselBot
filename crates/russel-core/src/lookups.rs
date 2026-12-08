@@ -3,7 +3,8 @@
 //! handlers wait for it, and each answered, or failed, within
 //! `msglog::NAME_WAIT`. The bot feeds the answers in from what it takes
 //! in anyway: the names of the message log, a group's profile, the name
-//! of an experience, the owner of an object.
+//! of an experience, the owner of an object, and the list of the
+//! avatar's groups.
 
 use crate::autoreply::format_duration;
 use crate::events::{Lookup, Outcome};
@@ -80,6 +81,16 @@ impl Table {
             self.entries.insert(*lookup, Entry::Done(Err(why.to_string()), now));
         }
         !asking.is_empty()
+    }
+
+    /// The session ended: what the lookups of the lists the bot keeps
+    /// found is of that session, and is forgotten, so that a login soon
+    /// after does not find the list of the session before. Call it after
+    /// `fail_all`: a failure stays for the handlers that waited to read,
+    /// and a failed lookup is asked again in any case.
+    pub fn forget_lists(&mut self) {
+        self.entries
+            .retain(|lookup, entry| !(lookup.is_list() && matches!(entry, Entry::Done(Ok(_), _))));
     }
 
     fn asking(&self) -> impl Iterator<Item = Lookup> + '_ {
@@ -187,5 +198,27 @@ mod tests {
         assert!(table.fail_all("the session was lost", now));
         assert_eq!(table.outcome(&jane()), Some(Err("the session was lost".to_string())));
         assert!(!table.fail_all("the session was lost", now));
+    }
+
+    #[test]
+    fn the_lists_found_are_forgotten_when_the_session_ends() {
+        let now = Instant::now();
+        let mut table = Table::default();
+        table.ask(Lookup::Friends, now);
+        table.answer(Lookup::Friends, Ok(Found::Listed), now);
+        table.ask(Lookup::Groups, now);
+        table.ask(jane(), now);
+        table.answer(jane(), named(), now);
+        assert!(table.fail_all("the session was lost", now));
+        table.forget_lists();
+        // The lookup under way has failed, for those that waited.
+        assert_eq!(table.outcome(&Lookup::Groups), Some(Err("the session was lost".to_string())));
+        // The list found is forgotten, and asked for again.
+        assert_eq!(table.outcome(&Lookup::Friends), None);
+        assert!(table.ask(Lookup::Friends, now));
+        assert!(table.ask(Lookup::Groups, now));
+        assert_eq!(table.outcome(&Lookup::Groups), None);
+        // What a name came to is no list's, and stays.
+        assert_eq!(table.outcome(&jane()), Some(named()));
     }
 }

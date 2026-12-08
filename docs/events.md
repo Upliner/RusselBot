@@ -54,7 +54,11 @@ The change `add-lazy-fields` has built `lazy<T>` and the fields
 `docs/objects.md`, "Lazy fields", names, with `quick()`, `get()`,
 `must()` and `ready()`, the lookups behind them, filters and firings that
 wait for a lookup, and an avatar compared by name with its name looked
-up. Everything else here is design, for later changes.
+up. The change `add-lazy-kept-lists` has made the lists the bot keeps,
+`$friends` and `$groups`, lazy values: a test on one waits for the list
+where it is not ready, with `quick()`, `get()` and `must()` after the
+list, and `$friends.ready()` and `$groups.ready()` as `bool` values.
+Everything else here is design, for later changes.
 
 Built:
 
@@ -1175,9 +1179,11 @@ the action hands it on it stays a `string` that no command reads again
 - **A `time` is compared with another `$` value only.** It has no literal.
 - **An `int` and a `float` are not compared with each other.** A literal
   reads as the left side's type, so this bears on two `$` values only.
-- **A list the bot does not know fails closed.** Before the grid has
-  listed the groups, a test on `$groups` does not hold, `not in` included
-  (see `docs/objects.md`).
+- **A list the bot keeps is waited for.** Before the grid has listed the
+  groups, a test on `$groups` waits for the list, up to the 5 seconds of
+  every lookup, and does not hold, `not in` included, where it does not
+  come; read with `quick()` it does not hold at once (see
+  `docs/objects.md`, "Lists the bot keeps").
 - **An empty literal on the right of a text test is refused** when the
   test is added, since every text contains it. A `$` value on the right
   can still be the empty text when an event arrives, a parameter set to
@@ -1699,10 +1705,12 @@ Decided to wait for later changes:
 - `$me.state` and `$me.online`, and `$nearby` (`docs/objects.md`);
 - text compared without regard to case, and patterns;
 - explicit casts;
-- the lists the bot keeps (`$friends`, `$groups`) as lazy values, read
-  as unknown until the grid has listed them; and lazy fields of later
-  events, such as `state` of another avatar and `placement` and
-  `distance` of an object, when an event carries them. `lazy<T>` itself
-  is built (`add-lazy-fields`); `docs/objects.md`, "Lazy fields", lists
-  what is still open, a lazy parameter, casts and a longer or a
-  configured time limit among it.
+- lazy fields of later events, such as `state` of another avatar and
+  `placement` and `distance` of an object, when an event carries them,
+  and `$nearby.avatars`, which would be a lazy list from the start.
+  `lazy<T>` is built (`add-lazy-fields`), and so are the lists the bot
+  keeps as lazy values (`add-lazy-kept-lists`); `docs/objects.md`, "Open
+  questions", lists what is still open, casts and a longer or a
+  configured time limit among it, and a list the bot keeps as a value,
+  the friends that are online as a list and asking the grid for the
+  groups again.

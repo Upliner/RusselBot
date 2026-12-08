@@ -250,11 +250,15 @@ The lazy fields, each with the lookup that stands behind it:
 A field of a lazy field's value is reached through the conversion:
 `$ev.sender.owner.name` asks for the owner and then for the owner's name.
 
+The lists the bot keeps, `$friends` and `$groups`, are lazy too, built by
+`add-lazy-kept-lists`: see "Lists the bot keeps". They are no fields, and
+take three of the methods, on the right of `in` and `not in`.
+
 Not lazy, and to be looked at when each is built: `placement` and
 `distance` of an `Object` and `state` of another `Avatar`, which are
-there once the simulator has described the object or the avatar; and the
-lists the bot keeps, `$friends`, `$groups` and `$nearby.avatars`, which
-read as null until the grid has listed them. A field that is absent
+there once the simulator has described the object or the avatar; and
+`$nearby.avatars`, which is not built, and would read as null until the
+simulator has listed the avatars. A field that is absent
 because the grid's message leaves it out, such as `uuid` of an `Object`
 or of an `Item`, is no lazy field: no lookup gives it.
 
@@ -504,15 +508,33 @@ Also decided:
   bare name is a list the operator made. The two cannot clash, now or when
   the bot gets more lists. `list` commands take a bare name, so they
   cannot change these.
-- **Read when the event arrives.** The test sees the list as the grid last
+- **Read when the test is read.** The test sees the list as the grid last
   told it. A `friend:begun` event already finds its avatar in `$friends`,
   and a `friend:ended` no longer does.
-- **A list the bot does not know reads as null.** That is `$groups` after
-  a login until the grid has listed the groups (`Groups::known`), and
-  both lists while there is no session. A test on such a list does not
-  hold, `not in` included, as with an absent field. `is null` does not
-  ask it: a list the bot keeps is no value, and `$friends is not null` is
-  refused.
+- **Lazy, as a lazy field is** (built by `add-lazy-kept-lists`). A list
+  the bot keeps is one it has, can wait for, or cannot get. `$friends` is
+  ready whenever there is a session: the login gives the friends.
+  `$groups` is ready once the grid has listed the groups since the login
+  (`Groups::known`). Neither is ready while there is no session.
+- **Three methods, on the right of `in` and `not in`.** `quick()` reads
+  the list as it is: where it is not ready the test does not hold, `not
+  in` included, with no wait and no line. `get()` waits for it first, and
+  a list written without a method is read with `get()`. `must()` waits,
+  and turns the event away where the list does not come. A test whose
+  left side is absent waits for nothing.
+- **`ready()` is a `bool` value** wherever a `bool` stands:
+  `$groups.ready() == false` is a test. It never waits.
+- **The lookup behind a list** (`Lookup::Friends`, `Lookup::Groups`) is
+  one of the handlers' lookups, with their 5 seconds and their lines: the
+  lookup of `$groups` waits for the list the grid sends after a login,
+  that of `$friends` has nothing to wait for and fails at once without a
+  session. A list is looked up once for an event; its elements are read
+  when the test is read. A Rust handler can have the bot look either up
+  (`Act::Lookup`), and is told that the bot has the list
+  (`Found::Listed`); `View::friend` and `View::member` still answer about
+  one avatar or group.
+- **A list is no value.** `is null` does not ask it, and `$friends is not
+  null` and `im $friends.get() hello` are refused.
 - **Compared by UUID.** Both lists hold UUIDs, so no name is looked up and
   none is compared.
 - **For filters only.** No command takes a list as an argument yet.
@@ -877,7 +899,12 @@ names.
 
 Not designed, and said so where it comes up: `remove`, showing and
 deleting a list, and further lists of the bot's own. Casts wait for a
-later change. `docs/events.md` lists what is still open there.
+later change, and so do, for the lazy values, a longer or a configured
+time limit than the 5 seconds of every lookup, a lazy parameter, a list
+the bot keeps anywhere but on the right of `in` and `not in`, the
+friends that are online as a list, and asking the grid for the avatar's
+groups again where the list did not come. `docs/events.md` lists what is
+still open there.
 
 Decided for `lazy<T>` (see "Lazy fields"):
 
@@ -904,6 +931,21 @@ Decided for `lazy<T>` (see "Lazy fields"):
 - **A value is looked up once for an event.** What a lookup gave, or
   that it failed, holds for every later reading of that event, by any
   handler. A later event may find the value ready.
+
+Decided for the lists the bot keeps (`add-lazy-kept-lists`, see "Lists
+the bot keeps"):
+
+- **Nothing is asked of the grid** for either list. The grid sends the
+  avatar's groups after every login by itself, and the `group` commands
+  have relied on that; asking again needs the avatar in a region. A list
+  that does not come within the 5 seconds fails the lookup, and the next
+  event finds it.
+- **`ready()` is what was so as the event arrived**, as `$me` is: a test
+  `$groups.ready() == false` holds for an event that came before the
+  list, also where the filter is read after the list has come.
+- **A list is still no value**: not on the left of a test, not in `is
+  null`, a pause key or a command. `$friends.get()` gives nothing that can
+  stand there.
 
 Decided: `Object.owner` and `Sender.person` are among the lazy fields.
 A test on `$ev.sender.person`, those of the `perms` short form among

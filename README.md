@@ -79,8 +79,14 @@ nothing of the handlers has been tried on Second Life. Handlers for
 there on 2026-12-06 (items 584 to 597): a friend's teleport offer
 accepted and a stranger's left waiting, a script's permissions accepted
 by a list of harmless ones, a friendship offer declined, and the rules
-of `perms autoaccept` coming first. An invitation with a fee, `$groups`
-and a handler held back by RLV are unit-tested only.
+of `perms autoaccept` coming first. An invitation with a fee and a
+handler held back by RLV are unit-tested only. `$groups` and `$friends`
+as lazy values were run there on 2026-12-08 (items 837 to 842): an
+invitation into a group the avatar is not in acted on, `session:login`
+firing before the grid lists the groups, and a friend's teleport offer
+accepted with `$friends` and with `$friends.quick()`; an event that
+arrives before the list, and `$groups` waited for, are unit-tested only,
+since the rig delivers no stored message.
 The [comparisons](#comparisons), the [tests on text](#tests-on-text) and
 [`$me`](#the-bots-own-avatar) were run there on 2026-12-06 too (items 598
 to 608): `!help` answered for one avatar and not for another, a script in
@@ -905,6 +911,16 @@ Configs written for earlier versions still load, but these things changed:
   lookup. Write `.quick()` after the field to keep what it did:
   `$ev.sender.display_name.quick()`. `autoreply` and the handlers of
   `perms autoaccept` read no such field and are unchanged.
+* `$friends` and `$groups` are lazy too, see [Lists the bot
+  keeps](#lists-the-bot-keeps). A test on `$groups` right after a login,
+  before the grid has listed the avatar's groups, waits for the list up to
+  5 seconds and is then decided, where it did not hold, `not in` included;
+  the handler's later events wait behind it. A test on a list whose
+  lookup fails, as without a session, writes a line where it wrote none.
+  Write `.quick()` after the list to keep what the test did:
+  `$ev.group not in $groups.quick()`. `autoreply` and the handlers of
+  `perms autoaccept` test neither list and are unchanged. Rolling back to
+  an older build means dropping such a method: it refuses one.
 
 To keep the plain password out of the file:
 
@@ -3203,6 +3219,8 @@ In a test, a pause key and an action, an argument that is `$ev`,
 other word that starts with `$` and a letter is refused. `$friends` and `$groups` are no
 values but lists the bot keeps: they stand on the right of `in` and
 `not in` and nowhere else, so `im $friends hello` is refused.
+`$friends.ready()` and `$groups.ready()` are values, of the type `bool`
+(see [Lists the bot keeps](#lists-the-bot-keeps)).
 
 A value goes into a command as one argument whatever it holds, and is
 never read again as text: not split at its spaces, and not read for an
@@ -3562,18 +3580,21 @@ handler clubs filter add $ev.group not in $groups
   type `any`, or whose left side is of another type than the list. A list
   of values is read by these two operators and by `contains` and `not
   contains` only: `$ev.kinds == anim` is refused.
-* `$friends` and `$groups` are asked when the event arrives, and compared
-  by UUID. `list` commands cannot make, change or show them.
+* `$friends` and `$groups` are compared by UUID, and read as they are
+  when the test is read. `list` commands cannot make, change or show them.
 
 A membership test may be undecided, and then it does not hold, whether it
-says `in` or `not in`; the handler does not act and nothing is logged:
+says `in` or `not in`; the handler does not act and nothing is logged but
+the line of a lookup that failed:
 
 * The left side is absent: `$ev.sender.person` of an object whose owner
   the grid has not confirmed. `is null` lets such a value through: see
   [Tests with is](#tests-with-is).
-* The list is one the bot does not know: `$groups` from a login until the
-  grid has listed the avatar's groups, and both `$friends` and `$groups`
-  while the avatar is not connected.
+* The list is one the bot keeps, read with `quick()` while it is not
+  ready: `$groups` from a login until the grid has listed the avatar's
+  groups, and both `$friends` and `$groups` while the avatar is not
+  connected. Read with `get()` or without a method, it is undecided only
+  where it did not come (see [Lists the bot keeps](#lists-the-bot-keeps)).
 * The list holds an avatar by name, the left side equals no element, and
   the lookup of the name of the avatar on the left has failed. With
   `John Roe` on the list `banned`,
@@ -3587,6 +3608,75 @@ says `in` or `not in`; the handler does not act and nothing is logged:
   tell that the owner is not John Roe. The log has the line of the failed
   lookup. List a UUID where that matters; a UUID is decided at once, and
   a list of UUIDs makes no lookup.
+
+#### Lists the bot keeps
+
+`$friends` and `$groups` are lazy, as a [lazy field](#lazy-fields) is: a
+list the bot has, can wait for, or cannot get. `$friends` is ready
+whenever the avatar is connected, from the login on. `$groups` is ready
+once the grid has listed the avatar's groups since the login, which it
+does by itself a moment after it. Neither is ready while the avatar is
+not connected. The bot asks the grid nothing for either: `$groups` waits
+for the list the grid sends.
+
+On the right of `in` and `not in`, a list the bot keeps takes one of
+three methods:
+
+* `quick()` reads the list as it is. Where it is not ready, the test does
+  not hold, whatever its operator; it never waits and writes nothing.
+* `get()` waits for the list where it is not ready, up to the 5 seconds
+  every lookup has, and then reads it.
+* `must()` does as `get()`, and turns the event away where the list does
+  not come.
+
+**A list written without a method is read with `get()`.** This handler
+
+```
+handler clubs filter add $ev.group not in $groups
+```
+
+acts on an invitation that the grid delivers at a login, before it has
+listed the avatar's groups, once the list has come and the group is not
+in it. Its later events wait behind it, as behind any lookup; no other
+handler's do. A test whose left side is absent waits for nothing, and
+neither does one an expression no longer needs: `$ev.group in clubs or
+$ev.group in $groups` asks nothing for a group in `clubs`. A test on a
+list that is ready is decided as the event arrives.
+
+Where the list does not come within 5 seconds, the test does not hold and
+the log says so; with `must()` the event is turned away:
+
+```
+handler clubs: lookup of `$groups` failed: the grid did not answer within 5s
+handler clubs: turned away request:group: `$groups.must()` is absent
+```
+
+A list is looked up once for an event: a lookup that failed is not made
+again for it, and the next event finds the list ready once the grid has
+listed it. Without a session the lookup fails at once, and the line ends
+in `there is no session`. To keep a test instant, as it was before lists
+were lazy, write `.quick()`:
+
+```
+handler clubs filter add $ev.group not in $groups.quick()
+```
+
+`$friends.ready()` and `$groups.ready()` are values of the type `bool`,
+`true` where the list was ready as the event arrived, and stand wherever
+a `bool` may: in a test, a pause key and an action. They never wait.
+`$groups.ready() == false` says that the event came before the list, and
+holds for it also in a filter that is read after the list has come:
+
+```
+handler clubs filter add $groups.ready() == true
+```
+
+`filter add` refuses `ready()` on the right of `in` and `not in`, since
+it gives a `bool`, any other name before `()`, a method after a list you
+made, and anything after the method. A list the bot keeps is no value
+otherwise: `im $friends.get() hello` and `$friends.quick() is null` are
+refused. `show` gives the list back as it was written: `$groups` as
+`$groups`, `$groups.get()` as `$groups.get()`.
 
 #### One of a list's values
 
@@ -3753,9 +3843,10 @@ and `filter remove 2` takes the expression away as a whole.
   $ev.sender.person in trusted` holds for an object in `balls` that a
   group owns, which has no person, and `$ev.sender.person in trusted or
   $ev.sender.person not in banned` holds for no such object. A list the
-  bot does not know, such as `$friends` before the grid has said who they
-  are, is the same: `$ev.sender in $friends or $ev.sender in trusted`
-  holds for Jane Doe in `trusted`.
+  bot keeps that is read with `quick()` while it is not ready is the
+  same: before the grid has listed the avatar's groups, `$ev.group in
+  $groups.quick() or $ev.group in clubs` holds for an invitation into a
+  group in `clubs`.
 * **There is no `not`** in front of a test or a bracket. Every operator
   has a form of its own for it, `!=`, `not in`, `not contains`, `>=` for
   `<`, `is not` for `is`; and `not ( $ev.sender.person in banned )` would

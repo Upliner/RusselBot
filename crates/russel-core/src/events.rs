@@ -969,13 +969,29 @@ pub enum Value {
 /// What the bot looks up for a lazy value, each with the UUID it asks
 /// about: the names of an avatar, which give its `name` and its
 /// `display_name`; the name of a group, by its profile; the name of an
-/// experience; and who owns an object.
+/// experience; and who owns an object. And, without a UUID, the lists
+/// the bot keeps: the avatar's friends and the groups it is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lookup {
     Names(Uuid),
     Group(Uuid),
     Experience(Uuid),
     Owner(Uuid),
+    /// `$friends`: there is a session, so the bot has the list.
+    Friends,
+    /// `$groups`: the grid has listed the avatar's groups since the
+    /// login. Nothing is asked of the grid for it.
+    Groups,
+}
+
+impl Lookup {
+    /// Whether it is the lookup of a list the bot keeps.
+    pub fn is_list(&self) -> bool {
+        match self {
+            Lookup::Friends | Lookup::Groups => true,
+            Lookup::Names(_) | Lookup::Group(_) | Lookup::Experience(_) | Lookup::Owner(_) => false,
+        }
+    }
 }
 
 /// What a lookup found.
@@ -987,6 +1003,9 @@ pub enum Found {
     Name(String),
     /// Who owns an object.
     Owner(Owner),
+    /// The bot has the list a list lookup is for. It carries no
+    /// elements: a test reads them from the `View` when it is read.
+    Listed,
 }
 
 /// What a lookup came to: what it found, or why it failed.
@@ -1023,6 +1042,8 @@ impl Found {
             (Found::Name(name), Pick::Name) => text_or_absent(name),
             (Found::Owner(owner), Pick::Owner) => owner.value(),
             (Found::Owner(Owner::Avatar(avatar)), Pick::Person) => avatar.value(),
+            // A list is no field's value.
+            (Found::Listed, _) => Value::Absent,
             _ => Value::Absent,
         }
     }

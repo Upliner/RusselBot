@@ -55,6 +55,8 @@ fn read(word: &str, event: &Event, outcomes: &[(Lookup, Outcome)]) -> Read {
     let values = Values {
         record: event.record().expect("an event with a record"),
         me: Value::Absent,
+        friends_ready: true,
+        groups_ready: true,
         outcomes: Rc::new(RefCell::new(outcomes.iter().cloned().collect())),
     };
     Word::read(word).expect("a value").value_in(&values, &[])
@@ -70,12 +72,12 @@ fn text(text: &str) -> Read {
 
 impl Rig {
     /// The lookups asked for since the last look.
-    fn lookups(&mut self) -> Vec<Lookup> {
+    pub(super) fn lookups(&mut self) -> Vec<Lookup> {
         std::mem::take(&mut self.asked)
     }
 
     /// The test answers a lookup: the handlers go on.
-    fn looked_up(&mut self, lookup: Lookup, outcome: Outcome) {
+    pub(super) fn looked_up(&mut self, lookup: Lookup, outcome: Outcome) {
         self.sight.looked_up.push((lookup, outcome));
         self.carry_out();
     }

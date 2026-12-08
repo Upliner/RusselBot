@@ -337,6 +337,7 @@ mod expressions;
 mod group_chat;
 mod is;
 mod lazy;
+mod lazy_lists;
 mod lists;
 mod measure;
 mod money;

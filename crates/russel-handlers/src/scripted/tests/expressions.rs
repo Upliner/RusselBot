@@ -465,13 +465,14 @@ fn absent_on_every_branch_does_not_hold() {
 
 #[test]
 fn a_list_the_bot_does_not_know_leaves_the_other_branch() {
-    // Scenario "A list the bot does not know" of "When an expression
-    // holds": the grid has not said who the friends are.
+    // As the scenario "A list the bot does not know" of "When an
+    // expression holds" has it, with `$friends` while there is no
+    // session: read with `quick()`, it is not waited for.
     let mut rig = listing();
     rig.sight.friends = None;
     rig.ok("tp event request:tp");
     rig.ok("tp action accept $ev");
-    rig.ok("tp filter expression $ev.sender in $friends or $ev.sender in trusted");
+    rig.ok("tp filter expression $ev.sender in $friends.quick() or $ev.sender in trusted");
     rig.ok("tp enable");
     let offer = |id, name: &str| asked(super::measure::avatar(id, name), super::measure::tp());
     assert!(rig.takes(offer(super::measure::jane(), "Jane Doe")));

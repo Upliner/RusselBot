@@ -795,6 +795,7 @@ impl Bot {
         // A lookup a handler waits for gets no answer any more, and what
         // the grid told of owners and names was of this session.
         self.wanted.fail_all("the session was lost", Instant::now());
+        self.wanted.forget_lists();
         self.told = events::Told::default();
         // What the bot knew of the avatar ends with the session, without
         // an event: the next arrival is a login.
@@ -1703,6 +1704,9 @@ impl Bot {
             }
             Lookup::Experience(id) => self.told.experiences.get(&id).cloned().map(Found::Name),
             Lookup::Owner(object) => self.told.owners.get(&object).cloned().map(Found::Owner),
+            // The login gives the friends.
+            Lookup::Friends => Some(Found::Listed),
+            Lookup::Groups => self.commands.groups_known().then_some(Found::Listed),
         };
         if let Some(found) = known {
             self.wanted.answer(lookup, Ok(found), now);
@@ -1726,6 +1730,10 @@ impl Bot {
                 let _ = commands;
                 grid.map_or(Err(session::NOT_CONNECTED.to_string()), |grid| grid.object_owner(object, now))
             }),
+            // Nothing to ask: the grid lists the groups after a login by
+            // itself, and `group_event` answers the lookup then. The
+            // friends are answered above.
+            Lookup::Friends | Lookup::Groups => Ok(()),
         };
         if let Err(why) = asked {
             self.wanted.answer(lookup, Err(why), now);
@@ -2501,17 +2509,25 @@ impl Bot {
         if let Some((group, name)) = &named {
             self.told.groups.insert(*group, name.clone());
         }
-        let answers = named.map(|(group, name)| (events::Lookup::Group(group), Ok(events::Found::Name(name))));
+        let mut answers: Vec<_> = named
+            .map(|(group, name)| (events::Lookup::Group(group), Ok(events::Found::Name(name))))
+            .into_iter()
+            .collect();
+        // The list of the avatar's groups is what the lookup of `$groups`
+        // waits for: answered once it is taken in.
+        if let SessionEvent::Groups(_) = &event {
+            answers.push((events::Lookup::Groups, Ok(events::Found::Listed)));
+        }
         #[cfg(any(test, feature = "testing"))]
         if self.grid.is_some() {
             self.with_grid(|commands, grid| Bot::group_event_on(commands, Some(grid), event, now));
             self.take_transactions(now);
-            return self.answer_lookups(answers.into_iter().collect(), now);
+            return self.answer_lookups(answers, now);
         }
         let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
         Bot::group_event_on(&mut self.commands, live.as_mut(), event, now);
         self.take_transactions(now);
-        self.answer_lookups(answers.into_iter().collect(), now);
+        self.answer_lookups(answers, now);
     }
 
     fn group_event_on<G: Grid>(commands: &mut Commands, grid: Option<&mut G>, event: SessionEvent, now: Instant) {
@@ -9987,6 +10003,109 @@ mod tests {
             panic!("{:?}", im.sender)
         };
         assert_eq!(avatar.display_name.as_deref(), Some("JD"));
+    }
+
+    #[test]
+    fn the_groups_looked_up_for_a_handler_are_told_when_the_grid_lists_them() {
+        // Scenario "The groups looked up for a handler" of "Looking a
+        // value up", and "Nothing asked" of "The lookup behind a list the
+        // bot keeps".
+        let now = Instant::now();
+        let builders = crate::groups::testing::builders();
+        let (mut bot, got) = looking_up(Lookup::Groups, now);
+        got.ask(&[], &[builders], &[]);
+        pass(&mut bot, now);
+        assert_eq!(got.seen().looked_up, [None], "still asking");
+        assert_eq!(got.seen().members, [None]);
+        assert_eq!(asked(&mut bot), [], "nothing is asked of the grid");
+        assert_eq!(bot.recorder.take_lookups(), Vec::<Uuid>::new());
+        assert_eq!(bot.next_deadline(), Some(now + msglog::NAME_WAIT));
+        got.nexts();
+        let groups = vec![crate::groups::testing::member(builders, "Builders", 0, true)];
+        hear_at(&mut bot, SessionEvent::Groups(groups), now + Duration::from_secs(1));
+        assert!(got.nexts() > 0, "the handler is asked for its next step");
+        assert_eq!(got.seen().looked_up, [Some(Ok(Found::Listed))]);
+        assert_eq!(got.seen().members, [Some(true)]);
+        assert_eq!(bot.next_deadline(), None);
+    }
+
+    #[test]
+    fn the_groups_listed_already_are_told_at_once() {
+        let now = Instant::now();
+        let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+        in_builders(&mut bot);
+        asked(&mut bot);
+        got.look_up(Lookup::Groups);
+        got.ask_lookups(&[Lookup::Groups]);
+        pass(&mut bot, now);
+        assert_eq!(got.seen().looked_up, [Some(Ok(Found::Listed))]);
+        assert_eq!(asked(&mut bot), []);
+    }
+
+    #[test]
+    fn the_groups_that_do_not_come_have_failed() {
+        // Scenario "The list does not come" of "The lookup behind a list
+        // the bot keeps".
+        let now = Instant::now();
+        let (mut bot, got) = looking_up(Lookup::Groups, now);
+        got.nexts();
+        pass(&mut bot, now + msglog::NAME_WAIT - Duration::from_millis(1));
+        assert_eq!(got.seen().looked_up, [None]);
+        pass(&mut bot, now + msglog::NAME_WAIT);
+        assert!(got.nexts() > 0);
+        assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late()))]);
+        assert_eq!(asked(&mut bot), [], "nothing was asked of the grid");
+    }
+
+    #[test]
+    fn the_friends_are_told_at_once_in_a_session() {
+        let now = Instant::now();
+        let (bot, got) = looking_up(Lookup::Friends, now);
+        assert_eq!(got.seen().looked_up, [Some(Ok(Found::Listed))]);
+        assert_eq!(bot.next_deadline(), None);
+    }
+
+    #[test]
+    fn the_friends_without_a_session_have_no_value_at_once() {
+        // Scenario "Friends without a session" of "Looking a value up".
+        let now = Instant::now();
+        let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+        bot.grid_mut().offline = true;
+        got.look_up(Lookup::Friends);
+        got.ask_lookups(&[Lookup::Friends]);
+        pass(&mut bot, now);
+        assert_eq!(got.seen().looked_up, [Some(Err("there is no session".to_string()))]);
+        assert_eq!(bot.next_deadline(), None, "nothing is waited for");
+    }
+
+    #[test]
+    fn the_groups_of_the_session_before_are_not_told_after_a_login() {
+        // The session is lost and the next one begins within
+        // `NAME_WAIT`: the stand-in grid stays online for it. The groups
+        // found for the session before are no answer for this one.
+        let now = Instant::now();
+        let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+        in_builders(&mut bot);
+        got.look_up(Lookup::Groups);
+        got.ask_lookups(&[Lookup::Groups]);
+        pass(&mut bot, now);
+        assert_eq!(got.seen().looked_up, [Some(Ok(Found::Listed))]);
+        bot.drop_session();
+        got.look_up(Lookup::Groups);
+        pass(&mut bot, now + Duration::from_secs(1));
+        assert_eq!(got.seen().looked_up, [None], "the bot is still asking");
+        // The list of this session answers it.
+        in_builders(&mut bot);
+        assert_eq!(got.seen().looked_up, [Some(Ok(Found::Listed))]);
+    }
+
+    #[test]
+    fn a_lookup_of_the_groups_under_way_fails_when_the_session_is_lost() {
+        let now = Instant::now();
+        let (mut bot, got) = looking_up(Lookup::Groups, now);
+        bot.drop_session();
+        pass(&mut bot, now);
+        assert_eq!(got.seen().looked_up, [Some(Err("the session was lost".to_string()))]);
     }
 
     #[test]

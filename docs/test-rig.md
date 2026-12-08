@@ -2225,7 +2225,8 @@ not send (item 591), and so that an action pays nothing; `$groups`, for
 want of an object owned by a group and of an invitation into a group
 the avatar is in already; `$friends` and `$groups` while the bot does
 not know them, which takes an event between the login and the grid's
-list of groups; a request of an experience and the `item` of an
+list of groups (see "Lazy kept lists": `session:login` comes there on
+this rig, and no stored invitation or notice does); a request of an experience and the `item` of an
 inventory offer in a filter; a handler's `accept` held back by a
 restriction, such as `unsit` on a seated avatar; two scripted handlers
 for one request; a request the
@@ -3616,3 +3617,46 @@ filter that waits while another handler acts; and a request whose own
 wait for a name or an owner failed, which its handlers read as a failed
 lookup and do not look up again. Nothing of this has been tried on
 Second Life.
+
+## Lazy kept lists
+
+Run on 2026-12-08 after the lists the bot keeps became lazy values
+(`add-lazy-kept-lists`): a test on `$groups` waits for the grid's list of
+the avatar's groups where it is not ready, `quick()`, `get()` and
+`must()` stand after `$friends` and `$groups`, and `$friends.ready()` and
+`$groups.ready()` are `bool` values. The debug build was used on a
+simulator started fresh on a pipe, with `Rig Owner` as the second avatar
+through `group.py` and `listen.py`, and two groups made for the run by
+`Rig Owner`: `Lazy In`, open, which the bot's account joined with
+`group.py as=bot join` before the bot started, and `Lazy Out`, which it
+is not in. `ctl` is `rslbot ctl` on the run's own socket. The config is
+`login_url`, `user`, `password`, `region = "Target"`, `position =
+[128.0, 128.0, 25.0]` and `socket = true`, and a startup script that
+makes, before the login, the handlers `early` and `late` (`session:login`,
+filters `$groups.ready() == false` and `$groups.ready() == true`, actions
+`say early` and `say late`), `clubs` (`request:group`, `$ev.group not in
+$groups`, `say clubs acted`), `notices` (`group:notice`, `$ev.group in
+$groups`, `say notice acted`) and `tp` (`request:tp`, `$ev.sender in
+$friends.quick()`, `accept $ev`).
+
+| # | Inject | Expected | Result (2026-12-08, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 837 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-lazy-kept-lists --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 2841 tests in the default build (2800 before the change, 41 new: 27 in `scripted/tests/lazy_lists.rs`, 6 in `bot_tests/lazy_lists.rs`, 7 in `bot.rs` and 1 in `lookups.rs`); the two tests of before that read a kept list the bot did not know now say `.quick()`; 108, 126 and 126 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy`; the change is valid |
+| 838 | The bot started with the startup script above, twice | `early` or `late` acts, and says which of the two the rig's grid makes true | `early`, both times: `handler early: acting on session:login` and `chat [say] Sit Bot (Sit Bot): early` in the second of `connected, in region "Target"`, and `groups: the grid lists 1 group of the avatar` after them, in the same second the first time and a second later the second; `late` never acted. On this grid `session:login` comes before the list of groups |
+| 839 | On that bot, after the list: `group.py invite <Lazy Out> bot`; then `group.py invite <Lazy In> bot` | `clubs` acts on the invitation into `Lazy Out`, which the avatar is not in, and not on one into `Lazy In`, which it is in | Pass for `Lazy Out`: `handler clubs: acting on request:group`, the bot says `clubs acted`, and the invitation waits for `ctl accept group <uuid>`; no `lookup of` line. Not run for `Lazy In`: the helper said `invited Sit Bot into Lazy In`, and the grid sent the bot nothing, as Groups V2 does not invite a member |
+| 840 | `ctl handler shown event request:group`; the tests `$ev.group not in $groups`, `$ev.group not in $groups.quick()` and `$ev.group in $groups.must()` added with `ctl handler shown filter add`, each word its own argument; `ctl handler shown show`; then `$ev.group in $groups.ready()` | The three come back as written; `ready()` is refused | Pass: `1. $ev.group not in $groups`, `2. $ev.group not in $groups.quick()`, `3. $ev.group in $groups.must()`; status 1, ``` `$groups.ready()`: `ready()` gives a `bool`, and the right of `in` and `not in` is a list: `$groups` alone, or with `quick()`, `get()` and `must()` ``` |
+| 841 | `listen.py 14 offer=4` with `tp` on `$ev.sender in $friends.quick()`; `ctl handler tp filter clear`, the test `$ev.sender in $friends` and `ctl home`; `listen.py 14 offer=4` again | `Rig Owner`, a friend, has the offer accepted both times | Pass: `handler tp: acting on request:tp`, `teleport arrived` and `handler tp: teleport offer from Rig Owner <...aa>: accepted` both times, in the second of the offer |
+| 842 | The bot stopped; `group.py invite <Lazy Out> bot` and `group.py notice <Lazy In> "While away" ...` while it was away; the bot started again | An invitation or a notice the grid delivers at the login before its list of groups is acted on after the list | Not run: the grid delivered neither at the login. The log has the login, `early`, and the list of groups a second later, and no invitation and no notice: OpenSim keeps no offline message on this rig (see item 21) |
+
+Not covered on this rig: an invitation or a notice that arrives between
+a login and the grid's list of groups, which is the case the change is
+for, since the rig delivers no stored message, and an invitation into a
+group the avatar is in, which Groups V2 does not send; a list that does
+not come within 5 seconds; `must()` turning an event away; and a lookup
+of `$friends` without a session. Each is unit-tested, through the
+handlers and through a bot on the stand-in grid: an invitation that
+waits for the list and is acted on when it comes a second later, one
+into a group of the list that is not, the line after the time limit, an
+event `must()` turns away, `quick()` deciding at once, one lookup for
+two handlers, and the short forms looking neither list up. Nothing of
+this has been tried on Second Life.

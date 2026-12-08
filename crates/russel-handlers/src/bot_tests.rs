@@ -21,6 +21,7 @@ mod comparisons;
 mod dialogs;
 mod group_chat;
 mod lazy;
+mod lazy_lists;
 mod money;
 mod movement;
 #[path = "bot_tests/session.rs"]

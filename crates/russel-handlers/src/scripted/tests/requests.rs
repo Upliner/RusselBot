@@ -674,20 +674,23 @@ fn an_absent_left_side_is_in_no_list_and_out_of_none() {
 #[test]
 fn a_list_the_bot_does_not_know_decides_nothing() {
     // Scenario "Groups not listed yet", of "A membership test that
-    // cannot be decided" and of "A list the bot does not know".
+    // cannot be decided" and of "A list the bot does not know": read
+    // with `quick()`, the list is not waited for.
     let mut rig = Rig::new();
-    rig.accepting("new", "request:group", &["$ev.group not in $groups"]);
-    rig.accepting("old", "request:group", &["$ev.group in $groups"]);
+    rig.accepting("new", "request:group", &["$ev.group not in $groups.quick()"]);
+    rig.accepting("old", "request:group", &["$ev.group in $groups.quick()"]);
     rig.invited(builders(), true, 0);
     assert!(!rig.acted());
+    assert_eq!(rig.asked, [] as [events::Lookup; 0], "nothing is waited for");
     assert_eq!(rig.log(), [] as [String; 0]);
     // Neither does `$friends` while there is no session, for an avatar
     // or for an object, which is no avatar.
-    rig.accepting("friends", "request", &["$ev.sender in $friends"]);
-    rig.accepting("strangers", "request", &["$ev.sender not in $friends"]);
+    rig.accepting("friends", "request", &["$ev.sender in $friends.quick()"]);
+    rig.accepting("strangers", "request", &["$ev.sender not in $friends.quick()"]);
     rig.asked(jane_doe(), tp());
     rig.asked(ball_of(janes_own()), script(ANIM));
     assert!(!rig.acted());
+    assert_eq!(rig.log(), [] as [String; 0]);
     // Known, both are decided.
     rig.sight.friends = Some(Vec::new());
     rig.asked(ball_of(janes_own()), script(ANIM));

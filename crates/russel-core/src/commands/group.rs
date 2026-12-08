@@ -1270,6 +1270,11 @@ impl Commands {
         groups.known().then(|| groups.get(group).is_some())
     }
 
+    /// Whether the grid has listed the avatar's groups since the login.
+    pub fn groups_known(&self) -> bool {
+        self.group.groups.known()
+    }
+
     pub fn groups_session_began(&mut self) {
         self.group.session_changed = true;
     }
