@@ -7,7 +7,7 @@ Defines the events the bot hands to event handlers: their names and how the name
 ## Requirements
 
 ### Requirement: Event names
-An event's name SHALL be a path of words joined with `:`, from its family to its most specific type. The events of this capability are `im:avatar`, `im:object`, `im:system`, `chat:whisper`, `chat:say`, `chat:shout`, `chat:debug`, `chat:region`, `chat:owner`, `chat:direct`, `group:chat`, `group:notice`, `sent:im`, `sent:chat`, `sent:group`, `state`, `moved:tp`, `moved:sit`, `moved:stand`, `teleport:arrived`, `teleport:failed`, `placement`, `placed`, `request:tp`, `request:tprequest`, `request:friend`, `request:inventory`, `request:group`, `request:script`, `request:experience`, `money:received`, `money:spent`, `money:paid`, `money:failed`, `money:unconfirmed`, `dialog:buttons`, `dialog:text`, `dialog_closed:answered`, `dialog_closed:ignored`, `session:login`, `session:lost`, `region:entered`, `region:left`, `sit:seated`, `sit:stood`, `sit:failed`, `attachment:attached`, `attachment:detached`, `friend:begun`, `friend:ended`, `friend:online`, `friend:offline`, `avatar:arrived`, `avatar:left` and `alert`. A name that is the beginning of others, `im`, `chat`, `group`, `sent`, `moved`, `teleport`, `request`, `money`, `dialog`, `dialog_closed`, `session`, `region`, `sit`, `attachment`, `friend` or `avatar`, SHALL stand for every event whose name starts with it and a `:`. No other name SHALL be an event. The `handler` command (see `event-handlers`) SHALL accept `im`, `chat`, `group`, `sent`, `moved`, `request`, `money`, `dialog`, `dialog_closed`, `teleport`, `session`, `region`, `sit`, `attachment`, `friend`, `avatar` and the names they stand for, and `state`, `placement`, `placed` and `alert`. A handler made with it for `state` SHALL be handed the `state` events at its pace (see `event-handlers`, "The pace of a handler for state").
+An event's name SHALL be a path of words joined with `:`, from its family to its most specific type. The events of this capability are `im:avatar`, `im:object`, `im:system`, `chat:whisper`, `chat:say`, `chat:shout`, `chat:debug`, `chat:region`, `chat:owner`, `chat:direct`, `group:chat`, `group:notice`, `sent:im`, `sent:chat`, `sent:group`, `state`, `moved:tp`, `moved:sit`, `moved:stand`, `teleport:arrived`, `teleport:failed`, `placement`, `placed`, `request:tp`, `request:tprequest`, `request:friend`, `request:inventory`, `request:group`, `request:script`, `request:experience`, `money:received`, `money:spent`, `money:paid`, `money:failed`, `money:unconfirmed`, `dialog:buttons`, `dialog:text`, `dialog_closed:answered`, `dialog_closed:ignored`, `session:login`, `session:lost`, `region:entered`, `region:left`, `sit:seated`, `sit:stood`, `sit:failed`, `attachment:attached`, `attachment:detached`, `friend:begun`, `friend:ended`, `friend:online`, `friend:offline`, `avatar:arrived`, `avatar:left`, `alert` and `timer`. A name that is the beginning of others, `im`, `chat`, `group`, `sent`, `moved`, `teleport`, `request`, `money`, `dialog`, `dialog_closed`, `session`, `region`, `sit`, `attachment`, `friend` or `avatar`, SHALL stand for every event whose name starts with it and a `:`. No other name SHALL be an event. The `handler` command (see `event-handlers`) SHALL accept `im`, `chat`, `group`, `sent`, `moved`, `request`, `money`, `dialog`, `dialog_closed`, `teleport`, `session`, `region`, `sit`, `attachment`, `friend`, `avatar` and the names they stand for, and `state`, `placement`, `placed`, `alert` and `timer`. A handler made with it for `state` SHALL be handed the `state` events at its pace (see `event-handlers`, "The pace of a handler for state"), and one made for `timer` SHALL be handed `timer` events by its pace alone (see `event-handlers`, "Handlers for a timer").
 
 #### Scenario: A family
 - **WHEN** a handler is made for the event `im`
@@ -80,6 +80,14 @@ An event's name SHALL be a path of words joined with `:`, from its family to its
 #### Scenario: No other event of an avatar
 - **WHEN** `rslbot ctl handler x event avatar:near` is run, which names no event
 - **THEN** the command exits with status 1 with a text that lists the events, `avatar:arrived` and `avatar:left` among them
+
+#### Scenario: A timer is for the handler command
+- **WHEN** `rslbot ctl handler x event timer` is run
+- **THEN** the command exits with status 0 and the handler `x` is made for `timer`
+
+#### Scenario: Nothing below a timer
+- **WHEN** `rslbot ctl handler x event timer:hour` is run, which names no event
+- **THEN** the command exits with status 1 with a text that lists the events, `timer` among them
 
 ### Requirement: What every event carries
 Every event SHALL carry `type`, a `string` that holds its full name, and `time`, a `time`: the moment the bot learned of what happened.
@@ -1569,3 +1577,22 @@ While RLV hides `$nearby.avatars` (see `rlv-restrictions`, "The avatars nearby a
 #### Scenario: RLV off
 - **WHEN** a collar holds `shownearby` and `shownames`, `rslbot ctl rlv mode off` has been run, and Jane Doe arrives in the region
 - **THEN** one `avatar:arrived` event fires for her
+
+### Requirement: Timer event
+A `timer` event SHALL carry nothing beside `type`, which is `timer`, and `time`, the moment it is handed over. The bot SHALL fire none. One SHALL be made for a single handler of `event-handlers` when that handler's pace has passed (see `event-handlers`, "Handlers for a timer"), and SHALL be handed to that handler and to no other, a handler written in Rust that wants `timer` included.
+
+#### Scenario: What it carries
+- **WHEN** the handler `tick` for `timer` has the action `im "Rig Owner" $ev.type` and its pace has passed
+- **THEN** Rig Owner receives `timer`
+
+#### Scenario: Each its own
+- **WHEN** `quick` and `slow` are for `timer`, `quick` with the pace `1m` and `slow` with `1h`, and the pace of `quick` has passed
+- **THEN** `quick` is handed a `timer` event and `slow` is not
+
+#### Scenario: A handler written in Rust
+- **WHEN** a handler written in Rust wants `timer`, and the scripted handler `tick` is handed a `timer` event
+- **THEN** the handler written in Rust is handed none; it keeps time through its deadline (see `bot-handlers`)
+
+#### Scenario: Nothing happened
+- **WHEN** no handler for `timer` is enabled
+- **THEN** no `timer` event is made, however long the bot runs
