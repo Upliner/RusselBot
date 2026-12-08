@@ -6,3 +6,7 @@
 	path = references/opensim
 	url = git@github.com:Upliner/opensim.git
 	branch = rig-money-module
+[submodule "references/phoenix-firestorm"]
+	path = references/phoenix-firestorm
+	url = https://github.com/FirestormViewer/phoenix-firestorm
+	branch = master
