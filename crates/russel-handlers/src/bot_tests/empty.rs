@@ -158,9 +158,9 @@ fn an_expression_with_exclamation_marks_through_the_control_socket() {
     rig.setting(&["handler scripts event request:script"]);
     let answer = ok(
         &mut rig.bot,
-        &line("handler scripts filter expression ! ( $ev.sender in balls || $ev.sender.person in trusted ) && ! $ev.kind == anim"),
+        &line("handler scripts filter expression ! ( $ev.sender in $params.balls || $ev.sender.person in $params.trusted ) && ! $ev.kind == anim"),
     );
-    let shown = "not ( $ev.sender in balls or $ev.sender.person in trusted ) and not $ev.kind == anim";
+    let shown = "not ( $ev.sender in $params.balls or $ev.sender.person in $params.trusted ) and not $ev.kind == anim";
     assert_eq!(answer, format!("handler scripts: expression 1: {shown}"));
     let listing = ok(&mut rig.bot, &line("handler scripts show"));
     assert!(listing.contains(&format!("filter:\n  1. {shown}\n")), "{listing}");
@@ -172,10 +172,10 @@ fn not_over_an_owner_that_is_no_avatar() {
     // absent value" of "When an expression holds", through the bot.
     let mut rig = Rig::rslbot(full());
     rig.setting(&[
-        "list banned type Avatar",
-        "list banned add \"John Roe\"",
+        "global banned type set<Avatar>",
+        "global banned add \"John Roe\"",
         "handler notbanned event request:script",
-        "handler notbanned filter expression not ( $ev.sender.person in banned )",
+        "handler notbanned filter expression not ( $ev.sender.person in $globals.banned )",
         "handler notbanned action accept $ev",
         "handler notbanned enable",
     ]);

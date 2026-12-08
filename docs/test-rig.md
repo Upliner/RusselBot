@@ -1975,7 +1975,7 @@ table with a pause of `2m`):
 
 A handler of one's own. The config has `socket = true`, a `[logs]` table
 with `im`, and the script `rlv mode on`; `handler greet event im:avatar`;
-`handler greet param add message string`; `handler greet param set message
+`handler greet param message type string`; `handler greet param message set
 Hello from greet, see you in 30 seconds`; `handler greet filter add
 $ev.offline == false`; `handler greet filter add $ev.sender == rig.owner`;
 `handler greet pause period 30s`; `handler greet pause key $ev.sender`;
@@ -2173,17 +2173,17 @@ and this startup script, which is the example of the README's
 
 ```toml
 startup = '''
-list trusted type Avatar
-list trusted add "Rig Owner"
-list harmless type RequestKind
-list harmless add anim controls
+global trusted type set<Avatar>
+global trusted add "Rig Owner"
+global harmless type set<RequestKind>
+global harmless add anim controls
 handler tp event request:tp
 handler tp filter add $ev.sender in $friends
 handler tp action accept $ev
 handler tp enable
 handler scripts event request:script
-handler scripts filter add $ev.permissions in harmless
-handler scripts filter add $ev.sender.person in trusted
+handler scripts filter add $ev.permissions in $globals.harmless
+handler scripts filter add $ev.sender.person in $globals.trusted
 handler scripts action accept $ev
 handler scripts enable
 handler nofriends event request:friend
@@ -2265,15 +2265,15 @@ so that one `say /78 ask N` has a box of each owner ask: `Asker box` of
 
 ```toml
 startup = '''
-list trusted type Avatar
-list trusted add "Rig Owner"
+global trusted type set<Avatar>
+global trusted add "Rig Owner"
 handler club event request:group
 handler club filter add $ev.fee > 100
 handler club action decline $ev
 handler club enable
 handler help event im:avatar
 handler help filter add $ev.text starts "!help"
-handler help filter add $ev.sender in trusted
+handler help filter add $ev.sender in $globals.trusted
 handler help action im $ev.sender $me.name can: !help
 handler help enable
 handler mine event request:script
@@ -2639,10 +2639,10 @@ side was `web.py --at 127.0.0.1:8088 events`. The startup script:
 ```toml
 startup = '''
 rlv mode on
-list trusted type Avatar
-list trusted add "Rig Owner"
+global trusted type set<Avatar>
+global trusted add "Rig Owner"
 handler pick event dialog:buttons
-handler pick filter add $ev.object.owner in trusted
+handler pick filter add $ev.object.owner in $globals.trusted
 handler pick filter add $ev.buttons contains Green
 handler pick action dialog answer $ev Green
 handler pick enable
@@ -2651,8 +2651,8 @@ handler again filter add $ev.buttons contains Green
 handler again action dialog answer $ev Green
 handler again enable
 handler door event dialog:text
-handler door param add code string
-handler door param set code "open sesame"
+handler door param code type string
+handler door param code set "open sesame"
 handler door action dialog answer $ev $params.code
 handler door enable
 handler strangers event dialog
@@ -2788,10 +2788,10 @@ left disabled until item 681:
 
 ```toml
 startup = '''
-list trusted type Avatar
-list trusted add "Rig Owner"
+global trusted type set<Avatar>
+global trusted add "Rig Owner"
 handler go event im:avatar
-handler go filter add $ev.sender in trusted
+handler go filter add $ev.sender in $globals.trusted
 handler go filter add $ev.text == "go next"
 handler go action "
   tp 128 128 25 Home
@@ -2799,17 +2799,17 @@ handler go action "
 "
 handler go enable
 handler back event im:avatar
-handler back filter add $ev.sender in trusted
+handler back filter add $ev.sender in $globals.trusted
 handler back filter add $ev.text == "go home"
 handler back action home
 handler back enable
 handler nowhere event im:avatar
-handler nowhere filter add $ev.sender in trusted
+handler nowhere filter add $ev.sender in $globals.trusted
 handler nowhere filter add $ev.text == "go nowhere"
 handler nowhere action tp 128 128 25 Nowhere
 handler nowhere enable
 handler up event im:avatar
-handler up filter add $ev.sender in trusted
+handler up filter add $ev.sender in $globals.trusted
 handler up filter add $ev.text == "stand up"
 handler up action stand
 handler up enable
@@ -2877,7 +2877,7 @@ numbers are those of this run.
 
 | # | Inject | Expected | Result (2026-12-06, OpenSim feccd9cc53) |
 |---|---|---|---|
-| 688 | Start with the config's `[perms]` tables; `perms status`; `handler list`; `list` | The rules as before; the handlers and lists they make, and the log says so | Pass: `the config's rule for tp made the list accept-tp, the handler accept-tp`, the same for `inventory`, and for `anim` the lists `accept-anim`, `accept-anim-objects`, `except-anim`, `except-anim-objects` and the handlers `accept-anim`, `accept-anim:object`; `perms status` as item 125 (`anim: Rig Owner except <box 2>`); the four handlers `enabled` and the six lists with their types |
+| 688 | Start with the config's `[perms]` tables; `perms status`; `handler list`; `global` | The rules as before; the handlers and lists they make, and the log says so | Pass: `the config's rule for tp made the list accept-tp, the handler accept-tp`, the same for `inventory`, and for `anim` the lists `accept-anim`, `accept-anim-objects`, `except-anim`, `except-anim-objects` and the handlers `accept-anim`, `accept-anim:object`; `perms status` as item 125 (`anim: Rig Owner except <box 2>`); the four handlers `enabled` and the six lists with their types |
 | 689 | Item 569 again: items 126 to 133 | As item 569, with the lines of the handler that accepts, and with the request of several kinds of item 128 waiting in one line | Pass. `handler accept-anim: acting on request:script` and `handler accept-anim: permission request (anim) from Asker box <uuid> of Rig Owner <uuid>: accepted` where item 569 had `autoaccept: ...: accepted`, and `granted: 16` (126); the excepted box's request waits and is granted on command (127); for `ask 20` only `permission request (anim, controls) ...: waits; \`rslbot ctl accept anim\` accepts it`, with no line of a handler before it, then status 1 for `Nobody`, `granted ...: take controls, trigger animations`, `granted: 20` and `no request of kind \`anim\` waits` (128); the debit request refused (129); every answer of `perms autoaccept` and `perms revoke` letter for letter as recorded, the errors with status 1, and the box listed by its UUID accepted by `accept-anim:object` (130); `anim: everyone is auto-accepted except <box 2>`, `ask 20` of the first box accepted by `accept-script`, the second box's `ask 16` waiting (131); the exception gone, `granted: 4` by `accept-script`, `controls: <box 2> is not auto-accepted any more (an exception to \`all\`)`, the next `ask 4` waiting, `controls: all except <box 2>` and in `handler accept-script show` the tests `$ev.sender.person not in except-controls` and `$ev.sender not in except-controls-objects` (132); the script's older request gone when the newer was accepted (133) |
 | 690 | Item 570 again: items 134 to 136 | As item 570, with the lines of `accept-inventory` | Pass: `handler accept-inventory: inventory offer from the object "Asker box" of Rig Owner <uuid> (script 'Asker script'. ...): accepted`, the helper's own offer accepted and `answer 5 from Sit Bot`; after `perms revoke inventory all` (and its warning the second time) both boxes' offers wait with their owner's name, status 1 for `Somebody Else`, the second box's offer accepted by name and the first's with `accept inventory`. `asker.py` had run once before the bot started, so the item 571 case did not come up |
 | 691 | Item 572 again: item 137 | As item 572, with the lines of `accept-tp` | Pass: `handler accept-tp: acting on request:tp`, `placement: manual; ...`, `teleport arrived`, then `handler accept-tp: teleport offer from Rig Owner <uuid>: accepted`; `seat: none`, `mode: manual`; after `home` seated again and `mode: holding` |
@@ -2891,7 +2891,7 @@ numbers are those of this run.
 | 699 | Item 580 again, the page in the built-in browser | As item 580 | Pass: IM, Dialogs and Inventory marked and `Rig Owner` with `!`; `Rig Owner offers a teleport.`, `Join me, unasked`, Accept and Decline, and after "Decline" `The offer was declined.` and the mark gone; `#40 Asker box`, `owned by Rig Owner`, `The script wants to animate the avatar and to take the avatar's controls.`, and after "Accept" `control: accept anim: ...: accepted` and `granted: 20`; the offer's row above the tree, and after "Decline" `control: decline inventory: ...: declined` and `Trash/Asker script`. The conversation also showed two `I am here` lines `sent by the bot itself`, those of item 703 and of an offer `accept-tp` accepted while this item was being set up |
 | 700 | Item 581 again | As item 581 | Pass: one request of the script waits, number 44; declined, and the box says `granted: 0`; the script accepted into the inventory |
 | 701 | Item 582 again: `perms autoaccept anim "Rig Owner"` (taking the exception of item 702 back), `say /78 ask 16`, the Dialogs tab, `perms waiting` | Accepted, never seen waiting | Pass: `handler accept-script: ...: accepted`, `granted: 16`; `No dialog waits.` and `perms waiting` printed nothing |
-| 702 | The change's rows: `handler list` and `list`; `perms autoaccept anim all` and `controls all`, `say /78 ask 20`; `controls` as the list `Rig Owner`, `say /78 ask 20`, then `say /78 ask 4`; `perms revoke anim "Rig Owner"` under `all`, `say /78 ask 16`, `handler accept-script show` | What the rules made; `accept-script` accepts both permissions from everyone; with one of them a list the request waits and one for that one alone is accepted by its own handler; an exception of `anim` under `all` is a `not in` test of `accept-script` | Pass: `accept-tp`, `accept-inventory`, `accept-anim`, `accept-anim:object`, `accept-script`, `accept-group` and `accept-group:group`, all `enabled`, and eleven lists among them `accept-script-kinds RequestKind` and `except-controls Avatar 1`; `handler accept-script: permission request (anim, controls) ...: accepted`, `granted: 20`; then `...: waits; \`rslbot ctl accept anim\` accepts it`, and `handler accept-controls: permission request (controls) ...: accepted`, `granted: 4`; `anim: Rig Owner is not auto-accepted any more (an exception to \`all\`)`, the `ask 16` waits, and the filter of `accept-script` is `$ev.permissions in accept-script-kinds` and `$ev.sender.person not in except-anim` |
+| 702 | The change's rows: `handler list` and `global`; `perms autoaccept anim all` and `controls all`, `say /78 ask 20`; `controls` as the list `Rig Owner`, `say /78 ask 20`, then `say /78 ask 4`; `perms revoke anim "Rig Owner"` under `all`, `say /78 ask 16`, `handler accept-script show` | What the rules made; `accept-script` accepts both permissions from everyone; with one of them a list the request waits and one for that one alone is accepted by its own handler; an exception of `anim` under `all` is a `not in` test of `accept-script` | Pass: `accept-tp`, `accept-inventory`, `accept-anim`, `accept-anim:object`, `accept-script`, `accept-group` and `accept-group:group`, all `enabled`, and eleven lists among them `accept-script-kinds RequestKind` and `except-controls Avatar 1`; `handler accept-script: permission request (anim, controls) ...: accepted`, `granted: 20`; then `...: waits; \`rslbot ctl accept anim\` accepts it`, and `handler accept-controls: permission request (controls) ...: accepted`, `granted: 4`; `anim: Rig Owner is not auto-accepted any more (an exception to \`all\`)`, the `ask 16` waits, and the filter of `accept-script` is `$ev.permissions in accept-script-kinds` and `$ev.sender.person not in except-anim` |
 | 703 | `perms revoke tp all`; `perms autoaccept tp "Rig Owner"`; `handler accept-tp disable`; `perms status`; the action of `accept-tp` set to `accept $ev` and `im $ev.sender "I am here"`, enabled; `listen.py 18 offer=3`; `home`; then `handler accept-tp disable`, the helper's offer, `perms status`, `decline tp`, `handler accept-tp enable` | `tp: Rig Owner (off: accept-tp)`; the offer accepted by `accept-tp`, and the message sent after the arrival; disabled, the offer waits | Pass: `tp: Rig Owner (off: accept-tp)`; `handler accept-tp: action: accept $ev; im $ev.sender "I am here"`; `handler accept-tp: acting on request:tp`, `teleport arrived`, `handler accept-tp: teleport offer from Rig Owner <uuid>: accepted` and `im [im_auto] Rig Owner (Rig Owner): I am here`, `mode: manual`; disabled, `teleport offer from Rig Owner <uuid>: waits; ...`, the status line with `(off: accept-tp)` and a `waiting: tp` line, and the offer declined |
 | 704 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-autoaccept-short-form --strict` | All pass | Pass: 2425 tests in the default build, 1 of them ignored (2400 before the change): 15 went with `autoaccept.rs`, 3 of which live on in the tests of `scripted` as the measure of the old rules, and 37 are new; 651 in `russel-handlers`; 108, 117 and 119 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy` with `-D warnings` |
 
@@ -2921,9 +2921,9 @@ that the name is known. `ctl` is `rslbot ctl` on the run's own socket;
 
 | # | Inject | Expected | Result (2026-12-06, OpenSim feccd9cc53) |
 |---|---|---|---|
-| 705 | Start; `perms status`; `handler list`; `list`; `handler accept-script show` | The rules as before; one handler for each kind with a rule, and `accept-script` made with the eight lists of entries; no `accept-anim`, no `accept-anim:object`, no `accept-script-kinds` | Pass: `the config's rule for anim made the list accept-anim, the list accept-anim-objects, the list accept-attach, ..., the list except-anim, the list except-anim-objects, the handler accept-script`; `anim: Rig Owner except <box 2>` as in item 688; `accept-tp`, `accept-inventory` and `accept-script`, all `enabled`; twelve lists; the filter of `accept-script` is the entry of `anim` on its lists, its two exception entries (`... or $ev.sender.owner.kind == group or $ev.sender.person not in except-anim` and `... or $ev.sender not in except-anim-objects`), and the entries of `attach`, `controls` and `camera` on their empty lists |
+| 705 | Start; `perms status`; `handler list`; `global`; `handler accept-script show` | The rules as before; one handler for each kind with a rule, and `accept-script` made with the eight lists of entries; no `accept-anim`, no `accept-anim:object`, no `accept-script-kinds` | Pass: `the config's rule for anim made the list accept-anim, the list accept-anim-objects, the list accept-attach, ..., the list except-anim, the list except-anim-objects, the handler accept-script`; `anim: Rig Owner except <box 2>` as in item 688; `accept-tp`, `accept-inventory` and `accept-script`, all `enabled`; twelve lists; the filter of `accept-script` is the entry of `anim` on its lists, its two exception entries (`... or $ev.sender.owner.kind == group or $ev.sender.person not in except-anim` and `... or $ev.sender not in except-anim-objects`), and the entries of `attach`, `controls` and `camera` on their empty lists |
 | 706 | `handler accept-script disable`; the lists `boxes` (`Object`, `<box 1>`) and `trusted` (`Avatar`, `"Rig Owner"`); `handler mine event request:script`; `handler mine filter expression ( '$ev.sender' in boxes '\|\|' '$ev.sender.person' in trusted ) '&&' '$ev.permissions' not contains attach`; the same with `( ... or ...` and no `)`; `action accept '$ev'`, `enable`, `show` | The expression stored and shown with `or` and `and`; the second refused | Pass: `handler mine: expression 1: ( $ev.sender in boxes or $ev.sender.person in trusted ) and $ev.permissions not contains attach`, the same line under `filter:` in `show`; status 1, `a \`)\` is missing: a \`(\` is not closed`, and the filter unchanged |
-| 707 | `say /78 ask 20`; `say /79 ask 16`; `say /78 ask 48`; `list trusted remove "Rig Owner"`; `say /79 ask 16`; `say /78 ask 16` | `mine` accepts the first box by `boxes` and the second by its owner; a request for `attach` waits; without the owner in `trusted` the second box waits and the first is accepted | Pass: `handler mine: permission request (anim, controls) from Asker box <uuid> of Rig Owner <uuid>: accepted`, `granted: 20`; the same for `Asker box 2`, `granted: 16`; `permission request (anim, attach) ...: waits`; then `Asker box 2 ...: waits` and `Asker box ...: accepted`, `granted: 16`. Then `mine`, `boxes` and `trusted` deleted and `accept-script` enabled again |
+| 707 | `say /78 ask 20`; `say /79 ask 16`; `say /78 ask 48`; `global trusted remove "Rig Owner"`; `say /79 ask 16`; `say /78 ask 16` | `mine` accepts the first box by `boxes` and the second by its owner; a request for `attach` waits; without the owner in `trusted` the second box waits and the first is accepted | Pass: `handler mine: permission request (anim, controls) from Asker box <uuid> of Rig Owner <uuid>: accepted`, `granted: 20`; the same for `Asker box 2`, `granted: 16`; `permission request (anim, attach) ...: waits`; then `Asker box 2 ...: waits` and `Asker box ...: accepted`, `granted: 16`. Then `mine`, `boxes` and `trusted` deleted and `accept-script` enabled again |
 | 708 | `perms autoaccept anim all` (and the exception taken back); `perms autoaccept controls "Rig Owner"`; `say /78 ask 20` | Accepted by `accept-script` (scenario "One of them from a list"); in item 702 it waited | Pass: `handler accept-script: permission request (anim, controls) from Asker box ...: accepted`, `granted: 20` |
 | 709 | `perms revoke anim all`; `perms autoaccept anim "Rig Owner"`; `say /78 ask 20` | Both from lists: accepted ("Both from lists") | Pass: `handler accept-script: ...: accepted`, `granted: 20` |
 | 710 | `perms revoke controls "Rig Owner"`; `perms autoaccept controls <box 2>`; `say /78 ask 20`; `say /79 ask 20` | `controls` a list without `Rig Owner`: the first box waits; the second, listed by UUID for `controls` and owned by `Rig Owner` for `anim`, is accepted | Pass: `permission request (anim, controls) from Asker box ...: waits; \`rslbot ctl accept anim\` accepts it`; `handler accept-script: ... Asker box 2 ...: accepted`, `granted: 20` |
@@ -3000,20 +3000,20 @@ true` and this startup script:
 
 ```toml
 startup = '''
-list trusted type Avatar
-list trusted add "Rig Owner"
+global trusted type set<Avatar>
+global trusted add "Rig Owner"
 handler lift event im:avatar
-handler lift filter add $ev.sender in trusted
+handler lift filter add $ev.sender in $globals.trusted
 handler lift filter add $ev.text == "take me"
 handler lift action sendtp $ev.sender "This way"
 handler lift enable
 handler fetch event im:avatar
-handler fetch filter add $ev.sender in trusted
+handler fetch filter add $ev.sender in $globals.trusted
 handler fetch filter add $ev.text == "come here"
 handler fetch action requesttp $ev.sender
 handler fetch enable
 handler club event im:avatar
-handler club filter add $ev.sender in trusted
+handler club filter add $ev.sender in $globals.trusted
 handler club filter add $ev.text == "go club"
 handler club action "
   tplm \"Bot gear/Rig landmark\"
@@ -3029,7 +3029,7 @@ handler press filter add $ev.text == "touch me"
 handler press action touch $ev.sender.Object
 handler press enable
 handler join event im:avatar
-handler join filter add $ev.sender in trusted
+handler join filter add $ev.sender in $globals.trusted
 handler join filter add $ev.text == "invite me"
 handler join action group invite Builders $ev.sender
 handler join enable
@@ -3040,17 +3040,17 @@ handler worn event attachment:attached
 handler worn action im "Rig Owner" attached
 handler worn enable
 handler dance event im:avatar
-handler dance filter add $ev.sender in trusted
+handler dance filter add $ev.sender in $globals.trusted
 handler dance filter add $ev.text == dance
 handler dance action anim play "Bot gear/Dance"
 handler dance enable
 handler still event im:avatar
-handler still filter add $ev.sender in trusted
+handler still filter add $ev.sender in $globals.trusted
 handler still filter add $ev.text == stop
 handler still action anim stop "Bot gear/Dance"
 handler still enable
 handler bell event im:avatar
-handler bell filter add $ev.sender in trusted
+handler bell filter add $ev.sender in $globals.trusted
 handler bell filter add $ev.text == bell
 handler bell action sound "Bot gear/Bell"
 handler bell enable
@@ -3602,8 +3602,8 @@ then is the same to the bot as one the name service does not answer.
 | 830 | Handlers `named` (`im:avatar`, `im $ev.sender $ev.sender.display_name`) and `plain` (`im:avatar`, `im $ev.sender plain`), both enabled; `listen.py 8 im=1 text=hello as=alt`, `Rig Alt` not seen by the bot since its start | Both act; `plain` answers at once, `named` once the name has come | Pass: `handler named: acting on im:avatar` and `handler plain: acting on im:avatar` in the same second; the helper gets `plain` first and `Rig Alt` after it; no `lookup of` line |
 | 831 | Handler `quick` (`im:avatar`, `im $ev.sender $ev.sender.display_name.quick()`); `listen.py 9 im=1,5 text=hi` | The first firing is given up at once; the second sends the name | Pass: `handler quick: gave up on im:avatar: \`$ev.sender.display_name.quick()\` is absent` in the second of the first `hi`, nothing sent; four seconds later `im [im_auto] Rig Owner (Rig Owner): Rig Owner` |
 | 832 | Handler `frozen` (`sent:im`, pause key `$ev.to.Avatar.display_name.must()`, pause 1m, `sleep 1s`) on a bot started fresh; the simulator stopped with `kill -STOP`; `ctl im <the UUID of Rig Alt> are you there`; the simulator resumed with `kill -CONT` 9 seconds after it was stopped | The firing is given up 5 seconds after the IM, with its line | Pass: `im [im_out] : are you there` and `handler frozen: gave up on sent:im: \`$ev.to.Avatar.display_name.must()\` is absent` in the same second, 5 seconds after `ctl im`; `ctl im` answered `sent to <...a1>`. A first try with `im:object` and `$ev.sender.owner.display_name.must()` said `Rig Owner`: the message log had looked up the owner's name before the handler read it, so the name was ready, as it should be |
-| 833 | A bot started fresh with `list trusted type Avatar`, `list trusted add "Rig Owner"` and handler `thank` (`money:received`, filter `$ev.party in trusted`, `im $ev.party.Avatar thanks`) in its startup script; `pay.py 5` ten seconds after the login | The handler acts and thanks the payer | Pass: `handler thank: acting on money:received`, `transaction [received] L$5 from Rig Owner (Rig Owner) <...aa>`, and `im [im_auto] Rig Owner (Rig Owner): thanks` in the same second; no `lookup of` line |
-| 834 | On that bot, handler `boxes` (`im:object`, filter `$ev.sender.person in trusted`, `say box of a trusted owner`) from the startup script; `ctl say /78 im hello` | The handler acts on the box's IM, whose owner is in the list | Pass: `handler boxes: acting on im:object`, `im [object] Asker box <...>, owner Rig Owner (Rig Owner): hello`, and the bot says `box of a trusted owner` |
+| 833 | A bot started fresh with `global trusted type set<Avatar>`, `global trusted add "Rig Owner"` and handler `thank` (`money:received`, filter `$ev.party in $globals.trusted`, `im $ev.party.Avatar thanks`) in its startup script; `pay.py 5` ten seconds after the login | The handler acts and thanks the payer | Pass: `handler thank: acting on money:received`, `transaction [received] L$5 from Rig Owner (Rig Owner) <...aa>`, and `im [im_auto] Rig Owner (Rig Owner): thanks` in the same second; no `lookup of` line |
+| 834 | On that bot, handler `boxes` (`im:object`, filter `$ev.sender.person in $globals.trusted`, `say box of a trusted owner`) from the startup script; `ctl say /78 im hello` | The handler acts on the box's IM, whose owner is in the list | Pass: `handler boxes: acting on im:object`, `im [object] Asker box <...>, owner Rig Owner (Rig Owner): hello`, and the bot says `box of a trusted owner` |
 | 835 | On handler `quick` of item 831, disabled: a test `$ev.sender.owner.quick().name.ready() == false` and the pause key `$ev.sender.person.quick()` added with `ctl handler quick ...`; `ctl handler quick show`; then a command with `$ev.sender.display_name.fetch()` | The test, the key and the action come back with their methods as written; a method that is not one is refused | Pass: `test 1: $ev.sender.owner.quick().name.ready() == false`, the key `$ev.sender.person.quick()`, and the action `im $ev.sender $ev.sender.display_name.quick()`; status 1, `` `fetch()` is no method; the methods of a lazy field are `quick()`, `get()`, `must()` and `ready()` `` |
 | 836 | On the bot of items 833 and 834: `ctl perms autoaccept anim Rig Owner`; `ctl say /78 ask 16`; `ctl say /79 ask 16` | Both requests accepted by the rules as before, with no lookup | Pass: `handler accept-script: permission request (anim) from Asker box <...> of Rig Owner <...aa>: accepted` and the box's `granted: 16`, the same for `Asker box 2`; no `lookup of` line in the whole log. A first try passed `"Rig Owner"` with its quotes through `ctl`, so the rule named `"Rig Owner"` and both requests waited, as they should for that name |
 
@@ -3771,14 +3771,14 @@ pipe, with `Rig Owner` as the second avatar through `listen.py`. `ctl` is
 `rslbot ctl` on the run's own socket. The config is `login_url`, `user`,
 `password`, `region = "Target"`, `position = [128.0, 128.0, 25.0]` and
 `socket = true`, and a startup script that makes, before the login, the
-list `words` of the type `string` holding `help`, and the handlers `help`
+global `words` of the type `set<string>` holding `help`, and the handlers `help`
 (`im:avatar`, `$ev.text.lower() starts "!help"`, `im $ev.sender
 $ev.text.lower()`); `dn` (`im:avatar`, `$ev.sender.display_name.lower()
 contains rig`, `im $ev.sender dn`); `hi` (`im:avatar`, `$ev.text.lower()
 == hello`, the pause `1m` with the key `$ev.text.lower()`, `im $ev.sender
 hi`); `home` (`moved:tp`, the parameter `home` of the type `string` set
 to `TARGET`, `$ev.to.region.lower() == $params.home.lower()`, `try say
-home`); and `words` (`im:avatar`, `$ev.text.lower() in words`, `im
+home`); and `words` (`im:avatar`, `$ev.text.lower() in $globals.words`, `im
 $ev.sender listed`). Every message of the rows below is `Rig Owner`'s,
 sent by `listen.py 7 im=2 text=...`, a run of the helper for each, and
 the answers are the helper's `autoresponse` lines.
@@ -3964,7 +3964,7 @@ again on that build.
 | 896 | The bot started with the startup script above | The login gives `first` up with its line, and no teleport | Pass: `handler first: acting on state` and ``handler first: gave up on state: `$ev.old.position` is absent`` in the second of `connected, in region "Target"`, and no `teleporting` after it; on both runs |
 | 897 | `ctl home`; `keep` enabled; `ctl tp 128 128 25 Home`; `ctl status` 15 seconds later | The avatar ends at 128, 128, 25 in `Target` | Pass on the build with the wait: `handler keep: acting on placement` in the second of `control: teleporting to "Home"`, then `connected, in region "Home"` and `handler: teleporting to "Target" at 128, 128, 25` in that second, and `connected, in region "Target"` four seconds later; `ctl status` gave `Target`, 128, 128, 27.35 (the ground), `mode: manual`. No refusal |
 | 898 | `back` enabled; `ctl tp 100 120 25 Target`; `ctl tp 128 128 25 Home` six seconds later | The avatar ends near 100, 120 in `Target`; `back` has acted once | Pass: `handler back: acting on state` a second after `control: teleporting to "Home"`, and `handler: teleporting to "Target" at 100, 120, 17.56`, the height where the first teleport had landed it; `ctl status` gave `Target`, 100, 120, 17.55. `back` acted once, not on the event of the teleport to `Target` before, nor on that of its own arrival |
-| 899 | `floor` enabled; `listen.py 45 im=10,30 text=up`; `ctl handler floor param set z 250` between the two messages; `ctl status` a second after each firing | 100, 120, 30, then 100, 120, 250 | Pass: `handler: teleporting to "Target" at 100, 120, 30`, and 25.51 a second later, falling; after `handler floor: z = 250`, `handler: teleporting to "Target" at 100, 120, 250`, and 246.97 a second later. A parameter's value is set while the handler is enabled |
+| 899 | `floor` enabled; `listen.py 45 im=10,30 text=up`; `ctl handler floor param z set 250` between the two messages; `ctl status` a second after each firing | 100, 120, 30, then 100, 120, 250 | Pass: `handler: teleporting to "Target" at 100, 120, 30`, and 25.51 a second later, falling; after `handler floor: z = 250`, `handler: teleporting to "Target" at 100, 120, 250`, and 246.97 a second later. A parameter's value is set while the handler is enabled |
 | 900 | `named` enabled, the avatar landed at 100, 120, 17.55; `listen.py 25 im=10 text=go` | The avatar goes to `Home` at the height it had | Pass: `handler: teleporting to "Home" at 128, 128, 17.55`; `ctl status` gave `Home`, 128, 128, 26.03, the ground there |
 | 901 | `ctl handler keep action tp '$ev.location' Home` and `ctl handler keep enable`; `who` for `im:avatar` with `tp '$ev.sender'`, enabled; `floor` made again with `x` of the type `int`, enabled | The action is set; each `enable` refused with its error | Pass: `handler keep: action: tp $ev.location Home`, then, each with status 1, ``rslbot: the action of `keep`: `tp $ev.location Home`: a `Location` is the whole place of a `tp`: nothing follows `$ev.location` ``, ``rslbot: the action of `who`: `tp $ev.sender`: `$ev.sender` is an `Avatar`, and a place is asked for there: a `tp` starts with a `Location`, a `Vector`, or X and Y as numbers or `float` values`` and ``rslbot: the action of `floor`: `tp $params.x $params.y $params.z`: `$params.x` is an `int`, and a `float` is asked for there`` |
 
@@ -4115,10 +4115,10 @@ table, so that no `accept-script` is made, and this startup script:
 ```toml
 startup = '''
 rlv mode on
-list banned type Avatar
-list banned add "Rig Alt"
-list dangerous type RequestKind
-list dangerous add attach
+global banned type set<Avatar>
+global banned add "Rig Alt"
+global dangerous type set<RequestKind>
+global dangerous add attach
 handler alone event timer
 handler alone rate pace 5s
 handler alone filter add $nearby.avatars.quick() is empty
@@ -4130,11 +4130,11 @@ handler company filter add $nearby.avatars.quick() is not empty
 handler company action say /5 company
 handler company enable
 handler notbanned event request:script
-handler notbanned filter expression not ( $ev.sender.person in banned )
+handler notbanned filter expression not ( $ev.sender.person in $globals.banned )
 handler notbanned action accept $ev
 handler notbanned enable
 handler some event request:script
-handler some filter expression not ( $ev.permissions not in dangerous )
+handler some filter expression not ( $ev.permissions not in $globals.dangerous )
 handler some action decline $ev
 handler some enable
 handler box event dialog
@@ -4189,8 +4189,8 @@ parameters `h` and `m` of the type `int` and the action `say /5 NAME`:
 `clock` with the tests `$ev.time.zone(local).hour == $params.h` and
 `$ev.time.zone(local).minute == $params.m`, and `slt`, `warsaw` and
 `india` likewise on `zone(SLT)`, `zone("Europe/Warsaw")` and
-`zone(+05:30)`; and `days`, with the list `today` of the type `Weekday`
-and the test `$ev.time.zone(UTC).weekday in today`. `h` and `m` of each
+`zone(+05:30)`; and `days`, with the global `today` of the type
+`set<Weekday>` and the test `$ev.time.zone(UTC).weekday in $globals.today`. `h` and `m` of each
 were written into the script as it was made, from `date`, `TZ=...
 date` of the zone, a minute ahead. The firings are read off the operator
 log, one `said on channel 5: NAME` line each.
@@ -4199,16 +4199,16 @@ log, one `said on channel 5: NAME` line each.
 |---|---|---|---|
 | 938 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo test -p russel-core -p russel-handlers` and `cargo clippy` of the two, which build without `timezones`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web`, with `--features xmpp` and with `--no-default-features --features timezones`; `openspec validate add-local-time --strict` | All pass; the default build runs the tests of before and the new ones; the tests of the three refused forms run without the feature | Pass: 3258 tests in the default build (3204 before the change, 54 new: 1 in `log.rs`, 13 in `zones.rs`, 11 in `events.rs`, 25 in `scripted/tests/zones.rs` and 4 in `bot_tests/zones.rs`); no test of before changed. 2522 in `russel-core` and `russel-handlers` without the feature, among them `without_the_feature_the_database_zones_are_refused` of `zones.rs` and `without_the_feature` and `what_it_still_reads` of `scripted/tests/zones.rs`; 108, 126, 126 and 108 in `russel-bot` without the modules, with the web interface, with the gateway and with time zones alone; no warning of `clippy`; the change is valid |
 | 939 | The default build started with the script above at 20:23:07 UTC, `h` and `m` set to 22:24 (`local`), 12:24 (`SLT`), 21:24 (Warsaw) and 01:54 (India) | Each of `clock`, `slt`, `warsaw` and `india` says its line in that minute and in no other | Pass: every handler enabled before `logging in`, `connected` at 20:23:08; each of the four said its line twelve times, from 20:24:02 to 20:24:57, and at no other moment of the run, which went on to 20:26 |
-| 940 | `ctl list today add tue` (`date -u` gave Tuesday) at 20:23:22; `ctl list today clear` and `ctl list today add sat` twelve seconds later | `days` acts with `tue` and not with `sat` | Pass: `day` at 20:23:22, 27 and 32, and none after the list held `sat` |
+| 940 | `ctl global today add tue` (`date -u` gave Tuesday) at 20:23:22; `ctl global today clear` and `ctl global today add sat` twelve seconds later | `days` acts with `tue` and not with `sat` | Pass: `day` at 20:23:22, 27 and 32, and none after the list held `sat` |
 | 941 | `ctl handler warsaw show` | The test without quotes | Pass: `1. $ev.time.zone(Europe/Warsaw).hour == $params.h` and `2. ... .minute == $params.m` |
 | 942 | `ctl handler x filter add '$ev.time.zone(Mars/Olympus).hour' == 8`, the same with `zone(+1)` and with `zone()` | Each refused with its words when run | Pass: status 1 each; `` `Mars/Olympus` is no time zone the time zone database has: a zone is `UTC`, `SLT`, `local`, an offset such as `+01:00` or a name such as `Europe/Warsaw` ``; `` `+1` is no time zone: an offset is `+HH:MM` or `-HH:MM`, with HH from 00 to 23 and MM from 00 to 59, as `+01:00` ``; `` `zone()` takes a zone between its brackets, as `zone(UTC)`; ... ``, each after the value written out; `x` had no test |
 | 943 | `ctl handler x filter add '$ev.time.hour' == 8`, a pace, an action and `enable` | The test added, and `enable` refused naming `zone()` | Pass: `handler x: test 1: $ev.time.hour == 8`; status 1, ``test 1 of `x`: `$ev.time.hour`: a `time` has no `hour`: the parts of a moment are read in a time zone, with `zone()`, as in `$ev.time.zone(UTC).hour` `` |
 | 944 | `ctl handler x filter clear`, `filter add '$ev.time.zone(UTC)' == 8`, `enable` | `enable` refused naming `localtime` | Pass: ``test 1 of `x`: `$ev.time.zone(UTC)` is a `localtime`, which no test compares`` |
-| 945 | `ctl list today add monday` | Refused naming `Weekday` | Pass: status 1, `` `monday` is not a `Weekday`: the names are `mon`, `tue`, `wed`, `thu`, `fri`, `sat`, `sun` `` |
+| 945 | `ctl global today add monday` | Refused naming `Weekday` | Pass: status 1, `` `monday` is not a `Weekday`: the names are `mon`, `tue`, `wed`, `thu`, `fri`, `sat`, `sun` `` |
 | 946 | The bot stopped, and started again with `TZ=Asia/Tokyo` and `clock`'s `h` and `m` from `TZ=Asia/Tokyo date`, 05:27 | `clock` acts on the hour of Tokyo | Pass: `connected` at 20:26:12, and `clock` twelve times from 20:27:01 to 20:27:56 UTC, which is 05:27 in Tokyo; by the host's own zone it would have been 22:27 |
 | 947 | `rslbot` built with `--no-default-features`, the same script with `sleep 0` as its first line | The commands with `zone(local)`, `zone(SLT)` and `zone("Europe/Warsaw")` refused, each naming `timezones`, and the rest carried out | Pass, but not as the task had it: a refused command of the rest stops the startup script, as the README says of every command there (and of the head, where it is a config error with status 2; `sleep 0` was put first for that). The first such command, `clock`'s test on `zone(local)` in line 8, was refused with `` `$ev.time.zone(local).hour`: `local` needs the time zone database, and this `rslbot` was built without the feature `timezones`: it reads `UTC` and an offset such as `-08:00` only; the startup script stops here: 39 commands after it will not be carried out ``. The other two forms, and `local` again, through `ctl handler y filter add`, each gave status 1 with the same words naming `SLT` and `Europe/Warsaw`, the last written with its quotes as one shell word; `ctl handler y filter add '$ev.time.zone(UTC).weekday' == mon` was added. Item 949 has the script without the three |
 | 948 | `ctl handler x event timer`, `filter add '$ev.time.zone(-08:00).hour' == 8`, a pace, an action, `enable` | Added and enabled | Pass: `handler x: test 1: $ev.time.zone(-08:00).hour == 8`, `handler x: enabled` |
-| 949 | The same build started again with the script less the lines of `clock`, `slt` and `warsaw`, `india` at 01:59; `ctl list today add tue` | `india` and `days` act as in items 939 and 940 | Pass: `connected` at 20:28:52; `day` from 20:28:56 every five seconds, and `india` twelve times in the minute 20:29 UTC, 01:59 in India, and in no other |
+| 949 | The same build started again with the script less the lines of `clock`, `slt` and `warsaw`, `india` at 01:59; `ctl global today add tue` | `india` and `days` act as in items 939 and 940 | Pass: `connected` at 20:28:52; `day` from 20:28:56 every five seconds, and `india` twelve times in the minute 20:29 UTC, 01:59 in India, and in no other |
 
 Not covered on this rig: the night the clock is put forward or back,
 which `second_life_time_is_los_angeles_all_year` of `zones.rs` stands for
@@ -4220,3 +4220,50 @@ database of `jiff`; a host whose `local` is `Europe/Warsaw`, which
 zone where it is not; Windows, where `jiff` brings its own copy of the
 database; and Second Life. Nothing is saved; the simulator was stopped at
 the end.
+
+## Variables
+
+Run on 2026-12-08 after the lists became variables
+(`replace-lists-with-variables`): a handler's parameters and the globals,
+made and changed with one set of forms, the name before the form; `set<T>`
+beside `list<T>`; `$globals.NAME`; a `Vector` as the place of `tp`; and the
+sets of the rules of `perms` among the parameters of their handlers. The
+commands of the earlier sections of this file were brought to the new
+forms where a reader would run them again: a list became a global of the
+type `set<T>`, read as `$globals.NAME`, and `param add` and `param set`
+put the name first. What those sections recorded as results keeps the
+words of its time. The debug build was used on a simulator started fresh
+on a pipe, with `Rig Owner` as the second avatar through `listen.py` and
+`friend.py`. `ctl` is `rslbot ctl` on the run's own socket. The config is
+`login_url`, `user`, `password`, `region = "Target"`, `position =
+[128.0, 128.0, 25.0]` and `socket = true`, and a startup script that
+makes `tp` (`request:tp`, the parameter `trusted` of the type
+`set<Avatar>` holding `"Rig Owner"`, `$ev.sender in $params.trusted`,
+`accept $ev`); the global `greeting`, a `string` set to `Hello from the
+rig`, and `greet` (`im:avatar`, `im $ev.sender $globals.greeting`);
+`club` (`im:avatar`, the parameter `spot` of the type `Vector` set to `120
+130 25`, `$ev.text == "go"`, `tp $params.spot Target`); and `perms
+autoaccept friend "Rig Owner"`. The messages are `Rig Owner`'s, sent by
+`listen.py 8 im=2` or `listen.py 10 im=2 text=go`, and the answers are the
+helper's `autoresponse` lines.
+
+| # | Inject | Expected | Result (2026-12-08, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 950 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo test -p russel-core -p russel-handlers`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`; `openspec validate replace-lists-with-variables --strict` | All pass; the default build runs the tests of before, less those the change named, and the new ones | Pass: 3289 tests and 1 ignored in the default build (3258 before the change; 38 test functions taken out or renamed, and 69 new or renamed, among them 28 in `scripted/tests/variables.rs`, 16 in `scripted/vars.rs` and 8 in `bot_tests/variables.rs`); 108 in `russel-bot` without the modules; no warning of `clippy`; the change is valid |
+| 951 | The bot started with the startup script above | Every line carried out before the login | Pass: lines 1 to 21 answered at 22:58:17, among them `handler tp param trusted: added 1 value; it holds 1 value`, `global greeting = Hello from the rig`, `handler club param spot = 120, 130, 25` and `friend: Rig Owner is auto-accepted`, before `logging in as Sit Bot`; `connected` at 22:58:18 |
+| 952 | `listen.py 15 offer=4` | `tp` accepts the offer | Pass: `handler tp: acting on request:tp` and `handler tp: teleport offer from Rig Owner <...aa>: accepted` at 22:58:36 |
+| 953 | `ctl handler tp param trusted remove "Rig Owner"` while `tp` is enabled; `listen.py 15 offer=4`; `ctl perms waiting` | Removed; the next offer waits | Pass: `handler tp param trusted: removed 1 value; it holds nothing`, `tp` still enabled; `teleport offer from Rig Owner <...aa>: waits; ...` at 22:58:57, and `perms waiting` lists it. Written `'"Rig Owner"'`, the quotes go in as part of the name, since each shell word is one argument already: `nothing removed; it holds 1 value` |
+| 954 | A message; `ctl global greeting set Good evening from the rig`; a message | `Hello from the rig`, then the new text | Pass: `autoresponse Sit Bot ...: Hello from the rig` at 22:59:19, `global greeting = Good evening from the rig`, then `autoresponse ...: Good evening from the rig` at 22:59:29 |
+| 955 | `go`; `ctl status`; `ctl handler club param spot set 60 200 30`; `go`; `ctl status` | The avatar at `spot`, and then at the new place | Pass: `handler: teleporting to "Target" at 120, 130, 25` and `position: 120, 130, 25.35`; `handler club param spot = 60, 200, 30` while `club` was enabled; `handler: teleporting to "Target" at 60, 200, 30` and `position: 60, 200, 1.23`, the ground below the point, as a teleport there puts an avatar that does not fly |
+| 956 | `ctl global greeting delete`; `ctl handler tp param trusted delete`; `ctl handler greet disable` and `ctl handler tp disable`, and each `delete` again | Each refused naming the handler while it is enabled, and done after `disable` | Pass: status 1, `` the enabled handler `greet` reads the global `greeting`, which is deleted only while no enabled handler reads it: `handler greet disable` first ``, and the same for `tp` and its parameter `trusted`; after `disable` status 0, `global greeting: deleted` and `handler tp param trusted: deleted`; `ctl global` then said `there are no globals` |
+| 957 | `ctl global greeting type string` and `set Hello from the rig` again; `ctl handler accept-friend param`; `... param avatars show`; `ctl perms status`; `ctl global`; `friend.py end`, then `friend.py offer` | The rule's sets in its handler; `friend: Rig Owner`; `greeting` alone among the globals; the offer accepted | Pass: `avatars	set<Avatar>	1` and `except_avatars	set<Avatar>	0`; `avatars	set<Avatar>	1` and `rig owner`; `friend: Rig Owner`; `greeting	string	Hello from the rig` alone; `handler accept-friend: friendship offer from Rig Owner <...aa>: accepted` at 23:00:27, and `friend.py` printed `accepted` |
+| 958 | `ctl handler accept-friend delete`; `ctl perms status` | The rule goes with its handler | Pass: `handler accept-friend: deleted`, then `friend: none` |
+| 959 | `ctl list`; `ctl handler greet param set x y`; `ctl handler tp filter add '$ev.sender' in trusted` | Each refused with its words | Pass: status 1 each: `` there is no `list` command: a list is a variable now, `global NAME FORM` for one that several handlers read and `handler NAME param PARAM FORM` for one a handler reads, ... ``; `` `set` is a form and no name: the name comes first and the form after it, as in `handler greet param x set y` ``; `` `trusted` is no list: a parameter or a global is written out, `$params.trusted` or `$globals.trusted`; ... ``, and the filter of `tp` unchanged |
+| 960 | A second run directory: the bot started with a script of `handler greet event im:avatar`, `list trusted type Avatar` and `list trusted add "Rig Owner"` | Exit with status 2 naming line 2, before any login | Pass: `` rslbot: cfg.toml: `startup`: line 2: there is no `list` command: ... ``, status 2, and no login |
+
+Not covered on this rig: a set of many hundred avatars, which nothing on
+the rig makes; and a name in every form Second Life's display names
+take, which the rig's three accounts cannot show. A variable is read by
+`enable` and by the firings as the tests of `scripted/tests/variables.rs`
+show, and is not saved; the simulator was stopped at the end, and the
+friendship of `Rig Owner` and `Sit Bot` was left as it was found.

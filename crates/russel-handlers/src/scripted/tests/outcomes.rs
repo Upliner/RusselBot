@@ -23,8 +23,9 @@ impl Rig {
     /// `expression`, which writes to Jane Doe when it acts, and enables
     /// it.
     fn judging(&mut self, event: &str, expression: &str) {
+        // Made again, keeping its parameters.
         if self.handlers.exists("seen") {
-            self.ok("seen delete");
+            self.set(&["seen disable", "seen filter clear"]);
         }
         self.ok(&format!("seen event {event}"));
         self.ok("seen action im jane.doe seen");
@@ -168,14 +169,18 @@ fn a_type_is_decided_for_a_record() {
 
 // ------------------------------------------------ membership tests
 
-/// A rig with the list `banned` of the type `Avatar`, which holds John
-/// Roe, and `dangerous` of the type `RequestKind`, which holds `attach`.
+/// A rig with the handler `seen`, whose parameter `banned` of the type
+/// `set<Avatar>` holds John Roe, and `dangerous` of the type
+/// `set<RequestKind>` holds `attach`.
 fn listing() -> Rig {
     let mut rig = Rig::new();
-    rig.list_ok("banned type Avatar");
-    rig.list_ok("banned add \"John Roe\"");
-    rig.list_ok("dangerous type RequestKind");
-    rig.list_ok("dangerous add attach");
+    rig.set(&[
+        "seen event request:script",
+        "seen param banned type set<Avatar>",
+        "seen param banned add \"John Roe\"",
+        "seen param dangerous type set<RequestKind>",
+        "seen param dangerous add attach",
+    ]);
     rig
 }
 
@@ -187,11 +192,11 @@ fn balls(owner: perms::Owner, mask: i32) -> perms::Request {
 fn one_value_in_a_list_holds_does_not_or_is_not_decided() {
     // Scenario "Each of the three" of "The three outcomes of a test".
     let mut rig = listing();
-    rig.judging("request:script", "$ev.sender.person in banned");
+    rig.judging("request:script", "$ev.sender.person in $params.banned");
     assert_eq!(rig.outcome_of(balls(johns(), ANIM)), Some(true));
     assert_eq!(rig.outcome_of(balls(janes(), ANIM)), Some(false));
     assert_eq!(rig.outcome_of(balls(group_owned(), ANIM)), None);
-    rig.judging("request:script", "$ev.sender.person not in banned");
+    rig.judging("request:script", "$ev.sender.person not in $params.banned");
     assert_eq!(rig.outcome_of(balls(johns(), ANIM)), Some(false));
     assert_eq!(rig.outcome_of(balls(janes(), ANIM)), Some(true));
     assert_eq!(rig.outcome_of(balls(group_owned(), ANIM)), None);
@@ -201,11 +206,11 @@ fn one_value_in_a_list_holds_does_not_or_is_not_decided() {
 fn neither_form_holds_and_both_are_decided() {
     // Scenario "Neither form holds, and both are decided".
     let mut rig = listing();
-    rig.judging("request:script", "$ev.permissions in dangerous");
+    rig.judging("request:script", "$ev.permissions in $params.dangerous");
     assert_eq!(rig.outcome_of(balls(janes(), ANIM | ATTACH)), Some(false));
     assert_eq!(rig.outcome_of(balls(janes(), ATTACH)), Some(true));
     assert_eq!(rig.outcome_of(balls(janes(), ANIM)), Some(false));
-    rig.judging("request:script", "$ev.permissions not in dangerous");
+    rig.judging("request:script", "$ev.permissions not in $params.dangerous");
     assert_eq!(rig.outcome_of(balls(janes(), ANIM | ATTACH)), Some(false));
     assert_eq!(rig.outcome_of(balls(janes(), ATTACH)), Some(false));
     assert_eq!(rig.outcome_of(balls(janes(), ANIM)), Some(true));

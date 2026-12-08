@@ -164,11 +164,11 @@ fn by_name() {
 fn gone() {
     // Scenario "Gone".
     let mut rig = Rig::new();
-    rig.list_ok("staff type Avatar");
-    rig.list_ok("staff add jane.doe");
     rig.set(&[
         "gone event avatar:left",
-        "gone filter add $ev.avatar in staff",
+        "gone param staff type set<Avatar>",
+        "gone param staff add jane.doe",
+        "gone filter add $ev.avatar in $params.staff",
         "gone action im \"Rig Owner\" $ev.avatar.name",
         "gone enable",
     ]);
@@ -193,11 +193,10 @@ fn gone() {
     );
     // By UUID no lookup is needed to tell.
     let mut rig = Rig::new();
-    rig.list_ok("staff type Avatar");
-    rig.list_ok(&format!("staff add {}", jane()));
+    rig.set(&["gone event avatar:left", "gone param staff type set<Avatar>"]);
+    rig.ok(&format!("gone param staff add {}", jane()));
     rig.set(&[
-        "gone event avatar:left",
-        "gone filter add $ev.avatar in staff",
+        "gone filter add $ev.avatar in $params.staff",
         "gone action im \"Rig Owner\" left",
         "gone enable",
     ]);

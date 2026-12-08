@@ -72,8 +72,8 @@ fn a_parameter_takes_lower_itself() {
     rig.set(&[
         "help event im",
         "help action im jane.doe seen",
-        "help param add word string",
-        "help param set word Help",
+        "help param word type string",
+        "help param word set Help",
     ]);
     rig.ok("help filter add $ev.text.lower() contains $params.word.lower()");
     rig.ok("help enable");
@@ -81,12 +81,12 @@ fn a_parameter_takes_lower_itself() {
     assert_eq!(rig.count(), 1);
     rig.fire(&janes("hello"));
     assert_eq!(rig.count(), 0);
-    // Any other step after a parameter is refused as before.
+    // Any other step after a parameter is refused.
     rig.ok("help disable");
     for word in ["$params.word.get()", "$params.word.x", "$params.word.lower().x"] {
         assert_eq!(
             rig.err(&format!("help action im jane.doe {word}")),
-            format!("`{word}` is no value: a value is `$ev`, `$ev.FIELD`, `$params.PARAM`, `$me` or `$me.FIELD`")
+            format!("`{word}`: nothing follows a parameter or a global but `lower()`")
         );
     }
 }
@@ -111,7 +111,7 @@ fn lower_is_shown_as_written() {
     let mut rig = made(
         "im",
         &[
-            "greet param add word string",
+            "greet param word type string",
             "greet filter add $ev.text.lower() contains $params.word.lower()",
             "greet pause key $ev.text.lower()",
             "greet action im $ev.sender $ev.text.lower() $params.word.lower()",
@@ -153,18 +153,18 @@ fn lower_follows_a_text_and_nothing_follows_it() {
                 .to_string()
         )
     );
-    // Scenario "A parameter without a type".
+    // A parameter of another type.
     let mut rig = made(
         "im",
         &[
-            "greet param add word",
-            "greet param set word x",
+            "greet param word type int",
+            "greet param word set 3",
             "greet filter add $ev.text.lower() contains $params.word.lower()",
         ],
     );
     assert_eq!(
         rig.err("greet enable"),
-        "test 1 of `greet`: `$params.word.lower()`: `lower()` gives a text in lower case, and `word` is an `any`, \
+        "test 1 of `greet`: `$params.word.lower()`: `lower()` gives a text in lower case, and `word` is an `int`, \
          not a `string`"
     );
     // Scenario "After lower".
@@ -228,8 +228,8 @@ fn two_values_in_lower_case() {
     let mut rig = Rig::new();
     rig.set(&[
         "away event moved:tp",
-        "away param add home string",
-        "away param set home \"Blue Lagoon\"",
+        "away param home type string",
+        "away param home set \"Blue Lagoon\"",
         "away filter add $ev.to.region.lower() == $params.home.lower()",
         "away action im jane.doe away",
         "away enable",
@@ -403,8 +403,8 @@ fn a_written_capital_against_lower_case_is_refused() {
     let mut rig = made(
         "im",
         &[
-            "greet param add word string",
-            "greet param set word x",
+            "greet param word type string",
+            "greet param word set x",
             "greet filter add $params.word.lower() == Help",
         ],
     );
@@ -432,8 +432,8 @@ fn a_value_on_the_right_is_read_as_it_is() {
     let mut rig = made(
         "im",
         &[
-            "greet param add word string",
-            "greet param set word Help",
+            "greet param word type string",
+            "greet param word set Help",
             "greet filter add $ev.text.lower() contains $params.word",
         ],
     );
@@ -456,17 +456,17 @@ fn a_value_on_the_right_is_read_as_it_is() {
 fn a_list_on_the_right_is_read_as_it_is() {
     // Scenario "A list is read as it is".
     let mut rig = Rig::new();
-    rig.list_ok("words type string");
-    rig.list_ok("words add Help");
     rig.set(&[
         "greet event im",
+        "greet param words type set<string>",
+        "greet param words add Help",
         "greet action im jane.doe seen",
-        "greet filter add $ev.text.lower() in words",
+        "greet filter add $ev.text.lower() in $params.words",
         "greet enable",
     ]);
     rig.fire(&janes("help"));
     assert_eq!(rig.count(), 0);
-    rig.list_ok("words add help");
+    rig.ok("greet param words add help");
     rig.fire(&janes("help"));
     assert_eq!(rig.count(), 1);
     rig.fire(&janes("HELP"));

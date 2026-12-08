@@ -1184,7 +1184,7 @@ impl Commands {
                 | Request::Rlv(_)
                 | Request::Autoreply(_)
                 | Request::Handler(_)
-                | Request::List(_)
+                | Request::Global(_)
                 | Request::Xmpp(_)
                 | Request::Quit
                 | Request::Pay { .. }

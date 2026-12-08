@@ -282,8 +282,8 @@ fn a_teleport_is_offered_or_asked_for_with_its_message() {
         "ask",
         "im:avatar",
         &[
-            "param add note string",
-            "param set note please come",
+            "param note type string",
+            "param note set please come",
             "action requesttp \"Jane Doe\" $params.note now",
         ],
     );
@@ -571,15 +571,15 @@ fn an_item_is_a_uuid_or_an_item_and_never_a_text() {
         let reason = rig.err("dress enable");
         assert!(reason.contains("`string`") && reason.contains("`uuid`"), "{action}: {reason}");
     }
-    // A parameter without a type is asked for one.
-    rig.set(&["dress param add what", "dress param set what Hat", "dress action wear $params.what"]);
+    // A parameter there is none of is asked for.
+    rig.set(&["dress action wear $params.what"]);
     let reason = rig.err("dress enable");
-    assert!(reason.contains("the parameter `what` has no type"), "{reason}");
+    assert!(reason.contains("handler dress param what type"), "{reason}");
     // A `uuid` and an `Item` go.
     rig.set(&["keep event attachment:detached", "keep action attach $ev.item", "keep enable"]);
     rig.set(&["gift event request:inventory", "gift action wear $ev.item", "gift enable"]);
-    rig.set(&["x event im", "x param add hat uuid"]);
-    rig.ok(&format!("x param set hat {}", collar_item()));
+    rig.set(&["x event im", "x param hat type uuid"]);
+    rig.ok(&format!("x param hat set {}", collar_item()));
     rig.set(&["x action wear $params.hat", "x enable"]);
     for name in ["keep", "gift", "x"] {
         assert_eq!(rig.state(name), "enabled", "{name}");
@@ -848,8 +848,8 @@ fn a_sleep_is_written_out_or_a_duration_value() {
     assert!(reason.contains("`string`") && reason.contains("`duration`"), "{reason}");
     // A parameter of the type `duration`, read at each firing.
     rig.set(&[
-        "greet param add delay duration",
-        "greet param set delay 10s",
+        "greet param delay type duration",
+        "greet param delay set 10s",
         "greet action \"sleep $params.delay\nim $ev.sender hello\"",
         "greet enable",
     ]);
@@ -858,7 +858,7 @@ fn a_sleep_is_written_out_or_a_duration_value() {
     assert_eq!(deadline(&rig), Some(start + Duration::from_secs(10)));
     at(&mut rig, start, 10_000);
     assert_eq!(rig.sent(), [pair("greet", "hello")]);
-    rig.ok("greet param set delay 1m");
+    rig.ok("greet param delay set 1m");
     let start = rig.now;
     rig.fire(&janes("again"));
     assert_eq!(deadline(&rig), Some(start + Duration::from_secs(60)));
@@ -885,13 +885,13 @@ fn a_sleep_whose_value_is_absent_gives_the_firing_up() {
     let mut rig = Rig::new();
     rig.set(&[
         "greet event im:avatar",
-        "greet param add delay duration",
-        "greet param set delay 10s",
+        "greet param delay type duration",
+        "greet param delay set 10s",
         "greet action \"sleep $params.delay\nim $ev.sender hello\"",
         "greet enable",
     ]);
     // What no command can do: the value is gone by the time it is read.
-    rig.handlers.list[0].params[0].value = None;
+    rig.handlers.list[0].params.forget("delay");
     rig.fire(&janes("hi"));
     assert_eq!(rig.sent(), []);
     assert_eq!(

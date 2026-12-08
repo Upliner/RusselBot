@@ -84,8 +84,11 @@ change `add-not-and-empty-tests` has built `not` and `!` in an
 expression over a test or a bracket, with the three outcomes of a test
 under it, and `is empty` and `is not empty` for a text, a list of values
 and a list the bot keeps, with `View::friend_count`, `group_count` and
-`nearby_count` for a handler written in Rust. Everything else here is
-design, for later changes.
+`nearby_count` for a handler written in Rust. The change
+`replace-lists-with-variables` has made the lists variables: a
+handler's parameters and the globals, with one set of forms, the types
+`list<T>` and `set<T>`, and `$globals.NAME` (see "Variables"). Everything
+else here is design, for later changes.
 
 Built:
 
@@ -248,8 +251,8 @@ Built:
 - Of "Filters": every operator of the table of "Operators". Tests with
   `==` and `!=`, a union on the left among them when the right side is a
   `$` value of one of its members; `in` and `not in`, with a value
-  or a list of values on the left and, on the right, a list the operator
-  made or one the bot keeps, `$friends` and `$groups`; `<`, `<=`, `>` and
+  or a list of values on the left and, on the right, a variable that is a
+  list or a set or a list the bot keeps, `$friends` and `$groups`; `<`, `<=`, `>` and
   `>=` for the types that have an order and that an event or a parameter
   carries, `int`, `amount`, `channel`, `duration` and `time`; `contains`,
   `starts`
@@ -266,13 +269,16 @@ Built:
   left side's type; a test on an absent field, or on a list the bot does
   not know, that never holds; the filter before the pause; the pause
   looked at when the firing's turn comes; the checks of `enable`, those
-  of a list among them; a handler's structure changed only while it is
-  disabled.
+  of each variable a handler reads among them; a handler's structure
+  changed only while it is disabled.
 - `lower()`, the method of a `string`, on either side of a test, in a
   pause key and in an action, after a field, a method of a lazy field and
   `$params.NAME`; a written word with a capital against a side that ends
   with it refused by `enable` (`docs/objects.md`, "Order and text").
-- The `list` command and the lists (`docs/objects.md`, "Lists").
+- Variables: a handler's parameters, `handler NAME param PARAM FORM`, and
+  the globals, `global NAME FORM`, read as `$params.NAME` and
+  `$globals.NAME`, of a type from the start, `list<T>` and `set<T>` among
+  them (`docs/objects.md`, "Lists"; "Variables" below).
 - `$me`, the bot's own avatar, with the fields of an `Avatar`
   (`docs/objects.md`, "`$me`"), and `amount` as a type of a parameter.
 - `accept $ev` and `decline $ev` in an action, carried out as the
@@ -784,8 +790,8 @@ is ready only when the group is one of the avatar's groups. The record
 that is written to the transactions file up to five seconds later has
 the names the lookup found. These names are lazy (`docs/objects.md`
 marks them `lazy<string>`): a handler that wants the payer's name waits
-for it with `get()`, and `$ev.party in trusted` looks the name up where
-the list holds the payer by name.
+for it with `get()`, and `$ev.party in $params.trusted` looks the name
+up where the set holds the payer by name.
 
 In the code: `SessionEvent::Money`, `txlog::Transaction`, `txlog::Kind`,
 `events::Money`, `events::money`, `Bot::take_transactions`,
@@ -1358,7 +1364,8 @@ A filter says which events of its name a handler acts on. Without one,
   anything else. With a list of avatars, `$ev.sender in LIST` holds only
   when the sender is one of those avatars. An object of theirs is tested
   with `$ev.sender.person in LIST`.
-- A list has a type, set with `list NAME type TYPE`.
+- A list or a set the operator makes is a variable, a parameter of the
+  handler or a global, with its type from the start (see "Variables").
 - The bot keeps lists of its own beside those the operator makes: its
   friends, `$friends`, the groups the avatar is in, `$groups`, and the
   other avatars in its region, `$nearby.avatars` (see
@@ -1368,22 +1375,22 @@ A filter says which events of its name a handler acts on. Without one,
   around a part and `not` before a test or a bracket, each a word of its
   own; `&&` is read as `and`, `||` as `or` and `!` as `not`; `not` binds
   before `and`, and `and` before `or`. A test in it is written, checked
-  at `enable` and read as one `filter add` takes, and the lists it names
-  are the handler's. `show` gives it with the words `and` and `or` and
+  at `enable` and read as one `filter add` takes, and the variables it
+  names are read by the handler as its other tests' are. `show` gives it with the words `and` and `or` and
   the brackets as they were written. See "Expressions" below.
 
 ```
-list trusted type Avatar
-list trusted add "Jane Doe" 11111111-2222-3333-4444-555555555555
-list harmless type RequestKind
-list harmless add anim controls
+global trusted type set<Avatar>
+global trusted add "Jane Doe" 11111111-2222-3333-4444-555555555555
 
 handler tp event request:tp
-handler tp filter add $ev.sender in trusted           # the avatar itself
+handler tp filter add $ev.sender in $globals.trusted       # the avatar itself
 
 handler scripts event request:script
-handler scripts filter add $ev.permissions in harmless
-handler scripts filter add $ev.sender.person in trusted   # the owner of the object
+handler scripts param harmless type set<RequestKind>
+handler scripts param harmless add anim controls
+handler scripts filter add $ev.permissions in $params.harmless
+handler scripts filter add $ev.sender.person in $globals.trusted   # the owner of the object
 
 handler friends_tp event request:tp
 handler friends_tp filter add $ev.sender in $friends      # a list the bot keeps
@@ -1397,12 +1404,15 @@ handler help filter add $ev.text starts "!help"
 handler help filter add $ev.sender in $friends
 
 handler seat event dialog:buttons
-handler seat filter add $ev.object.owner in trusted       # the owner of the object
+handler seat filter add $ev.object.owner in $globals.trusted   # the owner of the object
 handler seat filter add $ev.buttons contains Yes          # one of the buttons
 
 handler balls event request:script                        # this object or its owner
-handler balls filter add $ev.permissions in harmless
-handler balls filter expression $ev.sender in balls or $ev.sender.person in trusted
+handler balls param harmless type set<RequestKind>
+handler balls param harmless add anim
+handler balls param balls type set<Object>
+handler balls filter add $ev.permissions in $params.harmless
+handler balls filter expression $ev.sender in $params.balls or $ev.sender.person in $globals.trusted
 ```
 
 ### Operators
@@ -1424,8 +1434,10 @@ handler balls filter expression $ev.sender in balls or $ev.sender.person in trus
 | `is empty` | a `string`, a `list<T>`, or a list the bot keeps | `empty`, written | The text has no character, or the list holds nothing; neither for an absent value, nor for a list the bot does not know |
 | `is not empty` | the same | the same | The text or the list holds something; the same exceptions |
 
-A list on the right is one the operator made with `list`, written by its
-name, or one the bot keeps, written with `$`.
+A list on the right is a variable that is a list or a set,
+`$params.NAME` or `$globals.NAME`, or one the bot keeps, written with
+`$`; a bare word there is refused, naming both. A `list<T>` and a
+`set<T>` are read alike.
 
 Every operator compares text letter for letter. A side written with
 `lower()`, the method of a `string` (`add-lower-method`, see
@@ -1436,7 +1448,7 @@ three tests on text, and a `$` value or a list on the right is read as it
 is.
 
 With a list on the left, `not in` is not the opposite of `in`: it is the
-reading under which `$ev.permissions not in dangerous` is safe.
+reading under which `$ev.permissions not in $params.dangerous` is safe.
 
 `contains` means "a part of" for a text and "one of" for a list:
 `$ev.text contains Ye` holds for the text `Yes`, and `$ev.buttons
@@ -1601,11 +1613,12 @@ handler club filter expression $ev.fee == 0 and ( $ev.sender in trusted || $ev.g
   over one that does not it holds, and over one that is not decided it is
   not decided. `and` does not hold when a part does not, is otherwise not
   decided when a part is not, and holds when all do; `or` the other way
-  round. So `not ( $ev.sender.person in banned )` keeps out a request with
-  no avatar behind it, as `$ev.sender.person not in banned` does, and
+  round. So `not ( $ev.sender.person in $params.banned )` keeps out a
+  request with no avatar behind it, as `$ev.sender.person not in
+  $params.banned` does, and
   over a test on one value `not` holds where the operator's own negative
   form holds. `$ev.sender.person is null or not ( $ev.sender.person in
-  banned )` lets such a request through where that is meant. Over a list
+  $params.banned )` lets such a request through where that is meant. Over a list
   of values it says what no operator says: `not ( $ev.permissions not in
   dangerous )` holds where one of them is listed.
 - **Absent fails closed in an expression too.** A test that is not
@@ -1737,7 +1750,7 @@ handler autoreply rate limit 50
   named `autoreply` and runs `handler` commands on it.
 - It sets the handler up once, when there is none of that name. After that
   the handler is one like any other, and the operator may change it:
-  `handler autoreply filter add $ev.sender not in quiet`. A form of
+  `handler autoreply filter add $ev.sender not in $globals.quiet`. A form of
   `autoreply` that no longer fits the handler fails with the handler's own
   error.
 
@@ -1747,7 +1760,7 @@ What it sets up:
 
 ```
 handler autoreply event im:avatar
-handler autoreply param add message string
+handler autoreply param message type string
 handler autoreply filter add $ev.offline == false
 handler autoreply pause period 1h
 handler autoreply pause key $ev.sender
@@ -1757,7 +1770,7 @@ handler autoreply action im $ev.sender $params.message
 
 | Form | Handler command |
 |---|---|
-| `autoreply message TEXT...` | Sets the handler up if there is none, then `param set message TEXT` and `enable` |
+| `autoreply message TEXT...` | Sets the handler up if there is none, then `param message set TEXT` and `enable` |
 | `autoreply pause DURATION` | `pause period DURATION` |
 | `autoreply refresh` | `pause reset` |
 | `autoreply on`, `autoreply off` | `enable`, `disable` |
@@ -1768,15 +1781,68 @@ of the handler commands:
 
 - `disable` forgets nothing: `autoreply off` keeps the text, the pause and
   every avatar's pause.
-- `pause period` and `param set` work on an enabled handler:
+- `pause period` and `param PARAM set` work on an enabled handler:
   `autoreply pause 30m` works while autoreply is on.
-- `enable` refuses a handler with a parameter that has no value, as
-  `autoreply on` is refused while there is no text.
+- `enable` refuses a handler with a parameter it reads that has no value,
+  as `autoreply on` is refused while there is no text.
 - The short form keeps checks of its own (a text that is blank or longer
   than 1023 bytes) and its own answers.
 
 The deprecated `[autoreply]` table of the config goes the same way as the
 command.
+
+## Variables
+
+### Decided
+
+Built (`replace-lists-with-variables`); `openspec/specs/variables`
+specifies it.
+
+- **One kind of variable, in two places.** A variable has a name, a type
+  and a value. A handler's own are its parameters, `handler NAME param
+  PARAM FORM`, which go with it when it is deleted; the globals, `global
+  NAME FORM`, belong to no handler. Both take the same forms, carried out
+  by one function, so the two cannot drift apart: `type`, `set`, `add`,
+  `remove`, `clear`, `show` and `delete`. `handler NAME param` and
+  `global` alone list them.
+- **The name comes before the form**, for both: `handler greet param
+  message set Away`, where `param` had the form first. The word of a form
+  is no name, so the old order is answered with the new one.
+- **A global is written out**: `$globals.NAME`, beside `$params.NAME`,
+  wherever a value may stand and on the right of `in` and `not in`. A
+  bare word there is refused, naming both.
+- **`set<T>` beside `list<T>`.** A `list<T>` keeps every value it is
+  given, as often as it is given, in that order; a `set<T>` holds each
+  once. A test reads the two alike.
+- **A type from the start, and no `any`.** `type` makes a variable, and
+  nothing else does. Its type changes only while it holds nothing. A
+  `Vector` is written as three numbers; a list or a set of positions is
+  refused.
+- **What `enable` asks.** Every variable a handler reads, in a test, a
+  pause key or its action, exists, has a value where it is no list or
+  set, and fits where it stands; one it does not read is asked nothing.
+  Every form of `param` works on an enabled handler, but `delete` and a
+  `type` that would change the type of a variable an enabled handler
+  reads, which name the handler. A test reads a variable as it is when
+  the test is read, an action when its command is carried out.
+- **A rule's sets are in its handler.** The rules of `perms` keep their
+  entries and exceptions in sets among the parameters of `accept-KIND`
+  (`avatars`, `except_objects`, and in `accept-script` with the kind in
+  front, `anim_avatars`), so a rule goes with its handler.
+- **An avatar in a variable** is a name or a UUID, as it was in a list:
+  compared as a name written out is, handed to a command as that name,
+  and no pause key.
+- No variable is saved; the startup script makes them, before the first
+  login.
+
+### Not taken
+
+- Keeping `list` as another name for `global`: two words for one thing,
+  and a list one handler reads kept where all can.
+- A bare name, or `$params.NAME`, falling back to a global of that name:
+  a name would then mean one thing or another by what else exists.
+- Globals for the rules (`accept_tp` and the like): they would outlive
+  the handler, which is what a parameter of the handler avoids.
 
 ## What the features to be replaced do today
 
@@ -1804,8 +1870,8 @@ The first change left auto-accept as it was (question 8). The change
 `add-autoaccept-handler` made it a handler written in Rust,
 `autoaccept::Accepter`, and `add-autoaccept-short-form` has removed that
 handler: `perms autoaccept` and `perms revoke` are a short form over
-scripted handlers and lists now (README, "The handlers and lists of the
-rules"). The first column is what the rules did in Rust, the second what
+scripted handlers and the sets among their parameters now (README, "The
+handlers and sets of the rules"). The first column is what the rules did in Rust, the second what
 a scripted handler says in its place, which `add-scripted-requests` has
 built, and the third what the short form makes; where a scripted handler
 says something other than the rule did, the cell says so. `stands_for`
@@ -1814,10 +1880,10 @@ the measure the short form's handlers are held to.
 
 | The rules in Rust | Needs from the event system | In the short form |
 |---|---|---|
-| A rule per kind: nobody, a list, or everyone | No handler; a handler with `filter add $ev.sender.person in LIST`; a handler with no test. Built: a handler is made for an event, not for a kind, so `request:script` takes a test on `$ev.permissions` beside it | Built: no handler; `accept-KIND` with its entry on the kind's lists; `accept-KIND` without it. The script permissions share `accept-script`, which has an entry for each permission whose rule is not `all` |
-| Exceptions to "everyone" | `filter add $ev.sender.person not in LIST`, and for an object `filter expression $ev.sender.person is null or $ev.sender.person not in LIST`, which lets through a group's object and one whose owner the grid has not confirmed: no avatar is behind them, so no avatar on the list matches them. Built | Built: the lists `except-...` and an entry that the request is `not in` one, while it holds something, with `is null` in front for `inventory`, `experience` and the script permissions; in `accept-script` it begins with `$ev.permissions not contains KIND`, so it keeps its sender out of the requests for that permission only. `group` keeps the plain test, see the inviter's row |
+| A rule per kind: nobody, a list, or everyone | No handler; a handler with `filter add $ev.sender.person in LIST`; a handler with no test. Built: a handler is made for an event, not for a kind, so `request:script` takes a test on `$ev.permissions` beside it | Built: no handler; `accept-KIND` with its entry on the kind's sets, parameters of `accept-KIND`; `accept-KIND` without it. The script permissions share `accept-script`, which has an entry for each permission whose rule is not `all` |
+| Exceptions to "everyone" | `filter add $ev.sender.person not in LIST`, and for an object `filter expression $ev.sender.person is null or $ev.sender.person not in LIST`, which lets through a group's object and one whose owner the grid has not confirmed: no avatar is behind them, so no avatar on the list matches them. Built | Built: the sets `except_...` among the parameters of `accept-KIND` (`KIND_except_...` in `accept-script`) and an entry that the request is `not in` one, while it holds something, with `is null` in front for `inventory`, `experience` and the script permissions; in `accept-script` it begins with `$ev.permissions not contains KIND`, so it keeps its sender out of the requests for that permission only. `group` keeps the plain test, see the inviter's row |
 | An avatar stands for its objects | `$ev.sender.person`. `$ev.sender in LIST` is the avatar itself and no object of it. Built | Built: the test on `accept-KIND` reads `$ev.sender.person` |
-| A UUID stands for an object, an experience or the group of an invitation too | `$ev.sender in LIST`, `$ev.experience in LIST`, `$ev.group in LIST`, joined with `or` in one expression. Built: the lists have the types `Object`, `Experience` and `Group`, so one list cannot hold all three as a rule did | Built: one expression on `accept-KIND` that names every list of the kind, and a UUID in every list of the kind |
+| A UUID stands for an object, an experience or the group of an invitation too | `$ev.sender in LIST`, `$ev.experience in LIST`, `$ev.group in LIST`, joined with `or` in one expression. Built: the lists have the types `Object`, `Experience` and `Group`, so one list cannot hold all three as a rule did | Built: one expression on `accept-KIND` that names every set of the kind, and a UUID in every set of the kind |
 | An unconfirmed owner matches nothing | Rule 2 above; `claimed_owner` is a `string` apart from `owner`; an absent `sender.person` fails closed. Built | Built: no test reads `claimed_owner` |
 | A script that asks for several kinds is accepted only when every kind is | For each permission, `$ev.permissions not contains KIND or ...` with the permission's own tests; `$ev.granted contains KIND` for what RLV grants. Built | Built: `accept-script` with an entry for each script permission whose rule is not `all`, and `$ev.granted contains KIND` in those of `attach` and `controls` |
 | An invitation with a fee is never accepted by itself and waits for `accept group --pay` | `fee`, and either the same rule for a handler's `accept` or a handler's own right to pay (see below). Built as the same rule: `accept $ev` never pays, and `filter add $ev.fee == 0` keeps a handler from trying | Built: `accept-group` has `$ev.fee == 0` |
@@ -1835,7 +1901,7 @@ A matrix of kinds is one handler with an expression for each kind:
 "`anim` from everyone, `attach` from everyone but one avatar" is
 `accept-script` with no entry for `anim` and `$ev.permissions not
 contains attach or $ev.granted contains attach or $ev.sender.person is
-null or $ev.sender.person not in except-attach`. Without expressions
+null or $ev.sender.person not in $params.attach_except_avatars`. Without expressions
 it took a handler for every combination, and the short form of
 `add-autoaccept-short-form` made one, so that an exception of one script
 permission held for all of them.
@@ -1897,7 +1963,8 @@ none is left open. What waits for a later change is under "The changes".
 8. **The old commands.** Both stay, as short forms over scripted
    handlers: `autoreply` (see "The `autoreply` short form"), and `perms
    autoaccept` and `perms revoke`, which keep a kind's rule as handlers
-   named `accept-...` and lists named `accept-...` and `except-...`, and
+   named `accept-...` with sets of entries and exceptions among their
+   parameters (`replace-lists-with-variables`), and
    which `perms status` reads back (`add-autoaccept-short-form`). Where an
    ordinary test cannot say what a rule said, the request waits.
 9. **How far the language goes.** Event, filter, pause and a list of
@@ -2121,9 +2188,9 @@ Decided to wait for later changes:
   `null` on the right of any operator but `is`; `is` with a scalar type,
   an enum or an event's name; a count of a list and the length of a text
   as values, for which `View` has the counts of the lists the bot keeps
-  and the language has no lazy `int` yet; and `is empty` on a list the
-  operator made, which no handler can change. `not` over an expression
-  and the test for empty are built (`add-not-and-empty-tests`);
+  and the language has no lazy `int` yet. `not` over an expression and
+  the test for empty are built (`add-not-and-empty-tests`), and `is
+  empty` on a variable (`replace-lists-with-variables`);
 - a threshold in metres for `state`, and a distance between two
   positions, which need arithmetic. `state` is built for the `handler`
   command (`add-state-handlers`), and `moved` and `placement` with their
@@ -2140,10 +2207,18 @@ Decided to wait for later changes:
 - `session:logout`, which nothing could act on since the bot exits on
   it;
 - `removefriend`, which the bot does not have, in an action;
-- commands of an action that change what the bot is set to do: `persist`;
-  `list`, which would let a handler change what filters read; `perms`
-  and `rlv`; and the forms of `group` that join, leave or activate. Each
-  is a decision about what a handler may reconfigure;
+- an action that writes a variable (`handler this param seen add
+  $ev.sender`, `global seen add $ev.sender`, with written words or `$`
+  values, checked by `enable`), with `this` and `parent` in place of a
+  handler's name inside an action and `$parent.params.NAME` in a
+  dependent handler: the next change;
+- a field after a variable (`$params.spot.x`, `$params.boss.name`),
+  which would have to say what the fields of an avatar kept by name are;
+  a `Location` and a `time` as the type of a variable; and variables that
+  are saved over a restart;
+- other commands of an action that change what the bot is set to do:
+  `persist`; `perms` and `rlv`; and the forms of `group` that join, leave
+  or activate. Each is a decision about what a handler may reconfigure;
 - the commands that only answer with text, such as `inventory`, `scan`
   and `status`, in an action, which cannot read an answer;
 - a path or a body part as a value: a `string` is never read as one;
@@ -2242,3 +2317,18 @@ default, which brings in `jiff` for all but `UTC` and an offset. A step
 with something between its brackets is read in `Word::read` and in the
 expression reader; nothing else changed in a path, a test, a pause key
 or an action.
+
+After that, `replace-lists-with-variables`, which is built: a variable,
+with a name, a type and a value, kept as a parameter of a handler or as a
+global, made and changed with one set of forms, the name before the form,
+`handler NAME param PARAM FORM` and `global NAME FORM`; the `list`
+command gone, and answered with an error that names both; `set<T>` beside
+`list<T>`, `float` as the type of an element, a `Vector` written as three
+numbers, and no `any`; `$globals.NAME` wherever `$params.NAME` may stand,
+and on the right of `in` and `not in` one of the two in place of a bare
+name; `enable` asking only what a handler reads, and every form of
+`param` working on an enabled handler but `delete` and a changing `type`
+of a variable an enabled handler reads; an `Avatar` variable compared and
+handed on by name or by UUID, and a `Vector` one as the place of `tp`;
+and the sets of the rules of `perms` among the parameters of their
+handlers, so that a rule goes with its handler.

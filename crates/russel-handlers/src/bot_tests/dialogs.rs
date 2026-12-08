@@ -30,13 +30,13 @@ fn bot(config: Config, script: &[&str]) -> Bot {
 }
 
 /// The list `trusted` of the type `Avatar`, which holds Jane Doe.
-const TRUSTED: [&str; 2] = ["list trusted type Avatar", "list trusted add \"Jane Doe\""];
+const TRUSTED: [&str; 2] = ["global trusted type set<Avatar>", "global trusted add \"Jane Doe\""];
 
 /// The handler `seat`, which answers `Yes` to a menu of a trusted owner's
 /// object that has that button.
 const SEAT: [&str; 5] = [
     "handler seat event dialog:buttons",
-    "handler seat filter add $ev.object.owner in trusted",
+    "handler seat filter add $ev.object.owner in $globals.trusted",
     "handler seat filter add $ev.buttons contains Yes",
     "handler seat action dialog answer $ev Yes",
     "handler seat enable",
@@ -239,7 +239,7 @@ fn an_answer_after_the_session_was_lost_is_refused() {
 /// trusted.
 const STRANGERS: [&str; 4] = [
     "handler strangers event dialog",
-    "handler strangers filter add $ev.object.owner not in trusted",
+    "handler strangers filter add $ev.object.owner not in $globals.trusted",
     "handler strangers action dialog ignore $ev",
     "handler strangers enable",
 ];
@@ -507,7 +507,8 @@ fn janes(object: u8, name: &str, text: &str, channel: i32, buttons: &[&str]) -> 
 
 #[test]
 fn the_readmes_handlers_for_dialogs_do_what_the_readme_says() {
-    let lines = super::requests::readme_block("startup = '''\nlist trusted type Avatar\nlist trusted add \"Jane Doe\"\n\nhandler seat");
+    let lines =
+        super::requests::readme_block("startup = '''\nglobal trusted type set<Avatar>\nglobal trusted add \"Jane Doe\"\n\nhandler seat");
     assert_eq!(lines.len(), 17, "{lines:?}");
     let mut bot = bot(rlv_on(), &lines);
     let bench = Uuid::from_bytes([0xBE; 16]);

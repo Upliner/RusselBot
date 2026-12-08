@@ -96,8 +96,10 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl handler list
        rslbot ctl handler NAME event EVENT
        rslbot ctl handler NAME action COMMAND...
-       rslbot ctl handler NAME param add PARAM [TYPE]
-       rslbot ctl handler NAME param set PARAM VALUE...
+       rslbot ctl handler NAME param
+       rslbot ctl handler NAME param PARAM type TYPE
+       rslbot ctl handler NAME param PARAM set | add | remove VALUE...
+       rslbot ctl handler NAME param PARAM clear | show | delete
        rslbot ctl handler NAME filter add LEFT == | != RIGHT
        rslbot ctl handler NAME filter add LEFT in | not in LIST
        rslbot ctl handler NAME filter add LEFT < | <= | > | >= RIGHT
@@ -114,10 +116,10 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl handler NAME rate limit NUMBER
        rslbot ctl handler NAME rate pace DURATION
        rslbot ctl handler NAME enable | disable | delete | show
-       rslbot ctl list
-       rslbot ctl list NAME type TYPE
-       rslbot ctl list NAME add | remove VALUE...
-       rslbot ctl list NAME clear | show | delete
+       rslbot ctl global
+       rslbot ctl global NAME type TYPE
+       rslbot ctl global NAME set | add | remove VALUE...
+       rslbot ctl global NAME clear | show | delete
        rslbot ctl xmpp enable | disable CHANNEL...
        rslbot ctl xmpp objects local | channel | separate
        rslbot ctl xmpp status
@@ -319,15 +321,17 @@ pause key, `$ev.FIELD` stands for a value of the event, such as
 `$ev.sender` and `$ev.text`, `$me` for the bot's own avatar, with
 `$me.uuid`, `$me.name` and `$me.display_name`, which it knows from its
 first login on, `$me.state` (`region`, `position`, `raw`, `sitting`,
-`seat`) and `$me.online`, and `$params.PARAM` for a parameter, which
-`param add` makes, with the TYPE `string`, `int`, `float`, `bool`,
-`duration`, `uuid`, `amount` or `any`, and `param set` gives a value. A
+`seat`) and `$me.online`, `$params.PARAM` for a parameter of the handler
+and `$globals.NAME` for a global variable (see `global`).
+`param PARAM type TYPE` makes a parameter, and the other forms of
+`global` change it; `param` alone lists them. A
 value is one argument whatever it holds, and its type has to be the one
 the command takes. `filter add` adds a test every event has to pass, such as
 `$ev.offline == false`, `$ev.sender != jane.doe` or `$ev.sender != $me`.
 `LEFT in LIST` holds
 when the value is in a list, and `LEFT not in LIST` when it is not: LIST
-is a list made with `list`, `$friends` (the avatar's friends) or `$groups`
+is a parameter or a global that is a list or a set, such as
+`$params.trusted`, `$friends` (the avatar's friends) or `$groups`
 (the groups it is in). `<`, `<=`, `>` and `>=` compare two values of one
 type that has an order, an `int`, a `float`, an `amount`, a `channel`, a
 `duration` or a `time`, as in `$ev.fee > 100` and
@@ -344,26 +348,30 @@ hand, with an avatar as its UUID, and `pause reset` forgets them all.
 `rate period` and `rate limit` say how often the handler may act: 50
 times in `1m` unless set; one more disables it until `enable`. `enable`
 checks the handler and switches it on, `disable` switches it off and
-keeps everything, `delete` removes it. `event`, `action`, `param add`,
-`filter` and `pause key` change a disabled handler only. A handler named
-`A:B` depends on `A` and acts only while both are enabled; `pause on`
-makes one for EVENT that starts NAME's pause, so that
+keeps everything, `delete` removes it with its parameters. `event`,
+`action`, `filter` and `pause key` change a disabled handler only. A
+handler named `A:B` depends on `A` and acts only while both are enabled;
+`pause on` makes one for EVENT that starts NAME's pause, so that
 `handler greet pause on sent:im $ev.to` starts the pause of an avatar the
 bot has written to. `handler list` lists the handlers and `show` prints
 one. A shell needs the `$` quoted: 'handler greet action im $ev.sender hi'.
 None of it is saved; the config's startup script sets it at every start.
 
-`list` keeps named lists of values for the tests `in` and `not in` of a
-handler's filter. `list NAME type TYPE` makes the list NAME and says what
-it holds: `Avatar`, `Object`, `Group`, `Experience`, `RequestKind`,
-`ItemType`, `EntityKind`, `SentBy`, `string`, `int`, `bool`, `uuid`,
-`duration`, `amount`, or `any`, which a new list has and no test takes.
-`list NAME add` adds values, read as that type: an avatar as a UUID or a
+`global` keeps the global variables, which every handler reads as
+`$globals.NAME`; a handler's parameters take the same forms after
+`handler NAME param PARAM`. `global NAME type TYPE` makes the variable
+NAME: a `string`, `int`, `float`, `bool`, `uuid`, `duration`, `amount`, an
+enum such as `RequestKind`, an `Avatar`, `Object`, `Group`, `Experience`,
+a `Vector` (three numbers), or `list<T>` or `set<T>` of any of these but a
+`Vector`, quoted for a shell: 'set<Avatar>'. A set holds a value once, a
+list as many times as it was added. `set` gives the value, `add` adds
+values to a list or a set, read as its type: an avatar as a UUID or a
 name, which is not looked up, an object, a group and an experience as a
 UUID. `remove` takes values out, `clear` all of them, `show` prints the
-list, `delete` removes it, and `list` alone lists the lists. The type
-changes only while the list is empty. No list is saved; the config's
-startup script makes them at every start.
+variable, `delete` removes it, and `global` alone lists them. The type
+changes only while the variable holds nothing, and a variable an enabled
+handler reads is neither deleted nor given another type. No variable is
+saved; the config's startup script makes them at every start.
 
 `xmpp enable` and `xmpp disable` switch channels of the XMPP gateway on and
 off: `control` (commands, at `$control@...`), `local` (local chat, at
@@ -498,7 +506,7 @@ pub enum Request {
     Perms(PermsRequest),
     Autoreply(AutoreplyRequest),
     Handler(HandlerRequest),
-    List(ListRequest),
+    Global(GlobalRequest),
     Xmpp(XmppRequest),
     Quit,
     /// `sleep DURATION`: a wait of the startup script or of an action,
@@ -533,7 +541,7 @@ impl Request {
             Request::Perms(_) => "perms",
             Request::Autoreply(_) => "autoreply",
             Request::Handler(_) => "handler",
-            Request::List(_) => "list",
+            Request::Global(_) => "global",
             Request::Xmpp(_) => "xmpp",
             Request::SendTp { .. } => "sendtp",
             Request::Tplm(_) => "tplm",
@@ -845,7 +853,7 @@ impl HandlerRequest {
             self,
             HandlerRequest::List
                 | HandlerRequest::On {
-                    form: HandlerForm::Show,
+                    form: HandlerForm::Show | HandlerForm::Params | HandlerForm::Param { form: VarForm::Show, .. },
                     ..
                 }
         )
@@ -992,16 +1000,13 @@ pub enum HandlerForm {
     /// `action COMMAND...`: the words of one command, or one argument
     /// with a command on each line.
     Action(Vec<String>),
-    /// `param add PARAM [TYPE]`
-    ParamAdd {
+    /// `param PARAM FORM`: a form of a variable on a parameter.
+    Param {
         param: String,
-        ty: Option<String>,
+        form: VarForm,
     },
-    /// `param set PARAM VALUE...`: the words joined with spaces.
-    ParamSet {
-        param: String,
-        value: String,
-    },
+    /// `param`: the handler's parameters.
+    Params,
     /// `filter add LEFT OP RIGHT`: a value or a word on the right, and a
     /// list on the right of `in` and `not in`.
     FilterAdd {
@@ -1041,7 +1046,7 @@ pub enum HandlerForm {
 
 /// The forms of `handler`, as an error lists them.
 pub const HANDLER_FORMS: &str = "`handler` takes `list`, or a handler's name and one of `event EVENT`, `action COMMAND...`, \
-     `param add PARAM [TYPE]`, `param set PARAM VALUE...`, `filter add LEFT ==|!=|in|not in|<|<=|>|>=|[not] contains|[not] starts|[not] ends|is|is not RIGHT`, \
+     `param`, `param PARAM type|set|add|remove|clear|show|delete ...`, `filter add LEFT ==|!=|in|not in|<|<=|>|>=|[not] contains|[not] starts|[not] ends|is|is not RIGHT`, \
      `filter expression EXPRESSION...`, `filter remove N`, `filter clear`, `pause period DURATION`, `pause key VALUE...`, `pause start [KEY...]`, `pause reset`, \
      `pause on EVENT [KEY...]`, `rate period DURATION`, `rate limit NUMBER`, `rate pace DURATION`, `enable`, `disable`, `delete` or `show`";
 
@@ -1072,31 +1077,11 @@ fn handler_request(mut fields: Vec<String>) -> Result<HandlerRequest, String> {
         ["event", ..] => return takes("event", "1 argument, an event: `handler NAME event EVENT`"),
         ["action"] => return takes("action", "a command: `handler NAME action COMMAND...`"),
         ["action", ref command @ ..] => HandlerForm::Action(texts(command)),
-        ["param", "add", param] => HandlerForm::ParamAdd {
+        ["param"] => HandlerForm::Params,
+        ["param", param, ref form @ ..] => HandlerForm::Param {
             param: text(param),
-            ty: None,
+            form: var_form(&format!("handler {name} param"), param, form, true)?,
         },
-        ["param", "add", param, ty] => HandlerForm::ParamAdd {
-            param: text(param),
-            ty: Some(text(ty)),
-        },
-        ["param", "add", ..] => {
-            return takes(
-                "param add",
-                "a parameter's name and, if wanted, its type: `handler NAME param add PARAM [TYPE]`",
-            )
-        }
-        ["param", "set", param, ref value @ ..] if !value.is_empty() => HandlerForm::ParamSet {
-            param: text(param),
-            value: value.join(" "),
-        },
-        ["param", "set", ..] => {
-            return takes(
-                "param set",
-                "a parameter's name and its value: `handler NAME param set PARAM VALUE...`",
-            )
-        }
-        ["param", ..] => return takes("param", "`add PARAM [TYPE]` or `set PARAM VALUE...`"),
         // A test turned around is written in an expression: `filter add`
         // takes one test, and `not` before it is said so before the words
         // are counted.
@@ -1170,31 +1155,35 @@ fn handler_request(mut fields: Vec<String>) -> Result<HandlerRequest, String> {
     Ok(HandlerRequest::On { name, form })
 }
 
-/// The `list` commands: `list` alone, or a list's name and one of the
-/// forms.
+/// The `global` commands: `global` alone, or a global's name and one of
+/// the forms of a variable.
 #[derive(Debug, Clone, PartialEq)]
-pub enum ListRequest {
-    /// `list`: the lists.
+pub enum GlobalRequest {
+    /// `global`: the global variables.
     All,
     On {
         name: String,
-        form: ListForm,
+        form: VarForm,
     },
 }
 
-impl ListRequest {
+impl GlobalRequest {
     /// Whether the command changes anything, for the operator log.
     pub fn changes(&self) -> bool {
-        !matches!(self, ListRequest::All | ListRequest::On { form: ListForm::Show, .. })
+        !matches!(self, GlobalRequest::All | GlobalRequest::On { form: VarForm::Show, .. })
     }
 }
 
-/// The forms of `list NAME`. A type and the values are read by what
-/// keeps the lists, and stay words.
+/// The forms of a variable, after `global NAME` and after `handler NAME
+/// param PARAM`. A type and the values are read by what keeps the
+/// variables, and stay words.
 #[derive(Debug, Clone, PartialEq)]
-pub enum ListForm {
+pub enum VarForm {
     /// `type TYPE`
     Type(String),
+    /// `set VALUE...`: each word kept apart, since a list reads each as
+    /// one value.
+    Set(Vec<String>),
     /// `add VALUE...`
     Add(Vec<String>),
     /// `remove VALUE...`
@@ -1204,30 +1193,85 @@ pub enum ListForm {
     Delete,
 }
 
-/// The forms of `list`, as an error lists them.
-pub const LIST_FORMS: &str = "`list` takes no arguments, or a list's name and one of `type TYPE`, `add VALUE...`, \
-     `remove VALUE...`, `clear`, `show` or `delete`";
+impl VarForm {
+    /// The words of the forms, each with what follows it.
+    const FORMS: [(&'static str, &'static str); 7] = [
+        ("type", "TYPE"),
+        ("set", "VALUE..."),
+        ("add", "VALUE..."),
+        ("remove", "VALUE..."),
+        ("clear", ""),
+        ("show", ""),
+        ("delete", ""),
+    ];
+}
 
-/// Reads the arguments of `list`.
-fn list_request(mut fields: Vec<String>) -> Result<ListRequest, String> {
+/// The forms of a variable, as an error lists them.
+pub const VAR_FORMS: &str = "`type TYPE`, `set VALUE...`, `add VALUE...`, `remove VALUE...`, `clear`, `show` and `delete`";
+
+/// Reads the form of a variable from the words after its name. `place`
+/// is how the place is said, `global` or `handler NAME param`, and
+/// `param` whether it is a handler's parameters, where `add` was once the
+/// form that made one.
+pub fn var_form(place: &str, name: &str, words: &[&str], param: bool) -> Result<VarForm, String> {
+    // A form's word where the name stands: the old order, `param add P`
+    // and `param set P V`, or a name left out.
+    if let Some((form, args)) = VarForm::FORMS.iter().find(|(form, _)| *form == name) {
+        let example = match (*form, words) {
+            ("add", [first, rest @ ..]) if param => {
+                let ty = rest.first().copied().unwrap_or("TYPE");
+                format!("{place} {first} type {ty}")
+            }
+            // The one word after `type` is the type.
+            ("type", [ty]) => format!("{place} NAME type {ty}"),
+            (_, []) => format!("{place} NAME {form} {args}"),
+            (_, [first]) => format!("{place} {first} {form} {args}"),
+            (_, [first, rest @ ..]) => format!("{place} {first} {form} {}", rest.join(" ")),
+        };
+        return Err(format!(
+            "`{name}` is a form and no name: the name comes first and the form after it, as in `{}`",
+            example.trim_end()
+        ));
+    }
+    let texts = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<String>>();
+    let takes = |form: &str, what: &str| Err(format!("`{place} {name} {form}` takes {what}"));
+    Ok(match words {
+        ["type", ty] => VarForm::Type(ty.to_string()),
+        ["type", ..] => return takes("type", "1 argument, a type such as `string` or `set<Avatar>`"),
+        ["set"] => {
+            return takes(
+                "set",
+                &format!("a value; `{place} {name} clear` takes every element out of a list or a set"),
+            )
+        }
+        ["set", values @ ..] => VarForm::Set(texts(values)),
+        ["add", values @ ..] if !values.is_empty() => VarForm::Add(texts(values)),
+        ["remove", values @ ..] if !values.is_empty() => VarForm::Remove(texts(values)),
+        [form @ ("add" | "remove")] => return takes(form, "one value or more"),
+        ["clear"] => VarForm::Clear,
+        ["show"] => VarForm::Show,
+        ["delete"] => VarForm::Delete,
+        [form @ ("clear" | "show" | "delete"), ..] => return takes(form, "no arguments"),
+        // No form or an unknown one.
+        _ => return Err(format!("`{place} {name}` takes one of the forms {VAR_FORMS}")),
+    })
+}
+
+/// Reads the arguments of `global`.
+fn global_request(mut fields: Vec<String>) -> Result<GlobalRequest, String> {
     if fields.is_empty() {
-        return Ok(ListRequest::All);
+        return Ok(GlobalRequest::All);
     }
     let name = fields.remove(0);
     let words: Vec<&str> = fields.iter().map(String::as_str).collect();
-    let texts = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<String>>();
-    let form = match words[..] {
-        ["type", ty] => ListForm::Type(ty.to_string()),
-        ["add", ref values @ ..] if !values.is_empty() => ListForm::Add(texts(values)),
-        ["remove", ref values @ ..] if !values.is_empty() => ListForm::Remove(texts(values)),
-        ["clear"] => ListForm::Clear,
-        ["show"] => ListForm::Show,
-        ["delete"] => ListForm::Delete,
-        // No form, an unknown one, or arguments the form does not take.
-        _ => return Err(LIST_FORMS.to_string()),
-    };
-    Ok(ListRequest::On { name, form })
+    let form = var_form("global", &name, &words, false)?;
+    Ok(GlobalRequest::On { name, form })
 }
+
+/// The answer to `list`, which is no command any more.
+pub const NO_LIST: &str = "there is no `list` command: a list is a variable now, `global NAME FORM` for one that several \
+     handlers read and `handler NAME param PARAM FORM` for one a handler reads, of the type `set<TYPE>` or `list<TYPE>`; \
+     `global` and `handler NAME param` list them";
 
 /// A service channel: contacts that are the gateway's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1740,7 +1784,8 @@ impl Request {
                 }
             }
             "handler" => handler_request(fields).map(Request::Handler),
-            "list" => list_request(fields).map(Request::List),
+            "global" => global_request(fields).map(Request::Global),
+            "list" => Err(NO_LIST.to_string()),
             "xmpp" => {
                 const FORMS: &str = "`xmpp` takes `enable CHANNEL...`, `disable CHANNEL...`, `objects MODE` or `status`";
                 let mut fields = fields.into_iter();
@@ -3331,7 +3376,7 @@ mod tests {
     #[test]
     fn the_usage_points_at_the_startup_script_for_what_is_not_saved() {
         let flowed = CTL_USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
-        // Once each for `perms`, `rlv`, `autoreply`, `handler`, `list` and
+        // Once each for `perms`, `rlv`, `autoreply`, `handler`, `global` and
         // `xmpp`, and once for what the script is.
         assert_eq!(flowed.matches("startup script").count(), 7);
         assert!(flowed.contains("without `rslbot ctl` in front, are the lines of the config's startup script (`startup`)"));
@@ -3399,25 +3444,19 @@ mod tests {
                 "action \"try im $ev.sender hello\nim $ev.sender again\"",
                 HandlerForm::Action(strings(&["try im $ev.sender hello\nim $ev.sender again"])),
             ),
+            ("param", HandlerForm::Params),
             (
-                "param add message",
-                HandlerForm::ParamAdd {
+                "param message type string",
+                HandlerForm::Param {
                     param: "message".into(),
-                    ty: None,
+                    form: VarForm::Type("string".into()),
                 },
             ),
             (
-                "param add message string",
-                HandlerForm::ParamAdd {
+                "param message set back in  an hour",
+                HandlerForm::Param {
                     param: "message".into(),
-                    ty: Some("string".into()),
-                },
-            ),
-            (
-                "param set message back in  an hour",
-                HandlerForm::ParamSet {
-                    param: "message".into(),
-                    value: "back in an hour".into(),
+                    form: VarForm::Set(strings(&["back", "in", "an", "hour"])),
                 },
             ),
             (
@@ -3437,11 +3476,11 @@ mod tests {
                 },
             ),
             (
-                "filter add $ev.sender in trusted",
+                "filter add $ev.sender in $params.trusted",
                 HandlerForm::FilterAdd {
                     left: "$ev.sender".into(),
                     op: FilterOp::In,
-                    right: "trusted".into(),
+                    right: "$params.trusted".into(),
                 },
             ),
             (
@@ -3453,16 +3492,16 @@ mod tests {
                 },
             ),
             (
-                "filter expression ( $ev.sender in balls || $ev.sender.person in trusted ) && $ev.text != \"\"",
+                "filter expression ( $ev.sender in $params.balls || $ev.sender.person in $params.trusted ) && $ev.text != \"\"",
                 HandlerForm::FilterExpression(strings(&[
                     "(",
                     "$ev.sender",
                     "in",
-                    "balls",
+                    "$params.balls",
                     "||",
                     "$ev.sender.person",
                     "in",
-                    "trusted",
+                    "$params.trusted",
                     ")",
                     "&&",
                     "$ev.text",
@@ -3530,10 +3569,9 @@ mod tests {
             ("handler greet event", "`handler NAME event EVENT`"),
             ("handler greet event im sent", "`handler NAME event EVENT`"),
             ("handler greet action", "`handler NAME action COMMAND...`"),
-            ("handler greet param", "`add PARAM [TYPE]` or `set PARAM VALUE...`"),
-            ("handler greet param add", "`handler NAME param add PARAM [TYPE]`"),
-            ("handler greet param add a string more", "`handler NAME param add PARAM [TYPE]`"),
-            ("handler greet param set message", "`handler NAME param set PARAM VALUE...`"),
+            ("handler greet param message", VAR_FORMS),
+            ("handler greet param add", "`handler greet param NAME add VALUE...`"),
+            ("handler greet param message set", "`handler greet param message clear`"),
             (
                 "handler greet filter",
                 "`add LEFT OP RIGHT`, `expression EXPRESSION...`, `remove N` or `clear`",
@@ -3601,8 +3639,8 @@ mod tests {
             "handler list",
             "handler NAME event EVENT",
             "handler NAME action COMMAND...",
-            "handler NAME param add PARAM [TYPE]",
-            "handler NAME param set PARAM VALUE...",
+            "handler NAME param",
+            "handler NAME param PARAM type TYPE",
             "handler NAME filter add LEFT == | != RIGHT",
             "handler NAME filter add LEFT in | not in LIST",
             "handler NAME filter add LEFT < | <= | > | >= RIGHT",
@@ -3627,7 +3665,7 @@ mod tests {
         assert!(flowed.contains("`handler` sets up event handlers"));
         assert!(flowed.contains("A shell needs the `$` quoted"));
         assert!(flowed.contains("`$me` for the bot's own avatar"));
-        assert!(flowed.contains("`uuid`, `amount` or `any`"));
+        assert!(flowed.contains("`$params.PARAM` for a parameter of the handler and `$globals.NAME` for a global"));
         assert!(flowed.contains("a test on the sender belongs beside it"));
         assert!(flowed.contains("`regular` as a plain instant message, `autoresponse` as an automatic response"));
     }
@@ -3780,103 +3818,195 @@ mod tests {
         assert_eq!(typed("handler scripts filter add $ev.text == not"), read);
     }
 
-    // ---------------------------------------------------------------- list
+    // ------------------------------------------------ variables and global
 
-    fn listed(name: &str, form: ListForm) -> Result<Request, String> {
-        Ok(Request::List(ListRequest::On {
+    fn global(name: &str, form: VarForm) -> Result<Request, String> {
+        Ok(Request::Global(GlobalRequest::On {
             name: name.to_string(),
             form,
         }))
     }
 
-    #[test]
-    fn list_requests_are_read_from_their_lines() {
-        assert_eq!(Request::decode(b"list"), Ok(Request::List(ListRequest::All)));
-        assert_eq!(typed("list"), Ok(Request::List(ListRequest::All)));
-        for (line, form) in [
-            ("type Avatar", ListForm::Type("Avatar".into())),
+    fn param(form: VarForm) -> Result<Request, String> {
+        on(
+            "greet",
+            HandlerForm::Param {
+                param: "message".to_string(),
+                form,
+            },
+        )
+    }
+
+    /// Every form, as written after a name, with what it is read as.
+    fn forms() -> Vec<(&'static str, VarForm)> {
+        vec![
+            ("type string", VarForm::Type("string".into())),
+            ("type set<Avatar>", VarForm::Type("set<Avatar>".into())),
+            ("set Away", VarForm::Set(strings(&["Away"]))),
+            // `set` keeps its words apart; a list reads each as a value.
+            ("set back in  an hour", VarForm::Set(strings(&["back", "in", "an", "hour"]))),
+            ("set \"Jane Doe\" jane.doe", VarForm::Set(strings(&["Jane Doe", "jane.doe"]))),
             (
                 "add \"Jane Doe\" 11111111-2222-3333-4444-555555555555",
-                ListForm::Add(strings(&["Jane Doe", "11111111-2222-3333-4444-555555555555"])),
+                VarForm::Add(strings(&["Jane Doe", "11111111-2222-3333-4444-555555555555"])),
             ),
-            ("add anim", ListForm::Add(strings(&["anim"]))),
-            ("remove jane.doe", ListForm::Remove(strings(&["jane.doe"]))),
-            ("remove anim controls", ListForm::Remove(strings(&["anim", "controls"]))),
-            ("clear", ListForm::Clear),
-            ("show", ListForm::Show),
-            ("delete", ListForm::Delete),
-        ] {
-            assert_eq!(typed(&format!("list trusted {line}")), listed("trusted", form), "{line}");
-        }
-        // A name is checked by what keeps the lists.
-        assert_eq!(
-            typed("list $friends add \"Jane Doe\""),
-            listed("$friends", ListForm::Add(strings(&["Jane Doe"])))
-        );
-        assert_eq!(typed("list").unwrap().name(), "list");
-        assert_eq!(typed("list trusted show").unwrap().name(), "list");
-        // What changes something is told apart from what only shows.
-        let changes = |line: &str| match typed(line) {
-            Ok(Request::List(request)) => request.changes(),
-            other => panic!("{line}: {other:?}"),
-        };
-        for line in [
-            "list a type Avatar",
-            "list a add x",
-            "list a remove x",
-            "list a clear",
-            "list a delete",
-        ] {
-            assert!(changes(line), "{line}");
-        }
-        assert!(!changes("list") && !changes("list a show"));
+            ("add anim", VarForm::Add(strings(&["anim"]))),
+            ("remove jane.doe", VarForm::Remove(strings(&["jane.doe"]))),
+            ("remove anim controls", VarForm::Remove(strings(&["anim", "controls"]))),
+            ("clear", VarForm::Clear),
+            ("show", VarForm::Show),
+            ("delete", VarForm::Delete),
+        ]
     }
 
     #[test]
-    fn malformed_list_requests_name_the_forms() {
-        for line in [
-            // Scenarios "Unknown form" and "No form" of "List command".
-            "list trusted append \"Jane Doe\"",
-            "list trusted",
-            "list trusted type",
-            "list trusted type Avatar Group",
-            "list trusted add",
-            "list trusted remove",
-            "list trusted clear all",
-            "list trusted show all",
-            "list trusted delete now",
-            "list trusted Show",
-        ] {
-            assert_eq!(typed(line).unwrap_err(), LIST_FORMS, "{line}");
+    fn the_forms_of_a_variable_are_read_after_either_place() {
+        assert_eq!(Request::decode(b"global"), Ok(Request::Global(GlobalRequest::All)));
+        assert_eq!(typed("global"), Ok(Request::Global(GlobalRequest::All)));
+        assert_eq!(typed("handler greet param"), on("greet", HandlerForm::Params));
+        for (line, form) in forms() {
+            assert_eq!(
+                typed(&format!("global greeting {line}")),
+                global("greeting", form.clone()),
+                "{line}"
+            );
+            assert_eq!(typed(&format!("handler greet param message {line}")), param(form), "{line}");
+        }
+        // A name is checked by what keeps the variables.
+        assert_eq!(
+            typed("global my-list type string"),
+            global("my-list", VarForm::Type("string".into()))
+        );
+        assert_eq!(typed("global").unwrap().name(), "global");
+        assert_eq!(typed("global greeting show").unwrap().name(), "global");
+        // What changes something is told apart from what only shows.
+        let changes = |line: &str| match typed(line) {
+            Ok(Request::Global(request)) => request.changes(),
+            Ok(Request::Handler(request)) => request.changes(),
+            other => panic!("{line}: {other:?}"),
+        };
+        for (line, form) in forms() {
+            let shows = form == VarForm::Show;
+            assert_eq!(changes(&format!("global a {line}")), !shows, "{line}");
+            assert_eq!(changes(&format!("handler greet param a {line}")), !shows, "{line}");
+        }
+        assert!(!changes("global") && !changes("handler greet param"));
+    }
+
+    #[test]
+    fn malformed_forms_of_a_variable_name_the_forms() {
+        // Scenarios "Unknown form" and "No form" of "Forms of a variable".
+        for (place, line) in [("global", "global trusted"), ("handler greet param", "handler greet param trusted")] {
+            for form in ["append \"Jane Doe\"", "", "Show", "list"] {
+                let error = typed(&format!("{line} {form}")).unwrap_err();
+                assert_eq!(error, format!("`{place} trusted` takes one of the forms {VAR_FORMS}"), "{form}");
+            }
+            for (form, takes) in [
+                ("type", "1 argument, a type"),
+                ("type set<Avatar> string", "1 argument, a type"),
+                ("add", "one value or more"),
+                ("remove", "one value or more"),
+                ("clear all", "no arguments"),
+                ("show all", "no arguments"),
+                ("delete now", "no arguments"),
+            ] {
+                let error = typed(&format!("{line} {form}")).unwrap_err();
+                let verb = form.split(' ').next().unwrap();
+                assert!(
+                    error.starts_with(&format!("`{place} trusted {verb}` takes {takes}")),
+                    "{form}: {error}"
+                );
+            }
+            // Scenario "Nothing to set".
+            let error = typed(&format!("{line} set")).unwrap_err();
+            assert!(error.contains(&format!("`{place} trusted clear`")), "{error}");
         }
         for form in [
             "`type TYPE`",
+            "`set VALUE...`",
             "`add VALUE...`",
             "`remove VALUE...`",
             "`clear`",
             "`show`",
             "`delete`",
         ] {
-            assert!(LIST_FORMS.contains(form), "{form}");
+            assert!(VAR_FORMS.contains(form), "{form}");
         }
     }
 
     #[test]
-    fn the_usage_and_help_list_the_list_forms() {
-        let help = help();
+    fn the_word_of_a_form_is_no_name() {
+        // Scenarios "The word of a form as a name" of `variables` and "The
+        // old order" of "Parameters".
+        for (line, example) in [
+            ("handler greet param add message string", "handler greet param message type string"),
+            ("handler greet param add message", "handler greet param message type TYPE"),
+            ("handler greet param set message Away", "handler greet param message set Away"),
+            (
+                "handler greet param set message back soon",
+                "handler greet param message set back soon",
+            ),
+            ("handler greet param show message", "handler greet param message show"),
+            ("global add x", "global x add VALUE..."),
+            ("global type string", "global NAME type string"),
+            ("global delete", "global NAME delete"),
+        ] {
+            let error = typed(line).unwrap_err();
+            let form = line
+                .split(' ')
+                .find(|word| ["add", "set", "show", "type", "delete"].contains(word))
+                .unwrap();
+            assert_eq!(
+                error,
+                format!("`{form}` is a form and no name: the name comes first and the form after it, as in `{example}`"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn there_is_no_list_command() {
+        // Requirement "No list command" of `variables`.
         for line in [
             "list",
-            "list NAME type TYPE",
-            "list NAME add | remove VALUE...",
-            "list NAME clear | show | delete",
+            "list trusted add \"Jane Doe\"",
+            "list trusted type Avatar",
+            "list trusted show",
+        ] {
+            let error = typed(line).unwrap_err();
+            assert_eq!(error, NO_LIST, "{line}");
+            assert!(
+                error.contains("`global NAME FORM`") && error.contains("`handler NAME param"),
+                "{line}"
+            );
+        }
+        assert_eq!(Request::decode(b"list"), Err(NO_LIST.to_string()));
+    }
+
+    #[test]
+    fn the_usage_and_help_list_the_forms_of_a_variable() {
+        let help = help();
+        for line in [
+            "global",
+            "global NAME type TYPE",
+            "global NAME set | add | remove VALUE...",
+            "global NAME clear | show | delete",
+            "handler NAME param",
+            "handler NAME param PARAM type TYPE",
+            "handler NAME param PARAM set | add | remove VALUE...",
+            "handler NAME param PARAM clear | show | delete",
         ] {
             assert!(CTL_USAGE.contains(&format!("rslbot ctl {line}\n")), "{line}");
             assert!(help.contains(&format!("\n{line}\n")), "{line}");
         }
+        assert!(!CTL_USAGE.contains("rslbot ctl list"));
+        assert!(!CTL_USAGE.contains("param add") && !CTL_USAGE.contains("param set"));
         let flowed = CTL_USAGE.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(flowed.contains("`list` keeps named lists of values"));
+        assert!(flowed.contains("`global` keeps the global variables, which every handler reads as `$globals.NAME`"));
+        assert!(flowed.contains("quoted for a shell: 'set<Avatar>'"));
         assert!(flowed.contains("`accept $ev` and `decline $ev` in a handler for a request"));
         assert!(flowed.contains("`$friends` (the avatar's friends) or `$groups` (the groups it is in)"));
+        assert!(!flowed.contains("`list`"));
     }
 
     #[test]

@@ -98,23 +98,23 @@ impl Rig {
         Event::Request(events::request(waiting, granted, &nobody))
     }
 
-    /// Carries out `list LINE`, split as the startup script splits it.
-    fn list(&mut self, line: &str) -> Result<String, String> {
-        let args = split(&format!("list {line}")).unwrap();
+    /// Carries out `global LINE`, split as the startup script splits it.
+    fn global(&mut self, line: &str) -> Result<String, String> {
+        let args = split(&format!("global {line}")).unwrap();
         match Request::decode(request_line(&args).as_bytes())? {
-            Request::List(request) => self.handlers.list_command(request),
-            other => panic!("{line}: not a list command: {other:?}"),
+            Request::Global(request) => self.handlers.global_command(request),
+            other => panic!("{line}: not a global command: {other:?}"),
         }
     }
 
-    fn list_ok(&mut self, line: &str) -> String {
-        self.list(line).unwrap_or_else(|reason| panic!("list {line}: {reason}"))
+    fn global_ok(&mut self, line: &str) -> String {
+        self.global(line).unwrap_or_else(|reason| panic!("global {line}: {reason}"))
     }
 
-    fn list_err(&mut self, line: &str) -> String {
-        match self.list(line) {
+    fn global_err(&mut self, line: &str) -> String {
+        match self.global(line) {
             Err(reason) => reason,
-            Ok(answer) => panic!("list {line}: expected an error, got: {answer}"),
+            Ok(answer) => panic!("global {line}: expected an error, got: {answer}"),
         }
     }
 
@@ -343,7 +343,6 @@ mod group_chat;
 mod is;
 mod lazy;
 mod lazy_lists;
-mod lists;
 mod lower;
 mod measure;
 mod money;
@@ -357,6 +356,7 @@ mod requests;
 mod session;
 mod state;
 mod timer;
+mod variables;
 mod zones;
 
 const MINUTE: u64 = 60;
@@ -517,40 +517,42 @@ fn a_handler_is_handed_the_events_its_name_stands_for() {
 #[test]
 fn a_parameter_has_a_type_and_a_value() {
     let mut rig = Rig::new();
-    rig.set(&["greet event im:avatar", "greet param add message string"]);
+    rig.set(&["greet event im:avatar", "greet param message type string"]);
     assert_eq!(
-        rig.ok("greet param set message back in  an hour"),
-        "handler greet: message = back in an hour"
+        rig.ok("greet param message set back in  an hour"),
+        "handler greet param message = back in an hour"
     );
     assert!(rig.ok("greet show").contains("\n  message (string) = back in an hour\n"));
-    rig.set(&["greet param add count int", "greet param set count 3"]);
-    let reason = rig.err("greet param set count many");
+    rig.set(&["greet param count type int", "greet param count set 3"]);
+    let reason = rig.err("greet param count set many");
     assert!(reason.contains("`int`") && reason.contains("`many`"), "{reason}");
     assert!(rig.ok("greet show").contains("\n  count (int) = 3\n"));
-    // A parameter without a type takes any word.
-    rig.set(&["greet param add note", "greet param set note 90s"]);
-    assert!(rig.ok("greet show").contains("\n  note (any) = 90s\n"));
     rig.set(&[
-        "greet param add wait duration",
-        "greet param set wait 90s",
-        "greet param add loud bool",
-        "greet param set loud true",
+        "greet param wait type duration",
+        "greet param wait set 90s",
+        "greet param loud type bool",
+        "greet param loud set true",
     ]);
     assert!(rig.ok("greet show").contains("\n  wait (duration) = 1m30s\n  loud (bool) = true\n"));
-    assert!(rig.err("greet param set loud yes").contains("`bool`"));
+    assert!(rig.err("greet param loud set yes").contains("`bool`"));
 }
 
 #[test]
 fn parameters_that_exist_and_that_do_not() {
     let mut rig = Rig::new();
-    rig.set(&["greet event im:avatar", "greet param add message string"]);
-    assert!(rig.err("greet param add message").contains("already"));
-    let reason = rig.err("greet param set text hi");
-    assert!(reason.contains("`text`") && reason.contains("param add"), "{reason}");
-    assert!(rig
-        .err("greet param add when time")
-        .contains("`string`, `int`, `float`, `bool`, `duration`, `uuid`, `amount` and `any`"));
-    assert!(rig.err("greet param add a.b string").contains("letters, digits"));
+    rig.set(&["greet event im:avatar", "greet param message type string"]);
+    assert_eq!(
+        rig.ok("greet param message type string"),
+        "handler greet param message: type string already; nothing changed"
+    );
+    let reason = rig.err("greet param text set hi");
+    assert!(
+        reason.contains("`text`") && reason.contains("handler greet param text type"),
+        "{reason}"
+    );
+    let reason = rig.err("greet param when type time");
+    assert!(reason.contains("`time`") && reason.contains("`string`, `int`, `float`"), "{reason}");
+    assert!(rig.err("greet param a.b type string").contains("letters, digits"));
     assert!(rig.ok("greet show").contains("\n  message (string): no value\n"));
 }
 
@@ -634,7 +636,8 @@ fn a_dollar_word_is_one_of_the_forms() {
     assert_eq!(Word::read("$ev.sender.person.uuid"), Ok(Word::Ev(path("sender.person.uuid"))));
     assert_eq!(
         Word::read("$params.message"),
-        Ok(Word::Param {
+        Ok(Word::Var {
+            home: Home::Params,
             name: "message".to_string(),
             lower: false
         })
@@ -648,6 +651,9 @@ fn a_dollar_word_is_one_of_the_forms() {
         "$ev..x",
         "$params.",
         "$params.a.b",
+        "$globals",
+        "$globals.",
+        "$globals.a-b",
         "$evil",
         "$mine",
         "$me.",
@@ -671,7 +677,7 @@ fn a_value_is_one_argument_that_is_never_read_again() {
     let mut rig = Rig::new();
     rig.set(&[
         "greet event im:avatar",
-        "greet param add message string",
+        "greet param message type string",
         "greet action im $ev.sender $params.message",
     ]);
     for text in [
@@ -680,7 +686,7 @@ fn a_value_is_one_argument_that_is_never_read_again() {
         "a\tb  \"quoted\" \\ $ev.text $params.message",
         "/1 not a channel",
     ] {
-        let args = ["handler", "greet", "param", "set", "message", text].map(str::to_string);
+        let args = ["handler", "greet", "param", "message", "set", text].map(str::to_string);
         let Ok(Request::Handler(request)) = Request::decode(request_line(&args).as_bytes()) else {
             panic!("{text}");
         };
@@ -739,16 +745,16 @@ fn the_type_of_a_value_is_the_one_the_argument_asks_for() {
 }
 
 #[test]
-fn a_parameter_without_a_type_fits_no_argument() {
+fn a_parameter_there_is_none_of_fits_no_argument() {
+    // Scenario "Parameter without a type" of "Types of values in a
+    // command".
     let mut rig = Rig::new();
-    rig.set(&[
-        "greet event im:avatar",
-        "greet param add message",
-        "greet param set message Away",
-        "greet action im $ev.sender $params.message",
-    ]);
+    rig.set(&["greet event im:avatar", "greet action im $ev.sender $params.message"]);
     let reason = rig.err("greet enable");
-    assert!(reason.contains("`message` needs the type `string`"), "{reason}");
+    assert!(
+        reason.contains("`message`") && reason.contains("handler greet param message type"),
+        "{reason}"
+    );
     // And a parameter that does not exist is named.
     rig.ok("greet action im $ev.sender $params.text");
     assert!(rig.err("greet enable").contains("no parameter `text`"));
@@ -830,8 +836,8 @@ fn a_written_right_side_is_read_as_the_left_sides_type() {
 #[test]
 fn a_value_on_the_right_has_the_left_sides_type() {
     let mut rig = greeting_with(&[
-        "greet param add word string",
-        "greet param set word !help",
+        "greet param word type string",
+        "greet param word set !help",
         "greet filter add $ev.text == $params.word",
     ]);
     rig.fire(&janes("hello"));
@@ -841,19 +847,14 @@ fn a_value_on_the_right_has_the_left_sides_type() {
     rig.fire(&janes("!Help"));
     assert_eq!(rig.count(), 0);
     // A new value applies at once.
-    rig.ok("greet param set word hello");
+    rig.ok("greet param word set hello");
     rig.fire(&janes("hello"));
     assert_eq!(rig.count(), 1);
     rig.set(&["greet disable", "greet filter add $ev.offline == $params.word"]);
     let reason = rig.err("greet enable");
     assert!(reason.contains("`bool`") && reason.contains("`string`"), "{reason}");
-    rig.set(&[
-        "greet filter remove 2",
-        "greet param add any",
-        "greet param set any x",
-        "greet filter add $ev.text == $params.any",
-    ]);
-    assert!(rig.err("greet enable").contains("`any`"));
+    rig.set(&["greet filter remove 2", "greet filter add $ev.text == $params.other"]);
+    assert!(rig.err("greet enable").contains("handler greet param other type"));
     // A parameter can be on the left as well.
     rig.set(&["greet filter remove 2", "greet filter add $params.word == hello", "greet enable"]);
     rig.fire(&janes("hello"));
@@ -1248,7 +1249,7 @@ fn a_dependent_handler_has_a_limit_of_its_own() {
 #[test]
 fn an_action_is_one_command_or_one_on_each_line() {
     let mut rig = Rig::new();
-    rig.set(&["greet event im:avatar", "greet param add message string"]);
+    rig.set(&["greet event im:avatar", "greet param message type string"]);
     assert_eq!(
         rig.ok("greet action im $ev.sender $params.message"),
         "handler greet: action: im $ev.sender $params.message"
@@ -1296,7 +1297,7 @@ fn an_action_uses_im_and_two_forms_of_handler() {
         "disable",
         "delete",
         "pause period 1h",
-        "param set x y",
+        "param x set y",
         "pause on sent:im",
         "pause",
     ] {
@@ -1334,11 +1335,14 @@ fn enable_checks_the_handler() {
     rig.ok("greet event im:avatar");
     let reason = rig.err("greet enable");
     assert!(reason.contains("no action") && reason.contains("handler greet action"), "{reason}");
-    rig.set(&["greet param add message string", "greet action im $ev.sender $params.message"]);
+    rig.set(&["greet param message type string", "greet action im $ev.sender $params.message"]);
     let reason = rig.err("greet enable");
-    assert!(reason.contains("`message`") && reason.contains("param set message"), "{reason}");
+    assert!(
+        reason.contains("`message`") && reason.contains("handler greet param message set"),
+        "{reason}"
+    );
     assert_eq!(rig.state("greet"), "disabled");
-    rig.ok("greet param set message Away");
+    rig.ok("greet param message set Away");
     assert_eq!(rig.ok("greet enable"), "handler greet: enabled");
     assert_eq!(rig.ok("greet enable"), "handler greet: already enabled; nothing changed");
     assert!(rig.ok("greet show").starts_with("handler greet: enabled\n"));
@@ -1381,15 +1385,14 @@ fn enable_checks_the_family_against_the_pause_key() {
 #[test]
 fn what_makes_up_an_enabled_handler_cannot_be_changed() {
     let mut rig = greeting_with(&[
-        "greet param add message string",
-        "greet param set message Hi",
+        "greet param message type string",
+        "greet param message set Hi",
         "greet action im $ev.sender $params.message",
         "greet filter add $ev.offline == false",
     ]);
     for form in [
         "event im",
         "action im $ev.sender hello",
-        "param add other string",
         "filter add $ev.text == hi",
         "filter remove 1",
         "filter clear",
@@ -1402,8 +1405,10 @@ fn what_makes_up_an_enabled_handler_cannot_be_changed() {
     let shown = rig.ok("greet show");
     assert!(shown.contains("filter:\n  1. $ev.offline == false\n") && shown.contains("event: im:avatar\n"));
     assert_eq!(rig.ok("list"), "greet\tim:avatar\tenabled");
-    // Its values can, and apply at once.
-    rig.ok("greet param set message Away");
+    // Its values can, and apply at once; and a parameter it does not
+    // read can be made.
+    rig.ok("greet param other type string");
+    rig.ok("greet param message set Away");
     rig.fire(&janes("hi"));
     assert_eq!(rig.sent(), [pair("greet", "Away")]);
     rig.set(&["greet pause period 1h", "greet rate period 2m", "greet rate limit 5"]);
@@ -1412,8 +1417,8 @@ fn what_makes_up_an_enabled_handler_cannot_be_changed() {
 #[test]
 fn disable_keeps_everything_and_delete_nothing() {
     let mut rig = greeting_with(&[
-        "greet param add message string",
-        "greet param set message Hi",
+        "greet param message type string",
+        "greet param message set Hi",
         "greet filter add $ev.offline == false",
         "greet pause period 2h",
         "greet rate limit 7",
@@ -1654,8 +1659,8 @@ fn pause_on_names_what_it_makes_and_checks_it() {
 #[test]
 fn show_gives_all_of_a_handler() {
     let mut rig = greeting_with(&[
-        "greet param add message string",
-        "greet param set message back in an hour",
+        "greet param message type string",
+        "greet param message set back in an hour",
         "greet action im $ev.sender $params.message",
         "greet filter add $ev.offline == false",
         "greet pause period 1h",
@@ -1711,8 +1716,8 @@ fn list_and_show_change_nothing() {
 #[test]
 fn the_state_of_a_handler_is_read_for_the_short_form() {
     let mut rig = greeting_with(&[
-        "greet param add message string",
-        "greet param set message Away",
+        "greet param message type string",
+        "greet param message set Away",
         "greet pause period 2h",
         "greet pause key $ev.sender",
         "greet rate limit 1",

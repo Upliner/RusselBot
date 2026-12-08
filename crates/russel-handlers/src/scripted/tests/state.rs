@@ -250,30 +250,32 @@ fn a_parameter_can_be_a_float() {
     // Scenario "A float" of "Parameters".
     let mut rig = Rig::new();
     rig.ok("high event im:avatar");
-    assert_eq!(rig.ok("high param add floor float"), "handler high: parameter floor, a `float`");
-    rig.ok("high param set floor 100.5");
+    assert_eq!(
+        rig.ok("high param floor type float"),
+        "handler high param floor: made, of the type float"
+    );
+    rig.ok("high param floor set 100.5");
     assert_eq!(rig.handlers.param("high", "floor"), Some(Some(&Value::Float(100.5))));
-    let reason = rig.err("high param set floor high");
+    let reason = rig.err("high param floor set high");
     assert!(reason.contains("`high`") && reason.contains("`float`"), "{reason}");
     assert_eq!(rig.handlers.param("high", "floor"), Some(Some(&Value::Float(100.5))));
     // Scenario "A float" of "Scalar types".
     for word in ["-0.5", "25"] {
-        rig.ok(&format!("high param set floor {word}"));
+        rig.ok(&format!("high param floor set {word}"));
         assert_eq!(
             rig.handlers.param("high", "floor").flatten().map(Value::show),
             Some(word.to_string())
         );
     }
     for word in ["1e3", ".5", "5.", "+1", "inf"] {
-        let reason = rig.err(&format!("high param set floor {word}"));
+        let reason = rig.err(&format!("high param floor set {word}"));
         assert!(reason.contains("`float`"), "{word}: {reason}");
     }
     // The error of an unknown type lists the types.
-    let reason = rig.err("high param add ceiling number");
-    assert_eq!(
-        reason,
-        "`number` is no type of a parameter; the types are `string`, `int`, `float`, `bool`, `duration`, `uuid`, \
-         `amount` and `any`"
+    let reason = rig.err("high param ceiling type number");
+    assert!(
+        reason.starts_with("`number` is no type of a variable: the types are `string`, `int`, `float`, `bool`, "),
+        "{reason}"
     );
 }
 
@@ -303,8 +305,8 @@ fn a_whole_number_against_a_float() {
     let mut rig = logged_in();
     rig.set(&[
         "high event im:avatar",
-        "high param add floor int",
-        "high param set floor 100",
+        "high param floor type int",
+        "high param floor set 100",
         "high filter add $me.state.position.z > $params.floor",
         "high action im jane.doe high",
     ]);
@@ -316,8 +318,8 @@ fn a_whole_number_against_a_float() {
     let mut rig = logged_in();
     rig.set(&[
         "high event im:avatar",
-        "high param add floor float",
-        "high param set floor 100",
+        "high param floor type float",
+        "high param floor set 100",
         "high filter add $me.state.position.z > $params.floor",
         "high action im jane.doe high",
         "high enable",

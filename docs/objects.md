@@ -1,8 +1,8 @@
 # Objects of the event system
 
 This is a design document for the event system sketched in
-`event_system.md`. It lists the value types a handler can meet in `$ev`
-and `$params`: their fields, the type of each field, and where the value
+`event_system.md`. It lists the value types a handler can meet in `$ev`,
+`$params` and `$globals`: their fields, the type of each field, and where the value
 comes from in today's code. `docs/events.md` lists the events that carry
 them.
 
@@ -38,21 +38,27 @@ knows, and `$me.state` and `$me.online`. The change
 `PlacementMode` and `HeldSit` as types a filter knows, as the `moved` and
 `placement` events carry them. The change `add-nearby-avatars` has
 built `$nearby.avatars` as a third list the bot keeps (see "`$nearby`").
+The change `replace-lists-with-variables` has made the lists variables,
+kept as a handler's parameters or as globals, with `set<T>` beside
+`list<T>`, `$globals` among the roots, and no `any` (see "Lists").
 Everything else here is design, for later changes.
 
 Built:
 
 - The scalars `string`, `int`, `float`, `bool`, `uuid`, `duration`,
-  `time`, `amount`, `channel` and `any`, with their written forms. An
+  `time`, `amount` and `channel`, with their written forms. An
   `amount` is compared with an `amount` only, never with an `int`, and so
   are a `channel`, which `sent:chat` carries, and a `float`, which
-  `$me.state` carries. A `channel` is no type of a handler parameter: no
-  command of an action takes one as a value, and a test writes the
-  number out.
-- The types `amount` and `float` of a handler parameter, beside
-  `string`, `int`, `bool`, `duration`, `uuid` and `any`: what stands on
-  the right of `$ev.fee <= $params.limit` and of
-  `$me.state.position.z > $params.floor`.
+  `$me.state` carries. A `channel` is no type of a variable: no command
+  of an action takes one as a value, and a test writes the number out.
+  There is no `any`: a variable has its type from the start.
+- The types of a variable, a handler's parameter or a global
+  (`replace-lists-with-variables`): `string`, `int`, `float`, `bool`,
+  `uuid`, `duration`, `amount`, the enums, `Avatar`, `Object`, `Group`,
+  `Experience` and `Vector`, and `list<T>` and `set<T>` with `T` any of
+  them but `Vector`: what stands on the right of `$ev.fee <=
+  $params.limit`, of `$me.state.position.z > $params.floor` and of
+  `$ev.sender in $globals.trusted`.
 - The enums `EntityKind`, `SentBy`, `RequestKind`, `ItemType`,
   `TransactionKind`, `DialogKind`, `Sitting`, `PlacementMode` and
   `HeldSit`, each also a type of a list. The names of `RequestKind`,
@@ -64,6 +70,10 @@ Built:
   and `not in`, and of `contains` and `not contains`, which ask whether
   one of its values equals the right side, read as the type of the
   values. No pause key and no command of an action takes one.
+- `set<T>` beside `list<T>`, as the type of a variable: it holds each
+  value once, and a test reads it as it reads a `list<T>`. A variable of
+  either type stands where a list of values of an event may, on the left
+  of `in`, `contains` and `is empty`, and on the right of `in`.
 - "Optional fields", "Unions and subtypes" and "Equality" as they stand,
   for the types below. `==` and `!=` take a union on their left when the
   right side is a `$` value of one of its members.
@@ -74,7 +84,7 @@ Built:
 - "Order and text" as it stands, for the types that are built: the order
   of `int`, `float`, `amount`, `channel`, `duration` and `time`, and the
   three tests on a `string` with their `not` forms.
-- Of "Literals and `$` values": `$ev` and `$params`, a value put in as
+- Of "Literals and `$` values": `$ev`, `$params` and `$globals`, a value put in as
   one argument that is never read again as text, and its type checked
   against the argument's. `say` in an action reads its first written
   word for a channel and no `$` value, as that section asks. `group chat`
@@ -144,12 +154,11 @@ Built:
   in Rust is handed what a lazy field is ready with as the event fires
   (`events::Avatar` with `name: Option<String>`), and has the bot look
   a value up with `Act::Lookup` and `View::looked_up`. `lazy<T>` is no
-  type of a list or of a handler parameter, and has no written form.
+  type of a variable, and has no written form.
 
-Not built: `channel` as the type of a
-parameter; a `float` as an argument of a command or as text; a
-`list<T>` as a
-handler parameter or as an argument of a command; the other enums; casts;
+Not built: `channel`, `time` and `Location` as the type of a variable;
+a field after a variable; a `float` as an argument of a command or as
+text; a `list<T>` or a `set<T>` as an argument of a command; the other enums; casts;
 `$nearby` as a root, `$nearby.objects` and `$nearby.avatars` as a
 value; `state` and `online` of an
 `Avatar` other than `$me`, an element of `$nearby.avatars` among them; `placement` and
@@ -179,17 +188,18 @@ shape and says which code it stands for.
 | `amount` | A sum of L$, 0 to 2147483647 | `250` | `payments::MAX_AMOUNT` |
 | `channel` | A chat channel, 32 bits with a sign | `0`, `-5` | `i32` in `events::SentChat`, in `Dialog` |
 | an enum | One of a closed set of names; each set is a type with a name of its own (see "Enums") | `say` | the `name()` of a `Kind` enum |
-| `list<T>` | Values of one type, in order | not written; a list with a name is made with `list` (see "Lists") | `Vec<T>` |
+| `list<T>` | Values of one type, in order, a value as often as it was added | not written; a variable of the type is made with `type` and given its elements with `set` or `add` (see "Lists") | `Vec<T>` |
+| `set<T>` | The same, each value once, in the order it was first added | as `list<T>` | `Value::List` |
 | `lazy<T>` | A `T` the bot may have to look up first (see "Lazy fields") | not written | |
-| `any` | A value of any type; the default of a handler parameter | | |
 
 ### Enums
 
-Decided: every closed set of names is a type with a name of its own. A list
-and a handler parameter can be given that type, as in
-`list harmless type RequestKind`. A literal is the bare name and is read by
-the type, so a name outside the set is refused: by `add` on a list of that
-type, and in a filter when the handler is checked.
+Decided: every closed set of names is a type with a name of its own. A
+variable can be given that type, or a list or a set of it, as in
+`global harmless type set<RequestKind>`. A literal is the bare name and is
+read by the type, so a name outside the set is refused: by `set` and
+`add` on a variable of that type, and in a filter when the handler is
+checked.
 
 | Enum | Names | Type of | In the code |
 |---|---|---|---|
@@ -478,7 +488,7 @@ the right type, which covers the autoreply of the first change.
 
 ### `$me`
 
-Decided: beside `$ev` and `$params` there is `$me`, the bot's own avatar,
+Decided: beside `$ev`, `$params` and `$globals` there is `$me`, the bot's own avatar,
 of the type `Avatar`. It serves tests such as `$ev.sender != $me` and
 `$ev.sender.owner == $me`. It is known from the first login on.
 
@@ -515,64 +525,62 @@ are refused by `enable` with an error that names `$me`.
 
 ## Lists
 
-A list with a name holds values for the filters to test against: the avatars
-a handler trusts, the permissions it grants.
+A list or a set the operator makes holds values for the filters to test
+against: the avatars a handler trusts, the permissions it grants. It is a
+variable (`replace-lists-with-variables`; `openspec/specs/variables`): a
+parameter of a handler, which that handler reads as `$params.NAME`, or a
+global, which every handler reads as `$globals.NAME`.
 
 Decided:
 
-- `list NAME type TYPE` sets what the list holds.
-- `list NAME add VALUE...` adds to it, and `list NAME clear` empties it.
-  `handler NAME filter` uses the same words.
+- `handler NAME param PARAM type TYPE` and `global NAME type TYPE` make
+  it, with `list<T>` or `set<T>` as TYPE.
+- `add VALUE...` adds to it, `remove VALUE...` takes out, `set VALUE...`
+  puts its elements in place of those it held, and `clear` empties it,
+  after `handler NAME param PARAM` or `global NAME`; `show` prints it and
+  `delete` removes it. `handler NAME param` and `global` alone list them.
 
 ```
-list trusted type Avatar
-list trusted add "Jane Doe" 11111111-2222-3333-4444-555555555555
+global trusted type set<Avatar>
+global trusted add "Jane Doe" 11111111-2222-3333-4444-555555555555
+handler scripts param harmless type set<RequestKind>
+handler scripts param harmless add anim controls
 ```
 
 Also decided:
 
 - **Types a list may have.** Those that can be written as a literal: the
   scalars of the table above that have one, the enums, and `Avatar`,
-  `Object`, `Group` and `Experience`. An `Avatar` is written as a UUID or a
-  name, the other three as a UUID. A list cannot hold a `Request`, a
-  `Dialog` or a
-  `Transaction`. A list of `string` holds labels a filter can test
-  `$ev.buttons` against with `in`, which asks that every button is one
-  of them.
-- **A value is read when it is added.** A word that does not read as the
-  list's type is refused by `add`.
-- **A name is not looked up.** `list` commands are setting commands of the
-  startup script and run before the first login, when no name can be asked
-  for. An avatar added by name is kept as that name and compared as
-  `perms::Entry::Name` is today.
-- **`any` is the default and cannot be filtered on.** A list with no type
-  takes any word, as a handler parameter does. A handler whose filter names
-  such a list is refused at `enable`.
-- **The type is fixed while the list has elements.**
-- **Not saved.** The startup script sets the lists up, as it sets up the
-  `perms` rules today.
-- **Open to change at any time.** Each `list` command is one step, so a
-  handler never sees a list half changed.
-
-Built, with the rest of this section, by `add-scripted-requests`
-(`openspec/specs/value-lists`; in the code `scripted/lists.rs` of
-`russel-handlers`, which the scripted handlers keep):
-
-- **`list NAME remove VALUE...`** reads each value as `add` does and
-  removes the elements written the same: a name removes the element of
-  that name and never the one of its UUID. A value the list does not hold
-  is no error.
-- **`list NAME show`** prints the list's name, type and number of
-  elements, and then the elements, one on a line, in the order they were
-  added.
-- **`list NAME delete`** removes the list. It is refused, as is a `type`
-  that would change the type, while an enabled handler has a test on the
-  list.
-- **`list`** alone prints a line for each list, in the order they were
-  made.
-- **A name** is 1 to 32 letters, digits, `_` and `-`.
+  `Object`, `Group` and `Experience`; not `Vector`, whose value is three
+  words. An `Avatar` is written as a UUID or a name, the other three as
+  a UUID. A list cannot hold a `Request`, a `Dialog` or a `Transaction`.
+  A list of `string` holds labels a filter can test `$ev.buttons`
+  against with `in`, which asks that every button is one of them.
+- **A list and a set.** A `list<T>` keeps a value as often as it is
+  added; a `set<T>` holds each once. A test reads the two alike.
+- **A value is read when it is given.** A word that does not read as the
+  type is refused by `set` and `add`, which then change nothing.
+- **A name is not looked up.** `global` and `param` are setting commands
+  of the startup script and run before the first login, when no name can
+  be asked for. An avatar added by name is kept as that name and compared
+  as `perms::Entry::Name` is.
+- **A type from the start.** There is no `any`: `type` makes the
+  variable, and its type changes only while it holds nothing.
+- **Not saved.** The startup script sets them up, as it sets up the
+  `perms` rules.
+- **Open to change at any time.** Each command is one step, so a handler
+  never sees a list half changed. `delete`, and a `type` that would change
+  the type, are refused while an enabled handler reads it.
 - **Two elements are the same when they were written the same.** An
-  avatar by name and the same avatar by UUID are two elements.
+  avatar by name and the same avatar by UUID are two elements, and
+  `remove` takes out the one written the same.
+- **A name** is 1 to 32 letters, digits and `_`.
+- **The rules of `perms`** keep their entries in sets among the
+  parameters of their handler, so a rule goes with its handler.
+
+The lists were first built by `add-scripted-requests`, with a `list`
+command and a bare name after `in`; `replace-lists-with-variables` made
+them variables, in `scripted/vars.rs` of `russel-handlers`.
 
 ### Lists the bot keeps
 
@@ -595,10 +603,11 @@ handler deeded filter add $ev.sender.owner in $groups   # an object of one of th
 
 Also decided:
 
-- **Written with `$`, as `$me` is.** A name with `$` is the bot's, and a
-  bare name is a list the operator made. The two cannot clash, now or when
-  the bot gets more lists. `list` commands take a bare name, so they
-  cannot change these.
+- **Written with `$`, as `$me` is.** `$friends`, `$groups` and
+  `$nearby.avatars` are the bot's, and `$params.NAME` and `$globals.NAME`
+  the operator's. The two cannot clash, now or when the bot gets more
+  lists. `global` and `param` take a bare name, so they cannot change
+  these.
 - **Read when the test is read.** The test sees the list as the grid last
   told it. A `friend:begun` event already finds its avatar in `$friends`,
   and a `friend:ended` no longer does.
@@ -1076,8 +1085,11 @@ names.
 
 ## Open questions
 
-Not designed, and said so where it comes up: `remove`, showing and
-deleting a list, and further lists of the bot's own. Casts wait for a
+Not designed, and said so where it comes up: further lists of the bot's
+own. An action that writes a variable, with `this`, `parent` and
+`$parent.params.NAME`, is the next change; a field after a variable, a
+`Location` and a `time` as the type of a variable, and variables that
+are saved wait. Casts wait for a
 later change, and so do, for the lazy values, a longer or a configured
 time limit than the 5 seconds of every lookup, a lazy parameter, a list
 the bot keeps anywhere but on the right of `in` and `not in` and on the
@@ -1085,9 +1097,8 @@ left of `is empty` and `is not empty`, the friends that are online as a
 list, and asking the grid for the avatar's groups again where the list
 did not come. A count of a list and the length of a text as values,
 `count()`, wait too: `View` has the counts of the lists the bot keeps,
-and the language has no lazy `int` yet. So does `is empty` on a list the
-operator made, which would be the first bare name on the left of a test
-and which no handler can change. A zone as a value, a `time` and a
+and the language has no lazy `int` yet. `is empty` on a variable is
+built (`replace-lists-with-variables`). A zone as a value, a `time` and a
 `localtime` written out and a moment as text wait too (see
 `docs/events.md`, "The time of day"). `docs/events.md` lists what is
 still open there.
@@ -1104,7 +1115,7 @@ Decided for text in lower case (`add-lower-method`):
   the check names the literal in lower case. It is made where every other
   error of a test's two sides is.
 - **A list and a parameter are read as they are.** A `$` value on the
-  right changes with the event or with `param set`, and a list with
+  right changes with the event or with `set`, and a list or a set with
   `add` at any time, so neither is checked; a parameter takes `lower()`
   itself, and a list tested against a text in lower case is kept so by
   the operator. `lower()` of a list of values waits.
@@ -1133,8 +1144,9 @@ Decided for `float` (`add-me-state`):
   starts the region when it is a `string`. It is no text in a message
   until there are casts. An `int` is no coordinate, as it is not
   compared with a `float`.
-- **A `float` is no type of a list**: `in` over numbers compared exactly
-  is of no use.
+- **A `float` may be the type of the elements of a list or a set**
+  (`replace-lists-with-variables`), though `in` over numbers compared
+  exactly is of little use.
 - **An `int` is not compared with a `float`**, as an `amount` is not with
   an `int`. A `float` is an `f32`, as the numbers of the simulator are,
   so that a written `0.1` and the simulator's `0.1` are equal.

@@ -79,10 +79,10 @@ fn a_lookup_that_runs_out_of_time_writes_its_line() {
 fn a_payer_named_in_a_list_is_looked_up() {
     // Scenario "A payer by name" of "An avatar compared by name".
     let mut bot = scripted(&[
-        "list trusted type Avatar",
-        "list trusted add \"Jane Doe\"",
+        "global trusted type set<Avatar>",
+        "global trusted add \"Jane Doe\"",
         "handler thank event money:received",
-        "handler thank filter add $ev.party in trusted",
+        "handler thank filter add $ev.party in $globals.trusted",
         "handler thank action im $ev.party.Avatar thanks",
         "handler thank enable",
     ]);

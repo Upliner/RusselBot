@@ -28,6 +28,14 @@ use std::sync::OnceLock;
 use std::time::Duration;
 use uuid::Uuid;
 
+/// The rows of `ELEMENTS`: each type with the names of a list and of a
+/// set of it.
+macro_rules! elements {
+    ($($ty:ident $name:literal),* $(,)?) => {
+        [$((Type::$ty, concat!("list<", $name, ">"), concat!("set<", $name, ">"))),*]
+    };
+}
+
 /// The type of a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Type {
@@ -97,8 +105,11 @@ pub enum Type {
     LocalTime,
     /// `mon` to `sun`: a day of the week.
     Weekday,
-    /// Values of one type, in order.
+    /// Values of one type, in order, a value as many times as it was
+    /// added.
     List(&'static Type),
+    /// Values of one type, each once, in the order they were first added.
+    Set(&'static Type),
     /// A value the bot may have to look up first: one it has as the
     /// event fires, one it can ask the grid for, or none.
     Lazy(&'static Type),
@@ -284,10 +295,8 @@ impl Type {
             Type::HeldSit => "HeldSit",
             Type::LocalTime => "localtime",
             Type::Weekday => "Weekday",
-            // The only lists an event carries.
-            Type::List(Type::RequestKind) => "list<RequestKind>",
-            Type::List(Type::String) => "list<string>",
-            Type::List(_) => "list",
+            Type::List(of) => ELEMENTS.iter().find(|(ty, ..)| ty == of).map_or("list", |(_, list, _)| list),
+            Type::Set(of) => ELEMENTS.iter().find(|(ty, ..)| ty == of).map_or("set", |(_, _, set)| set),
             // The only lazy values an event carries.
             Type::Lazy(Type::String) => "lazy<string>",
             Type::Lazy(Type::Avatar) => "lazy<Avatar?>",
@@ -296,22 +305,28 @@ impl Type {
         }
     }
 
-    /// The type a handler parameter can be given by this word.
-    pub fn parameter(word: &str) -> Option<Type> {
-        Type::PARAMETERS.into_iter().find(|ty| ty.name() == word)
+    /// The type of a variable this word names: a type of `ELEMENTS`, a
+    /// `Vector`, or `list<T>` or `set<T>` of a type of `ELEMENTS`. The
+    /// error lists them.
+    pub fn variable(word: &str) -> Result<Type, String> {
+        let refused = || format!("`{word}` is no type of a variable: {}", variable_types());
+        if let Some((outer, inner)) = word.strip_suffix('>').and_then(|word| word.split_once('<')) {
+            if inner == Type::Vector.name() && matches!(outer, "list" | "set") {
+                return Err(format!(
+                    "`{word}` is no type of a variable: a list and a set hold no `Vector`, and a position is kept in \
+                     a variable of the type `Vector`"
+                ));
+            }
+            let element = ELEMENTS.iter().find(|(ty, ..)| ty.name() == inner).map(|(ty, ..)| ty);
+            return match (outer, element) {
+                ("list", Some(ty)) => Ok(Type::List(ty)),
+                ("set", Some(ty)) => Ok(Type::Set(ty)),
+                _ => Err(refused()),
+            };
+        }
+        let scalars = ELEMENTS.iter().map(|(ty, ..)| *ty).chain([Type::Vector]);
+        scalars.into_iter().find(|ty| ty.name() == word).ok_or_else(refused)
     }
-
-    /// The types a handler parameter can have.
-    pub const PARAMETERS: [Type; 8] = [
-        Type::String,
-        Type::Int,
-        Type::Float,
-        Type::Bool,
-        Type::Duration,
-        Type::Uuid,
-        Type::Amount,
-        Type::Any,
-    ];
 
     /// The fields of a record.
     fn fields(self) -> &'static [Field] {
@@ -395,6 +410,7 @@ impl Type {
                 | Type::Location
                 | Type::LocalTime
                 | Type::List(_)
+                | Type::Set(_)
                 | Type::Lazy(_)
         )
     }
@@ -414,10 +430,10 @@ impl Type {
         )
     }
 
-    /// The type of the values of a list.
+    /// The type of the values of a list or a set.
     pub fn element(self) -> Option<Type> {
         match self {
-            Type::List(of) => Some(*of),
+            Type::List(of) | Type::Set(of) => Some(*of),
             _ => None,
         }
     }
@@ -430,6 +446,44 @@ impl Type {
             ty => ty,
         }
     }
+}
+
+/// The types an element of a list or a set may have, each with the
+/// names of a list and of a set of it: the types with a written form of
+/// one word. These and `Vector` are the types of a variable that is
+/// neither a list nor a set.
+pub static ELEMENTS: [(Type, &str, &str); 21] = elements![
+    String "string",
+    Int "int",
+    Float "float",
+    Bool "bool",
+    Uuid "uuid",
+    Duration "duration",
+    Amount "amount",
+    EntityKind "EntityKind",
+    SentBy "SentBy",
+    RequestKind "RequestKind",
+    ItemType "ItemType",
+    TransactionKind "TransactionKind",
+    DialogKind "DialogKind",
+    Sitting "Sitting",
+    PlacementMode "PlacementMode",
+    HeldSit "HeldSit",
+    Weekday "Weekday",
+    Avatar "Avatar",
+    Object "Object",
+    Group "Group",
+    Experience "Experience",
+];
+
+/// The types of a variable, as an error lists them.
+pub fn variable_types() -> String {
+    let names: Vec<String> = ELEMENTS.iter().map(|(ty, ..)| format!("`{ty}`")).collect();
+    format!(
+        "the types are {}, `Vector`, and `list<T>` and `set<T>` with T any of these but `Vector`; \
+         `rslbot ctl` needs one in quotes, as `'set<Avatar>'`",
+        names.join(", ")
+    )
 }
 
 impl fmt::Display for Type {
@@ -1838,6 +1892,23 @@ pub fn read(ty: Type, word: &str) -> Result<Value, String> {
             Ok(uuid) => Ok(Value::experience(uuid, "")),
             Err(_) => Err(not("an experience is written as its UUID")),
         },
+        Type::Vector => {
+            // Three numbers with spaces between, each a `float`.
+            let numbers: Vec<&str> = word.split_whitespace().collect();
+            let axes = match numbers[..] {
+                [x, y, z] => [x, y, z].map(|number| match read(Type::Float, number) {
+                    Ok(Value::Float(number)) => Some(number),
+                    _ => None,
+                }),
+                _ => [None; 3],
+            };
+            match axes {
+                [Some(x), Some(y), Some(z)] => Ok(vector([x, y, z])),
+                _ => Err(not(
+                    "a position is three numbers, metres east, north and up, each written as a `float` is, as `128 128 25.5`",
+                )),
+            }
+        }
         Type::System
         | Type::Sender
         | Type::Owner
@@ -1845,11 +1916,11 @@ pub fn read(ty: Type, word: &str) -> Result<Value, String> {
         | Type::Item
         | Type::Request
         | Type::Dialog
-        | Type::Vector
         | Type::AvatarState
         | Type::Location
         | Type::LocalTime
         | Type::List(_)
+        | Type::Set(_)
         | Type::Lazy(_) => Err(format!("{} `{ty}` has no written form", article(ty))),
     }
 }
@@ -4087,34 +4158,95 @@ mod tests {
     }
 
     #[test]
-    fn parameters_have_the_eight_types() {
-        for (word, ty) in [
-            ("string", Type::String),
-            ("int", Type::Int),
-            ("float", Type::Float),
-            ("bool", Type::Bool),
-            ("duration", Type::Duration),
-            ("uuid", Type::Uuid),
-            ("amount", Type::Amount),
-            ("any", Type::Any),
-        ] {
-            assert_eq!(Type::parameter(word), Some(ty));
-            assert!(Type::PARAMETERS.contains(&ty), "{word}");
-        }
-        assert_eq!(Type::PARAMETERS.len(), 8);
-        for word in [
-            "time",
+    fn a_variable_has_the_types_of_the_table() {
+        // Requirement "Types of a variable" of `variables`: every type is
+        // read from its name, and is named as it was read.
+        let scalars = [
+            "string",
+            "int",
+            "float",
+            "bool",
+            "uuid",
+            "duration",
+            "amount",
+            "EntityKind",
+            "SentBy",
+            "RequestKind",
+            "ItemType",
+            "TransactionKind",
+            "DialogKind",
+            "Sitting",
+            "PlacementMode",
+            "HeldSit",
+            "Weekday",
             "Avatar",
+            "Object",
+            "Group",
+            "Experience",
+        ];
+        assert_eq!(ELEMENTS.map(|(ty, ..)| ty.name()), scalars);
+        for word in scalars.into_iter().chain(["Vector"]) {
+            let ty = Type::variable(word).unwrap();
+            assert_eq!(ty.name(), word);
+            assert!(ty.element().is_none(), "{word}");
+        }
+        for element in scalars {
+            for (outer, collection) in [("list", true), ("set", false)] {
+                let word = format!("{outer}<{element}>");
+                let ty = Type::variable(&word).unwrap();
+                assert_eq!(ty.name(), word);
+                assert_eq!(ty.to_string(), word);
+                assert_eq!(ty.element().map(Type::name), Some(element), "{word}");
+                assert_eq!(matches!(ty, Type::List(_)), collection, "{word}");
+                assert!(!ty.comparable(), "{word}");
+            }
+        }
+        assert_eq!(Type::variable("set<Avatar>"), Ok(Type::Set(&Type::Avatar)));
+        assert_eq!(Type::variable("list<RequestKind>"), Ok(Type::List(&Type::RequestKind)));
+        // The two lists an event carries are named as before.
+        assert_eq!((KINDS.name(), BUTTONS.name()), ("list<RequestKind>", "list<string>"));
+        for word in [
+            "any",
+            "time",
+            "Location",
+            "set<list<string>>",
+            "list<>",
+            "list<any>",
+            "map<string>",
             "Float",
             "channel",
-            "Vector",
-            "Sitting",
             "AvatarState",
-            "Amount",
-            "String",
+            "localtime",
+            "lazy<string>",
             "",
         ] {
-            assert_eq!(Type::parameter(word), None, "{word}");
+            let error = Type::variable(word).unwrap_err();
+            assert!(
+                error.contains(&format!("`{word}` is no type of a variable"))
+                    && error.contains("`string`, `int`, `float`")
+                    && error.contains("`Experience`, `Vector`, and `list<T>` and `set<T>`"),
+                "{word}: {error}"
+            );
+        }
+        for word in ["list<Vector>", "set<Vector>"] {
+            let error = Type::variable(word).unwrap_err();
+            assert!(error.contains("a list and a set hold no `Vector`"), "{word}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_position_is_written_as_three_numbers() {
+        // Requirement "A position as a value" of `variables`.
+        let spot = read(Type::Vector, "128 128 25.5").unwrap();
+        assert_eq!(spot, vector([128.0, 128.0, 25.5]));
+        assert_eq!(spot.show(), "128, 128, 25.5");
+        assert_eq!(read(Type::Vector, "-1 0.5   3"), Ok(vector([-1.0, 0.5, 3.0])));
+        for word in ["128 128", "128 128 25 1", "128 128 up", "", "128,128,25", "1e2 0 0"] {
+            let error = read(Type::Vector, word).unwrap_err();
+            assert!(
+                error.contains("`Vector`") && error.contains("a position is three numbers"),
+                "{word}: {error}"
+            );
         }
     }
 
@@ -4386,8 +4518,9 @@ mod tests {
         // written form; how the avatar sits is an enum, and is.
         for ty in [Type::Vector, Type::AvatarState] {
             assert!(!ty.comparable() && !ty.ordered(), "{ty}");
-            assert!(read(ty, "x").unwrap_err().contains("no written form"), "{ty}");
         }
+        assert!(read(Type::AvatarState, "x").unwrap_err().contains("no written form"));
+        assert!(read(Type::Vector, "x").unwrap_err().contains("three numbers"));
         assert!(Type::Sitting.comparable() && !Type::Sitting.ordered());
         assert_eq!(
             [Type::Vector, Type::Sitting, Type::AvatarState].map(|ty| (ty.name(), article(ty))),
@@ -4417,7 +4550,7 @@ mod tests {
         let error = read(Type::Location, "Home/128/128/25").unwrap_err();
         assert_eq!(error, "a `Location` has no written form");
         assert_eq!((Type::Location.name(), article(Type::Location)), ("Location", "a"));
-        assert!(Type::parameter("Location").is_none());
+        assert!(Type::variable("Location").is_err());
     }
 
     #[test]
@@ -4469,7 +4602,7 @@ mod tests {
         for ty in [Type::PlacementMode, Type::HeldSit] {
             assert!(ty.comparable() && !ty.ordered(), "{ty}");
             assert_eq!(article(ty), "a");
-            assert!(Type::parameter(ty.name()).is_none());
+            assert_eq!(Type::variable(ty.name()), Ok(ty));
         }
         assert_eq!(read_key(Type::HeldSit, "stand"), Ok(Key::Enum("stand")));
     }
@@ -5945,7 +6078,7 @@ mod tests {
     #[test]
     fn a_parameter_can_be_an_amount() {
         // Scenario "An amount" of "Parameters", on the value alone.
-        let ty = Type::parameter("amount").expect("a type of a parameter");
+        let ty = Type::variable("amount").expect("a type of a variable");
         let limit = read(ty, "100").unwrap();
         assert_eq!(limit, Value::Amount(100));
         assert_eq!(limit.show(), "100");
@@ -6016,10 +6149,9 @@ mod tests {
         assert_eq!(read_key(Type::Channel, "7"), Ok(Key::Channel(7)));
         assert_eq!(Type::Channel.to_string(), "channel");
         assert_eq!(article(Type::Channel), "a");
-        // It is compared and has an order, and is no type of a parameter.
+        // It is compared and has an order, and is no type of a variable.
         assert!(Type::Channel.comparable() && Type::Channel.ordered());
-        assert_eq!(Type::parameter("channel"), None);
-        assert!(!Type::PARAMETERS.contains(&Type::Channel));
+        assert!(Type::variable("channel").is_err());
     }
 
     #[test]
@@ -6072,7 +6204,7 @@ mod tests {
         }
         assert_eq!(Type::Float.to_string(), "float");
         assert_eq!(article(Type::Float), "a");
-        assert_eq!(Type::parameter("float"), Some(Type::Float));
+        assert_eq!(Type::variable("float"), Ok(Type::Float));
         assert_eq!(read_key(Type::Float, "25"), Ok(Key::Float(25.0f32.to_bits())));
         assert_eq!(Key::Float(100.5f32.to_bits()).show(), "100.5");
     }
@@ -6581,8 +6713,7 @@ mod tests {
         assert!(read(Type::TransactionKind, "Paid").is_err());
         assert_eq!(Type::TransactionKind.name(), "TransactionKind");
         assert!(Type::TransactionKind.comparable() && !Type::TransactionKind.ordered());
-        assert_eq!(Type::parameter("TransactionKind"), None);
-        assert!(!Type::PARAMETERS.contains(&Type::TransactionKind));
+        assert_eq!(Type::variable("TransactionKind"), Ok(Type::TransactionKind));
     }
 
     #[test]
@@ -6877,7 +7008,7 @@ mod tests {
         assert!(error.contains("`menu`") && error.contains("`DialogKind`"), "{error}");
         assert_eq!(Type::DialogKind.name(), "DialogKind");
         assert!(Type::DialogKind.comparable() && !Type::DialogKind.ordered());
-        assert_eq!(Type::parameter("DialogKind"), None);
+        assert_eq!(Type::variable("DialogKind"), Ok(Type::DialogKind));
     }
 
     #[test]
@@ -6891,9 +7022,8 @@ mod tests {
         assert!(!Type::Dialog.comparable() && !Type::Dialog.ordered() && !Type::Dialog.union());
         let error = read(Type::Dialog, "6").unwrap_err();
         assert!(error.contains("`Dialog`") && error.contains("no written form"), "{error}");
-        // No handler parameter has the type.
-        assert_eq!(Type::parameter("Dialog"), None);
-        assert!(!Type::PARAMETERS.contains(&Type::Dialog));
+        // No variable has the type.
+        assert!(Type::variable("Dialog").is_err());
         // Its fields are those of a `dialog` event but the type and time.
         for (at, wanted) in [
             ("number", Type::Int),
@@ -7584,10 +7714,10 @@ mod tests {
     }
 
     #[test]
-    fn a_lazy_type_is_no_type_of_a_parameter() {
-        assert!(!Type::PARAMETERS.iter().any(|ty| matches!(ty, Type::Lazy(_))));
-        assert_eq!(Type::parameter("lazy<string>"), None);
-        assert_eq!(Type::parameter("lazy"), None);
+    fn a_lazy_type_is_no_type_of_a_variable() {
+        assert!(!ELEMENTS.iter().any(|(ty, ..)| matches!(ty, Type::Lazy(_))));
+        assert!(Type::variable("lazy<string>").is_err());
+        assert!(Type::variable("lazy").is_err());
         assert!(read(Type::Lazy(&Type::String), "x").is_err());
     }
 
@@ -7999,8 +8129,8 @@ mod tests {
             ]
         );
         for ty in [Type::LocalTime, Type::Weekday] {
-            assert!(!Type::PARAMETERS.contains(&ty), "{ty}");
-            assert_eq!(Type::parameter(ty.name()), None);
+            let variable = ty == Type::Weekday;
+            assert_eq!(Type::variable(ty.name()).is_ok(), variable, "{ty}");
         }
         assert!(!Type::LocalTime.comparable());
         assert!(Type::Weekday.comparable());

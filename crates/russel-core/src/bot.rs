@@ -1014,7 +1014,7 @@ impl Bot {
                 | Request::Perms(_)
                 | Request::Autoreply(_)
                 | Request::Handler(_)
-                | Request::List(_)
+                | Request::Global(_)
                 | Request::Xmpp(_)
                 | Request::Friends
                 | Request::Profile(_)
@@ -1129,12 +1129,12 @@ impl Bot {
                     }
                 });
             }
-            // The lists are the handlers' too.
-            request @ Request::List(_) => {
-                let changes = matches!(&request, Request::List(request) if request.changes());
+            // The global variables are the handlers' too.
+            request @ Request::Global(_) => {
+                let changes = matches!(&request, Request::Global(request) if request.changes());
                 let _ = reply.send(match self.handler_command(&request, own, false, now) {
                     Ok(answer) => {
-                        // What changed a list is in the log, whoever
+                        // What changed a variable is in the log, whoever
                         // gave the command.
                         if changes {
                             self.commands.tell(format!("control: {}", answer.replace('\n', "; ")));
@@ -1143,7 +1143,7 @@ impl Bot {
                     }
                     Err(reason) => {
                         if !own {
-                            commands::log_refusal("control", "list", &reason);
+                            commands::log_refusal("control", "global", &reason);
                         }
                         Response::Error(reason)
                     }
@@ -2897,7 +2897,7 @@ fn handlers_answer(request: &Request) -> bool {
             | Request::Home
             | Request::Autoreply(_)
             | Request::Handler(_)
-            | Request::List(_)
+            | Request::Global(_)
             | Request::Perms(PermsRequest::Autoaccept { .. } | PermsRequest::Revoke { .. } | PermsRequest::Status)
     )
 }

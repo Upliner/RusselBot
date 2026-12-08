@@ -88,7 +88,7 @@ fn moved(handler: &str, request: Request) -> (String, Request) {
 }
 
 /// A `tp` to these coordinates, with the region as its last argument.
-fn tp_in(place: &str, region: &str) -> Request {
+pub(super) fn tp_in(place: &str, region: &str) -> Request {
     let mut args = words(place);
     args.push(region.to_string());
     Request::Tp(args)
@@ -202,8 +202,8 @@ fn the_region_is_text_and_the_seat_an_object() {
     let mut rig = Rig::new();
     rig.set(&[
         "club event im:avatar",
-        "club param add place int",
-        "club param set place 3",
+        "club param place type int",
+        "club param place set 3",
         "club action tp 128 128 25 $params.place",
     ]);
     let reason = rig.err("club enable");
@@ -239,8 +239,8 @@ fn a_teleport_goes_to_the_region_its_words_name() {
         "club",
         "im:avatar",
         &[
-            "param add place string",
-            "param set place Blue Lagoon",
+            "param place type string",
+            "param place set Blue Lagoon",
             "action tp 128 128 25 $params.place",
         ],
     );
@@ -256,8 +256,8 @@ fn a_region_without_a_height_goes_at_the_avatars_height() {
     let mut rig = Rig::new();
     rig.sight.state = Some(standing_at("Target", 31.0));
     let lines = [
-        "param add place string",
-        "param set place Blue Lagoon",
+        "param place type string",
+        "param place set Blue Lagoon",
         "action tp 128 128 $params.place",
     ];
     rig.moving_on("club", "im:avatar", &lines);
@@ -267,7 +267,7 @@ fn a_region_without_a_height_goes_at_the_avatars_height() {
     // Scenario "A region that reads like a number": a region, never the
     // height.
     rig.ok("club disable");
-    rig.ok("club param set place 25");
+    rig.ok("club param place set 25");
     rig.ok("club enable");
     rig.fire(&janes("go club"));
     assert_eq!(rig.movements(), [moved("club", tp_to("128 128 31 25"))]);
@@ -837,7 +837,7 @@ fn a_location_in_a_teleport() {
 fn one_coordinate() {
     // Scenario "One coordinate": the error `tp` gives without Y.
     let mut rig = Rig::new();
-    let lines = ["param add x float", "param set x 100", "action tp $params.x"];
+    let lines = ["param x type float", "param x set 100", "action tp $params.x"];
     let reason = rig.enabling_tp("club", "im:avatar", &lines).unwrap_err();
     assert_eq!(reason, in_action("club", "tp $params.x", &parse_tp(&words("0")).unwrap_err()));
 }
@@ -865,7 +865,7 @@ fn not_a_place() {
 fn a_whole_number_as_a_coordinate() {
     // Scenario "A whole number as a coordinate".
     let mut rig = Rig::new();
-    let lines = ["param add x int", "param set x 100", "action tp $params.x 128 25"];
+    let lines = ["param x type int", "param x set 100", "action tp $params.x 128 25"];
     let reason = rig.enabling_tp("club", "im:avatar", &lines).unwrap_err();
     assert_eq!(
         reason,
@@ -889,14 +889,14 @@ fn a_whole_number_as_a_coordinate() {
 }
 
 #[test]
-fn a_parameter_without_a_type_as_a_coordinate() {
+fn a_parameter_there_is_none_of_as_a_coordinate() {
     let mut rig = Rig::new();
-    let lines = ["param add x", "param set x 100", "action tp $params.x 128"];
+    let lines = ["action tp $params.x 128"];
     let reason = rig.enabling_tp("club", "im:avatar", &lines).unwrap_err();
-    assert!(reason.contains("`x` needs the type `float`"), "{reason}");
+    assert!(reason.contains("handler club param x type"), "{reason}");
     rig.ok("club action tp 128 $params.x");
     let reason = rig.err("club enable");
-    assert!(reason.contains("`x` needs the type `float`"), "{reason}");
+    assert!(reason.contains("handler club param x type"), "{reason}");
 }
 
 #[test]
@@ -904,8 +904,8 @@ fn a_word_after_a_value() {
     // Scenario "A word after a value".
     let mut rig = Rig::new();
     rig.ok("club event im:avatar");
-    rig.ok("club param add x float");
-    rig.ok("club param set x 100");
+    rig.ok("club param x type float");
+    rig.ok("club param x set 100");
     assert_eq!(rig.ok("club action tp $params.x north"), "handler club: action: tp $params.x north");
     let reason = rig.err("club enable");
     assert_eq!(
@@ -919,7 +919,7 @@ fn a_value_that_is_no_text() {
     // Scenario "A value that is no text": after Z, a region; in the
     // place of Z, a height or a region.
     let mut rig = Rig::new();
-    let lines = ["param add place int", "param set place 3", "action tp 128 128 25 $params.place"];
+    let lines = ["param place type int", "param place set 3", "action tp 128 128 25 $params.place"];
     let reason = rig.enabling_tp("club", "im:avatar", &lines).unwrap_err();
     assert_eq!(
         reason,
@@ -940,7 +940,7 @@ fn a_value_that_is_no_text() {
         )
     );
     // After a position, the region: an `int` is no text.
-    let lines = ["param add n int", "param set n 3", "action tp $ev.old.position $params.n"];
+    let lines = ["param n type int", "param n set 3", "action tp $ev.old.position $params.n"];
     let reason = rig.enabling_tp("back", "state", &lines).unwrap_err();
     assert_eq!(
         reason,
@@ -995,10 +995,10 @@ fn each_form_with_values_of_the_right_types_is_enabled() {
     rig.moving_on("back", "state", &["action tp $ev.old.position $ev.old.region"]);
     rig.moving_on("step", "state", &["action tp $ev.old.position"]);
     let lines = [
-        "param add x float",
-        "param add y float",
-        "param set x 100",
-        "param set y 120.5",
+        "param x type float",
+        "param y type float",
+        "param x set 100",
+        "param y set 120.5",
         "action tp $params.x $params.y 25 Club",
     ];
     rig.moving_on("club", "im:avatar", &lines);
@@ -1013,10 +1013,10 @@ fn a_value_for_a_coordinate() {
     let mut rig = Rig::new();
     rig.sight.state = Some(standing_at("Target", 31.0));
     let lines = [
-        "param add x float",
-        "param add y float",
-        "param set x 100",
-        "param set y 120.5",
+        "param x type float",
+        "param y type float",
+        "param x set 100",
+        "param y set 120.5",
         "action tp $params.x $params.y 25 Club",
     ];
     rig.moving_on("club", "im:avatar", &lines);
@@ -1025,7 +1025,7 @@ fn a_value_for_a_coordinate() {
     rig.answered_move(Ok("arrived"));
     // A number goes as the text that reads back as it.
     rig.ok("club disable");
-    rig.ok("club param set x 129.32");
+    rig.ok("club param x set 129.32");
     rig.ok("club enable");
     rig.fire(&janes("go club"));
     let movements = rig.movements();
@@ -1104,8 +1104,8 @@ fn a_height_from_a_value() {
     let mut rig = Rig::new();
     rig.sight.state = Some(standing_at("Target", 31.0));
     let lines = [
-        "param add floor float",
-        "param set floor 250",
+        "param floor type float",
+        "param floor set 250",
         "action tp 128 128 $params.floor Club",
     ];
     rig.moving_on("club", "im:avatar", &lines);
@@ -1113,12 +1113,12 @@ fn a_height_from_a_value() {
     assert_eq!(rig.movements(), [moved("club", tp_in("128 128 250", "Club"))]);
     // Three values, inside the region.
     let lines = [
-        "param add x float",
-        "param add y float",
-        "param add floor float",
-        "param set x 100",
-        "param set y 120",
-        "param set floor 30",
+        "param x type float",
+        "param y type float",
+        "param floor type float",
+        "param x set 100",
+        "param y set 120",
+        "param floor set 30",
         "action tp $params.x $params.y $params.floor",
     ];
     let mut rig = Rig::new();
@@ -1133,12 +1133,12 @@ fn a_value_after_the_coordinates_picks_by_its_type() {
     // Scenario "A value after the coordinates picks by its type".
     let mut rig = Rig::new();
     rig.sight.state = Some(standing_at("Target", 31.0));
-    let lines = ["param add place float", "param set place 25", "action tp 128 128 $params.place"];
+    let lines = ["param place type float", "param place set 25", "action tp 128 128 $params.place"];
     rig.moving_on("club", "im:avatar", &lines);
     rig.fire(&janes("go club"));
     assert_eq!(rig.movements(), [moved("club", tp_to("128 128 25"))]);
     rig.answered_move(Ok("arrived"));
-    let lines = ["param add place string", "param set place 25", "action tp 128 128 $params.place"];
+    let lines = ["param place type string", "param place set 25", "action tp 128 128 $params.place"];
     rig.moving_on("named", "im:avatar", &lines);
     rig.ok("club disable");
     rig.fire(&janes("go club"));

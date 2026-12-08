@@ -34,6 +34,7 @@ mod pay;
 mod requests;
 mod state;
 mod timer;
+mod variables;
 mod zones;
 
 /// A bot that has not logged in, with the handlers `rslbot` gives its
@@ -831,8 +832,8 @@ fn handlers_are_set_up_by_the_head_of_the_startup_script() {
     assert_eq!(error.line, 2);
     assert!(error.reason.contains("`im:avatar`"), "{}", error.reason);
     // An action of several commands is one quoted argument.
-    let script = "handler greet event im:avatar\nhandler greet param add message string\n\
-                  handler greet param set message back in an hour\n\
+    let script = "handler greet event im:avatar\nhandler greet param message type string\n\
+                  handler greet param message set back in an hour\n\
                   handler greet action \"\n  try im $ev.sender hello\n  im $ev.sender $params.message\n\"\n\
                   handler greet enable\n";
     let mut bot = handling(full(), script);
@@ -924,7 +925,7 @@ fn the_autoreply_command_and_the_handler_command_steer_one_handler() {
 fn a_handler_that_no_longer_fits_answers_with_its_own_error() {
     let mut bot = rslbot(full());
     ok(&mut bot, "handler\tautoreply\tevent\tim:avatar");
-    let own = refused(&mut bot, "handler\tautoreply\tparam\tset\tmessage\tAway");
+    let own = refused(&mut bot, "handler\tautoreply\tparam\tmessage\tset\tAway");
     assert_eq!(refused(&mut bot, "autoreply\tmessage\tAway"), own);
     assert!(own.contains("no parameter `message`"), "{own}");
     // The other forms are those of the handler too.

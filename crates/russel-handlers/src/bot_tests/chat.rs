@@ -392,8 +392,8 @@ fn a_channel() {
     let reason = refused(&mut bot, "handler\tcount\tenable");
     assert!(reason.contains("`public`") && reason.contains("`channel`"), "{reason}");
     // It is no type of a parameter.
-    let reason = refused(&mut bot, "handler\tcount\tparam\tadd\tc\tchannel");
-    assert!(reason.contains("`channel` is no type of a parameter"), "{reason}");
+    let reason = refused(&mut bot, "handler\tcount\tparam\tc\ttype\tchannel");
+    assert!(reason.contains("`channel` is no type of a variable"), "{reason}");
 }
 
 #[test]

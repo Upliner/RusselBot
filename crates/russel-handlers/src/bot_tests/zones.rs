@@ -19,8 +19,8 @@ fn on_the_hour(hour: u64) -> String {
     format!(
         "handler tick event timer\n\
          handler tick rate pace 1m\n\
-         handler tick param add h int\n\
-         handler tick param set h {hour}\n\
+         handler tick param h type int\n\
+         handler tick param h set {hour}\n\
          handler tick filter add $ev.time.zone(\"UTC\").hour == $params.h\n\
          handler tick action say tick\n\
          handler tick enable"
@@ -92,11 +92,11 @@ fn a_zone_that_is_none_in_the_startup_script() {
 fn a_list_of_weekdays() {
     let mut bot = in_target("");
     assert_eq!(
-        ok(&mut bot, "list\tworkdays\ttype\tWeekday"),
-        "list workdays: made, of the type Weekday"
+        ok(&mut bot, "global\tworkdays\ttype\tset<Weekday>"),
+        "global workdays: made, of the type set<Weekday>"
     );
-    ok(&mut bot, "list\tworkdays\tadd\tmon");
-    let reason = refused(&mut bot, "list\tworkdays\tadd\tmonday");
+    ok(&mut bot, "global\tworkdays\tadd\tmon");
+    let reason = refused(&mut bot, "global\tworkdays\tadd\tmonday");
     assert!(reason.contains("`monday`") && reason.contains("`Weekday`"), "{reason}");
     for day in ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] {
         assert!(reason.contains(&format!("`{day}`")), "{reason}");

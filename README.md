@@ -75,7 +75,7 @@ verified by unit tests and on the local OpenSim (`docs/test-rig.md`, items
 520 to 541, 2026-12-05). Handlers for the instant messages of scripts and
 of the grid are unit-tested only, since the rig cannot produce those, and
 nothing of the handlers has been tried on Second Life. Handlers for
-[requests](#requests), with the [lists](#lists) and `$friends`, were run
+[requests](#requests), with the lists (now [variables](#variables)) and `$friends`, were run
 there on 2026-12-06 (items 584 to 597): a friend's teleport offer
 accepted and a stranger's left waiting, a script's permissions accepted
 by a list of harmless ones, a friendship offer declined, and the rules
@@ -529,9 +529,10 @@ before the tables (`[xmpp]`) at the end of the file. `startup_file =
   belongs to the argument, so an autoreply text can have several lines.
   Blank lines and lines that start with `#` are skipped.
 * The **setting commands** at the head of the script are carried out
-  before the first login: `perms`, `autoreply`, `handler`, `list`, `xmpp`,
-  and `rlv` other than `rlv cmd`. RLV is then on, the rules, the
-  [lists](#lists) and the [event handlers](#event-handlers) are there, and
+  before the first login: `perms`, `autoreply`, `handler`, `global`,
+  `xmpp`, and `rlv` other than `rlv cmd`. RLV is then on, the rules, the
+  [global variables](#variables) and the [event handlers](#event-handlers)
+  with their parameters are there, and
   the channels of the
   [XMPP gateway](#xmpp-gateway) are as you want them, when the avatar
   arrives. (`xmpp` in a config without an `[xmpp]` table is a config error.) The head ends at the first other command, so put the setting
@@ -561,8 +562,9 @@ before the tables (`[xmpp]`) at the end of the file. `startup_file =
 * The script is checked before the bot contacts any server. An unknown
   command, a wrong number of arguments, an unclosed quote, and a setting
   command at the head that is refused (`perms autoaccept money all`,
-  `handler greet enable` for a handler that has no action, or a `list
-  NAME add` with a value that does not read as the list's type) are
+  `handler greet enable` for a handler that has no action, or a `global
+  NAME add` with a value that does not read as the type of its elements)
+  are
   config errors: the bot names the line and exits with status 2.
 * A command of the rest that is refused when it is due (`sit` on an object
   that is not there) stops the script: the commands after it are not
@@ -672,6 +674,36 @@ The deprecated `persist` takes these forms:
 ### Upgrading
 
 Configs written for earlier versions still load, but these things changed:
+
+* **The `list` command is gone**, and so are `param add` and `param set`:
+  a handler's parameters and the global variables are
+  [variables](#variables) now, made and changed with one set of forms,
+  the name first and the form after it. A startup script that has a
+  `list` line stops there with an error that names the new commands, and
+  one with `param add` or `param set` stops with one that says what to
+  write. Nothing was saved, so nothing is converted; rewrite the script:
+
+  | Before | Now |
+  |---|---|
+  | `handler H param add P TYPE` | `handler H param P type TYPE` |
+  | `handler H param add P` | the same with the type it needs; there is no `any` |
+  | `handler H param set P VALUE...` | `handler H param P set VALUE...` |
+  | `list L type TYPE`, read by one handler | `handler H param L type set<TYPE>` |
+  | `list L type TYPE`, read by several | `global L type set<TYPE>` |
+  | `list L add ...`, `remove ...`, `clear`, `show`, `delete` | the same after `handler H param L` or `global L` |
+  | `list` | `global`, and `handler H param` |
+  | `... in L` | `... in $params.L` or `... in $globals.L` |
+  | a list named with `-` | the name with `_` |
+  | `list accept-tp add "Jane Doe"` | `handler accept-tp param avatars add "Jane Doe"`, or `perms autoaccept tp "Jane Doe"` as before |
+
+  The rules of `perms` keep their entries in sets among the parameters
+  of their handlers (see
+  [The handlers and sets of the rules](#the-handlers-and-sets-of-the-rules)),
+  and **a rule goes with its handler**: `handler accept-tp delete` leaves
+  `tp: none`, where the lists `accept-tp` and `except-tp` used to stay. A
+  parameter nothing reads no longer holds `enable` back, and every form
+  of `param` works on an enabled handler, but `delete` and a `type` that
+  changes the type of a variable an enabled handler reads.
 
 * With `rlv = true`, the restrictions that objects set are obeyed now.
   Earlier versions noted every one of them as not supported; a collar or a
@@ -817,14 +849,13 @@ Configs written for earlier versions still load, but these things changed:
   The lines of a request that waits, of one RLV drops, and of your own
   `perms`, `accept` and `decline` commands keep their text.
 
-* The auto-accept rules are [handlers and lists](#the-handlers-and-lists-of-the-rules)
+* The auto-accept rules are [handlers and lists](#the-handlers-and-sets-of-the-rules)
   now, kept by `perms autoaccept` and `perms revoke` as a short form. A
   config and a startup script load as they are, and `perms status`
   answers as it did; on the first start the log says what the config's
-  rules made (`the config's rule for tp made the list accept-tp, the
-  handler accept-tp`), and `handler list` and `list` show handlers and
-  lists named `accept-...` and `except-...` that you did not make. Those
-  names are taken. The handler written in Rust that held the rules is
+  rules made, and `handler list` shows handlers named `accept-...` that
+  you did not make, whose entries are kept as the first note above says.
+  Those names are taken. The handler written in Rust that held the rules is
   gone, and its lines in the log with it: `autoaccept: <request>:
   accepted` is now `handler accept-tp: acting on request:tp` and
   `handler accept-tp: <request>: accepted`, and a refused `accept` is
@@ -858,17 +889,17 @@ Configs written for earlier versions still load, but these things changed:
   which `accept-script` takes the place of; every `accept-KIND:object`,
   `accept-group:group` and `accept-experience:experience`, which are
   expressions of `accept-KIND` now; and the list `accept-script-kinds`.
-  The lists of entries and of exceptions keep their names. A line of a
-  startup script that names one of the handlers fails with the error for
-  a handler that does not exist, and the script stops there; `list
-  accept-script-kinds add anim` makes a list of that name as for any new
-  name, which no rule reads, so `anim` is not auto-accepted by it:
+  The entries and the exceptions are sets among the parameters of their
+  handler now (see the change above). A line of a startup script that
+  names one of the handlers fails with the error for a handler that does
+  not exist, and the script stops there, as a line that adds to
+  `accept-script-kinds` does:
 
   | Before | Now |
   |---|---|
   | `handler accept-anim rate limit 200`, and the like for the other script permissions | `handler accept-script rate limit 200` |
   | `handler accept-anim:object ...`, `accept-group:group ...`, `accept-experience:experience ...` | the same for `accept-KIND` |
-  | `list accept-script-kinds add anim` | `perms autoaccept anim all` |
+  | `anim` added to `accept-script-kinds` | `perms autoaccept anim all` |
 
   These requests, which waited since the short form came, are accepted
   again as the rules say:
@@ -892,7 +923,8 @@ Configs written for earlier versions still load, but these things changed:
   pointer to `is null`.
 * For the kinds an object can ask for, the entry of an exception that is
   an avatar is `$ev.sender.person is null or $ev.sender.person not in
-  except-KIND` now, in place of `$ev.sender.owner.kind == group or ...`.
+  $params.except_avatars` now (`$params.KIND_except_avatars` in
+  `accept-script`), in place of `$ev.sender.owner.kind == group or ...`.
   **A request from an object whose owner the grid has not confirmed is
   accepted again** beside such an exception, under `all` or when a list
   holds the object, as the rules say and as the bot did before the short
@@ -909,8 +941,8 @@ Configs written for earlier versions still load, but these things changed:
   ```
 
   A handler you wrote to accept them by a list of your own, as this
-  section said before (`handler known filter add $ev.sender in known`),
-  may go.
+  section said before (`known`, whose test was that `$ev.sender` is in
+  that list), may go.
 
 * A handler written in Rust that gives `pay` pays now only when
   `payments.perms` lists `"handler"`, whichever interface set it up; it
@@ -1172,7 +1204,7 @@ target/release/rslbot ctl rlv cmd @versionnum=5     # an RLV command, by hand
 | `rlv cmd COMMAND...` | Carry out RLV commands as if an object had sent them, and print what became of each. Restrictions given this way are held apart from every object's |
 | `autoreply message TEXT...`, `autoreply pause DURATION`, `autoreply refresh`, `on`, `off`, `status` | Answer instant messages by itself. See [Autoreplies](#autoreplies) |
 | `handler list`, `handler NAME ...` | Say what the bot does by itself when something happens: an event, a filter, a pause and an action. See [Event handlers](#event-handlers) |
-| `list`, `list NAME type TYPE`, `list NAME add VALUE...`, `list NAME remove VALUE...`, `list NAME clear`, `show`, `delete` | Keep named lists of values for the filters of handlers to test against. See [Lists](#lists) |
+| `global`, `global NAME type TYPE`, `global NAME set VALUE...`, `global NAME add VALUE...`, `global NAME remove VALUE...`, `global NAME clear`, `show`, `delete` | Keep global variables, a value or a list or set of values, for every handler to read as `$globals.NAME`. See [Variables](#variables) |
 | `xmpp enable CHANNEL...`, `xmpp disable CHANNEL...` | Switch channels of the [XMPP gateway](#xmpp-gateway) on or off: `control`, `local`, `dialogs`, `objects`, `groups`. See [Channels](#channels) |
 | `xmpp objects MODE` | Where the instant messages of objects go on the gateway: `local`, `channel` or `separate` |
 | `xmpp status` | Print whether the gateway is connected, each channel with its state and address, and the address of each group |
@@ -2629,40 +2661,51 @@ the avatar and to take its controls needs `perms autoaccept anim all` and
 request waits, also when its sender is on every list; a request for one
 permission alone is accepted by the list.
 
-#### The handlers and lists of the rules
+#### The handlers and sets of the rules
 
 `perms autoaccept` and `perms revoke` are a short form, as `autoreply` is:
-they keep a kind's rule as an [event handler](#event-handlers) and
-[lists](#lists), which they make the first time a rule needs them, and
-change with what `handler` and `list` commands would do. A kind has one
-handler, with the action `accept $ev`, and the four script permissions
-share one:
+they keep a kind's rule as an [event handler](#event-handlers) and sets
+among its [parameters](#variables), which they make the first time a rule
+needs them, and change with what `handler` commands would do. A kind has
+one handler, with the action `accept $ev`, and the four script
+permissions share one:
 
-| Kind | Handler | Event | Its own entry | The entry on the kind's lists |
+| Kind | Handler | Event | Its own entry | The entry on the kind's sets |
 |---|---|---|---|---|
-| `tp`, `tprequest`, `friend`, `inventory` | `accept-KIND` | `request:KIND` | | `$ev.sender.person in accept-KIND` |
-| `group` | `accept-group` | `request:group` | `$ev.fee == 0` | `$ev.sender.person in accept-group or $ev.group in accept-group-groups` |
-| `experience` | `accept-experience` | `request:experience` | | `$ev.sender.person in accept-experience or $ev.sender in accept-experience-objects or $ev.experience in accept-experience-ids` |
+| `tp`, `tprequest`, `friend`, `inventory` | `accept-KIND` | `request:KIND` | | `$ev.sender.person in $params.avatars` |
+| `group` | `accept-group` | `request:group` | `$ev.fee == 0` | `$ev.sender.person in $params.avatars or $ev.group in $params.groups` |
+| `experience` | `accept-experience` | `request:experience` | | `$ev.sender.person in $params.avatars or $ev.sender in $params.objects or $ev.experience in $params.experiences` |
 | `anim`, `attach`, `controls`, `camera` | `accept-script` | `request:script` | | one for each of the four, see below |
 
-A name goes into the list `accept-KIND`, of the type `Avatar`; a UUID into
-that list and every other list of the kind (`accept-KIND-objects`,
-`accept-group-groups`, `accept-experience-ids`), since the bot does not
-look an entry up to learn what it is. `all` is the handler without its
-entry on the kind's lists. The exceptions are the same lists named
-`except-...`; while one holds something, the handler has an entry that
-the request is `not in` it, and none for a list that holds nothing. For
-the kinds an object can ask for, `inventory`, `experience` and the four
-script permissions, that entry on `except-KIND` lets a request with no
-avatar behind it through, since an avatar on the list matches no such
-request: `$ev.sender.person is null or $ev.sender.person not in
-except-inventory` (see [Tests with is](#tests-with-is)). That is a
-group's object, and an object whose owner the grid has not confirmed.
-`tp`, `tprequest`, `friend` and `group` keep the plain test
-`$ev.sender.person not in except-KIND`: no object asks for those, and an
-invitation whose inviter the bot has not learned has no `person`, so it
-waits beside an exception of `group`, since the rules match an inviter
-by the name the invitation gives.
+A name goes into the parameter `avatars`, a `set<Avatar>`; a UUID into
+that set and every other set of entries of the kind (`objects`, a
+`set<Object>`, `groups`, a `set<Group>`, `experiences`, a
+`set<Experience>`), since the bot does not look an entry up to learn
+what it is. In `accept-script` each permission has sets of its own,
+named with the permission in front: `anim_avatars` and `anim_objects`,
+and so for `attach`, `controls` and `camera`. `all` is the handler
+without its entry on the kind's sets. The exceptions are sets of the
+same handler named with `except_` in front (`except_avatars`,
+`anim_except_objects`); while one holds something, the handler has an
+entry that the request is `not in` it, and none for a set that holds
+nothing. For the kinds an object can ask for, `inventory`, `experience`
+and the four script permissions, that entry on the exceptions of avatars
+lets a request with no avatar behind it through, since an avatar among
+them matches no such request: `$ev.sender.person is null or
+$ev.sender.person not in $params.except_avatars` (see
+[Tests with is](#tests-with-is)). That is a group's object, and an object
+whose owner the grid has not confirmed. `tp`, `tprequest`, `friend` and
+`group` keep the plain test `$ev.sender.person not in
+$params.except_avatars`: no object asks for those, and an invitation
+whose inviter the bot has not learned has no `person`, so it waits beside
+an exception of `group`, since the rules match an inviter by the name
+the invitation gives.
+
+The handler is made with every set its kinds keep entries and
+exceptions in, empty or not, and a rule makes no
+[global](#variables). **A rule goes with its handler**: after `handler
+accept-tp delete`, `perms status` prints `tp: none`, and the next
+`perms autoaccept tp` makes the handler again with only what it names.
 
 `accept-script` reads a request permission by permission. For each of
 the four whose rule is not `all` it has an
@@ -2674,12 +2717,28 @@ anim: Jane Doe is auto-accepted
 $ rslbot ctl handler accept-script show
 handler accept-script: enabled
 event: request:script
-parameters: none
+parameters:
+  anim_avatars (set<Avatar>) = jane doe
+  anim_except_avatars (set<Avatar>): empty
+  anim_objects (set<Object>): empty
+  anim_except_objects (set<Object>): empty
+  attach_avatars (set<Avatar>): empty
+  attach_except_avatars (set<Avatar>): empty
+  attach_objects (set<Object>): empty
+  attach_except_objects (set<Object>): empty
+  controls_avatars (set<Avatar>): empty
+  controls_except_avatars (set<Avatar>): empty
+  controls_objects (set<Object>): empty
+  controls_except_objects (set<Object>): empty
+  camera_avatars (set<Avatar>): empty
+  camera_except_avatars (set<Avatar>): empty
+  camera_objects (set<Object>): empty
+  camera_except_objects (set<Object>): empty
 filter:
-  1. $ev.permissions not contains anim or $ev.sender.person in accept-anim or $ev.sender in accept-anim-objects
-  2. $ev.permissions not contains attach or $ev.granted contains attach or $ev.sender.person in accept-attach or $ev.sender in accept-attach-objects
-  3. $ev.permissions not contains controls or $ev.granted contains controls or $ev.sender.person in accept-controls or $ev.sender in accept-controls-objects
-  4. $ev.permissions not contains camera or $ev.sender.person in accept-camera or $ev.sender in accept-camera-objects
+  1. $ev.permissions not contains anim or $ev.sender.person in $params.anim_avatars or $ev.sender in $params.anim_objects
+  2. $ev.permissions not contains attach or $ev.granted contains attach or $ev.sender.person in $params.attach_avatars or $ev.sender in $params.attach_objects
+  3. $ev.permissions not contains controls or $ev.granted contains controls or $ev.sender.person in $params.controls_avatars or $ev.sender in $params.controls_objects
+  4. $ev.permissions not contains camera or $ev.sender.person in $params.camera_avatars or $ev.sender in $params.camera_objects
 pause: 0, key: none, running: 0
 rate limit: 50 in 1m
 action:
@@ -2690,13 +2749,14 @@ Each expression has three parts, any of which lets the request through
 for that permission:
 
 * `$ev.permissions not contains anim`: the request does not ask for it.
-  So a permission nobody gave a rule, whose lists are empty, keeps out
+  So a permission nobody gave a rule, whose sets are empty, keeps out
   only the requests that ask for it.
 * `$ev.granted contains attach`, for `attach` and `controls` alone: RLV
   grants it, while a collar holds `acceptpermission` (see
   [What the bot does by itself](#what-the-bot-does-by-itself)).
-* `$ev.sender.person in accept-anim or $ev.sender in accept-anim-objects`:
-  the object's owner, or the object itself, is one of the rule's entries.
+* `$ev.sender.person in $params.anim_avatars or $ev.sender in
+  $params.anim_objects`: the object's owner, or the object itself, is one
+  of the rule's entries.
 
 `perms autoaccept anim all` takes entry 1 away, and `perms revoke anim
 all` puts it back. With `anim` from everyone and `controls` from Jane
@@ -2704,7 +2764,7 @@ Doe, her ball's request for both is accepted, and John Roe's waits. An
 exception of a script permission begins the same way, so it keeps its
 sender out of the requests for that permission only:
 `$ev.permissions not contains anim or $ev.sender.person is null or
-$ev.sender.person not in except-anim`.
+$ev.sender.person not in $params.anim_except_avatars`.
 
 ```
 $ rslbot ctl perms autoaccept tp "Jane Doe"
@@ -2712,31 +2772,37 @@ tp: Jane Doe is auto-accepted
 $ rslbot ctl handler accept-tp show
 handler accept-tp: enabled
 event: request:tp
-parameters: none
+parameters:
+  avatars (set<Avatar>) = jane doe
+  except_avatars (set<Avatar>): empty
 filter:
-  1. $ev.sender.person in accept-tp
+  1. $ev.sender.person in $params.avatars
 pause: 0, key: none, running: 0
 rate limit: 50 in 1m
 action:
   accept $ev
-$ rslbot ctl list accept-tp show
-accept-tp	Avatar	1
+$ rslbot ctl handler accept-tp param
+avatars	set<Avatar>	1
+except_avatars	set<Avatar>	0
+$ rslbot ctl handler accept-tp param avatars show
+avatars	set<Avatar>	1
 jane doe
 ```
 
-They are handlers like any other: `handler list` and `list` show them,
-and you can add a test, an expression or a command, give one a pause,
-disable it, or change a list by hand; `perms status` reads the rules back
-off them. The short form adds and removes only the tests and expressions
-that name the kind's own lists (for `accept-script`, those of the
-permission it changes), enables the kind's handler, and makes a handler
-or list again that you deleted. Keep your own lists for your own tests:
-an expression of yours that names `accept-tp` is taken for the short
-form's own, and replaced. The names that start with `accept-` and `except-` are
-taken: a list of yours of such a name and another type makes the `perms`
-command fail with an error naming the list and both types, a handler of
-yours that cannot take the rule's tests makes it fail with the error
-`handler NAME enable` gives, and either changes nothing.
+They are handlers like any other: `handler list` shows them, and you can
+add a test, an expression or a command, give one a pause, disable it, or
+change a set by hand (`handler accept-tp param avatars add "John Roe"`);
+`perms status` reads the rules back off them. The short form adds and
+removes only the tests and expressions that name the kind's own sets
+(for `accept-script`, those of the permission it changes), enables the
+kind's handler, and makes a handler or a parameter again that you
+deleted. Keep your own sets for your own tests: an expression of yours
+that names `$params.avatars` in `accept-tp` is taken for the short
+form's own, and replaced. The names of those parameters are taken: a
+parameter of yours of such a name and another type makes the `perms`
+command fail with an error naming the parameter and both types, a
+handler of yours that cannot take the rule's tests makes it fail with
+the error `handler NAME enable` gives, and either changes nothing.
 
 Every request first takes its place among the
 [requests that wait](#requests-that-wait), with a number; the handlers
@@ -3069,8 +3135,8 @@ names an event, a filter, a pause and an action, and is set up with
 ```toml
 startup = '''
 handler greet event im:avatar
-handler greet param add message string
-handler greet param set message Hello! Jane Doe looks after this bot.
+handler greet param message type string
+handler greet param message set Hello! Jane Doe looks after this bot.
 handler greet filter add $ev.offline == false
 handler greet filter add $ev.sender != jane.doe
 handler greet pause period 2h
@@ -3087,10 +3153,11 @@ instant message, once in two hours for each avatar.
 |---|---|
 | `handler NAME event EVENT` | Makes the handler `NAME`, disabled, when there is none, and sets the event it is for |
 | `handler NAME action COMMAND...` | Sets what it does: one command, or several, see [Actions](#actions) |
-| `handler NAME param add PARAM [TYPE]` | Gives it a parameter. `TYPE` is `string`, `int`, `float`, `bool`, `duration`, `uuid`, `amount`, or `any` when it is left out |
-| `handler NAME param set PARAM VALUE...` | Sets the parameter's value: the words joined with single spaces, read as its type |
+| `handler NAME param PARAM type TYPE` | Gives it the parameter `PARAM`, a [variable](#variables) of the type `TYPE`, which it reads as `$params.PARAM` |
+| `handler NAME param PARAM set VALUE...`, `add VALUE...`, `remove VALUE...`, `clear`, `show`, `delete` | Sets, changes, shows or deletes the parameter, as `global` does a global; see [Variables](#variables) |
+| `handler NAME param` | Lists its parameters: a line for each with its name, its type, and its value or how many elements it holds |
 | `handler NAME filter add LEFT == RIGHT`, `handler NAME filter add LEFT != RIGHT` | Adds a test; see [Filters](#filters) |
-| `handler NAME filter add LEFT in LIST`, `handler NAME filter add LEFT not in LIST` | Adds a test against a [list](#lists); see [Membership tests](#membership-tests) |
+| `handler NAME filter add LEFT in LIST`, `handler NAME filter add LEFT not in LIST` | Adds a test against a list or a set, `$params.NAME` or `$globals.NAME` (see [Variables](#variables)), or a list the bot keeps; see [Membership tests](#membership-tests) |
 | `handler NAME filter add LEFT < RIGHT`, and likewise with `<=`, `>` and `>=` | Adds a test that compares two numbers; see [Comparisons](#comparisons) |
 | `handler NAME filter add LEFT contains RIGHT`, and likewise with `starts` and `ends`, each alone or after `not` | Adds a test on a text; see [Tests on text](#tests-on-text). With a list of values on the left, `contains` and `not contains` test its values; see [One of a list's values](#one-of-a-lists-values) |
 | `handler NAME filter add LEFT is null`, `LEFT is empty`, `LEFT is TYPE`, and each with `is not` | Adds a test for an absent value, for an empty text or list, or for the sort of a value; see [Tests with is](#tests-with-is) |
@@ -3109,18 +3176,21 @@ instant message, once in two hours for each avatar.
 
 A name is 1 to 32 letters, digits, `_` and `-`, and not `list`.
 
-`event`, `action`, `param add`, `filter`, `pause key` and `pause on`
-change a disabled handler only: `handler greet disable` first. Events
-arrive between two commands, and a handler whose filter has just been
-cleared would act on everyone. `param set`, `pause period`, `rate period`,
-`rate limit` and `rate pace` work on an enabled handler and apply at once. `enable`
+`event`, `action`, `filter`, `pause key` and `pause on` change a
+disabled handler only: `handler greet disable` first. Events arrive
+between two commands, and a handler whose filter has just been cleared
+would act on everyone. `param`, `pause period`, `rate period`, `rate
+limit` and `rate pace` work on an enabled handler and apply at once, but
+for `param PARAM delete` and a `param PARAM type` that changes the type
+of a parameter the handler reads (see [Variables](#variables)). `enable`
 checks what can be checked without an event: that there is an action,
-that every parameter has a value, that a handler for `timer` has a pace,
-that every field named exists, that
-every value has the type its place asks for, and that every list a test
-names exists and has a type. What does not fit is named,
-and the handler stays disabled. In the startup script that is a config
-error, as with every setting command.
+that every parameter and global it reads exists and, where it is no list
+or set, has a value, that a handler for `timer` has a pace, that every
+field named exists, and that every value has the type its place asks
+for, a list or a set on the right of `in` among them. A parameter it does
+not read is asked nothing. What does not fit is named, and the handler
+stays disabled. In the startup script that is a config error, as with
+every setting command.
 
 `handler` commands work whether or not the avatar is connected, no RLV
 restriction refuses them, and they do not use up an
@@ -3254,8 +3324,15 @@ otherwise, so `$ev.sender.Avatar.uuid` is the UUID of an avatar only.
 #### Values
 
 In a test, a pause key and an action, an argument that is `$ev`,
-`$ev.FIELD`, `$params.PARAM`, `$me` or `$me.FIELD` stands for a value. Any
-other word that starts with `$` and a letter is refused. `$friends`,
+`$ev.FIELD`, `$params.PARAM`, `$globals.NAME`, `$me` or `$me.FIELD`
+stands for a value. `$params.PARAM` is a parameter of the handler itself
+and `$globals.NAME` a global variable (see [Variables](#variables)); a
+global is always written out so, and a parameter and a global of one
+name are two variables. Nothing follows either but `lower()`, and one
+that is a list or a set stands on the right of `in` and `not in` and on
+the left of `in`, `contains` and `is empty`, and is no value for a
+command or a pause key. Any other word that starts with `$` and a letter
+is refused. `$friends`,
 `$groups` and `$nearby.avatars` are no values but lists the bot keeps:
 they stand on the right of `in` and `not in` and nowhere else, so
 `im $friends hello` is refused. `$friends.ready()`, `$groups.ready()` and
@@ -3264,7 +3341,8 @@ bot keeps](#lists-the-bot-keeps)).
 
 A value that is a `string` takes `lower()`, which gives the text with
 every letter in lower case: `$ev.text.lower()`,
-`$ev.sender.display_name.lower()`, `$params.word.lower()`. It stands
+`$ev.sender.display_name.lower()`, `$params.word.lower()`,
+`$globals.word.lower()`. It stands
 wherever a value does, and nothing follows it.
 
 A value that is a `time` takes `zone(ZONE)`, which gives that moment as
@@ -3275,7 +3353,7 @@ hour by the time of Second Life. A `localtime` has `year`, `month` (1 to
 each an `int`, and `weekday`, a `Weekday`: `mon`, `tue`, `wed`, `thu`,
 `fri`, `sat` or `sun`. See [The time of day](#the-time-of-day). `enable` refuses it after
 any other type, an `Avatar`, a number, a list of values or a parameter
-without a type among them: `` `$ev.sender.lower()`: `lower()` gives a text
+of such a type among them: `` `$ev.sender.lower()`: `lower()` gives a text
 in lower case, and `sender` is an `Avatar`, not a `string` ``. See [Tests on
 text](#tests-on-text).
 
@@ -3291,8 +3369,11 @@ its place takes. `im` takes an `Avatar` and then text:
 an `Avatar`, and so is `im $ev.sender hello` in a handler for `im`, whose
 sender may be an object. In a handler for `im:avatar` the sender is an
 `Avatar`, and `$ev.sender.person` and `$ev.sender.Avatar` are avatars
-under every event. A parameter added without a type is `any` and fits no
-place that asks for a type.
+under every event. A parameter or a global has its type from the start,
+and fits where that type does: one of the type `Avatar` goes to `im`,
+handed on by its UUID or, kept by name, as that name, and one of the
+type `Vector` is a position for `tp`. A parameter that does not exist is
+refused by `enable`, naming `handler NAME param PARAM type`.
 
 `$me` is the bot's own avatar, an `Avatar` like any other: `$me.uuid` is
 the UUID the login gave, `$me.name` the name the bot logs in with, as the
@@ -3404,7 +3485,7 @@ may find the value ready, as the bot keeps what the grid told it.
 **A filter waits for its lookups.** Its entries are read in their order,
 and the parts of an expression from left to right, and no further than
 the outcome is known, so a lookup behind a test that no longer matters is
-not made: `$ev.sender in boxes or $ev.sender.person in trusted` asks
+not made: `$ev.sender in $params.boxes or $ev.sender.person in $params.trusted` asks
 nothing for an object in `boxes`. An avatar compared with one written by
 name, on the right of `==` and `!=` or in a list that holds one by name,
 has its `name` looked up where no element was equal by UUID. A handler's
@@ -3507,7 +3588,7 @@ handler high filter add $me.state.position.z > 100
 * The two sides have one type. An `int` is not compared with an `amount`:
   a parameter that is to stand beside `$ev.fee` has the type `amount`. A
   `channel` is written in digits, with `-` in front of a negative one, and
-  is no type of a parameter: a test writes the number out, as in
+  is no type of a variable: a test writes the number out, as in
   `$ev.channel > 0`.
 * A `float` is a number that may have a fraction, such as a coordinate of
   `$me.state.position`. It is written in digits, with `-` in front of a
@@ -3533,8 +3614,8 @@ L$100 to join, and leaves the others waiting:
 ```toml
 startup = '''
 handler club event request:group
-handler club param add limit amount
-handler club param set limit 100
+handler club param limit type amount
+handler club param limit set 100
 handler club filter add $ev.fee > $params.limit
 handler club action decline $ev
 handler club enable
@@ -3576,12 +3657,12 @@ sender beside it:
 
 ```toml
 startup = '''
-# Those who may ask.
-list trusted type Avatar
-list trusted add "Jane Doe"
 handler help event im:avatar
+# Those who may ask.
+handler help param trusted type set<Avatar>
+handler help param trusted add "Jane Doe"
 handler help filter add $ev.text starts "!help"
-handler help filter add $ev.sender in trusted
+handler help filter add $ev.sender in $params.trusted
 handler help action im $ev.sender Commands: !help
 handler help enable
 '''
@@ -3674,8 +3755,8 @@ handler home filter add $me.state.sitting == none
 handler home action im $ev.sender $me.state.region
 handler home enable
 handler high event im:avatar
-handler high param add floor float
-handler high param set floor 100
+handler high param floor type float
+handler high param floor set 100
 handler high filter add $me.state.position.z > $params.floor
 handler high action im $ev.sender above the floor
 handler high enable
@@ -3725,17 +3806,19 @@ Lagoon`, and `high` answers only above a height of 100 metres.
 
 #### Membership tests
 
-`in` and `not in` test a value against a list: one you made with
-[`list`](#lists), written by its name, or one of the three the bot keeps
-itself, `$friends` (the avatar's friends), `$groups` (the groups the
-avatar is in) and `$nearby.avatars` (the other avatars in the avatar's
-region).
+`in` and `not in` test a value against a list or a set: a
+[variable](#variables) that is one, a parameter of the handler written
+`$params.NAME` or a global written `$globals.NAME`, or one of the three
+lists the bot keeps itself, `$friends` (the avatar's friends), `$groups`
+(the groups the avatar is in) and `$nearby.avatars` (the other avatars in
+the avatar's region). A bare name is refused there, naming both ways to
+write it.
 
 ```
-handler tp filter add $ev.sender in trusted
-handler tp filter add $ev.sender not in banned
-handler scripts filter add $ev.sender.person in trusted
-handler scripts filter add $ev.permissions in harmless
+handler tp filter add $ev.sender in $params.trusted
+handler tp filter add $ev.sender not in $globals.banned
+handler scripts filter add $ev.sender.person in $params.trusted
+handler scripts filter add $ev.permissions in $params.harmless
 handler tp filter add $ev.sender in $friends
 handler deeded filter add $ev.sender.owner in $groups
 handler clubs filter add $ev.group not in $groups
@@ -3743,34 +3826,36 @@ handler here filter add $ev.sender in $nearby.avatars
 ```
 
 A list is read as it is, so one that a text in lower case is tested
-against is kept in lower case. Where the list `words`, of the type
-`string`, holds `help`, this test holds for `HELP`:
+against is kept in lower case. Where the parameter `words`, of the type
+`set<string>`, holds `help`, this test holds for `HELP`:
 
 ```
-handler help filter add $ev.text.lower() in words
+handler help filter add $ev.text.lower() in $params.words
 ```
 
 | Left | Right | `in` holds when | `not in` holds when |
 |---|---|---|---|
-| A value of the list's type: an `Avatar` for a list of the type `Avatar`, for `$friends` and for `$nearby.avatars`, a `Group` for `$groups`, `$ev.kind` for a list of `RequestKind` | The list | The value equals one of its elements | It equals none of them |
+| A value of the type of the list's elements: an `Avatar` for a `set<Avatar>`, for `$friends` and for `$nearby.avatars`, a `Group` for `$groups`, `$ev.kind` for a `set<RequestKind>` | The list | The value equals one of its elements | It equals none of them |
 | A value that is one of several types, the list's type among them: a `Sender` (`$ev.sender` in a handler for `request`) or the owner of an object (`$ev.sender.owner`) | The list | The value is of the list's type and equals an element | It equals none: an object is in no list of avatars |
-| A list of values: `$ev.kinds`, `$ev.permissions`, `$ev.granted` | A list of the type `RequestKind` | Every one of them is in the list | None of them is in the list |
+| A list of values: `$ev.kinds`, `$ev.permissions`, `$ev.granted`, or a variable that is a list or a set | A list or a set of its type, such as a `set<RequestKind>` | Every one of them is in the list | None of them is in the list |
 
 * Membership is the equality of `==`: nothing stands for anything else.
-  `$ev.sender in trusted` is the avatar itself and no object of it;
-  `$ev.sender.person in trusted` is the avatar and everything it owns.
+  `$ev.sender in $params.trusted` is the avatar itself and no object of
+  it; `$ev.sender.person in $params.trusted` is the avatar and everything
+  it owns.
 * With a list of values on the left, `not in` is not the opposite of `in`:
   for a script that asks to animate the avatar and to attach, neither
-  `$ev.permissions in dangerous` nor `$ev.permissions not in dangerous`
-  holds when `dangerous` lists `attach`. A list that holds no value, such
+  `$ev.permissions in $params.dangerous` nor `$ev.permissions not in
+  $params.dangerous` holds when `dangerous` holds `attach`. A list that holds no value, such
   as `$ev.granted` while RLV is off, passes both.
-* `enable` refuses a test whose list does not exist, whose list has the
-  type `any`, or whose left side is of another type than the list. A list
-  of values is read by these two operators and by `contains` and `not
-  contains` only: `$ev.kinds == anim` is refused.
+* `enable` refuses a test whose variable does not exist, whose variable
+  is neither a list nor a set, or whose left side is of another type than
+  its elements. A list of values is read by these two operators, by
+  `contains` and `not contains` and by `is empty` only: `$ev.kinds ==
+  anim` is refused.
 * `$friends`, `$groups` and `$nearby.avatars` are compared by UUID, and
-  read as they are when the test is read. `list` commands cannot make,
-  change or show them.
+  read as they are when the test is read. `global` and `param` cannot
+  make, change or show them.
 
 A membership test may be undecided, and then it does not hold, whether it
 says `in` or `not in`; the handler does not act and nothing is logged but
@@ -3788,10 +3873,10 @@ the line of a lookup that failed:
   keeps](#lists-the-bot-keeps)).
 * The list holds an avatar by name, the left side equals no element, and
   the lookup of the name of the avatar on the left has failed. With
-  `John Roe` on the list `banned`,
+  `John Roe` in the parameter `banned` of `others`,
 
   ```
-  handler others filter add $ev.sender.person not in banned
+  handler others filter add $ev.sender.person not in $params.banned
   ```
 
   waits for the name of the owner of an object that the bot knows by UUID
@@ -3832,7 +3917,7 @@ acts on an invitation that the grid delivers at a login, before it has
 listed the avatar's groups, once the list has come and the group is not
 in it. Its later events wait behind it, as behind any lookup; no other
 handler's do. A test whose left side is absent waits for nothing, and
-neither does one an expression no longer needs: `$ev.group in clubs or
+neither does one an expression no longer needs: `$ev.group in $params.clubs or
 $ev.group in $groups` asks nothing for a group in `clubs`. A test on a
 list that is ready is decided as the event arrives.
 
@@ -3947,8 +4032,8 @@ handler scripts filter add $ev.permissions contains attach
   a text box.
 * `starts` and `ends` take no list: `$ev.buttons starts Yes` is refused.
 
-Beside `in` on a list of values: `$ev.permissions in harmless` asks that
-every permission asked for is in the list `harmless`, and
+Beside `in` on a list of values: `$ev.permissions in $params.harmless` asks that
+every permission asked for is in the set `harmless`, and
 `$ev.permissions contains attach` that one of them is `attach`.
 
 #### Tests with is
@@ -4010,14 +4095,16 @@ waited for as `is null` waits for it.
 * `enable` asks for a `string` or a list of values on the left, and
   refuses any other type, naming it: `$ev.sender is empty` and `$ev.fee
   is empty` are refused with a reason that ends in "`is empty` asks about
-  a text or a list". A parameter needs the type `string`.
+  a text or a list". A parameter or a global needs the type `string`, or
+  is a list or a set: `$params.trusted is empty` holds while the set
+  `trusted` holds nothing.
 * `empty` means this after `is` and `is not` only. After any other
   operator it is the word it is: `$ev.text == empty` holds for the
   message `empty`, and not for a message with no text.
   `$ev.buttons == empty` is refused, naming the tests a list of values
   takes, `is empty` among them.
-* A list you made is no value here either: `trusted is empty` is
-  refused, naming `trusted`.
+* A bare name is no value here either: `trusted is empty` is refused,
+  naming `trusted`; write `$params.trusted` or `$globals.trusted`.
 
 **A list the bot keeps on the left.** `$friends`, `$groups` and
 `$nearby.avatars` stand before `is empty` and `is not empty`, alone or
@@ -4083,10 +4170,10 @@ through on purpose, and keeps out what John Roe owns:
 
 ```toml
 startup = '''
-list banned type Avatar
-list banned add "John Roe"
 handler seen event request:inventory
-handler seen filter expression $ev.sender.person is null or $ev.sender.person not in banned
+handler seen param banned type set<Avatar>
+handler seen param banned add "John Roe"
+handler seen filter expression $ev.sender.person is null or $ev.sender.person not in $params.banned
 handler seen action im jane.doe seen
 handler seen enable
 '''
@@ -4113,7 +4200,7 @@ The tests of a filter all have to hold. Where one of several will do,
 ```
 handler scripts event request:script
 handler scripts filter add $ev.kind == anim
-handler scripts filter expression $ev.sender in balls or $ev.sender.person in trusted
+handler scripts filter expression $ev.sender in $params.balls or $ev.sender.person in $params.trusted
 handler scripts action accept $ev
 handler scripts enable
 ```
@@ -4125,7 +4212,7 @@ handler scripts enable
 ```
 filter:
   1. $ev.kind == anim
-  2. $ev.sender in balls or $ev.sender.person in trusted
+  2. $ev.sender in $params.balls or $ev.sender.person in $params.trusted
 ```
 
 and `filter remove 2` takes the expression away as a whole.
@@ -4135,10 +4222,10 @@ and `filter remove 2` takes the expression away as a whole.
   not have, a list that does not exist or a type that does not fit is
   refused, with the number of the entry and the test. A list an
   expression names cannot be deleted while the handler is enabled.
-* `and` binds before `or`: `$ev.fee == 0 and $ev.sender in trusted or
-  $ev.group in clubs` holds for every invitation into a group in `clubs`,
+* `and` binds before `or`: `$ev.fee == 0 and $ev.sender in $params.trusted or
+  $ev.group in $params.clubs` holds for every invitation into a group in `clubs`,
   whatever it costs. `( ` and ` )` put a part together: `$ev.fee == 0 and
-  ( $ev.sender in trusted or $ev.group in clubs )` holds only for one that
+  ( $ev.sender in $params.trusted or $ev.group in $params.clubs )` holds only for one that
   costs nothing.
 * **A bracket is a word of its own**, with a space on each side:
   `($ev.sender` is refused. A text with a bracket at its edge is compared
@@ -4150,13 +4237,13 @@ and `filter remove 2` takes the expression away as a whole.
   `$ev.text == or or $ev.text == and` holds for the messages `or` and
   `and`.
 * **A test on an absent value does not hold in an expression either.** It
-  leaves the outcome to the other parts: `$ev.sender in balls or
-  $ev.sender.person in trusted` holds for an object in `balls` that a
-  group owns, which has no person, and `$ev.sender.person in trusted or
-  $ev.sender.person not in banned` holds for no such object. A list the
+  leaves the outcome to the other parts: `$ev.sender in $params.balls or
+  $ev.sender.person in $params.trusted` holds for an object in `balls` that a
+  group owns, which has no person, and `$ev.sender.person in $params.trusted or
+  $ev.sender.person not in $params.banned` holds for no such object. A list the
   bot keeps that is read with `quick()` while it is not ready is the
   same: before the grid has listed the avatar's groups, `$ev.group in
-  $groups.quick() or $ev.group in clubs` holds for an invitation into a
+  $groups.quick() or $ev.group in $params.clubs` holds for an invitation into a
   group in `clubs`.
 * A test with `is not` has four words, as one with `not in` has:
   `$ev.sender is not Avatar and $ev.sender.owner is not null` is two
@@ -4168,7 +4255,7 @@ and `filter remove 2` takes the expression away as a whole.
 turns it about. `!` may be written for it:
 
 ```
-handler scripts filter expression not ( $ev.sender in balls or $ev.sender.person in trusted )
+handler scripts filter expression not ( $ev.sender in $params.balls or $ev.sender.person in $params.trusted )
 ```
 
 accepts a request from an object that is not in `balls` and whose owner
@@ -4176,21 +4263,21 @@ is not in `trusted`. `show` gives the word `not` wherever either was
 written: after
 
 ```
-handler scripts filter expression ! ( $ev.sender in balls || $ev.sender.person in trusted ) && ! $ev.kind == anim
+handler scripts filter expression ! ( $ev.sender in $params.balls || $ev.sender.person in $params.trusted ) && ! $ev.kind == anim
 ```
 
 it gives the entry as
 
 ```
-not ( $ev.sender in balls or $ev.sender.person in trusted ) and not $ev.kind == anim
+not ( $ev.sender in $params.balls or $ev.sender.person in $params.trusted ) and not $ev.kind == anim
 ```
 
 * **`not` takes the one test or the one bracket after it**, and so binds
-  before `and`: `not $ev.kind == anim and $ev.sender in balls` is
-  `( not $ev.kind == anim ) and $ev.sender in balls`. Put a bracket where
+  before `and`: `not $ev.kind == anim and $ev.sender in $params.balls` is
+  `( not $ev.kind == anim ) and $ev.sender in $params.balls`. Put a bracket where
   more is meant.
-* `not $ev.sender not in balls` is `not` over the test of four words
-  `$ev.sender not in balls`; `not not` is read as written.
+* `not $ev.sender not in $params.balls` is `not` over the test of four words
+  `$ev.sender not in $params.balls`; `not not` is read as written.
 * `!` is a word of its own, with a space after it: `!(` and `!$ev.kind`
   are refused, naming the word. On the right of an operator `not` and
   `!` are values as any word: `$ev.text == not or $ev.text == !` holds
@@ -4199,7 +4286,7 @@ not ( $ev.sender in balls or $ev.sender.person in trusted ) and not $ev.kind == 
   `... and not` and `not or ...` are refused with "a test or a `(` is
   expected after `not`".
 * `filter add` takes one test and no `not` before it: `handler scripts
-  filter add not $ev.sender in balls` is refused, naming `handler scripts
+  filter add not $ev.sender in $params.balls` is refused, naming `handler scripts
   filter expression`. The forms an operator has of its own, `not in`,
   `not contains`, `not starts`, `not ends` and `is not`, are as they were.
 
@@ -4218,21 +4305,21 @@ what the test alone would have kept out:
 
 Over a test on one value, `not` so holds where the operator's own form
 holds: `not ( $ev.text starts "!" )` is `$ev.text not starts "!"`.
-**`not ( $ev.sender.person in banned )` keeps out an object with no
+**`not ( $ev.sender.person in $params.banned )` keeps out an object with no
 avatar behind it**, such as one a group owns, as `$ev.sender.person not
-in banned` does. To let it through, say so:
+in $params.banned` does. To let it through, say so:
 
 ```
-handler scripts filter expression $ev.sender.person is null or not ( $ev.sender.person in banned )
+handler scripts filter expression $ev.sender.person is null or not ( $ev.sender.person in $params.banned )
 ```
 
 Over a list of values `not` says what no operator says.
-`$ev.permissions in dangerous` holds where every permission asked for is
-in `dangerous`, and `$ev.permissions not in dangerous` where none is;
+`$ev.permissions in $params.dangerous` holds where every permission asked for is
+in `dangerous`, and `$ev.permissions not in $params.dangerous` where none is;
 for a request with one of each, both are decided and neither holds. So
 
 ```
-handler scripts filter expression not ( $ev.permissions not in dangerous )
+handler scripts filter expression not ( $ev.permissions not in $params.dangerous )
 ```
 
 holds where one of them is listed: with `attach` in `dangerous`, for a
@@ -4241,41 +4328,57 @@ alone.
 
 Expressions are read from left to right, and a part that cannot change
 the outcome is not read, so it makes no lookup: `not ( $ev.sender in
-boxes or $ev.sender.person in banned )` asks nothing about the owner of
+boxes or $ev.sender.person in $params.banned )` asks nothing about the owner of
 an object in `boxes`.
 
-#### Lists
+#### Variables
 
-A list holds values for `in` and `not in` to test against: the avatars a
-handler trusts, the permissions it grants.
+A variable has a name, a type and a value: a text a handler sends, the
+avatars it trusts, a place it goes to. A handler's own are its
+**parameters**, which it reads as `$params.NAME` and which go with it
+when it is deleted; the **globals** are every handler's to read, as
+`$globals.NAME`. Both are made and changed with the same forms, the name
+first and the form after it:
 
 ```
-list trusted type Avatar
-list trusted add "Jane Doe" 11111111-2222-3333-4444-555555555555
-list harmless type RequestKind
-list harmless add anim controls
-list trusted remove jane.doe
-list trusted show
-list
-list trusted clear
-list trusted delete
+global trusted type set<Avatar>
+global trusted add "Jane Doe" 11111111-2222-3333-4444-555555555555
+handler scripts event request:script
+handler scripts param harmless type set<RequestKind>
+handler scripts param harmless add anim controls
+global trusted remove jane.doe
+global trusted show
+global
+handler scripts param
+global greeting type string
+global greeting set Hello there
+global trusted clear
+global trusted delete
 ```
 
-| Form | Does |
+| Form, after `global NAME` or `handler HANDLER param NAME` | Does |
 |---|---|
-| `list NAME type TYPE` | Makes the list `NAME` when there is none, and says what it holds |
-| `list NAME add VALUE...` | Adds the values the list does not hold yet, in the order given, and makes the list when there is none. Says how many were added and how many the list holds |
-| `list NAME remove VALUE...` | Removes the values, and says how many. A value the list does not hold is no error |
-| `list NAME clear` | Removes every value and keeps the list and its type |
-| `list NAME show` | Prints the list's name, type and number of values, separated by tabs, and then its values, one on a line, in the order they were added |
-| `list NAME delete` | Removes the list |
-| `list` | Prints a line for each list, in the order they were made: name, type, number of values |
+| `type TYPE` | Makes the variable, of the type `TYPE`, with no value; on one there is, changes the type while it holds nothing |
+| `set VALUE...` | Gives it a value: the words joined with single spaces and read as its type; for a list or a set, the words as its elements, in place of those it held |
+| `add VALUE...` | Adds the values to a list or a set, in the order given; a set drops one it holds. Says how many were added and how many it holds |
+| `remove VALUE...` | Takes out of a list or a set every element written as one of the values, and says how many. A value it does not hold is no error |
+| `clear` | Takes out every element of a list or a set, and keeps it and its type |
+| `show` | Prints its name, type and value, or the number of elements and then the elements, one on a line; separated by tabs |
+| `delete` | Removes it |
 
-A name is 1 to 32 letters, digits, `_` and `-`. A name with `$` is the
-bot's.
+`global` alone prints a line for each global, and `handler NAME param`
+one for each parameter of the handler, in the order they were made: the
+name, the type, and the value or how many elements it holds. A name is 1
+to 32 letters, digits and `_`; the word of a form is no name, so
+`handler greet param set message Away`, the order `param` had before, is
+refused, saying to write `handler greet param message set Away`. Every
+form but `type` needs the variable to exist, and the error names the
+`type` that makes it.
 
 | `TYPE` | A value is written as |
 |---|---|
+| `string` | Any words; a list or a set of them takes each word as an element |
+| `int`, `float`, `bool`, `uuid`, `duration`, `amount` | As on the right of `==`; an `amount` is a sum of L$ in digits |
 | `Avatar` | A UUID, or a name: `"Jane Doe"`, `jane.doe`, one word for the last name `Resident` |
 | `Object`, `Group`, `Experience` | A UUID |
 | `RequestKind` | `tp`, `tprequest`, `friend`, `inventory`, `group`, `anim`, `attach`, `controls`, `camera`, `experience` or `multiple` |
@@ -4285,33 +4388,42 @@ bot's.
 | `PlacementMode`, `HeldSit` | `holding`, `manual`; `object`, `ground`, `stand`, `unchanged` |
 | `Weekday` | `mon`, `tue`, `wed`, `thu`, `fri`, `sat`, `sun` |
 | `EntityKind`, `SentBy` | `avatar`, `object`, `group`, `system`; `operator`, `handler`, `rlv`, `bot` |
-| `string`, `int`, `bool`, `uuid`, `duration`, `amount` | As on the right of `==`; an `amount` is a sum of L$ in digits |
-| `any` | Any word, kept as text. A new list has this type until `type` sets one, and no test takes such a list |
+| `Vector` | A position: three numbers, metres east, north and up, each written as a `float` is: `set 128 128 25.5` |
+| `list<T>`, `set<T>` | With `T` any type above but `Vector`: values of `T`, one word each. A `list<T>` keeps a value as often as it is added; a `set<T>` holds each once |
 
-A `float` is no type of a list: two of them are compared exactly, so a
-list of heights would rarely hold the one an event carries. Nor are a
-`Vector`, an `AvatarState`, a `Location` and a `localtime`, which have no
-written form.
+A shell takes `<` and `>` for its own, so `rslbot ctl` needs the type in
+quotes: `rslbot ctl global trusted type 'set<Avatar>'`. A startup script
+takes it as it is. A `time`, a `Location` and a `localtime` are no type
+of a variable, and there is no `any`: a variable has its type from the
+start.
 
-* A value is read as the list's type when it is added. When one of them
-  does not read, `add` is refused and adds none.
-* The type changes only while the list is empty: `list trusted clear`
-  first.
-* An avatar added by name is kept as that name and is not looked up on the
-  grid, so `list` commands work before the first login, and a misspelt
-  name matches nobody. It is compared with the name an event carries, as a
-  name on the right of `==` is. An avatar by name and the same avatar by
-  UUID are two elements, and `remove` takes the one written the same.
-* `add`, `remove` and `clear` work at any time, and a filter reads the
-  list as it is when an event arrives. `delete`, and a `type` that would
-  change the type, are refused while an enabled handler has a test on the
-  list: `handler NAME disable` first.
-* `list` commands work whether or not the avatar is connected, no RLV
-  restriction refuses them, and they do not use up an
+* A value is read as the variable's type when it is given. When one of
+  them does not read, `set` and `add` are refused and change nothing.
+* The type changes only while the variable holds nothing: a list or a
+  set after `clear`, any other after `delete` and `type`.
+* An avatar given by name is kept as that name and is not looked up on
+  the grid, so these commands work before the first login, and a
+  misspelt name matches nobody. It is compared with the name an event
+  carries, as a name on the right of `==` is, and goes to a command as
+  that name. An avatar by name and the same avatar by UUID are two
+  values, and `remove` takes the one written the same. Such a variable is
+  no pause key, and no value of `pause start`.
+* A list and a set are read alike by `in`, `not in`, `contains` and `is
+  empty` (see [Membership tests](#membership-tests)); a `list<T>` that
+  holds a value twice holds it.
+* `set`, `add`, `remove` and `clear` work at any time, and a handler
+  reads the variable as it is when an event arrives, or, in an action,
+  when the command is carried out. `delete`, and a `type` that would
+  change the type, are refused while an enabled handler reads the
+  variable, naming the handler: `handler NAME disable` first. A global
+  that no enabled handler reads, and a parameter its own handler does not
+  read, are free.
+* `global` and `param` commands work whether or not the avatar is
+  connected, no RLV restriction refuses them, and they do not use up an
   [override](#override). Every change is written to the log.
-* No list is saved. A restarted bot has the lists its
-  [startup script](#startup-script) makes, where `list` commands are
-  setting commands and run before the first login.
+* No variable is saved. A restarted bot has the variables its
+  [startup script](#startup-script) makes, where `global` and `handler`
+  commands are setting commands and run before the first login.
 
 #### Pauses
 
@@ -4369,7 +4481,7 @@ Every handler has a rate limit, 50 firings in `1m` unless `rate limit`
 and `rate period` set another. A firing counts when its action starts;
 what the filter or a pause turns away does not count. The firing that
 would be one too many is not carried out: the handler is disabled
-instead, the log says so, and `show` and `list` say `disabled by its rate
+instead, the log says so, and `show` and `handler list` say `disabled by its rate
 limit`. It stays so until `enable`, which starts the count again. A
 dependent handler has a limit of its own and is disabled alone.
 
@@ -4424,7 +4536,7 @@ An action may use:
 | `sleep DURATION` | Lets the time pass before the next command: written out, `3s` or `1h30m`, or a value of the type `duration`, such as `$params.delay`. See [Sleep and spawn in an action](#sleep-and-spawn-in-an-action) |
 
 Every other command is refused when the action is set, `prices`,
-`payees` and `dialog list` among them, and so are `persist`, `list`,
+`payees` and `dialog list` among them, and so are `persist`, `global`,
 the forms of `group` that join, leave or activate, and the commands that
 only answer with text, such as `inventory`, `scan` and `status`: an
 action cannot read an answer. A handler for a `sent` event may use none of `im`,
@@ -4449,16 +4561,11 @@ where it moves the avatar, see [Movement in an action](#movement-in-an-action).
 A `request` event fires when a [request](#permission-requests) has begun
 to wait: once for each request, after the bot has learned who is behind
 it. The handlers are handed it in the order they were made, the
-[handlers of the `perms` rules](#the-handlers-and-lists-of-the-rules)
+[handlers of the `perms` rules](#the-handlers-and-sets-of-the-rules)
 among them. A handler for one can answer it:
 
 ```toml
 startup = '''
-list trusted type Avatar
-list trusted add "Jane Doe"
-list harmless type RequestKind
-list harmless add anim controls
-
 # Teleport offers of friends.
 handler tp event request:tp
 handler tp filter add $ev.sender in $friends
@@ -4467,8 +4574,12 @@ handler tp enable
 
 # Harmless permissions, for the objects of those you trust.
 handler scripts event request:script
-handler scripts filter add $ev.permissions in harmless
-handler scripts filter add $ev.sender.person in trusted
+handler scripts param trusted type set<Avatar>
+handler scripts param trusted add "Jane Doe"
+handler scripts param harmless type set<RequestKind>
+handler scripts param harmless add anim controls
+handler scripts filter add $ev.permissions in $params.harmless
+handler scripts filter add $ev.sender.person in $params.trusted
 handler scripts action accept $ev
 handler scripts enable
 
@@ -4527,12 +4638,14 @@ invitation and for nothing else. With one handler for every sort,
 
 ```
 handler all event request
-handler all filter add $ev.sender.person in trusted
+handler all param trusted type set<Avatar>
+handler all param trusted add "Jane Doe"
+handler all filter add $ev.sender.person in $params.trusted
 handler all action accept $ev
 handler all enable
 ```
 
-accepts whatever those on the list `trusted` and their objects send.
+accepts whatever those in its set `trusted` and their objects send.
 
 What to keep in mind:
 
@@ -4575,7 +4688,7 @@ What to keep in mind:
 
   `perms autoaccept tp` and `perms revoke tp` change its test on the list
   and leave the action as you wrote it.
-* **A name is the name the request carries.** `list trusted add "Jane
+* **A name is the name the request carries.** `global trusted add "Jane
   Doe"` trusts whoever the grid names so, as a rule of `perms autoaccept`
   does. Use UUIDs where that matters.
 
@@ -5029,19 +5142,19 @@ you:
 
 ```toml
 startup = '''
-list trusted type Avatar
-list trusted add "Jane Doe"
+global trusted type set<Avatar>
+global trusted add "Jane Doe"
 
 handler seat event dialog:buttons
-handler seat filter add $ev.object.owner in trusted
+handler seat filter add $ev.object.owner in $globals.trusted
 handler seat filter add $ev.buttons contains Yes
 handler seat action dialog answer $ev Yes
 handler seat enable
 
 handler door event dialog:text
-handler door param add code string
-handler door param set code "open sesame"
-handler door filter add $ev.object.owner in trusted
+handler door param code type string
+handler door param code set "open sesame"
+handler door filter add $ev.object.owner in $globals.trusted
 handler door filter add $ev.text contains code
 handler door action dialog answer $ev $params.code
 handler door enable
@@ -5263,13 +5376,13 @@ handler hello enable
 
 asks the grid for the names of an avatar the bot does not know, and says
 `Welcome, Ann Poe` once they have come. This one tells your own account
-when a member of staff, in the [list](#lists) `staff`, leaves the region:
+when a member of staff, in its set `staff`, leaves the region:
 
 ```
-list staff type Avatar
-list staff add jane.doe
 handler gone event avatar:left
-handler gone filter add $ev.avatar in staff
+handler gone param staff type set<Avatar>
+handler gone param staff add jane.doe
+handler gone filter add $ev.avatar in $params.staff
 handler gone action im "Rig Owner" $ev.avatar.name
 handler gone enable
 ```
@@ -5556,9 +5669,9 @@ after 15:00 UTC in summer. More:
 handler night filter expression $ev.time.zone(local).hour >= 22 or $ev.time.zone(local).hour < 6
 
 # Only on working days.
-list workdays type Weekday
-list workdays add mon tue wed thu fri
-handler office filter add $ev.time.zone(UTC).weekday in workdays
+handler office param workdays type set<Weekday>
+handler office param workdays add mon tue wed thu fri
+handler office filter add $ev.time.zone(UTC).weekday in $params.workdays
 
 # Once a day for each avatar: the day is a pause key.
 handler greet pause key $ev.sender $ev.time.zone(UTC).day
@@ -5758,10 +5871,10 @@ and says so when it is there; another one sends it back:
 ```toml
 startup = '''
 # Those who may move the avatar.
-list trusted type Avatar
-list trusted add "Jane Doe"
+global trusted type set<Avatar>
+global trusted add "Jane Doe"
 handler club event im:avatar
-handler club filter add $ev.sender in trusted
+handler club filter add $ev.sender in $globals.trusted
 handler club filter add $ev.text == "go club"
 handler club action "
   tp 128 128 25 Club
@@ -5769,7 +5882,7 @@ handler club action "
 "
 handler club enable
 handler homeward event im:avatar
-handler homeward filter add $ev.sender in trusted
+handler homeward filter add $ev.sender in $globals.trusted
 handler homeward filter add $ev.text == "go home"
 handler homeward action home
 handler homeward enable
@@ -6054,15 +6167,15 @@ a teleport:
 ```toml
 startup = '''
 # Those who may ask for an invitation and a teleport.
-list trusted type Avatar
-list trusted add "Jane Doe"
+global trusted type set<Avatar>
+global trusted add "Jane Doe"
 handler join event im:avatar
-handler join filter add $ev.sender in trusted
+handler join filter add $ev.sender in $globals.trusted
 handler join filter add $ev.text == "invite me"
 handler join action group invite Builders $ev.sender
 handler join enable
 handler lift event im:avatar
-handler lift filter add $ev.sender in trusted
+handler lift filter add $ev.sender in $globals.trusted
 handler lift filter add $ev.text == "take me"
 handler lift action sendtp $ev.sender "This way"
 handler lift enable
@@ -6112,7 +6225,7 @@ handler greet enable
 ```
 
 The duration is written out, or is a value of the type `duration`:
-`sleep $params.delay` with `handler greet param add delay duration` sleeps
+`sleep $params.delay` with `handler greet param delay type duration` sleeps
 as long as `delay` says when the firing gets to it. A sleep needs no
 session and no RLV restriction holds it back: a kick in the middle neither
 ends nor lengthens it, and the command after it is carried out, or
@@ -6310,7 +6423,7 @@ makes that handler, as these lines would:
 
 ```
 handler autoreply event im:avatar
-handler autoreply param add message string
+handler autoreply param message type string
 handler autoreply filter add $ev.offline == false
 handler autoreply pause period 1h
 handler autoreply pause key $ev.sender
@@ -6320,7 +6433,7 @@ handler autoreply action im $ev.sender $params.message
 
 | `autoreply` | Is `handler autoreply` |
 |---|---|
-| `message TEXT...` | `param set message TEXT...`, then `enable` |
+| `message TEXT...` | `param message set TEXT...`, then `enable` |
 | `pause DURATION` | `pause period DURATION` |
 | `refresh` | `pause reset` |
 | `on`, `off` | `enable`, `disable` |

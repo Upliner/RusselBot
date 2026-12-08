@@ -232,7 +232,7 @@ fn a_test_shown_and_added_again_is_stored_the_same() {
         "filter add $ev.sender.person is not null",
         "filter add $ev.sender is Object",
         "filter add $ev.sender.owner is not Group",
-        "filter expression $ev.sender.person is null or $ev.sender.person not in banned",
+        "filter expression $ev.sender.person is null or $ev.sender.person not in $params.banned",
         "filter expression ( $ev.sender is not Avatar && $ev.sender.owner is not null ) || $ev.sender is System",
     ];
     for entry in entries {
@@ -455,12 +455,12 @@ fn an_empty_text_is_not_null() {
 fn null_in_an_expression() {
     // Scenario "In an expression" of "Null tests".
     let mut rig = Rig::new();
-    rig.list_ok("banned type Avatar");
-    rig.list_ok("banned add \"John Roe\"");
     rig.set(&[
         "seen event request:inventory",
+        "seen param banned type set<Avatar>",
+        "seen param banned add \"John Roe\"",
         "seen action im jane.doe seen",
-        "seen filter expression $ev.sender.person is null or $ev.sender.person not in banned",
+        "seen filter expression $ev.sender.person is null or $ev.sender.person not in $params.banned",
         "seen enable",
     ]);
     assert!(rig.notices_request(asked(vendor(group_owned()), notecard())));
@@ -585,9 +585,12 @@ fn a_pause_key_still_gives_the_firing_up() {
 fn not_in_lets_no_absent_value_through_and_is_null_does() {
     // Scenario "Not in and absent" of "A test on an absent value".
     let mut rig = Rig::new();
-    rig.list_ok("banned type Avatar");
-    rig.list_ok("banned add \"John Roe\"");
-    rig.noticing("im", &["$ev.sender.person not in banned"]);
+    rig.set(&[
+        "seen event im",
+        "seen param banned type set<Avatar>",
+        "seen param banned add \"John Roe\"",
+    ]);
+    rig.noticing("im", &["$ev.sender.person not in $params.banned"]);
     let no_owner = objects(None, Uuid::nil(), false);
     assert!(!rig.notices(&no_owner));
     assert_eq!(rig.log(), [] as [String; 0]);
@@ -595,7 +598,7 @@ fn not_in_lets_no_absent_value_through_and_is_null_does() {
     rig.set(&[
         "seen disable",
         "seen filter clear",
-        "seen filter expression $ev.sender.person is null or $ev.sender.person not in banned",
+        "seen filter expression $ev.sender.person is null or $ev.sender.person not in $params.banned",
         "seen enable",
     ]);
     assert!(rig.notices(&no_owner));
@@ -675,8 +678,8 @@ fn helping(test: &str) -> Rig {
     rig.set(&[
         "help event im",
         "help action im jane.doe seen",
-        "help param add word string",
-        "help param set word \"\"",
+        "help param word type string",
+        "help param word set \"\"",
         &format!("help filter add {test}"),
         "help enable",
     ]);
@@ -688,7 +691,7 @@ fn a_parameter_is_empty_while_it_is_set_so() {
     // Scenario "A parameter".
     let mut rig = helping("$params.word is empty");
     assert!(rig.notices(&janes("hi")));
-    rig.ok("help param set word hi");
+    rig.ok("help param word set hi");
     assert!(!rig.notices(&janes("hi")));
 }
 
@@ -752,18 +755,19 @@ fn is_empty_asks_about_a_text_or_a_list() {
 }
 
 #[test]
-fn a_parameter_without_a_type_is_no_text() {
+fn a_parameter_there_is_none_of_is_no_text() {
     // Scenario "A parameter without a type".
     let mut rig = Rig::new();
     rig.set(&[
         "help event im",
         "help action im jane.doe seen",
-        "help param add word",
-        "help param set word hi",
         "help filter add $params.word is empty",
     ]);
     let reason = rig.err("help enable");
-    assert!(reason.contains("`word` needs the type `string`"), "{reason}");
+    assert!(
+        reason.contains("`word`") && reason.contains("handler help param word type"),
+        "{reason}"
+    );
 }
 
 #[test]
@@ -778,13 +782,15 @@ fn empty_is_a_word_after_any_other_operator() {
 }
 
 #[test]
-fn a_list_the_operator_made_is_no_value() {
-    // Scenario "A list the operator made".
+fn a_bare_name_of_a_set_is_no_value() {
+    // The scenario "A list the operator made" that was: a bare word does
+    // not read the parameter of its name.
     let mut rig = Rig::new();
-    rig.list_ok("trusted type Avatar");
-    rig.ok("tp event request:tp");
+    rig.set(&["tp event request:tp", "tp param trusted type set<Avatar>"]);
     let reason = rig.err("tp filter add trusted is empty");
     assert!(reason.contains("`trusted` is no value"), "{reason}");
+    // Written as the parameter, it is taken.
+    rig.ok("tp filter add $params.trusted is empty");
 }
 
 #[test]

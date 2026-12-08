@@ -67,9 +67,9 @@ fn a_chat_event_is_read_by_its_two_fields() {
 fn a_channel_is_no_type_of_a_parameter() {
     let mut rig = Rig::new();
     rig.ok("x event sent:chat");
-    let reason = rig.err("x param add c channel");
-    assert!(reason.contains("`channel` is no type of a parameter"), "{reason}");
-    assert!(reason.contains("`amount`") && reason.contains("`any`"), "{reason}");
+    let reason = rig.err("x param c type channel");
+    assert!(reason.contains("`channel` is no type of a variable"), "{reason}");
+    assert!(reason.contains("`amount`") && reason.contains("`Vector`"), "{reason}");
     // A test against a channel writes the number out.
     rig.set(&["x action handler x pause reset", "x filter add $ev.channel == -5"]);
     rig.ok("x enable");
@@ -255,12 +255,12 @@ fn every_value_of_a_line_is_a_string() {
         let reason = rig.err("greet enable");
         assert!(reason.contains(named), "{action}: {reason}");
     }
-    // A parameter without a type is none either; one of the type is.
-    rig.set(&["greet param add note", "greet param set note hi", "greet action say $params.note"]);
-    assert!(rig.err("greet enable").contains("`note` needs the type `string`"));
+    // A parameter there is none of is none either; one of the type is.
+    rig.set(&["greet action say $params.note"]);
+    assert!(rig.err("greet enable").contains("handler greet param note type"));
     rig.set(&[
-        "greet param add words string",
-        "greet param set words \"good day\"",
+        "greet param words type string",
+        "greet param words set \"good day\"",
         "greet action say $params.words $ev.sender.name $me.name $ev.text",
     ]);
     rig.ok("greet enable");
@@ -362,8 +362,8 @@ fn a_value_is_never_read_for_a_channel() {
     let mut rig = Rig::new();
     rig.set(&[
         "parrot event chat:say",
-        "parrot param add where string",
-        "parrot param set where /7",
+        "parrot param where type string",
+        "parrot param where set /7",
         "parrot action say $params.where $ev.text",
         "parrot enable",
     ]);

@@ -93,7 +93,7 @@ fn the_readmes_handler_for_costly_invitations_declines_them() {
     assert_eq!(answered(&mut rig), [] as [bool; 0]);
     assert_eq!(rig.waiting().len(), 1);
     // The limit is the parameter's as the invitation arrives.
-    ok(&mut rig.bot, &line("handler club param set limit 50"));
+    ok(&mut rig.bot, &line("handler club param limit set 50"));
     ok(&mut rig.bot, &line(&format!("decline group {}", fishers())));
     rig.told();
     // The bot knows the group and the inviter by now: the handler acts
@@ -102,7 +102,7 @@ fn the_readmes_handler_for_costly_invitations_declines_them() {
     assert_eq!(rig.waiting(), [] as [String; 0]);
     let lines = written(&mut rig, "club");
     assert!(lines.len() == 2 && lines[1].ends_with(": declined"), "{lines:?}");
-    let reason = refused(&mut rig.bot, &line("handler club param set limit -5"));
+    let reason = refused(&mut rig.bot, &line("handler club param limit set -5"));
     assert!(reason.contains("`amount`"), "{reason}");
 }
 
@@ -176,10 +176,13 @@ fn the_owner_of_an_object_is_compared_with_the_bots_avatar() {
 fn help_is_answered_for_its_text_and_its_sender() {
     // Scenario "At the start" of "Tests on text", with the test on the
     // sender the README puts beside it.
-    let lines = readme_block("startup = '''\n# Those who may ask.\nlist trusted type Avatar\n");
+    let lines = readme_block("startup = '''\nhandler help event im:avatar\n# Those who may ask.\n");
     assert_eq!(lines.len(), 7, "{lines:?}");
     assert!(lines.contains(&"handler help filter add $ev.text starts \"!help\""), "{lines:?}");
-    assert!(lines.contains(&"handler help filter add $ev.sender in trusted"), "{lines:?}");
+    assert!(
+        lines.contains(&"handler help filter add $ev.sender in $params.trusted"),
+        "{lines:?}"
+    );
     let mut rig = started(&lines);
     // Jane Doe's `!help me` is answered.
     hear(&mut rig.bot, janes("!help me"));
@@ -206,11 +209,11 @@ fn a_startup_script_sets_the_handlers_up_before_the_first_login() {
     assert_eq!(lines.len(), 10, "{lines:?}");
     assert!(lines.contains(&"handler who filter add $ev.sender != $me"), "{lines:?}");
     lines.extend(readme_block("startup = '''\nhandler club event request:group\n"));
-    lines.extend(readme_block("startup = '''\n# Those who may ask.\nlist trusted type Avatar\n"));
+    lines.extend(readme_block("startup = '''\nhandler help event im:avatar\n# Those who may ask.\n"));
     lines.extend([
         "handler late event im",
-        "handler late param add wait duration",
-        "handler late param set wait 5m",
+        "handler late param wait type duration",
+        "handler late param wait set 5m",
         "handler late filter add $ev.sent_at < $ev.time",
         "handler late filter add $params.wait >= 2m",
         "handler late filter add $ev.text not contains $me.name",
@@ -260,11 +263,11 @@ fn the_readmes_tests_are_ones_enable_takes() {
         &mut rig,
         &[
             "handler club event request:group",
-            "handler club param add limit amount",
-            "handler club param set limit 100",
+            "handler club param limit type amount",
+            "handler club param limit set 100",
             "handler late event im",
-            "handler late param add wait duration",
-            "handler late param set wait 5m",
+            "handler late param wait type duration",
+            "handler late param wait set 5m",
             "handler help event im:avatar",
             "handler high event im:avatar",
         ],

@@ -137,14 +137,14 @@ fn the_lists_the_bot_keeps_are_named_in_the_errors() {
     let reason = rig.err("tp filter add $ev.sender in $ev.kinds");
     assert_eq!(
         reason,
-        "`$ev.kinds` is no list: the right of `in` and `not in` is a list's name, `$friends`, `$groups` or \
-         `$nearby.avatars`"
+        "`$ev.kinds` is no list: the right of `in` and `not in` is a parameter or a global that is a list or a \
+         set, `$params.NAME` or `$globals.NAME`, `$friends`, `$groups` or `$nearby.avatars`"
     );
-    let reason = rig.err("tp filter add $ev.sender in trusted.get()");
+    let reason = rig.err("tp filter add $ev.sender in $params.trusted.get()");
     assert_eq!(
         reason,
-        "`trusted.get()`: only `$friends`, `$groups` and `$nearby.avatars` take a method; `trusted` is a list \
-         the operator made, and is read as it is"
+        "`$params.trusted.get()`: only `$friends`, `$groups` and `$nearby.avatars` take a method; a parameter \
+         and a global are read as they are, and nothing follows them on the right of `in`"
     );
 }
 

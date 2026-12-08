@@ -94,11 +94,11 @@ fn what_stands_after_a_kept_list_is_refused_when_the_test_is_added() {
          `get()` and `must()`"
     );
     // Scenario "A list the operator made".
-    let reason = rig.err("tp filter add $ev.sender in trusted.get()");
+    let reason = rig.err("tp filter add $ev.sender in $params.trusted.get()");
     assert_eq!(
         reason,
-        "`trusted.get()`: only `$friends`, `$groups` and `$nearby.avatars` take a method; `trusted` is a list \
-         the operator made, and is read as it is"
+        "`$params.trusted.get()`: only `$friends`, `$groups` and `$nearby.avatars` take a method; a parameter \
+         and a global are read as they are, and nothing follows them on the right of `in`"
     );
     // A field after a method, and a field of a list.
     let reason = rig.err("clubs filter add $ev.group in $groups.get().name");
@@ -480,11 +480,10 @@ fn an_expression_waits_for_no_list_it_does_not_need() {
     // Scenario "No wait that is not needed" of "A kept list read without
     // a method".
     let mut rig = after_login();
-    rig.list_ok("clubs type Group");
-    rig.list_ok(&format!("clubs add {}", builders()));
+    rig.set(&["known event request:group", "known param clubs type set<Group>"]);
+    rig.ok(&format!("known param clubs add {}", builders()));
     rig.set(&[
-        "known event request:group",
-        "known filter expression $ev.group in clubs or $ev.group in $groups",
+        "known filter expression $ev.group in $params.clubs or $ev.group in $groups",
         "known action accept $ev",
         "known enable",
     ]);
@@ -498,11 +497,10 @@ fn quick_leaves_the_other_branch_of_an_expression() {
     // Scenario "A list the bot does not know" of "When an expression
     // holds".
     let mut rig = after_login();
-    rig.list_ok("clubs type Group");
-    rig.list_ok(&format!("clubs add {}", builders()));
+    rig.set(&["known event request:group", "known param clubs type set<Group>"]);
+    rig.ok(&format!("known param clubs add {}", builders()));
     rig.set(&[
-        "known event request:group",
-        "known filter expression $ev.group in $groups.quick() or $ev.group in clubs",
+        "known filter expression $ev.group in $groups.quick() or $ev.group in $params.clubs",
         "known action accept $ev",
         "known enable",
     ]);

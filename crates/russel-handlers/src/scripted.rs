@@ -4,22 +4,21 @@
 //! checks them when they are enabled, reads the filters when an event
 //! arrives, and says which command of an action is to be carried out
 //! next. The `autoreply` command is a short form for one of them. They
-//! keep the lists the filters test against, too, and answer the `list`
-//! command. To the bot they are one handler
+//! keep the global variables too, and answer the `global` command. To the
+//! bot they are one handler
 //! (`russel_core::handler::Handler`). Nothing here talks to the grid: the
 //! bot carries the commands out and answers them.
 
-mod lists;
 mod rules;
+mod vars;
 
-use lists::Lists;
 use russel_core::autoreply::{self, format_duration, parse_duration};
 use russel_core::bot::wall_clock;
 use russel_core::commands::{self, Origin, Prefix};
 use russel_core::config::Config;
 use russel_core::control::{
-    self, AutoreplyRequest, DialogRequest, FilterOp, GroupRequest, HandlerForm, HandlerRequest, ImType, ListRequest, OpKind, PayTo,
-    Request, Response,
+    self, AutoreplyRequest, DialogRequest, FilterOp, GlobalRequest, GroupRequest, HandlerForm, HandlerRequest, ImType, OpKind, PayTo,
+    Request, Response, VarForm,
 };
 use russel_core::events::{self, AvatarState, Event, EventDef, Key, Lookup, Outcome, Place, Read, Record, StateChange, Type, Value};
 use russel_core::handler::{Act, Job, Standing, View};
@@ -34,6 +33,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
+use vars::{Home, Place as VarPlace, Var, Vars};
 
 /// The rate limit of a new handler: so many firings within the period.
 pub const DEFAULT_RATE_LIMIT: u64 = 50;
@@ -86,7 +86,11 @@ const PAY_FORMS: &str = "`pay` in an action is `pay AMOUNT avatar AVATAR [-d DES
 
 /// What stands on the right of `in` and `not in`, as an error says it.
 fn list_side() -> String {
-    format!("the right of `in` and `not in` is a list's name, {}", Listed::names("or"))
+    format!(
+        "the right of `in` and `not in` is a parameter or a global that is a list or a set, `$params.NAME` or \
+         `$globals.NAME`, {}",
+        Listed::names("or")
+    )
 }
 
 /// What `$nearby` is followed by where it is not `.avatars`, as an error
@@ -101,8 +105,9 @@ enum Word {
     Literal(String),
     /// `$ev` and the path of fields after it.
     Ev(Vec<String>),
-    /// `$params.NAME`, and with `lower()` after it where `lower` says so.
-    Param { name: String, lower: bool },
+    /// `$params.NAME` or `$globals.NAME`, and with `lower()` after it
+    /// where `lower` says so.
+    Var { home: Home, name: String, lower: bool },
     /// `$me`, the bot's own avatar, and the path of fields after it.
     Me(Vec<String>),
     /// `$friends.ready()`, `$groups.ready()` or `$nearby.avatars.ready()`:
@@ -128,7 +133,8 @@ impl Word {
             Some(Err(reason)) => return Err(reason),
             None => {}
         }
-        let no_value = || format!("`{text}` is no value: a value is `$ev`, `$ev.FIELD`, `$params.PARAM`, `$me` or `$me.FIELD`");
+        let no_value =
+            || format!("`{text}` is no value: a value is `$ev`, `$ev.FIELD`, `$params.PARAM`, `$globals.NAME`, `$me` or `$me.FIELD`");
         let named = |step: &str| !step.is_empty() && step.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         // A step of a path: a field, `zone(ZONE)` with a zone that is one,
         // or a method, which has to be one of the four of a lazy field or
@@ -172,18 +178,8 @@ impl Word {
         if let Some(path) = rooted("$me") {
             return path.map(Word::Me);
         }
-        if let Some(name) = text.strip_prefix("$params.") {
-            let (name, lower) = match name.strip_suffix(".lower()") {
-                Some(name) => (name, true),
-                None => (name, false),
-            };
-            return match named(name) {
-                true => Ok(Word::Param {
-                    name: name.to_string(),
-                    lower,
-                }),
-                false => Err(no_value()),
-            };
+        if let Some(read) = Word::variable(text) {
+            return read.map_err(|reason| reason.unwrap_or_else(no_value));
         }
         let mut chars = text.chars();
         match (chars.next(), chars.next()) {
@@ -192,12 +188,43 @@ impl Word {
         }
     }
 
+    /// Reads `$params.NAME` and `$globals.NAME`, with nothing after the
+    /// name but `lower()`: `None` for a text with neither root, and an
+    /// error that is `None` where the text is no value at all.
+    fn variable(text: &str) -> Option<Result<Word, Option<String>>> {
+        let (home, rest) = [Home::Params, Home::Globals]
+            .into_iter()
+            .find_map(|home| Some((home, text.strip_prefix(home.root())?.strip_prefix('.')?)))?;
+        let (name, after) = match rest.split_once('.') {
+            Some((name, after)) => (name, Some(after)),
+            None => (rest, None),
+        };
+        if !vars::is_name(name) {
+            return Some(Err(None));
+        }
+        let lower = match after {
+            None => false,
+            Some(after) if after == events::LOWER => true,
+            Some(_) => {
+                return Some(Err(Some(format!(
+                    "`{text}`: nothing follows a parameter or a global but `{}`",
+                    events::LOWER
+                ))))
+            }
+        };
+        Some(Ok(Word::Var {
+            home,
+            name: name.to_string(),
+            lower,
+        }))
+    }
+
     /// Whether this value ends with `lower()`, so that it is a text in
     /// lower case.
     fn lowered(&self) -> bool {
         match self {
             Word::Ev(path) | Word::Me(path) => path.last().is_some_and(|step| step == events::LOWER),
-            Word::Param { lower, .. } => *lower,
+            Word::Var { lower, .. } => *lower,
             Word::Literal(_) | Word::Ready(_) => false,
         }
     }
@@ -205,20 +232,22 @@ impl Word {
     /// Reads an argument that has to be a value.
     fn value(text: &str, what: &str) -> Result<Word, String> {
         match Word::read(text)? {
-            Word::Literal(_) => Err(format!("`{text}` is no value: {what} is `$ev.FIELD`, `$params.PARAM` or `$me`")),
+            Word::Literal(_) => Err(format!(
+                "`{text}` is no value: {what} is `$ev.FIELD`, `$params.PARAM`, `$globals.NAME` or `$me`"
+            )),
             word => Ok(word),
         }
     }
 
     /// The type of the value this stands for in a handler for `event`
-    /// with these parameters.
-    fn ty(&self, event: &EventDef, params: &[Param]) -> Result<Type, String> {
+    /// with these parameters, beside these globals.
+    fn ty(&self, event: &EventDef, scope: Scope) -> Result<Type, String> {
         match self {
             Word::Ev(path) => event.resolve(path).map_err(|reason| format!("`{self}`: {reason}")),
-            Word::Param { name, lower } => match params.iter().find(|param| param.name == *name) {
-                Some(param) if *lower => events::lower_of(name, param.ty).map_err(|reason| format!("`{self}`: {reason}")),
-                Some(param) => Ok(param.ty),
-                None => Err(format!("`{self}`: the handler has no parameter `{name}`")),
+            Word::Var { home, name, lower } => match scope.var(*home, name) {
+                Ok(var) if *lower => events::lower_of(name, var.ty()).map_err(|reason| format!("`{self}`: {reason}")),
+                Ok(var) => Ok(var.ty()),
+                Err(reason) => Err(format!("`{self}`: {reason}")),
             },
             Word::Me(path) => events::own(path).map_err(|reason| format!("`{self}`: {reason}")),
             Word::Ready(_) => Ok(Type::Bool),
@@ -238,7 +267,7 @@ impl Word {
     /// Reads the value this stands for in an event: a value, a lookup
     /// that has to be made first, or a `must()` that cannot give its
     /// value.
-    fn value_in(&self, values: &Values, params: &[Param]) -> Read {
+    fn value_in(&self, values: &Values, scope: Scope) -> Read {
         let outcome = |lookup: &Lookup| values.outcome(lookup);
         match self {
             Word::Ev(path) => Value::Record(values.record.clone()).read(path, &outcome),
@@ -249,9 +278,9 @@ impl Word {
                 Some((first, rest)) if first == "online" => Value::Bool(values.online).read(rest, &outcome),
                 _ => values.me.read(path, &outcome),
             },
-            Word::Param { name, lower } => {
-                let param = params.iter().find(|param| param.name == *name);
-                let value = param.and_then(|param| param.value.clone()).unwrap_or(Value::Absent);
+            Word::Var { home, name, lower } => {
+                let var = scope.var(*home, name).ok();
+                let value = var.and_then(|var| var.value().cloned()).unwrap_or(Value::Absent);
                 Read::Value(match lower {
                     true => value.lower(),
                     false => value,
@@ -265,11 +294,16 @@ impl Word {
     /// The value this stands for at a firing, once the lookups it needs
     /// have been made: where `must()` cannot give its value it is absent,
     /// and the firing is given up as for any absent value.
-    fn get(&self, values: &Values, params: &[Param]) -> Value {
-        match self.value_in(values, params) {
+    fn get(&self, values: &Values, scope: Scope) -> Value {
+        match self.value_in(values, scope) {
             Read::Value(value) => value,
             Read::Needs { .. } | Read::Must => Value::Absent,
         }
+    }
+
+    /// Whether this is the variable `name` of `home`.
+    fn reads(&self, home: Home, name: &str) -> bool {
+        matches!(self, Word::Var { home: at, name: named, .. } if *at == home && named == name)
     }
 }
 
@@ -305,7 +339,7 @@ impl Values {
             Listed::Friends => self.online,
             Listed::Groups => self.groups_ready,
             Listed::Nearby => self.nearby_ready,
-            Listed::Named(_) => true,
+            Listed::Var { .. } => true,
         }
     }
 
@@ -355,8 +389,8 @@ impl fmt::Display for Word {
             Word::Literal(text) => f.write_str(&quote(text)),
             Word::Ev(path) if path.is_empty() => f.write_str("$ev"),
             Word::Ev(path) => write!(f, "$ev.{}", path.join(".")),
-            Word::Param { name, lower: false } => write!(f, "$params.{name}"),
-            Word::Param { name, lower: true } => write!(f, "$params.{name}.{}", events::LOWER),
+            Word::Var { home, name, lower: false } => write!(f, "{}.{name}", home.root()),
+            Word::Var { home, name, lower: true } => write!(f, "{}.{name}.{}", home.root(), events::LOWER),
             Word::Me(path) if path.is_empty() => f.write_str("$me"),
             Word::Me(path) => write!(f, "$me.{}", path.join(".")),
             Word::Ready(list) => write!(f, "{list}.ready()"),
@@ -401,18 +435,70 @@ fn counted(count: usize, one: &str, many: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-struct Param {
-    name: String,
-    ty: Type,
-    value: Option<Value>,
+/// The variables a handler reads: its parameters, and the globals.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    /// The handler's name, for an error.
+    handler: &'a str,
+    params: &'a Vars,
+    globals: &'a Vars,
+}
+
+impl<'a> Scope<'a> {
+    fn new(handler: &'a Handler, globals: &'a Vars) -> Scope<'a> {
+        Scope {
+            handler: &handler.name,
+            params: &handler.params,
+            globals,
+        }
+    }
+
+    /// A scope with no variables, for a test that reads none.
+    #[cfg(test)]
+    fn bare() -> Scope<'static> {
+        static NONE: std::sync::OnceLock<Vars> = std::sync::OnceLock::new();
+        let none = NONE.get_or_init(Vars::default);
+        Scope {
+            handler: "test",
+            params: none,
+            globals: none,
+        }
+    }
+
+    /// How the place of a variable of `home` is said.
+    fn place(&self, home: Home) -> VarPlace<'a> {
+        match home {
+            Home::Params => VarPlace::Params(self.handler),
+            Home::Globals => VarPlace::Globals,
+        }
+    }
+
+    /// The variable `name` of `home`, or the error that there is none.
+    fn var(&self, home: Home, name: &str) -> Result<&'a Var, String> {
+        let vars = match home {
+            Home::Params => self.params,
+            Home::Globals => self.globals,
+        };
+        vars.get(name).ok_or_else(|| self.place(home).none(name))
+    }
+
+    /// How the avatar a variable keeps by the name `key` was written.
+    fn written(&self, word: &Word, key: &str) -> String {
+        match word {
+            Word::Var { home, name, .. } => match self.var(*home, name) {
+                Ok(var) => var.written(key).to_string(),
+                Err(_) => key.to_string(),
+            },
+            _ => key.to_string(),
+        }
+    }
 }
 
 /// The list a membership test names.
 #[derive(Debug, Clone, PartialEq)]
 enum Listed {
-    /// A list the operator made, by its name.
-    Named(String),
+    /// A parameter or a global that is a list or a set.
+    Var { home: Home, name: String },
     /// `$friends`: the avatar's friends.
     Friends,
     /// `$groups`: the groups the avatar is in.
@@ -515,7 +601,7 @@ impl Listed {
             Listed::Friends => Some(Lookup::Friends),
             Listed::Groups => Some(Lookup::Groups),
             Listed::Nearby => Some(Lookup::Nearby),
-            Listed::Named(_) => None,
+            Listed::Var { .. } => None,
         }
     }
 
@@ -525,20 +611,30 @@ impl Listed {
         let (list, rest) = match Listed::split(text) {
             Some(split) => split?,
             None => {
-                let (base, rest) = match text.split_once('.') {
-                    Some((base, rest)) => (base, Some(rest)),
-                    None => (text, None),
-                };
-                if lists::is_name(base) && rest.is_some_and(|rest| rest.split('.').next().is_some_and(events::is_method)) {
+                if let Some(read) = Word::variable(text) {
+                    return match read {
+                        Ok(Word::Var { home, name, lower: false }) => Ok(ListSide {
+                            list: Listed::Var { home, name },
+                            method: None,
+                        }),
+                        // `lower()`, or another method or a field.
+                        _ => Err(format!(
+                            "`{text}`: only {} take a method; a parameter and a global are read as they are, and \
+                             nothing follows them on the right of `in`",
+                            Listed::names("and")
+                        )),
+                    };
+                }
+                // A list once was a bare word.
+                let base = text.split('.').next().unwrap_or(text);
+                if vars::is_name(base) {
                     return Err(format!(
-                        "`{text}`: only {} take a method; `{base}` is a list the operator made, and is read as it is",
-                        Listed::names("and")
+                        "`{text}` is no list: a parameter or a global is written out, `$params.{base}` or \
+                         `$globals.{base}`; {}",
+                        list_side()
                     ));
                 }
-                if !lists::is_name(text) {
-                    return Err(format!("`{text}` is no list: {}", list_side()));
-                }
-                (Listed::Named(text.to_string()), None)
+                return Err(format!("`{text}` is no list: {}", list_side()));
             }
         };
         let Some(rest) = rest else {
@@ -574,7 +670,7 @@ impl Listed {
 impl fmt::Display for Listed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Listed::Named(name) => f.write_str(name),
+            Listed::Var { home, name } => write!(f, "{}.{name}", home.root()),
             Listed::Friends => f.write_str("$friends"),
             Listed::Groups => f.write_str("$groups"),
             Listed::Nearby => f.write_str("$nearby.avatars"),
@@ -721,14 +817,25 @@ impl Test {
         })
     }
 
-    /// The list the test names, if it names one the operator made.
-    fn named_list(&self) -> Option<&str> {
-        match &self.right {
-            Right::List(ListSide {
-                list: Listed::Named(name), ..
-            }) => Some(name),
-            _ => None,
-        }
+    /// Whether the test reads the variable `name` of `home`, on either
+    /// side.
+    fn reads(&self, home: Home, name: &str) -> bool {
+        let left = match &self.left {
+            Left::Value(word) => word.reads(home, name),
+            Left::Kept(_) => false,
+        };
+        let right = match &self.right {
+            Right::Word(word) => word.reads(home, name),
+            Right::List(side) => {
+                side.list
+                    == Listed::Var {
+                        home,
+                        name: name.to_string(),
+                    }
+            }
+            Right::Is(_) => false,
+        };
+        left || right
     }
 }
 
@@ -1342,7 +1449,8 @@ struct Handler {
     enabled: bool,
     /// Its rate limit disabled it.
     limited: bool,
-    params: Vec<Param>,
+    /// Its parameters: its own variables.
+    params: Vars,
     /// The tests and expressions, each of which has to hold.
     filter: Vec<Entry>,
     /// The filter as it is read, from when the handler was enabled.
@@ -1393,7 +1501,7 @@ impl Handler {
             event,
             enabled: false,
             limited: false,
-            params: Vec::new(),
+            params: Vars::default(),
             filter: Vec::new(),
             checks: Vec::new(),
             pause: Duration::ZERO,
@@ -1492,17 +1600,97 @@ impl Handler {
         self.pauses.insert(keys, now);
     }
 
-    /// The types of the values of the pause key.
-    fn key_types(&self) -> Result<Vec<Type>, String> {
+    /// The types of the values of the pause key, beside these globals.
+    fn key_types(&self, globals: &Vars) -> Result<Vec<Type>, String> {
         let mut types = Vec::new();
         for word in &self.key {
-            let ty = word.ty(self.event, &self.params)?;
-            if !ty.comparable() {
-                return Err(format!("`{word}` is {}, which cannot be a value of a pause key", a_type(ty)));
-            }
+            let ty = word.ty(self.event, Scope::new(self, globals))?;
+            Handler::keyed(word, ty)?;
             types.push(ty);
         }
         Ok(types)
+    }
+
+    /// Whether the value `word`, of the type `ty`, can tell pauses apart:
+    /// a type a test compares, and no avatar kept in a variable, which
+    /// may be kept by name and so have no UUID.
+    fn keyed(word: &Word, ty: Type) -> Result<(), String> {
+        if !ty.comparable() {
+            return Err(format!("`{word}` is {}, which cannot be a value of a pause key", a_type(ty)));
+        }
+        Handler::no_kept_avatar(word, ty)
+    }
+
+    /// That `word`, of the type `ty`, is no avatar kept in a variable: a
+    /// value of a pause key or of `pause start` cannot be one.
+    fn no_kept_avatar(word: &Word, ty: Type) -> Result<(), String> {
+        if matches!(word, Word::Var { .. }) && ty == Type::Avatar {
+            return Err(format!(
+                "`{word}` is an avatar kept in a variable, which is no pause key: one kept by name has no UUID to \
+                 tell pauses by"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Every word of the handler: both sides of every test, the pause
+    /// key and the action.
+    fn words(&self) -> Vec<&Word> {
+        let mut words = Vec::new();
+        for entry in &self.filter {
+            for test in entry.tests() {
+                if let Left::Value(word) = &test.left {
+                    words.push(word);
+                }
+                if let Right::Word(word) = &test.right {
+                    words.push(word);
+                }
+            }
+        }
+        words.extend(&self.key);
+        for step in &self.action {
+            words.extend(step.command.words());
+        }
+        words
+    }
+
+    /// The variables the handler reads, each once, in the order it names
+    /// them: as a value, and on the right of `in` and `not in`.
+    fn variables(&self) -> Vec<(Home, String)> {
+        let mut read: Vec<(Home, String)> = Vec::new();
+        let mut note = |home: Home, name: &String| {
+            if !read.iter().any(|(at, named)| *at == home && named == name) {
+                read.push((home, name.clone()));
+            }
+        };
+        for entry in &self.filter {
+            for test in entry.tests() {
+                if let Left::Value(Word::Var { home, name, .. }) = &test.left {
+                    note(*home, name);
+                }
+                match &test.right {
+                    Right::Word(Word::Var { home, name, .. }) => note(*home, name),
+                    Right::List(ListSide {
+                        list: Listed::Var { home, name },
+                        ..
+                    }) => note(*home, name),
+                    _ => {}
+                }
+            }
+        }
+        for word in self.key.iter().chain(self.action.iter().flat_map(|step| step.command.words())) {
+            if let Word::Var { home, name, .. } = word {
+                note(*home, name);
+            }
+        }
+        read
+    }
+
+    /// Whether the handler reads the variable `name` of `home`, in a
+    /// test, its pause key or its action.
+    fn reads(&self, home: Home, name: &str) -> bool {
+        let tests = self.filter.iter().flat_map(Entry::tests);
+        tests.into_iter().any(|test| test.reads(home, name)) || self.words().iter().any(|word| word.reads(home, name))
     }
 
     /// The pause key as it was written.
@@ -1634,13 +1822,13 @@ pub struct State {
     pub paused: usize,
 }
 
-/// The handlers, in the order they were made, and the lists their
-/// filters test against.
+/// The handlers, in the order they were made, and the global variables
+/// they read.
 #[derive(Default)]
 pub struct Handlers {
     list: Vec<Handler>,
-    /// The lists the operator made.
-    lists: Lists,
+    /// The global variables.
+    globals: Vars,
     /// Lines for the operator log, until the bot takes them.
     log: Vec<String>,
     /// A command of an action took, or may take, the avatar off its seat:
@@ -1899,8 +2087,7 @@ impl Handlers {
     /// such handler or parameter, `Some(None)` while it has no value.
     pub fn param(&self, name: &str, param: &str) -> Option<Option<&Value>> {
         let handler = self.list.iter().find(|handler| handler.name == name)?;
-        let param = handler.params.iter().find(|known| known.name == param)?;
-        Some(param.value.as_ref())
+        Some(handler.params.get(param)?.value())
     }
 
     // ---------------------------------------------------------- commands
@@ -1926,8 +2113,8 @@ impl Handlers {
                 let index = self.find(&name)?;
                 match form {
                     HandlerForm::Action(words) => self.set_action(index, &words),
-                    HandlerForm::ParamAdd { param, ty } => self.param_add(index, &param, ty.as_deref()),
-                    HandlerForm::ParamSet { param, value } => self.param_set(index, &param, &value),
+                    HandlerForm::Param { param, form } => self.param_form(index, &param, form),
+                    HandlerForm::Params => Ok(self.params(index)),
                     HandlerForm::FilterAdd { left, op, right } => self.filter_add(index, &left, op, &right),
                     HandlerForm::FilterExpression(words) => self.filter_expression(index, &words),
                     HandlerForm::FilterRemove(number) => self.filter_remove(index, &number),
@@ -1949,17 +2136,21 @@ impl Handlers {
         }
     }
 
-    /// Carries out a `list` command; returns its answer. A list an
-    /// enabled handler's test names is neither deleted nor given
-    /// another type.
-    pub fn list_command(&mut self, request: ListRequest) -> Result<String, String> {
+    /// Carries out a `global` command; returns its answer. A global an
+    /// enabled handler reads is neither deleted nor given another type.
+    pub fn global_command(&mut self, request: GlobalRequest) -> Result<String, String> {
+        let (name, form) = match request {
+            GlobalRequest::All => return Ok(self.globals.all("there are no globals")),
+            GlobalRequest::On { name, form } => (name, form),
+        };
         let handlers = &self.list;
         let user = |name: &str| {
-            let names = |entry: &Entry| entry.tests().iter().any(|test| test.named_list() == Some(name));
-            let user = handlers.iter().find(|handler| handler.enabled && handler.filter.iter().any(names));
+            let user = handlers
+                .iter()
+                .find(|handler| handler.enabled && handler.reads(Home::Globals, name));
             user.map(|handler| handler.name.clone())
         };
-        self.lists.command(request, &user)
+        self.globals.command(VarPlace::Globals, &name, form, &user)
     }
 
     fn event_named(event: &str) -> Result<&'static EventDef, String> {
@@ -2451,9 +2642,9 @@ impl Handlers {
                 return Ok(TpPlace::Position { at: first, region: rest });
             }
             Some(Type::Float) | None => {}
-            // A parameter without a type, and an `int`, stand where a
-            // coordinate would: what they need is the type `float`.
-            Some(found @ (Type::Any | Type::Int)) => Handlers::fits(first, found, Type::Float)?,
+            // An `int` stands where a coordinate would: what it needs is
+            // the type `float`.
+            Some(found @ Type::Int) => Handlers::fits(first, found, Type::Float)?,
             Some(found) => {
                 return Err(format!(
                     "`{first}` is {}, and a place is asked for there: a `tp` starts with a `Location`, a `Vector`, or X \
@@ -2491,20 +2682,10 @@ impl Handlers {
                 }
                 Type::String => None,
                 found => {
-                    let name = match value {
-                        Word::Param { name, .. } if found == Type::Any => name,
-                        _ => {
-                            return Err(format!(
-                                "`{value}` is {}, and a `float`, the height, or a `string`, the region, is asked for \
-                                 there",
-                                a_type(found)
-                            ))
-                        }
-                    };
                     return Err(format!(
-                        "the parameter `{name}` has no type, and a `float`, the height, or a `string`, the region, is \
-                         asked for there: `{name}` needs the type `float` or `string`"
-                    ));
+                        "`{value}` is {}, and a `float`, the height, or a `string`, the region, is asked for there",
+                        a_type(found)
+                    ))
                 }
             },
         };
@@ -2620,44 +2801,22 @@ impl Handlers {
         Ok(format!("handler {}: action: {}", handler.name, steps.join("; ")))
     }
 
-    /// `handler NAME param add PARAM [TYPE]`
-    fn param_add(&mut self, index: usize, param: &str, ty: Option<&str>) -> Result<String, String> {
+    /// `handler NAME param PARAM FORM`: every form works on an enabled
+    /// handler, but `delete` and a `type` that changes the type of a
+    /// parameter it reads.
+    fn param_form(&mut self, index: usize, param: &str, form: VarForm) -> Result<String, String> {
         let handler = &mut self.list[index];
-        handler.open("its parameters")?;
-        if param.is_empty() || !param.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-            return Err(format!("`{param}` cannot be a parameter's name: a name is letters, digits and `_`"));
-        }
-        let ty = match ty {
-            None => Type::Any,
-            Some(word) => Type::parameter(word).ok_or_else(|| {
-                format!(
-                    "`{word}` is no type of a parameter; the types are `string`, `int`, `float`, `bool`, `duration`, `uuid`, \
-                     `amount` and `any`"
-                )
-            })?,
-        };
-        if handler.params.iter().any(|known| known.name == param) {
-            return Err(format!("the handler `{}` has a parameter `{param}` already", handler.name));
-        }
-        handler.params.push(Param {
-            name: param.to_string(),
-            ty,
-            value: None,
-        });
-        Ok(format!("handler {}: parameter {param}, {}", handler.name, a_type(ty)))
+        let reads = |param: &str| (handler.enabled && handler.reads(Home::Params, param)).then(|| handler.name.clone());
+        let mut params = handler.params.clone();
+        let answer = params.command(VarPlace::Params(&handler.name), param, form, &reads)?;
+        handler.params = params;
+        Ok(answer)
     }
 
-    /// `handler NAME param set PARAM VALUE...`
-    fn param_set(&mut self, index: usize, param: &str, value: &str) -> Result<String, String> {
-        let handler = &mut self.list[index];
-        let name = handler.name.clone();
-        let Some(known) = handler.params.iter_mut().find(|known| known.name == param) else {
-            return Err(format!(
-                "the handler `{name}` has no parameter `{param}`; `handler {name} param add {param} TYPE` makes one"
-            ));
-        };
-        known.value = Some(events::read(known.ty, value)?);
-        Ok(format!("handler {name}: {param} = {value}"))
+    /// `handler NAME param`: a line for each parameter.
+    fn params(&self, index: usize) -> String {
+        let handler = &self.list[index];
+        handler.params.all(&format!("the handler `{}` has no parameters", handler.name))
     }
 
     /// `handler NAME filter add LEFT OP RIGHT`: a list on the right of
@@ -2732,7 +2891,7 @@ impl Handlers {
     /// `index`: as many as its pause key has, of its types.
     fn read_keys(&self, index: usize, keys: &[String]) -> Result<Vec<Key>, String> {
         let handler = &self.list[index];
-        let types = handler.key_types()?;
+        let types = handler.key_types(&self.globals)?;
         if keys.len() != types.len() {
             return Err(self.key_count(index, &types, keys.len()));
         }
@@ -2876,18 +3035,27 @@ impl Handlers {
                 "the handler `{name}` has no action; `handler {name} action COMMAND...` sets one"
             ));
         }
-        if let Some(param) = handler.params.iter().find(|param| param.value.is_none()) {
-            return Err(format!(
-                "the parameter `{0}` of `{name}` has no value; `handler {name} param set {0} VALUE` gives it one",
-                param.name
-            ));
+        // Every variable it reads exists and, where it is neither a list
+        // nor a set, has a value. One it does not read is asked nothing.
+        let scope = Scope::new(handler, &self.globals);
+        for (home, var) in handler.variables() {
+            let place = scope.place(home);
+            let var = scope.var(home, &var)?;
+            if var.value().is_none() {
+                return Err(format!(
+                    "{} has no value; `{} {} set VALUE` gives it one",
+                    place.named(var.name()),
+                    place.prefix(),
+                    var.name()
+                ));
+            }
         }
         if handler.ticks() && handler.pace.is_zero() {
             return Err(format!(
                 "the handler `{name}` is for `{TIMED}` and has no pace; `handler {name} rate pace DURATION` gives it one"
             ));
         }
-        let ty = |word: &Word| word.ty(handler.event, &handler.params);
+        let ty = |word: &Word| word.ty(handler.event, Scope::new(handler, &self.globals));
         let mut checks = Vec::new();
         for (place, entry) in handler.filter.iter().enumerate() {
             let checked = match entry {
@@ -2903,7 +3071,7 @@ impl Handlers {
             checks.push(checked);
         }
         handler
-            .key_types()
+            .key_types(&self.globals)
             .map_err(|reason| format!("the pause key of `{name}`: {reason}"))?;
         for step in &handler.action {
             let fail = |reason: String| format!("the action of `{name}`: `{step}`: {reason}");
@@ -3065,17 +3233,11 @@ impl Handlers {
         if ty.fits(Type::Uuid) || ty.fits(Type::Item) {
             return Ok(());
         }
-        match word {
-            Word::Param { name, .. } if ty == Type::Any => Err(format!(
-                "the parameter `{name}` has no type, and a `uuid` or an `Item` is asked for there: `{name}` needs the \
-                 type `uuid`"
-            )),
-            _ => Err(format!(
-                "`{word}` is {}, and a `uuid` or an `Item` is asked for there: a path is written out, and a value is \
-                 never read as one",
-                a_type(ty)
-            )),
-        }
+        Err(format!(
+            "`{word}` is {}, and a `uuid` or an `Item` is asked for there: a path is written out, and a value is \
+             never read as one",
+            a_type(ty)
+        ))
     }
 
     /// Checks a test of the handler's filter; returns it as it is read.
@@ -3093,11 +3255,11 @@ impl Handlers {
             }
             Left::Value(word) => word,
         };
-        let ty = |word: &Word| word.ty(handler.event, &handler.params);
+        let ty = |word: &Word| word.ty(handler.event, Scope::new(handler, &self.globals));
         let left = ty(word)?;
         let right = match &test.right {
             Right::List(side) => {
-                self.check_member(word, left, &side.list)?;
+                self.check_member(handler, word, left, &side.list)?;
                 Against::List(side.clone())
             }
             // Any value may be absent, or not: nothing is asked of its
@@ -3323,23 +3485,26 @@ impl Handlers {
         })
     }
 
-    /// Checks a membership test: the list exists and has a type other
-    /// than `any`, and the left side is a value of that type, of a union
-    /// that has it as a member, or a list of such values.
-    fn check_member(&self, word: &Word, left: Type, list: &Listed) -> Result<(), String> {
+    /// Checks a membership test: a variable on the right exists and is a
+    /// list or a set, and the left side is a value of the type of its
+    /// elements, of a union that has it as a member, or a list of such
+    /// values.
+    fn check_member(&self, handler: &Handler, word: &Word, left: Type, list: &Listed) -> Result<(), String> {
         let holds = match list {
             Listed::Friends | Listed::Nearby => Type::Avatar,
             Listed::Groups => Type::Group,
-            Listed::Named(name) => match self.lists.get(name).map(lists::List::ty) {
-                None => return Err(Lists::none(name)),
-                Some(Type::Any) => {
-                    return Err(format!(
-                        "the list `{name}` needs a type for a test to read it: `list {name} clear` and then \
-                         `list {name} type TYPE` give it one"
-                    ))
+            Listed::Var { home, name } => {
+                let var = Scope::new(handler, &self.globals).var(*home, name)?;
+                match var.ty().element() {
+                    Some(element) => element,
+                    None => {
+                        return Err(format!(
+                            "`{list}` is {}, and the right of `in` and `not in` is a list or a set",
+                            a_type(var.ty())
+                        ))
+                    }
                 }
-                Some(ty) => ty,
-            },
+            }
         };
         match holds.fits(left) || left.element() == Some(holds) {
             true => Ok(()),
@@ -3355,10 +3520,6 @@ impl Handlers {
     fn fits(word: &Word, ty: Type, wanted: Type) -> Result<(), String> {
         match (ty.fits(wanted), word) {
             (true, _) => Ok(()),
-            (false, Word::Param { name, .. }) if ty == Type::Any => Err(format!(
-                "the parameter `{name}` has no type, and {} is asked for there: `{name}` needs the type `{wanted}`",
-                a_type(wanted)
-            )),
             (false, _) => Err(format!("`{word}` is {}, and {} is asked for there", a_type(ty), a_type(wanted))),
         }
     }
@@ -3373,7 +3534,7 @@ impl Handlers {
             };
             let fail = |reason: String| format!("the action of `{}`: `{step}`: {reason}", handler.name);
             let target = self.find(target).map_err(fail)?;
-            let types = self.list[target].key_types().map_err(fail)?;
+            let types = self.list[target].key_types(&self.globals).map_err(fail)?;
             if keys.len() != types.len() {
                 return Err(fail(self.key_count(target, &types, keys.len())));
             }
@@ -3383,7 +3544,8 @@ impl Handlers {
                         events::read_key(*wanted, text).map_err(fail)?;
                     }
                     value => {
-                        let ty = value.ty(handler.event, &handler.params).map_err(fail)?;
+                        let ty = value.ty(handler.event, Scope::new(handler, &self.globals)).map_err(fail)?;
+                        Handler::no_kept_avatar(value, ty).map_err(fail)?;
                         if ty != *wanted {
                             return Err(fail(format!(
                                 "`{value}` is {}, and the pause key of `{}` has {} there",
@@ -3498,10 +3660,11 @@ impl Handlers {
             true => lines.push("parameters: none".to_string()),
             false => lines.push("parameters:".to_string()),
         }
-        for param in &handler.params {
-            lines.push(match &param.value {
-                Some(value) => format!("  {} ({}) = {}", param.name, param.ty, value.show()),
-                None => format!("  {} ({}): no value", param.name, param.ty),
+        for param in handler.params.iter() {
+            lines.push(match param.value_words() {
+                Some(_) if param.many() && param.values().is_empty() => format!("  {} ({}): empty", param.name(), param.ty()),
+                Some(words) => format!("  {} ({}) = {words}", param.name(), param.ty()),
+                None => format!("  {} ({}): no value", param.name(), param.ty()),
             });
         }
         match handler.filter.is_empty() {
@@ -3813,8 +3976,8 @@ impl Handlers {
     }
 
     /// Reads a word for a test: its value, or what it needs first.
-    fn test_word(word: &Word, values: &Values, params: &[Param]) -> Got<Value> {
-        match word.value_in(values, params) {
+    fn test_word(word: &Word, values: &Values, scope: Scope) -> Got<Value> {
+        match word.value_in(values, scope) {
             Read::Value(value) => Got::Is(value),
             Read::Needs { lookup, must } => Got::Needs(Need {
                 lookup,
@@ -3903,14 +4066,14 @@ impl Handlers {
             Left::Kept(side) => return Handlers::kept_empty(side, check.op == FilterOp::Is, values, view),
             Left::Value(word) => word,
         };
-        let left = match Handlers::test_word(word, values, &handler.params) {
+        let left = match Handlers::test_word(word, values, Scope::new(handler, &self.globals)) {
             Got::Is(value) => value,
             Got::Needs(need) => return Got::Needs(need),
             Got::Must(word) => return Got::Must(word),
         };
         let right = match &check.right {
             Against::Written(value) => value.clone(),
-            Against::Value(word) => match Handlers::test_word(word, values, &handler.params) {
+            Against::Value(word) => match Handlers::test_word(word, values, Scope::new(handler, &self.globals)) {
                 Got::Is(value) => value,
                 Got::Needs(need) => return Got::Needs(need),
                 Got::Must(word) => return Got::Must(word),
@@ -3925,7 +4088,8 @@ impl Handlers {
                     return got;
                 }
                 let within = check.op == FilterOp::In;
-                return self.is_member(&left, &word.to_string(), &side.list, within, holds, values, view);
+                let scope = Scope::new(handler, &self.globals);
+                return Handlers::is_member(&left, &word.to_string(), &side.list, scope, within, holds, values, view);
             }
             // The one test an absent value can pass, `is null`.
             Against::Is(is) => return Got::Is(is.holds(check.op == FilterOp::Is, &left)),
@@ -3990,7 +4154,7 @@ impl Handlers {
             Listed::Friends => view.friend(uuid::Uuid::nil()).is_some(),
             Listed::Groups => view.member(uuid::Uuid::nil()).is_some(),
             Listed::Nearby => view.nearby(uuid::Uuid::nil()).is_some(),
-            Listed::Named(_) => true,
+            Listed::Var { .. } => true,
         }
     }
 
@@ -4041,8 +4205,8 @@ impl Handlers {
             Listed::Friends => view.friend_count(),
             Listed::Groups => view.group_count(),
             Listed::Nearby => view.nearby_count(),
-            // `Test::read` reads no list the operator made on the left.
-            Listed::Named(_) => None,
+            // `Test::read` reads no variable as a list kept on the left.
+            Listed::Var { .. } => None,
         };
         Got::Is(count.map(|count| (count == 0) == affirm))
     }
@@ -4052,7 +4216,7 @@ impl Handlers {
     /// when the value equals no element while one comparison could not
     /// be made: an avatar by name against one whose name the bot does
     /// not know.
-    fn member(&self, value: &Value, list: &Listed, view: &dyn View) -> Option<bool> {
+    fn member(value: &Value, list: &Listed, scope: Scope, view: &dyn View) -> Option<bool> {
         // The UUID of a record of this type; of another, none.
         let uuid_of = |ty: Type| match value {
             Value::Record(record) if record.ty == ty => match events::key(value) {
@@ -4079,10 +4243,10 @@ impl Handlers {
                 Some(avatar) => view.nearby(avatar),
                 None => view.nearby(uuid::Uuid::nil()).map(|_| false),
             },
-            Listed::Named(name) => {
-                let list = self.lists.get(name)?;
+            Listed::Var { home, name } => {
+                let var = scope.var(*home, name).ok()?;
                 let mut decided = true;
-                for element in list.values() {
+                for element in var.values() {
                     match events::equal(value, element) {
                         Some(true) => return Some(true),
                         Some(false) => {}
@@ -4097,13 +4261,13 @@ impl Handlers {
     /// Whether `value` is in `list`, with the name of an avatar looked
     /// up where it is compared by name with the avatars the list holds
     /// and no element was equal by UUID.
-    fn member_named(&self, value: &Value, word: &str, list: &Listed, values: &Values, view: &dyn View) -> Got<Option<bool>> {
-        let member = self.member(value, list, view);
-        if member.is_some() || !matches!(list, Listed::Named(_)) {
+    fn member_named(value: &Value, word: &str, list: &Listed, scope: Scope, values: &Values, view: &dyn View) -> Got<Option<bool>> {
+        let member = Handlers::member(value, list, scope, view);
+        if member.is_some() || !matches!(list, Listed::Var { .. }) {
             return Got::Is(member);
         }
         match Handlers::named(value, word, values) {
-            Got::Is(named) if named != *value => Got::Is(self.member(&named, list, view)),
+            Got::Is(named) if named != *value => Got::Is(Handlers::member(&named, list, scope, view)),
             Got::Is(_) => Got::Is(member),
             other => other.map(|_| None),
         }
@@ -4121,16 +4285,16 @@ impl Handlers {
     /// it short of holding.
     #[allow(clippy::too_many_arguments)]
     fn is_member(
-        &self,
         left: &Value,
         word: &str,
         list: &Listed,
+        scope: Scope,
         within: bool,
         holds: bool,
         values: &Values,
         view: &dyn View,
     ) -> Got<Option<bool>> {
-        let one = |value: &Value| self.member_named(value, word, list, values, view);
+        let one = |value: &Value| Handlers::member_named(value, word, list, scope, values, view);
         let Value::List(elements) = left else {
             return one(left).map(|member| member.map(|member| member == within));
         };
@@ -4308,7 +4472,7 @@ impl Handlers {
         };
         let mut keys = Vec::new();
         for word in &handler.key {
-            match events::key(&word.get(&firing.event.values, &handler.params)) {
+            match events::key(&word.get(&firing.event.values, Scope::new(handler, &self.globals))) {
                 Some(key) => keys.push(key),
                 None => {
                     let line = format!("handler {}: gave up on {}: `{word}` is absent", handler.name, firing.event.name);
@@ -4362,7 +4526,7 @@ impl Handlers {
             Some(at) => handler.action.get(at)?.command.words(),
         };
         for word in words {
-            match word.value_in(&firing.event.values, &handler.params) {
+            match word.value_in(&firing.event.values, Scope::new(handler, &self.globals)) {
                 Read::Needs { lookup, must } => {
                     return Some(Need {
                         lookup,
@@ -4523,9 +4687,16 @@ impl Handlers {
         let absent = |word: &Word| format!("`{word}` is absent");
         match &step.command {
             Command::Im { kind, to, text } => {
+                let scope = Scope::new(handler, &self.globals);
                 let (to, shown) = match to {
                     Word::Literal(word) => (word.clone(), word.clone()),
-                    word => match word.get(&values, &handler.params) {
+                    // An avatar a variable keeps by name goes as the name
+                    // was written, as one written out does.
+                    word => match word.get(&values, scope) {
+                        Value::Name(key) => {
+                            let written = scope.written(word, &key);
+                            (written.clone(), written)
+                        }
                         value @ Value::Record(_) => match events::key(&value) {
                             Some(Key::Uuid(uuid)) => (uuid.to_string(), value.show()),
                             _ => return self.give_up(index, &absent(word)),
@@ -4535,7 +4706,7 @@ impl Handlers {
                 };
                 let mut parts = Vec::new();
                 for word in text {
-                    match word.get(&values, &handler.params) {
+                    match word.get(&values, Scope::new(handler, &self.globals)) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -4575,7 +4746,7 @@ impl Handlers {
                 // is: nothing of it is read for a channel.
                 let mut parts = Vec::new();
                 for word in text {
-                    match word.get(&values, &handler.params) {
+                    match word.get(&values, Scope::new(handler, &self.globals)) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -4614,7 +4785,7 @@ impl Handlers {
                 // names its group by the UUID.
                 let (group, shown) = match group {
                     Word::Literal(word) => (word.clone(), quote(word)),
-                    word => match word.get(&values, &handler.params) {
+                    word => match word.get(&values, Scope::new(handler, &self.globals)) {
                         value @ Value::Record(_) => match events::key(&value) {
                             Some(Key::Uuid(uuid)) => (uuid.to_string(), value.show()),
                             _ => return self.give_up(index, &absent(word)),
@@ -4626,7 +4797,7 @@ impl Handlers {
                 // nothing else: none of it is read for a group.
                 let mut parts = Vec::new();
                 for word in text {
-                    match word.get(&values, &handler.params) {
+                    match word.get(&values, Scope::new(handler, &self.globals)) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -4652,7 +4823,10 @@ impl Handlers {
                 )
             }
             Command::PauseStart { handler: target, keys } => {
-                let values: Vec<Value> = keys.iter().map(|word| word.get(&values, &handler.params)).collect();
+                let values: Vec<Value> = keys
+                    .iter()
+                    .map(|word| word.get(&values, Scope::new(handler, &self.globals)))
+                    .collect();
                 if let Some(place) = values.iter().position(Value::is_absent) {
                     return self.give_up(index, &absent(&keys[place]));
                 }
@@ -4713,14 +4887,15 @@ impl Handlers {
                         Ok(amount) => amount,
                         Err(_) => return self.give_up(index, &absent(amount)),
                     },
-                    word => match word.get(&values, &handler.params) {
+                    word => match word.get(&values, Scope::new(handler, &self.globals)) {
                         Value::Amount(amount) => amount,
                         _ => return self.give_up(index, &absent(word)),
                     },
                 };
                 // An avatar written out goes as it is, a name or a UUID,
                 // and a value as its UUID; an object by its UUID always.
-                let uuid_of = |word: &Word| match word.get(&values, &handler.params) {
+                let scope = Scope::new(handler, &self.globals);
+                let uuid_of = |word: &Word| match word.get(&values, scope) {
                     value @ Value::Record(_) => match value.at(&["uuid".to_string()]) {
                         Value::Uuid(uuid) => Some((uuid, value.show())),
                         _ => None,
@@ -4729,6 +4904,14 @@ impl Handlers {
                 };
                 let (payee, shown) = match to {
                     PayWord::Avatar(Word::Literal(avatar)) => (PayTo::Avatar(avatar.clone()), format!("avatar {}", quote(avatar))),
+                    // An avatar a variable keeps by name, as one written out.
+                    PayWord::Avatar(word) if matches!(word.get(&values, scope), Value::Name(_)) => {
+                        let Value::Name(key) = word.get(&values, scope) else {
+                            unreachable!("matched above")
+                        };
+                        let written = scope.written(word, &key);
+                        (PayTo::Avatar(written.clone()), format!("avatar {}", quote(&written)))
+                    }
                     PayWord::Object(Word::Literal(object)) => match uuid::Uuid::parse_str(object) {
                         Ok(uuid) => (PayTo::Object(uuid), format!("object {uuid}")),
                         Err(_) => return self.give_up(index, &absent(&Word::Literal(object.clone()))),
@@ -4739,14 +4922,16 @@ impl Handlers {
                     },
                     PayWord::Object(word) => match uuid_of(word) {
                         Some((uuid, shown)) => (PayTo::Object(uuid), format!("object {shown}")),
-                        None if word.get(&values, &handler.params).is_absent() => return self.give_up(index, &absent(word)),
+                        None if word.get(&values, Scope::new(handler, &self.globals)).is_absent() => {
+                            return self.give_up(index, &absent(word))
+                        }
                         None => return self.give_up(index, &format!("`{word}` does not say which object it is: it has no UUID")),
                     },
                 };
                 // The words joined into one line, as `pay -d` joins them.
                 let mut parts = Vec::new();
                 for word in description.iter().flat_map(|(_, text)| text) {
-                    match word.get(&values, &handler.params) {
+                    match word.get(&values, Scope::new(handler, &self.globals)) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -4781,7 +4966,7 @@ impl Handlers {
             }
             Command::DialogAnswer { dialog, .. } | Command::DialogIgnore(dialog) => {
                 // The dialog by its number in digits, which names no other.
-                let number = match dialog.get(&values, &handler.params) {
+                let number = match dialog.get(&values, Scope::new(handler, &self.globals)) {
                     Value::Record(record) if record.ty == Type::Dialog => match record.at(&["number".to_string()]) {
                         Value::Int(number) => number,
                         _ => return self.give_up(index, &absent(dialog)),
@@ -4793,7 +4978,7 @@ impl Handlers {
                     Command::DialogAnswer { label, index: place, .. } => {
                         let label = match label {
                             Word::Literal(text) => text.clone(),
-                            word => match word.get(&values, &handler.params) {
+                            word => match word.get(&values, Scope::new(handler, &self.globals)) {
                                 Value::Text(text) => text,
                                 _ => return self.give_up(index, &absent(word)),
                             },
@@ -4801,7 +4986,7 @@ impl Handlers {
                         let place = match place {
                             None => None,
                             Some(Word::Literal(digits)) => Some(digits.clone()),
-                            Some(word) => match word.get(&values, &handler.params) {
+                            Some(word) => match word.get(&values, Scope::new(handler, &self.globals)) {
                                 Value::Int(place) => Some(place.to_string()),
                                 _ => return self.give_up(index, &absent(word)),
                             },
@@ -4841,7 +5026,7 @@ impl Handlers {
             Command::Tp(words) => {
                 // The form, as `enable` read it: the event and the
                 // parameters have not changed since.
-                let place = match Handlers::tp_place(words, |word| word.ty(handler.event, &handler.params)) {
+                let place = match Handlers::tp_place(words, |word| word.ty(handler.event, Scope::new(handler, &self.globals))) {
                     Ok(place) => place,
                     Err(reason) => return self.give_up(index, &reason),
                 };
@@ -4859,7 +5044,7 @@ impl Handlers {
                 let joined = |region: &[Word]| -> Result<String, String> {
                     let mut parts = Vec::new();
                     for word in region {
-                        match word.get(&values, &handler.params) {
+                        match word.get(&values, Scope::new(handler, &self.globals)) {
                             Value::Text(part) => parts.push(part),
                             _ => return Err(absent(word)),
                         }
@@ -4868,7 +5053,7 @@ impl Handlers {
                 };
                 let args = match place {
                     TpPlace::Location(word) => {
-                        let value = word.get(&values, &handler.params);
+                        let value = word.get(&values, Scope::new(handler, &self.globals));
                         match (xyz(&value), field(&value, "region")) {
                             (Some(mut args), Value::Text(region)) => {
                                 args.push(region);
@@ -4878,7 +5063,7 @@ impl Handlers {
                         }
                     }
                     TpPlace::Position { at, region } => {
-                        let Some(mut args) = xyz(&at.get(&values, &handler.params)) else {
+                        let Some(mut args) = xyz(&at.get(&values, Scope::new(handler, &self.globals))) else {
                             return self.give_up(index, &absent(at));
                         };
                         let region = match joined(region) {
@@ -4895,7 +5080,7 @@ impl Handlers {
                         for word in [Some(x), Some(y), z].into_iter().flatten() {
                             match word {
                                 Word::Literal(text) => args.push(text.clone()),
-                                value => match number(value.get(&values, &handler.params)) {
+                                value => match number(value.get(&values, Scope::new(handler, &self.globals))) {
                                     Some(text) => args.push(text),
                                     None => return self.give_up(index, &absent(value)),
                                 },
@@ -4943,7 +5128,7 @@ impl Handlers {
                 // object's UUID.
                 let (uuid, shown) = match object {
                     Word::Literal(text) => (text.clone(), text.clone()),
-                    word => match word.get(&values, &handler.params) {
+                    word => match word.get(&values, Scope::new(handler, &self.globals)) {
                         value @ Value::Record(_) => match value.at(&["uuid".to_string()]) {
                             Value::Uuid(uuid) => (uuid.to_string(), value.show()),
                             _ => {
@@ -4985,14 +5170,14 @@ impl Handlers {
                     Ok(length) => Stepped::Sleep(length),
                     Err(_) => self.give_up(index, &absent(length)),
                 },
-                word => match word.get(&values, &handler.params) {
+                word => match word.get(&values, Scope::new(handler, &self.globals)) {
                     Value::Duration(length) => Stepped::Sleep(length),
                     _ => self.give_up(index, &absent(word)),
                 },
             },
             command => {
-                let params = &handler.params;
-                let (request, described, holds, unseats) = match Handlers::request(command, &values, params) {
+                let scope = Scope::new(handler, &self.globals);
+                let (request, described, holds, unseats) = match Handlers::request(command, &values, scope) {
                     Ok(request) => request,
                     Err(why) => return self.give_up(index, &why),
                 };
@@ -5014,12 +5199,18 @@ impl Handlers {
     /// events it holds back while it waits for its answer, and whether it
     /// may take the avatar off its seat. Err says why the firing is given
     /// up: a value it needs is absent, or does not say which it is.
-    fn request(command: &Command, values: &Values, params: &[Param]) -> Result<(Request, String, &'static [&'static str], bool), String> {
-        // A word written out goes as it is, and a value by its UUID.
+    fn request(command: &Command, values: &Values, scope: Scope) -> Result<(Request, String, &'static [&'static str], bool), String> {
+        // A word written out goes as it is, a value by its UUID, and an
+        // avatar a variable keeps by name as its name was written.
         let named = |word: &Word, what: &str| -> Result<(String, String), String> {
             match word {
                 Word::Literal(text) => Ok((text.clone(), quote(text))),
-                word => match word.get(values, params) {
+                word => match word.get(values, scope) {
+                    Value::Name(key) => {
+                        let written = scope.written(word, &key);
+                        let shown = quote(&written);
+                        Ok((written, shown))
+                    }
                     Value::Uuid(uuid) => Ok((uuid.to_string(), uuid.to_string())),
                     value @ Value::Record(_) => match value.at(&["uuid".to_string()]) {
                         Value::Uuid(uuid) => Ok((uuid.to_string(), value.show())),
@@ -5033,7 +5224,7 @@ impl Handlers {
         let joined = |words: &[Word]| -> Result<String, String> {
             let mut parts = Vec::new();
             for word in words {
-                match word.get(values, params) {
+                match word.get(values, scope) {
                     Value::Text(part) => parts.push(part),
                     _ => return Err(format!("`{word}` is absent")),
                 }
@@ -5144,7 +5335,7 @@ impl Handlers {
     /// go in as they are, and a written one is read as the key's type.
     fn start_from_action(&mut self, target: &str, words: &[Word], values: &[Value], now: Instant) -> Result<(), String> {
         let target = self.find(target)?;
-        let types = self.list[target].key_types()?;
+        let types = self.list[target].key_types(&self.globals)?;
         if types.len() != values.len() {
             return Err(self.key_count(target, &types, values.len()));
         }
@@ -5222,9 +5413,9 @@ impl Handlers {
         let words = |words: &[&str]| words.iter().map(|word| word.to_string()).collect::<Vec<String>>();
         let forms = [
             HandlerForm::Event("im:avatar".to_string()),
-            HandlerForm::ParamAdd {
+            HandlerForm::Param {
                 param: "message".to_string(),
-                ty: Some("string".to_string()),
+                form: VarForm::Type("string".to_string()),
             },
             HandlerForm::FilterAdd {
                 left: "$ev.offline".to_string(),
@@ -5261,8 +5452,8 @@ impl Handlers {
         match request {
             AutoreplyRequest::Status => Ok(self.autoreply_status(now)),
             AutoreplyRequest::Message(text) => {
-                let (param, value) = ("message".to_string(), text.clone());
-                self.autoreply_handler(HandlerForm::ParamSet { param, value }, now)?;
+                let (param, form) = ("message".to_string(), VarForm::Set(vec![text.clone()]));
+                self.autoreply_handler(HandlerForm::Param { param, form }, now)?;
                 self.autoreply_handler(HandlerForm::Enable, now)?;
                 Ok(format!("autoreply: on, message: {text}"))
             }
@@ -5328,7 +5519,7 @@ impl Handlers {
 
 /// The scripted handlers as the bot has them: one handler, which wants
 /// what any of the operator's handlers that act is made for, and answers
-/// the `handler`, `autoreply`, `list` and `perms` commands but `perms
+/// the `handler`, `autoreply`, `global` and `perms` commands but `perms
 /// waiting`.
 impl russel_core::handler::Handler for Handlers {
     fn name(&self) -> &'static str {
@@ -5355,7 +5546,7 @@ impl russel_core::handler::Handler for Handlers {
         match request {
             Request::Handler(request) => Some(Handlers::command(self, request.clone(), now)),
             Request::Autoreply(request) => Some(self.autoreply(request.clone(), now)),
-            Request::List(request) => Some(self.list_command(request.clone())),
+            Request::Global(request) => Some(self.global_command(request.clone())),
             Request::Perms(request) => self.perms(request),
             _ => None,
         }

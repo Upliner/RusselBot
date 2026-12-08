@@ -94,7 +94,7 @@ pub fn parse(text: &str) -> Result<Vec<Line>, ScriptError> {
 pub fn is_setting(request: &Request) -> bool {
     match request {
         Request::Spawn(request) => is_setting(request),
-        Request::Perms(_) | Request::Autoreply(_) | Request::Handler(_) | Request::List(_) | Request::Xmpp(_) => true,
+        Request::Perms(_) | Request::Autoreply(_) | Request::Handler(_) | Request::Global(_) | Request::Xmpp(_) => true,
         Request::Rlv(rlv) => !matches!(rlv, RlvRequest::Cmd(_)),
         _ => false,
     }
@@ -381,13 +381,16 @@ mod tests {
             "xmpp disable local",
             "xmpp objects channel",
             "xmpp status",
-            "list",
-            "list trusted type Avatar",
-            "list trusted add \"Jane Doe\"",
-            "list trusted remove jane.doe",
-            "list trusted clear",
-            "list trusted show",
-            "list trusted delete",
+            "global",
+            "global trusted type set<Avatar>",
+            "global trusted add \"Jane Doe\"",
+            "global trusted remove jane.doe",
+            "global trusted set jane.doe",
+            "global trusted clear",
+            "global trusted show",
+            "global trusted delete",
+            "handler tp param trusted type set<Avatar>",
+            "handler tp param",
         ] {
             assert!(is_setting(&requests(line)[0]), "{line}");
         }

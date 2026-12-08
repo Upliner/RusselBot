@@ -61,7 +61,7 @@ fn read(word: &str, event: &Event, outcomes: &[(Lookup, Outcome)]) -> Read {
         nearby_ready: true,
         outcomes: Rc::new(RefCell::new(outcomes.iter().cloned().collect())),
     };
-    Word::read(word).expect("a value").value_in(&values, &[])
+    Word::read(word).expect("a value").value_in(&values, Scope::bare())
 }
 
 fn needs(lookup: Lookup) -> Read {
@@ -320,11 +320,11 @@ fn must_gives_the_null_a_person_is_ready_with() {
 fn a_payer_by_name_is_looked_up_and_in_the_list() {
     // Scenario "A payer by name".
     let mut rig = Rig::new();
-    rig.list_ok("trusted type Avatar");
-    rig.list_ok("trusted add \"Jane Doe\"");
     rig.set(&[
         "thank event money:received",
-        "thank filter add $ev.party in trusted",
+        "thank param trusted type set<Avatar>",
+        "thank param trusted add \"Jane Doe\"",
+        "thank filter add $ev.party in $params.trusted",
         "thank action im jane.doe thanks",
         "thank enable",
     ]);
@@ -334,13 +334,13 @@ fn a_payer_by_name_is_looked_up_and_in_the_list() {
     rig.looked_up(Lookup::Names(jane()), Ok(jane_doe_names()));
     assert_eq!(rig.count(), 1);
     // Scenario "A list of UUIDs": decided at once, with nothing asked.
-    rig.list_ok("trusted clear");
-    rig.list_ok(&format!("trusted add {}", jane()));
+    rig.ok("thank param trusted clear");
+    rig.ok(&format!("thank param trusted add {}", jane()));
     rig.sight.looked_up.clear();
     rig.fire(&money_of(&paid_by_jane(50)));
     assert_eq!(rig.count(), 1);
-    rig.list_ok("trusted clear");
-    rig.list_ok(&format!("trusted add {}", john()));
+    rig.ok("thank param trusted clear");
+    rig.ok(&format!("thank param trusted add {}", john()));
     rig.fire(&money_of(&paid_by_jane(50)));
     assert_eq!(rig.count(), 0);
     assert_eq!(rig.lookups(), [] as [Lookup; 0]);
@@ -532,13 +532,12 @@ fn a_filter_with_no_lazy_field_is_read_when_the_event_arrives() {
 fn a_filter_reads_no_further_than_it_needs() {
     // Scenario "No lookup that is not needed".
     let mut rig = Rig::new();
-    rig.list_ok("boxes type Object");
-    rig.list_ok(&format!("boxes add {}", ball()));
-    rig.list_ok("trusted type Avatar");
-    rig.list_ok("trusted add \"Jane Doe\"");
+    rig.set(&["greet event im:object", "greet param boxes type set<Object>"]);
+    rig.ok(&format!("greet param boxes add {}", ball()));
     rig.set(&[
-        "greet event im:object",
-        "greet filter expression $ev.sender in boxes or $ev.sender.person in trusted",
+        "greet param trusted type set<Avatar>",
+        "greet param trusted add \"Jane Doe\"",
+        "greet filter expression $ev.sender in $params.boxes or $ev.sender.person in $params.trusted",
         "greet action im jane.doe seen",
         "greet enable",
     ]);

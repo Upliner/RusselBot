@@ -270,13 +270,17 @@ fn at_night() {
 fn working_days() {
     // Scenario "Working days".
     let mut rig = Rig::new();
-    rig.list_ok("workdays type Weekday");
-    for day in ["mon", "tue", "wed", "thu", "fri"] {
-        rig.list_ok(&format!("workdays add {day}"));
-    }
-    let refused = rig.list_err("workdays add monday");
+    rig.zoned(
+        "work",
+        "im:avatar",
+        &[
+            "param workdays type set<Weekday>",
+            "param workdays add mon tue wed thu fri",
+            "filter add $ev.time.zone(UTC).weekday in $params.workdays",
+        ],
+    );
+    let refused = rig.err("work param workdays add monday");
     assert!(refused.contains("`monday`") && refused.contains("`Weekday`"), "{refused}");
-    rig.zoned("work", "im:avatar", &["filter add $ev.time.zone(UTC).weekday in workdays"]);
     assert!(rig.writes(&from_jane(utc(2026, 12, 8, 12, 0))), "Tuesday");
     assert!(!rig.writes(&from_jane(utc(2026, 12, 12, 12, 0))), "Saturday");
 }

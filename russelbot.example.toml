@@ -114,15 +114,16 @@ sit = "00000000-0000-0000-0000-000000000000"
 #                               and a group's UUID for its invitations. An
 #                               invitation that costs L$ always waits. A
 #                               short form: it makes the event handler
-#                               `accept-KIND` and the list `accept-KIND`,
-#                               which `handler list` and `list` show; the
+#                               `accept-KIND` and keeps the entries in its
+#                               parameter `avatars`, a set, which `handler
+#                               accept-KIND param` shows; the
 #                               four script permissions share the handler
 #                               `accept-script`. A script's request for
 #                               several permissions is accepted when the
 #                               sender is accepted for each of them.
 #   perms revoke KIND WHO       After `perms autoaccept KIND all`: who is
-#                               never accepted by itself, kept in the lists
-#                               `except-KIND`.
+#                               never accepted by itself, kept in the
+#                               handler's parameter `except_avatars`.
 #   autoreply message TEXT      The bot answers an avatar that sends it an
 #                               instant message with TEXT, as a viewer's Do
 #                               Not Disturb autoresponse does,
@@ -136,6 +137,13 @@ sit = "00000000-0000-0000-0000-000000000000"
 #                               `autoreply` is a short form for one. See
 #                               "Event handlers" in the README, and the
 #                               lines with `handler` in the script below.
+#   global NAME FORM            A global variable, which every handler
+#                               reads as `$globals.NAME`, as a handler
+#                               reads its parameters as `$params.NAME`:
+#                               `global trusted type set<Avatar>` (in
+#                               quotes in a shell), then `add`, `remove`,
+#                               `set`, `show`. See "Variables" in the
+#                               README.
 #   persist [LOCATION] [SIT]    What the bot holds from then on: it returns
 #                               there after a kick, a region restart or
 #                               being moved to another region, and sits
@@ -164,8 +172,8 @@ sit = "00000000-0000-0000-0000-000000000000"
 # # every avatar but Jane Doe, once in two hours for each, and not the
 # # avatars the bot was told to write to in that time.
 # # handler greet event im:avatar
-# # handler greet param add message string
-# # handler greet param set message Hello, I'm bot. Jane Doe looks after me.
+# # handler greet param message type string
+# # handler greet param message set Hello, I'm bot. Jane Doe looks after me.
 # # handler greet filter add $ev.offline == false
 # # handler greet filter add $ev.sender != jane.doe
 # # handler greet pause period 2h

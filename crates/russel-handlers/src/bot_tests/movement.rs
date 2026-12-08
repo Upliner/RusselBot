@@ -40,10 +40,10 @@ fn sofa() -> Uuid {
 /// Jane Doe is trusted, and `club` takes the avatar to `Club` when she
 /// asks and tells her once it is there.
 const CLUB: [&str; 8] = [
-    "list trusted type Avatar",
-    "list trusted add \"Jane Doe\"",
+    "global trusted type set<Avatar>",
+    "global trusted add \"Jane Doe\"",
     "handler club event im:avatar",
-    "handler club filter add $ev.sender in trusted",
+    "handler club filter add $ev.sender in $globals.trusted",
     "handler club filter add $ev.text == \"go club\"",
     "handler club action \"\ntp 128 128 25 Club\nim $ev.sender I am there\n\"",
     "handler club enable",
@@ -53,7 +53,7 @@ const CLUB: [&str; 8] = [
 /// `back` sends the avatar back to its place when she asks.
 const BACK: [&str; 4] = [
     "handler back event im:avatar",
-    "handler back filter add $ev.sender in trusted",
+    "handler back filter add $ev.sender in $globals.trusted",
     "handler back filter add $ev.text == \"go home\"",
     "handler back action home",
 ];
@@ -632,12 +632,12 @@ fn back_where_it_was_and_not_after_its_own_teleport() {
 fn three_floats_move_it_inside_the_region() {
     let script = [
         "handler floor event im:avatar",
-        "handler floor param add x float",
-        "handler floor param add y float",
-        "handler floor param add floor float",
-        "handler floor param set x 100",
-        "handler floor param set y 120",
-        "handler floor param set floor 30",
+        "handler floor param x type float",
+        "handler floor param y type float",
+        "handler floor param floor type float",
+        "handler floor param x set 100",
+        "handler floor param y set 120",
+        "handler floor param floor set 30",
         "handler floor action tp $params.x $params.y $params.floor",
         "handler floor enable",
     ];

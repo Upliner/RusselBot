@@ -22,7 +22,7 @@ use std::time::Instant;
 use uuid::Uuid;
 
 /// Jane Doe is trusted.
-const TRUSTED: [&str; 2] = ["list trusted type Avatar", "list trusted add \"Jane Doe\""];
+const TRUSTED: [&str; 2] = ["global trusted type set<Avatar>", "global trusted add \"Jane Doe\""];
 
 fn landmark() -> Item {
     item(0x1a, "Club", inventory::ASSET_LANDMARK, 0)
@@ -132,7 +132,7 @@ fn bring_me_to_you() {
     // action's are", and the `moved:tp` that names the handler.
     let script = [
         "handler fetch event im:avatar",
-        "handler fetch filter add $ev.sender in trusted",
+        "handler fetch filter add $ev.sender in $globals.trusted",
         "handler fetch filter add $ev.text == \"come here\"",
         "handler fetch action requesttp $ev.sender",
         "handler fetch enable",
@@ -388,7 +388,7 @@ fn what_was_just_given() {
     // Scenario "What was just given".
     let script = [
         "handler gift event request:inventory",
-        "handler gift filter add $ev.sender in trusted",
+        "handler gift filter add $ev.sender in $globals.trusted",
         "handler gift action \"\naccept $ev\ntry wear $ev.item\n\"",
         "handler gift enable",
     ];

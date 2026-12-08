@@ -147,8 +147,8 @@ fn an_amount_of_a_parameter() {
     let mut rig = Rig::new();
     rig.set(&[
         "tip event im:avatar",
-        "tip param add sum amount",
-        "tip param set sum 25",
+        "tip param sum type amount",
+        "tip param sum set 25",
         "tip action pay $params.sum avatar \"Rig Owner\"",
         "tip enable",
     ]);
@@ -161,8 +161,8 @@ fn a_number_is_no_amount() {
     let mut rig = Rig::new();
     rig.set(&[
         "tip event im:avatar",
-        "tip param add sum int",
-        "tip param set sum 25",
+        "tip param sum type int",
+        "tip param sum set 25",
         "tip action pay $params.sum avatar \"Rig Owner\"",
     ]);
     let reason = rig.err("tip enable");
@@ -305,8 +305,8 @@ fn a_value_that_reads_like_the_option() {
     let mut rig = Rig::new();
     rig.set(&[
         "forward event money:received",
-        "forward param add note string",
-        "forward param set note -d",
+        "forward param note type string",
+        "forward param note set -d",
         "forward action pay 5 avatar \"Rig Owner\" -d $params.note $ev.text",
         "forward enable",
     ]);

@@ -352,23 +352,26 @@ fn commands_are_answered_as_the_control_socket_answers_them() {
 }
 
 #[test]
-fn the_list_command_is_answered_through_the_control_contact() {
-    // Scenario "Through XMPP" of "Where the list command works": the
-    // owner receives the list's type and its elements.
+fn the_global_command_is_answered_through_the_control_contact() {
+    // Scenario "Through XMPP" of "Where the global command works": the
+    // owner receives the variable's type and its elements.
     let mut rig = Rig::connected(false);
-    rig.owner_sends(CONTROL, "list trusted type Avatar");
-    assert_eq!(answer(&mut rig), "list trusted: made, of the type Avatar");
-    rig.owner_sends(CONTROL, &format!("list trusted add \"Jane Doe\" {}", jane()));
-    assert_eq!(answer(&mut rig), "list trusted: added 2 values; it holds 2 values");
-    rig.owner_sends(CONTROL, "list trusted show");
-    assert_eq!(answer(&mut rig), format!("trusted\tAvatar\t2\njane doe\n{}", jane()));
-    rig.owner_sends(CONTROL, "list");
-    assert_eq!(answer(&mut rig), "trusted\tAvatar\t2");
+    rig.owner_sends(CONTROL, "global trusted type set<Avatar>");
+    assert_eq!(answer(&mut rig), "global trusted: made, of the type set<Avatar>");
+    rig.owner_sends(CONTROL, &format!("global trusted add \"Jane Doe\" {}", jane()));
+    assert_eq!(answer(&mut rig), "global trusted: added 2 values; it holds 2 values");
+    rig.owner_sends(CONTROL, "global trusted show");
+    assert_eq!(answer(&mut rig), format!("trusted\tset<Avatar>\t2\njane doe\n{}", jane()));
+    rig.owner_sends(CONTROL, "global");
+    assert_eq!(answer(&mut rig), "trusted\tset<Avatar>\t2");
     // A form that is none is answered with the forms.
-    rig.owner_sends(CONTROL, "list trusted append x");
-    assert!(answer(&mut rig).starts_with("error: `list` takes no arguments, or a list's name"));
-    rig.owner_sends(CONTROL, "list other show");
-    assert!(answer(&mut rig).starts_with("error: there is no list `other`"));
+    rig.owner_sends(CONTROL, "global trusted append x");
+    assert!(answer(&mut rig).starts_with("error: `global trusted` takes one of the forms"));
+    rig.owner_sends(CONTROL, "global other show");
+    assert!(answer(&mut rig).starts_with("error: there is no global `other`"));
+    // The `list` command is gone, and says where its lists went.
+    rig.owner_sends(CONTROL, "list trusted show");
+    assert!(answer(&mut rig).starts_with("error: there is no `list` command"));
 }
 
 #[test]

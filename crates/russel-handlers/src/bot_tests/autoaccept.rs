@@ -237,10 +237,15 @@ impl Rig {
 
     pub(crate) fn perms(&mut self, command: &str, kind: &str, who: &[&str]) -> Receiver<Response> {
         let (kind, who) = (kind.to_string(), who.iter().map(|who| who.to_string()).collect());
-        self.command(Request::Perms(match command {
+        let globals = russel_core::bot::testing::command(&mut self.bot, "global");
+        let answer = self.command(Request::Perms(match command {
             "autoaccept" => PermsRequest::Autoaccept { kind, who },
             _ => PermsRequest::Revoke { kind, who },
-        }))
+        }));
+        // No `perms` command makes or changes a global: where the test
+        // made none, there are none.
+        assert_eq!(russel_core::bot::testing::command(&mut self.bot, "global"), globals);
+        answer
     }
 
     /// `perms autoaccept KIND WHO...`, carried out.
@@ -1958,7 +1963,7 @@ fn script_requests_for_several_permissions() {
     assert_eq!(rig.calls(), [Call::Grant(ball(), script_of(ball()), ANIM)]);
     // Back to a list.
     answered(&rig.perms("revoke", "anim", &["all"]));
-    let entry = "$ev.permissions not contains anim or $ev.sender.person in accept-anim or $ev.sender in accept-anim-objects";
+    let entry = "$ev.permissions not contains anim or $ev.sender.person in $params.anim_avatars or $ev.sender in $params.anim_objects";
     assert!(rig.ctl("handler accept-script show").contains(entry));
     assert!(rig.perms_status().contains(&"anim: none".to_string()));
     // Both from lists.
@@ -1990,7 +1995,7 @@ fn script_requests_for_several_permissions() {
     );
     rig.janes_asks(other_ball(), ANIM | CONTROLS);
     assert_eq!(rig.calls(), [Call::Grant(other_ball(), script_of(other_ball()), ANIM | CONTROLS)]);
-    assert!(rig.ctl("list").lines().all(|line| !line.starts_with("accept-script-kinds")));
+    assert_eq!(rig.ctl("global"), "there are no globals");
 }
 
 #[test]
@@ -1999,8 +2004,10 @@ fn a_request_two_handlers_accept_is_accepted_once() {
     let mut rig = Rig::new();
     rig.allow("anim", &["all"]);
     rig.allow("controls", &["Jane Doe"]);
+    rig.ctl("global dancers type set<Avatar>");
+    rig.ctl("global dancers add \"Jane Doe\"");
     rig.ctl("handler janes-dances event request:script");
-    rig.ctl("handler janes-dances filter add $ev.sender.person in accept-controls");
+    rig.ctl("handler janes-dances filter add $ev.sender.person in $globals.dancers");
     rig.ctl("handler janes-dances action accept $ev");
     rig.ctl("handler janes-dances enable");
     rig.janes_asks(ball(), ANIM | CONTROLS);
@@ -2027,7 +2034,10 @@ fn the_handler_as_it_is_shown() {
     for (entry, kind) in entries.iter().zip(["anim", "attach", "controls", "camera"]) {
         assert!(entry.contains(&format!("$ev.permissions not contains {kind} or ")), "{entry}");
     }
-    assert_eq!(rig.ctl("list accept-anim show"), "accept-anim\tAvatar\t1\njane doe");
+    assert_eq!(
+        rig.ctl("handler accept-script param anim_avatars show"),
+        "anim_avatars\tset<Avatar>\t1\njane doe"
+    );
 }
 
 #[test]
@@ -2057,7 +2067,9 @@ fn where_a_rules_handlers_accept_less() {
     // `is null`.
     let shown = rig.ctl("handler accept-script show");
     assert!(
-        shown.contains("$ev.permissions not contains anim or $ev.sender.person is null or $ev.sender.person not in except-anim"),
+        shown.contains(
+            "$ev.permissions not contains anim or $ev.sender.person is null or $ev.sender.person not in $params.anim_except_avatars"
+        ),
         "{shown}"
     );
     rig.asks(unconfirmed, ANIM);
@@ -2110,7 +2122,7 @@ fn exceptions_of_a_script_rule() {
     answered(&rig.perms("autoaccept", "anim", &["Jane Doe"]));
     let shown = rig.ctl("handler accept-script show");
     assert!(
-        shown.contains("$ev.permissions not contains anim or $ev.sender not in except-anim-objects"),
+        shown.contains("$ev.permissions not contains anim or $ev.sender not in $params.anim_except_objects"),
         "{shown}"
     );
     rig.janes_asks(ball(), ANIM);
@@ -2224,7 +2236,7 @@ fn the_rules_of_the_config_are_there_for_the_head_of_the_script() {
     bot.startup_head(Instant::now()).unwrap();
     let mut bot = rslbot(full());
     assert_eq!(ok(&mut bot, "handler\tlist"), "there are no handlers");
-    assert_eq!(ok(&mut bot, "list"), "there are no lists");
+    assert_eq!(ok(&mut bot, "global"), "there are no globals");
 }
 
 #[test]

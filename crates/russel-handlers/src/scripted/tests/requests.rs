@@ -34,7 +34,7 @@ pub(super) fn jane_doe() -> perms::Sender {
     avatar(jane(), "Jane Doe")
 }
 
-fn john_roe() -> perms::Sender {
+pub(super) fn john_roe() -> perms::Sender {
     avatar(john(), "John Roe")
 }
 
@@ -61,7 +61,7 @@ pub(super) fn tp() -> Ask {
     }
 }
 
-fn friend() -> Ask {
+pub(super) fn friend() -> Ask {
     Ask::Friend {
         transaction: Uuid::nil(),
         text: String::new(),
@@ -81,7 +81,7 @@ fn notecard() -> Ask {
 
 pub(super) const ANIM: i32 = 0x10;
 pub(super) const ATTACH: i32 = 0x20;
-const CONTROLS: i32 = 0x4;
+pub(super) const CONTROLS: i32 = 0x4;
 
 pub(super) fn script(mask: i32) -> Ask {
     Ask::Script {
@@ -158,12 +158,12 @@ impl Rig {
     }
 }
 
-/// A rig with the list `trusted` of the type `Avatar`, which holds Jane
-/// Doe by name.
+/// A rig with the global `trusted` of the type `set<Avatar>`, which
+/// holds Jane Doe by name.
 fn trusting() -> Rig {
     let mut rig = Rig::new();
-    rig.list_ok("trusted type Avatar");
-    rig.list_ok("trusted add \"Jane Doe\"");
+    rig.global_ok("trusted type set<Avatar>");
+    rig.global_ok("trusted add \"Jane Doe\"");
     rig
 }
 
@@ -339,7 +339,7 @@ fn a_list_stands_where_a_list_is_asked_for_and_nowhere_else() {
     for line in [
         "greet action im $ev.sender $groups",
         "greet pause key $friends",
-        "greet filter add $friends in trusted",
+        "greet filter add $friends in $globals.trusted",
         "greet filter add $ev.sender == $friends",
         "greet filter add $groups != $ev.sender",
     ] {
@@ -349,17 +349,18 @@ fn a_list_stands_where_a_list_is_asked_for_and_nowhere_else() {
     }
     // Scenario "A value on the right" of "Membership tests".
     rig.ok("tp event request:tp");
-    for right in ["$ev.kinds", "$params.list", "$ev", "$me", "\"Jane Doe\"", "tr.usted", "jane.doe"] {
+    for right in ["$ev.kinds", "$ev", "$me", "\"Jane Doe\"", "tr.usted", "jane.doe"] {
         for op in ["in", "not in"] {
             let reason = rig.err(&format!("tp filter add $ev.sender {op} {right}"));
             assert!(
-                reason.contains("is a list's name, `$friends`, `$groups` or `$nearby.avatars`"),
+                reason.contains("is a parameter or a global that is a list or a set")
+                    && reason.contains("`$friends`, `$groups` or `$nearby.avatars`"),
                 "{op} {right}: {reason}"
             );
         }
     }
     // The left side is a value, as of every test.
-    assert!(rig.err("tp filter add trusted in trusted").contains("is no value"));
+    assert!(rig.err("tp filter add trusted in $globals.trusted").contains("is no value"));
     assert!(rig.ok("tp show").contains("filter: none"));
 }
 
@@ -368,18 +369,21 @@ fn a_membership_test_is_shown_as_it_was_written() {
     let mut rig = Rig::new();
     rig.ok("tp event request:tp");
     assert_eq!(
-        rig.ok("tp filter add $ev.sender in trusted"),
-        "handler tp: test 1: $ev.sender in trusted"
+        rig.ok("tp filter add $ev.sender in $globals.trusted"),
+        "handler tp: test 1: $ev.sender in $globals.trusted"
     );
-    rig.ok("tp filter add $ev.sender not in banned");
+    rig.ok("tp filter add $ev.sender not in $globals.banned");
     rig.ok("tp filter add $ev.sender in $friends");
     rig.ok("tp filter add $ev.sender.owner not in $groups");
     rig.ok("tp filter add $ev.kind != multiple");
     assert!(rig.ok("tp show").contains(
-        "filter:\n  1. $ev.sender in trusted\n  2. $ev.sender not in banned\n  3. $ev.sender in $friends\n  \
+        "filter:\n  1. $ev.sender in $globals.trusted\n  2. $ev.sender not in $globals.banned\n  3. $ev.sender in $friends\n  \
          4. $ev.sender.owner not in $groups\n  5. $ev.kind != multiple\n"
     ));
-    assert_eq!(rig.ok("tp filter remove 2"), "handler tp: removed test 2: $ev.sender not in banned");
+    assert_eq!(
+        rig.ok("tp filter remove 2"),
+        "handler tp: removed test 2: $ev.sender not in $globals.banned"
+    );
 }
 
 // -------------------------------------------- what `enable` asks of one
@@ -388,17 +392,21 @@ fn a_membership_test_is_shown_as_it_was_written() {
 fn a_test_names_a_list_that_exists_and_has_a_type() {
     // Scenario "No such list" of "Enabling a handler".
     let mut rig = Rig::new();
-    let reason = rig.refusing("tp", "request:tp", "$ev.sender in trusted");
-    assert!(reason.contains("`trusted`") && reason.contains("`list trusted type"), "{reason}");
+    let reason = rig.refusing("tp", "request:tp", "$ev.sender in $globals.trusted");
+    assert!(reason.contains("`trusted`") && reason.contains("`global trusted type"), "{reason}");
     assert_eq!(rig.state("tp"), "disabled");
-    // Scenario "A list without a type".
-    rig.list_ok("trusted add \"Jane Doe\"");
+    // Scenario "A list without a type": a global that is no list.
+    rig.global_ok("trusted type Avatar");
+    rig.global_ok("trusted set \"Jane Doe\"");
     let reason = rig.err("tp enable");
-    assert!(reason.contains("the list `trusted` needs a type"), "{reason}");
+    assert!(
+        reason.contains("`$globals.trusted` is an `Avatar`") && reason.contains("a list or a set"),
+        "{reason}"
+    );
     assert_eq!(rig.state("tp"), "disabled");
-    // With a type it is enabled.
-    rig.list_ok("trusted clear");
-    rig.list_ok("trusted type Avatar");
+    // As a set it is enabled.
+    rig.global_ok("trusted delete");
+    rig.global_ok("trusted type set<Avatar>");
     rig.ok("tp enable");
 }
 
@@ -406,29 +414,29 @@ fn a_test_names_a_list_that_exists_and_has_a_type() {
 fn the_left_side_has_the_lists_type() {
     // Scenario "Wrong type" of "Membership tests".
     let mut rig = trusting();
-    let reason = rig.refusing("tp", "request:tp", "$ev.text in trusted");
+    let reason = rig.refusing("tp", "request:tp", "$ev.text in $globals.trusted");
     assert!(reason.contains("`string`") && reason.contains("`Avatar`"), "{reason}");
     for (name, event, test, named) in [
-        ("a", "request:tp", "$ev.sender.uuid in trusted", "`uuid`"),
-        ("b", "request:script", "$ev.sender in trusted", "`Object`"),
-        ("c", "request:script", "$ev.permissions in trusted", "list<RequestKind>"),
+        ("a", "request:tp", "$ev.sender.uuid in $globals.trusted", "`uuid`"),
+        ("b", "request:script", "$ev.sender in $globals.trusted", "`Object`"),
+        ("c", "request:script", "$ev.permissions in $globals.trusted", "list<RequestKind>"),
         ("d", "request:group", "$ev.group in $friends", "`Group`"),
         ("e", "request:tp", "$ev.sender in $groups", "`Avatar`"),
-        ("f", "request", "$ev in trusted", "`Request`"),
+        ("f", "request", "$ev in $globals.trusted", "`Request`"),
     ] {
         let reason = rig.refusing(name, event, test);
         assert!(reason.contains(named), "{test}: {reason}");
     }
     // The type itself, a union that has it as a member, and a list of it.
-    rig.list_ok("harmless type RequestKind");
+    rig.global_ok("harmless type set<RequestKind>");
     for (name, event, test) in [
-        ("g", "request:tp", "$ev.sender in trusted"),
-        ("h", "request", "$ev.sender not in trusted"),
-        ("i", "request:script", "$ev.sender.owner in trusted"),
+        ("g", "request:tp", "$ev.sender in $globals.trusted"),
+        ("h", "request", "$ev.sender not in $globals.trusted"),
+        ("i", "request:script", "$ev.sender.owner in $globals.trusted"),
         ("j", "request:script", "$ev.sender.owner in $groups"),
         ("k", "request:script", "$ev.sender.person in $friends"),
-        ("l", "request", "$ev.kinds in harmless"),
-        ("m", "request", "$ev.kind not in harmless"),
+        ("l", "request", "$ev.kinds in $globals.harmless"),
+        ("m", "request", "$ev.kind not in $globals.harmless"),
         ("n", "request", "$ev.group in $groups"),
     ] {
         rig.accepting(name, event, &[test]);
@@ -473,13 +481,13 @@ fn a_request_is_no_value_a_test_or_a_pause_key_takes() {
 fn a_listed_avatar_is_in_the_list() {
     // Scenario "A listed avatar".
     let mut rig = trusting();
-    rig.accepting("tp", "request:tp", &["$ev.sender in trusted"]);
+    rig.accepting("tp", "request:tp", &["$ev.sender in $globals.trusted"]);
     rig.asked(jane_doe(), tp());
     assert_eq!(rig.answered(), [answer("tp", "accept tp #1")]);
     rig.asked(john_roe(), tp());
     assert!(!rig.acted());
     // One listed by UUID is in it whatever its name.
-    rig.list_ok(&format!("trusted add {}", john()));
+    rig.global_ok(&format!("trusted add {}", john()));
     rig.asked(avatar(john(), ""), tp());
     assert_eq!(rig.answered(), [answer("tp", "accept tp #3")]);
 }
@@ -488,8 +496,8 @@ fn a_listed_avatar_is_in_the_list() {
 fn an_object_is_not_the_avatar_that_owns_it() {
     // Scenario "The sender itself, or who answers for it".
     let mut rig = trusting();
-    rig.accepting("scripts", "request:script", &["$ev.sender.person in trusted"]);
-    rig.accepting("all", "request", &["$ev.sender in trusted"]);
+    rig.accepting("scripts", "request:script", &["$ev.sender.person in $globals.trusted"]);
+    rig.accepting("all", "request", &["$ev.sender in $globals.trusted"]);
     rig.asked(ball_of(janes_own()), script(ANIM));
     assert_eq!(rig.answered(), [answer("scripts", "accept anim #1")]);
     // Jane Doe herself is in the list under both readings.
@@ -501,9 +509,9 @@ fn an_object_is_not_the_avatar_that_owns_it() {
 fn not_in_holds_for_what_the_list_does_not_hold() {
     // Scenario "Not in".
     let mut rig = Rig::new();
-    rig.list_ok("banned type Avatar");
-    rig.list_ok("banned add \"John Roe\"");
-    rig.accepting("tp", "request:tp", &["$ev.sender not in banned"]);
+    rig.global_ok("banned type set<Avatar>");
+    rig.global_ok("banned add \"John Roe\"");
+    rig.accepting("tp", "request:tp", &["$ev.sender not in $globals.banned"]);
     rig.asked(jane_doe(), tp());
     assert!(rig.acted());
     rig.asked(john_roe(), tp());
@@ -514,9 +522,9 @@ fn not_in_holds_for_what_the_list_does_not_hold() {
 fn nothing_is_in_an_empty_list() {
     // Scenario "An empty list".
     let mut rig = Rig::new();
-    rig.list_ok("trusted type Avatar");
-    rig.accepting("in", "request:tp", &["$ev.sender in trusted"]);
-    rig.accepting("out", "request:friend", &["$ev.sender not in trusted"]);
+    rig.global_ok("trusted type set<Avatar>");
+    rig.accepting("in", "request:tp", &["$ev.sender in $globals.trusted"]);
+    rig.accepting("out", "request:friend", &["$ev.sender not in $globals.trusted"]);
     for sender in [jane_doe(), john_roe(), avatar(Uuid::from_bytes([9; 16]), "")] {
         rig.asked(sender.clone(), tp());
         assert!(!rig.acted());
@@ -545,17 +553,17 @@ fn a_list_is_read_as_it_is_when_the_event_arrives() {
     // Scenario "Changed while in use" of "A list an enabled handler
     // names".
     let mut rig = trusting();
-    rig.accepting("tp", "request:tp", &["$ev.sender in trusted"]);
+    rig.accepting("tp", "request:tp", &["$ev.sender in $globals.trusted"]);
     rig.asked(john_roe(), tp());
     assert!(!rig.acted());
-    rig.list_ok("trusted add \"John Roe\"");
+    rig.global_ok("trusted add \"John Roe\"");
     rig.asked(john_roe(), tp());
     assert_eq!(rig.answered(), [answer("tp", "accept tp #2")]);
     // `remove` and `clear` work at any time too.
-    rig.list_ok("trusted remove \"John Roe\"");
+    rig.global_ok("trusted remove \"John Roe\"");
     rig.asked(john_roe(), tp());
     assert!(!rig.acted());
-    rig.list_ok("trusted clear");
+    rig.global_ok("trusted clear");
     rig.asked(jane_doe(), tp());
     assert!(!rig.acted());
 }
@@ -564,36 +572,36 @@ fn a_list_is_read_as_it_is_when_the_event_arrives() {
 fn a_list_an_enabled_handler_names_is_kept_as_it_is() {
     // Scenario "In use" of "A list an enabled handler names".
     let mut rig = trusting();
-    rig.accepting("tp", "request:tp", &["$ev.sender in trusted"]);
-    let reason = rig.list_err("trusted delete");
+    rig.accepting("tp", "request:tp", &["$ev.sender in $globals.trusted"]);
+    let reason = rig.global_err("trusted delete");
     assert!(reason.contains("`tp`") && reason.contains("`handler tp disable`"), "{reason}");
-    assert!(rig.list_ok("trusted show").starts_with("trusted\tAvatar\t1"));
+    assert!(rig.global_ok("trusted show").starts_with("trusted\tset<Avatar>\t1"));
     // A `type` that would change its type is refused, emptied or not.
-    assert!(rig.list_err("trusted type Group").contains("`list trusted clear`"));
-    rig.list_ok("trusted clear");
-    let reason = rig.list_err("trusted type Group");
+    assert!(rig.global_err("trusted type Group").contains("`global trusted clear`"));
+    rig.global_ok("trusted clear");
+    let reason = rig.global_err("trusted type Group");
     assert!(reason.contains("`tp`") && reason.contains("`handler tp disable`"), "{reason}");
     // The type it has is no change.
-    rig.list_ok("trusted type Avatar");
+    rig.global_ok("trusted type set<Avatar>");
     // A list no test names, and one a disabled handler names, are free.
-    rig.list_ok("other type Avatar");
-    rig.list_ok("other delete");
+    rig.global_ok("other type set<Avatar>");
+    rig.global_ok("other delete");
     rig.ok("tp disable");
-    rig.list_ok("trusted type Group");
-    assert_eq!(rig.list_ok("trusted delete"), "list trusted: deleted");
+    rig.global_ok("trusted type set<Group>");
+    assert_eq!(rig.global_ok("trusted delete"), "global trusted: deleted");
     // Now the handler names a list that is gone.
     let reason = rig.err("tp enable");
-    assert!(reason.contains("`list trusted type"), "{reason}");
+    assert!(reason.contains("`global trusted type"), "{reason}");
 }
 
 // ------------------------------------------ membership of a list of values
 
-/// A rig with the list `harmless` of the type `RequestKind`, which
-/// holds `anim` and `controls`.
+/// A rig with the global `harmless` of the type `set<RequestKind>`,
+/// which holds `anim` and `controls`.
 fn harmless() -> Rig {
     let mut rig = Rig::new();
-    rig.list_ok("harmless type RequestKind");
-    rig.list_ok("harmless add anim controls");
+    rig.global_ok("harmless type set<RequestKind>");
+    rig.global_ok("harmless add anim controls");
     rig
 }
 
@@ -601,7 +609,7 @@ fn harmless() -> Rig {
 fn every_value_of_a_list_is_asked_about() {
     // Scenario "Every permission is listed".
     let mut rig = harmless();
-    rig.accepting("scripts", "request:script", &["$ev.permissions in harmless"]);
+    rig.accepting("scripts", "request:script", &["$ev.permissions in $globals.harmless"]);
     rig.asked(ball_of(janes_own()), script(ANIM | CONTROLS));
     assert_eq!(rig.answered(), [answer("scripts", "accept anim #1")]);
     rig.asked(ball_of(janes_own()), script(ANIM));
@@ -610,7 +618,7 @@ fn every_value_of_a_list_is_asked_about() {
     rig.asked(ball_of(janes_own()), script(ANIM | ATTACH));
     assert!(!rig.acted());
     // `kinds` reads the same, on every sort of request.
-    rig.accepting("all", "request", &["$ev.kinds in harmless"]);
+    rig.accepting("all", "request", &["$ev.kinds in $globals.harmless"]);
     rig.asked(jane_doe(), tp());
     assert!(!rig.acted());
 }
@@ -619,10 +627,10 @@ fn every_value_of_a_list_is_asked_about() {
 fn not_in_is_not_the_opposite_of_in() {
     // Scenario "Not in is not the opposite".
     let mut rig = Rig::new();
-    rig.list_ok("dangerous type RequestKind");
-    rig.list_ok("dangerous add attach");
-    rig.accepting("in", "request:script", &["$ev.permissions in dangerous"]);
-    rig.accepting("out", "request:script", &["$ev.permissions not in dangerous"]);
+    rig.global_ok("dangerous type set<RequestKind>");
+    rig.global_ok("dangerous add attach");
+    rig.accepting("in", "request:script", &["$ev.permissions in $globals.dangerous"]);
+    rig.accepting("out", "request:script", &["$ev.permissions not in $globals.dangerous"]);
     rig.asked(ball_of(janes_own()), script(ANIM | ATTACH));
     assert!(!rig.acted());
     // All of them in it, and none of them in it.
@@ -636,11 +644,11 @@ fn not_in_is_not_the_opposite_of_in() {
 fn a_list_that_holds_no_value_passes_both_tests() {
     // Scenario "Nothing granted": RLV is off, and `granted` holds nothing.
     let mut rig = harmless();
-    rig.accepting("in", "request:script", &["$ev.granted in harmless"]);
+    rig.accepting("in", "request:script", &["$ev.granted in $globals.harmless"]);
     rig.asked(ball_of(janes_own()), script(ATTACH));
     assert_eq!(rig.answered(), [answer("in", "accept attach #1")]);
     rig.ok("in disable");
-    rig.accepting("out", "request:script", &["$ev.granted not in harmless"]);
+    rig.accepting("out", "request:script", &["$ev.granted not in $globals.harmless"]);
     rig.asked(ball_of(janes_own()), script(ATTACH | ANIM));
     assert_eq!(rig.answered(), [answer("out", "accept anim #2")]);
     // What RLV has the bot grant is read as it is: `controls` is in the
@@ -659,9 +667,9 @@ fn a_list_that_holds_no_value_passes_both_tests() {
 fn an_absent_left_side_is_in_no_list_and_out_of_none() {
     // Scenario "No confirmed owner".
     let mut rig = Rig::new();
-    rig.list_ok("banned type Avatar");
-    rig.accepting("out", "request:script", &["$ev.sender.person not in banned"]);
-    rig.accepting("in", "request:script", &["$ev.sender.person in banned"]);
+    rig.global_ok("banned type set<Avatar>");
+    rig.accepting("out", "request:script", &["$ev.sender.person not in $globals.banned"]);
+    rig.accepting("in", "request:script", &["$ev.sender.person in $globals.banned"]);
     rig.asked(ball_of(perms::Owner::Unconfirmed("Jane Doe".to_string())), script(ANIM));
     assert!(!rig.acted());
     // The handler does not act, and nothing is written for it.
@@ -701,11 +709,11 @@ fn a_list_the_bot_does_not_know_decides_nothing() {
 fn a_name_the_bot_does_not_know_decides_nothing() {
     // Scenario "A name the bot does not know".
     let mut rig = Rig::new();
-    rig.list_ok("banned type Avatar");
-    rig.list_ok("banned add \"John Roe\"");
+    rig.global_ok("banned type set<Avatar>");
+    rig.global_ok("banned add \"John Roe\"");
     rig.set(&[
         "others event im",
-        "others filter add $ev.sender.person not in banned",
+        "others filter add $ev.sender.person not in $globals.banned",
         "others action im $ev.sender.person hello",
         "others enable",
     ]);
@@ -722,17 +730,17 @@ fn a_name_the_bot_does_not_know_decides_nothing() {
         ["handler others: lookup of `$ev.sender.person.name` failed: the grid did not answer within 5s"]
     );
     // By UUID the test is decided: the owner is not Jane Doe.
-    rig.list_ok("banned clear");
-    rig.list_ok(&format!("banned add {}", jane()));
+    rig.global_ok("banned clear");
+    rig.global_ok(&format!("banned add {}", jane()));
     rig.fire(&objects(Some(ball()), john(), false));
     assert_eq!(rig.count(), 1);
     // A name beside a UUID that matches decides it too.
-    rig.list_ok(&format!("banned add \"John Roe\" {}", john()));
+    rig.global_ok(&format!("banned add \"John Roe\" {}", john()));
     rig.fire(&objects(Some(ball()), john(), false));
     assert_eq!(rig.count(), 0);
     // An avatar's own message carries its name.
-    rig.list_ok("banned clear");
-    rig.list_ok("banned add \"John Roe\"");
+    rig.global_ok("banned clear");
+    rig.global_ok("banned add \"John Roe\"");
     rig.fire(&janes("hi"));
     assert_eq!(rig.count(), 1);
     rig.fire(&johns("hi"));
@@ -775,16 +783,16 @@ fn a_group_of_the_avatar_is_in_the_groups() {
 }
 
 #[test]
-fn the_list_command_does_not_reach_the_lists_the_bot_keeps() {
+fn the_global_command_does_not_reach_the_lists_the_bot_keeps() {
     let mut rig = Rig::new();
     for line in [
         "$friends show",
         "$groups add 11111111-2222-3333-4444-555555555555",
-        "$friends type Avatar",
+        "$friends type set<Avatar>",
     ] {
-        assert!(rig.list_err(line).contains("cannot be a list's name"), "{line}");
+        assert!(rig.global_err(line).contains("1 to 32 letters, digits and `_`"), "{line}");
     }
-    assert_eq!(rig.list_ok(""), "there are no lists");
+    assert_eq!(rig.global_ok(""), "there are no globals");
 }
 
 // ------------------------------------------------- answering a request

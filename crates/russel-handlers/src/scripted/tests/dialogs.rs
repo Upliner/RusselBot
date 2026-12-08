@@ -134,8 +134,8 @@ fn the_right_side_is_read_as_the_type_of_the_lists_values() {
     let mut rig = Rig::new();
     rig.set(&[
         "word event dialog",
-        "word param add label string",
-        "word param set label Green",
+        "word param label type string",
+        "word param label set Green",
         "word filter add $ev.buttons contains $params.label",
         "word action im jane.doe seen",
         "word enable",
@@ -147,8 +147,8 @@ fn the_right_side_is_read_as_the_type_of_the_lists_values() {
     let mut rig = Rig::new();
     rig.set(&[
         "word event dialog",
-        "word param add label int",
-        "word param set label 2",
+        "word param label type int",
+        "word param label set 2",
         "word filter add $ev.buttons contains $params.label",
         "word action im jane.doe seen",
     ]);
@@ -156,9 +156,12 @@ fn the_right_side_is_read_as_the_type_of_the_lists_values() {
     assert!(reason.contains("`int`") && reason.contains("`string`"), "{reason}");
     // `in` on a list still says that every value is listed.
     let mut rig = Rig::new();
-    rig.list_ok("colours type string");
-    rig.list_ok("colours add Red Green Blue");
-    rig.handling("seen", "dialog", &["$ev.buttons in colours"], "im jane.doe seen");
+    rig.set(&[
+        "seen event dialog",
+        "seen param colours type set<string>",
+        "seen param colours add Red Green Blue",
+    ]);
+    rig.handling("seen", "dialog", &["$ev.buttons in $params.colours"], "im jane.doe seen");
     assert!(rig.sees_menu(1, &COLOURS));
     assert!(!rig.sees_menu(2, &["Red", "Black"]));
 }
@@ -258,9 +261,12 @@ fn the_fields_of_a_dialog_are_tests_enable_accepts() {
     assert_eq!(rig.count(), 0);
     // A list of avatars, as the README's examples have it.
     let mut rig = Rig::new();
-    rig.list_ok("trusted type Avatar");
-    rig.list_ok("trusted add \"Jane Doe\"");
-    rig.handling("seen", "dialog", &["$ev.object.owner in trusted"], "im jane.doe seen");
+    rig.set(&[
+        "seen event dialog",
+        "seen param trusted type set<Avatar>",
+        "seen param trusted add \"Jane Doe\"",
+    ]);
+    rig.handling("seen", "dialog", &["$ev.object.owner in $params.trusted"], "im jane.doe seen");
     assert!(rig.sees_menu(1, &COLOURS));
     rig.shows_dialog(&johns);
     assert_eq!(rig.count(), 0);
@@ -375,7 +381,7 @@ fn the_commands_are_shown_as_written() {
         "handler seat: action: dialog answer $ev \"\" 0"
     );
     assert!(rig.ok("seat show").ends_with("action:\n  dialog answer $ev \"\" 0"));
-    rig.ok("seat param add choice int");
+    rig.ok("seat param choice type int");
     assert_eq!(
         rig.ok("seat action \"\ndialog answer $ev \\\"two words\\\"\ntry dialog answer $ev \\\"\\\" $params.choice\ndialog ignore $ev\n\""),
         "handler seat: action: dialog answer $ev \"two words\"; try dialog answer $ev \"\" $params.choice; dialog ignore $ev"
@@ -447,8 +453,8 @@ fn a_label_is_a_string_and_an_index_an_int() {
     let mut rig = Rig::new();
     rig.set(&[
         "seat event dialog:buttons",
-        "seat param add choice int",
-        "seat param set choice 2",
+        "seat param choice type int",
+        "seat param choice set 2",
         "seat action dialog answer $ev $params.choice",
     ]);
     let reason = rig.err("seat enable");
@@ -459,21 +465,16 @@ fn a_label_is_a_string_and_an_index_an_int() {
     let mut rig = Rig::new();
     rig.set(&[
         "seat event dialog:buttons",
-        "seat param add choice string",
-        "seat param set choice 2",
+        "seat param choice type string",
+        "seat param choice set 2",
         "seat action dialog answer $ev \"\" $params.choice",
     ]);
     let reason = rig.err("seat enable");
     assert!(reason.contains("`string`") && reason.contains("`int`"), "{reason}");
-    // A parameter without a type is neither.
+    // A parameter there is none of is neither.
     let mut rig = Rig::new();
-    rig.set(&[
-        "seat event dialog:buttons",
-        "seat param add choice",
-        "seat param set choice Yes",
-        "seat action dialog answer $ev $params.choice",
-    ]);
-    assert!(rig.err("seat enable").contains("`choice` needs the type `string`"));
+    rig.set(&["seat event dialog:buttons", "seat action dialog answer $ev $params.choice"]);
+    assert!(rig.err("seat enable").contains("handler seat param choice type"));
     // The number of the dialog is an `int`: an index, and no label.
     let mut rig = Rig::new();
     rig.set(&["seat event dialog", "seat action dialog answer $ev \"\" $ev.number"]);
@@ -506,8 +507,8 @@ fn a_text_box_gets_a_parameters_text() {
     let mut rig = Rig::new();
     rig.set(&[
         "door event dialog:text",
-        "door param add code string",
-        "door param set code \"open sesame\"",
+        "door param code type string",
+        "door param code set \"open sesame\"",
     ]);
     rig.handling("door", "dialog:text", &[], "dialog answer $ev $params.code");
     rig.shows(1, &[TEXT_BOX]);
@@ -529,8 +530,8 @@ fn an_answer_goes_by_place_or_by_label() {
     let mut rig = Rig::new();
     rig.set(&[
         "pick event dialog:buttons",
-        "pick param add choice string",
-        "pick param set choice 2",
+        "pick param choice type string",
+        "pick param choice set 2",
         "pick action dialog answer $ev $params.choice",
         "pick enable",
     ]);
@@ -540,8 +541,8 @@ fn an_answer_goes_by_place_or_by_label() {
     let mut rig = Rig::new();
     rig.set(&[
         "pick event dialog:buttons",
-        "pick param add place int",
-        "pick param set place 2",
+        "pick param place type int",
+        "pick param place set 2",
         "pick action dialog answer $ev Blue $params.place",
         "pick enable",
     ]);
@@ -559,9 +560,17 @@ fn an_ignore_names_the_dialog_by_its_number() {
     // Scenario "Menus of strangers" of "Ignoring a dialog", as the
     // handlers ask for it.
     let mut rig = Rig::new();
-    rig.list_ok("trusted type Avatar");
-    rig.list_ok("trusted add \"Jane Doe\"");
-    rig.handling("strangers", "dialog", &["$ev.object.owner not in trusted"], "dialog ignore $ev");
+    rig.set(&[
+        "strangers event dialog",
+        "strangers param trusted type set<Avatar>",
+        "strangers param trusted add \"Jane Doe\"",
+    ]);
+    rig.handling(
+        "strangers",
+        "dialog",
+        &["$ev.object.owner not in $params.trusted"],
+        "dialog ignore $ev",
+    );
     rig.shows(1, &COLOURS);
     assert_eq!(rig.closing(), []);
     let johns = dialogs::Dialog {

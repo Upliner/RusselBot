@@ -138,8 +138,8 @@ fn an_amount_is_compared_with_an_amount() {
     // And with a parameter of the type `amount`.
     rig.set(&[
         "param event money:received",
-        "param param add least amount",
-        "param param set least 75",
+        "param param least type amount",
+        "param param least set 75",
         "param filter add $ev.amount > $params.least",
         "param action im jane.doe $ev.type",
         "param enable",
@@ -374,15 +374,17 @@ fn a_groups_payment_is_in_the_groups() {
 
 #[test]
 fn a_list_can_hold_kinds_of_transaction() {
-    // `TransactionKind` is an enum of `bot-events`, so a list may have it
-    // as its type (`value-lists`, "Types of a list").
+    // `TransactionKind` is an enum of `bot-events`, so a set may hold it
+    // (`variables`, "Types of a variable").
     let mut rig = Rig::new();
-    rig.list_ok("out type TransactionKind");
-    rig.list_ok("out add paid spent");
-    assert!(rig.list_err("out add refunded").contains("`TransactionKind`"));
     rig.set(&[
         "spending event money",
-        "spending filter add $ev.kind in out",
+        "spending param out type set<TransactionKind>",
+        "spending param out add paid spent",
+    ]);
+    assert!(rig.err("spending param out add refunded").contains("`TransactionKind`"));
+    rig.set(&[
+        "spending filter add $ev.kind in $params.out",
         "spending action im jane.doe $ev.type",
         "spending enable",
     ]);

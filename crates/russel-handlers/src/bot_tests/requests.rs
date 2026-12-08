@@ -1,13 +1,12 @@
-//! The lists and the scripted handlers for `request` events driven
-//! through a bot with all three handlers of `russel_handlers::all`: the
-//! `list` command, a handler that accepts or declines a request with
+//! The scripted handlers for `request` events driven through a bot with
+//! all three handlers of `russel_handlers::all`: a handler that accepts
+//! or declines a request with
 //! `accept $ev` and `decline $ev`, and how that stands to the auto-accept
 //! rules, to RLV, to the placement and to the startup script.
 
 use crate::bot_tests::autoaccept::{calling_cards, collar, fishers, invitation, jane, john, lure, transaction, Rig};
-use russel_core::bot::testing::{bot, bot_with, hear, ok, refused, serve};
+use russel_core::bot::testing::{bot_with, hear, ok, refused, serve};
 use russel_core::commands::testing::Call;
-use russel_core::commands::{self};
 use russel_core::config::testing::{full, rlv_on, rules, script};
 use russel_core::config::Config;
 use russel_core::control::{request_line, split};
@@ -62,108 +61,12 @@ fn janes_offer() -> String {
     format!("teleport offer from Jane Doe <{}>", jane())
 }
 
-// --------------------------------------------- where the list command works
-
-#[test]
-fn the_list_command_works_between_logins_and_every_change_is_logged() {
-    // Scenario "Between logins" of "Where the list command works".
-    let handlers = crate::all(&full());
-    let mut bot = bot_with(full(), handlers);
-    commands::take_log();
-    assert_eq!(
-        ok(&mut bot, &line("list trusted add \"Jane Doe\"")),
-        "list trusted: made, added 1 value; it holds 1 value"
-    );
-    ok(&mut bot, &line("list trusted clear"));
-    ok(&mut bot, &line("list trusted type Avatar"));
-    ok(&mut bot, &line("list trusted add \"Jane Doe\" jane.doe"));
-    ok(&mut bot, &line("list trusted remove \"John Roe\""));
-    assert_eq!(ok(&mut bot, "list"), "trusted\tAvatar\t1");
-    assert_eq!(ok(&mut bot, &line("list trusted show")), "trusted\tAvatar\t1\njane doe");
-    ok(&mut bot, &line("list trusted delete"));
-    // Every change is in the operator log, and what only shows is not.
-    assert_eq!(
-        commands::take_log(),
-        [
-            "control: list trusted: made, added 1 value; it holds 1 value",
-            "control: list trusted: cleared of 1 value; its type is still any",
-            "control: list trusted: type Avatar",
-            "control: list trusted: added 1 value; it holds 1 value",
-            "control: list trusted: nothing removed; it holds 1 value",
-            "control: list trusted: deleted",
-        ]
-    );
-    // A refusal is logged as one, and changes nothing.
-    let reason = refused(&mut bot, &line("list trusted show"));
-    assert_eq!(commands::take_refusals(), [format!("control: list refused: {reason}")]);
-    assert_eq!(ok(&mut bot, "list"), "there are no lists");
-    // None of it moved the avatar or touched what is held.
-    assert!(!bot.is_manual());
-}
-
-#[test]
-fn the_list_command_is_never_refused_by_rlv_and_leaves_an_override_in_force() {
-    // Scenario "Override kept".
-    let handlers = crate::all(&rlv_on());
-    let mut bot = bot_with(rlv_on(), handlers);
-    ok(&mut bot, "rlv\tcmd\t@sendim=n,recvim=n,sendchat=n,tplure=n");
-    ok(&mut bot, "rlv\tmode\toverride");
-    for text in [
-        "list",
-        "list trusted type Avatar",
-        "list trusted add \"Jane Doe\"",
-        "list trusted show",
-        "list trusted remove jane.doe",
-        "list trusted clear",
-        "list trusted delete",
-    ] {
-        ok(&mut bot, &line(text));
-        assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: override"), "{text}");
-    }
-    // A refused one leaves it in force too.
-    refused(&mut bot, &line("list trusted show"));
-    commands::take_refusals();
-    assert!(ok(&mut bot, "rlv\tstatus").starts_with("rlv: override"));
-}
-
-#[test]
-fn lists_are_not_saved() {
-    // Scenario "Not saved": a bot started again with the same config has
-    // the lists its startup script makes.
-    let config = || Config {
-        startup: script("list trusted type Avatar\nlist trusted add \"Jane Doe\"\n"),
-        ..full()
-    };
-    let start = || {
-        let handlers = crate::all(&config());
-        let mut bot = bot_with(config(), handlers);
-        bot.startup_head(Instant::now()).unwrap();
-        bot
-    };
-    let mut bot = start();
-    ok(&mut bot, &line("list trusted add \"John Roe\""));
-    ok(&mut bot, &line("list other add word"));
-    assert_eq!(ok(&mut bot, "list"), "trusted\tAvatar\t2\nother\tany\t1");
-    let mut again = start();
-    assert_eq!(ok(&mut again, "list"), "trusted\tAvatar\t1");
-    assert_eq!(ok(&mut again, &line("list trusted show")), "trusted\tAvatar\t1\njane doe");
-}
-
-#[test]
-fn a_bot_without_handlers_refuses_the_list_command() {
-    // Scenario "A bot without handlers".
-    let mut bot = bot(full());
-    for text in ["list", "list trusted type Avatar", "list trusted show"] {
-        let reason = refused(&mut bot, &line(text));
-        assert!(reason.contains("`list`") && reason.contains("no handler"), "{reason}");
-    }
-}
-
 // -------------------------------------------------- the startup script
 
 /// The head of the scenario "Lists from the start".
-const FROM_THE_START: &str = "list trusted type Avatar\nlist trusted add \"Jane Doe\"\nhandler tp event request:tp\n\
-     handler tp filter add $ev.sender in trusted\nhandler tp action accept $ev\nhandler tp enable\n";
+const FROM_THE_START: &str = "handler tp event request:tp\nhandler tp param trusted type set<Avatar>\n\
+     handler tp param trusted add \"Jane Doe\"\nhandler tp filter add $ev.sender in $params.trusted\n\
+     handler tp action accept $ev\nhandler tp enable\n";
 
 #[test]
 fn lists_and_the_handlers_that_name_them_are_there_before_the_first_login() {
@@ -176,7 +79,7 @@ fn lists_and_the_handlers_that_name_them_are_there_before_the_first_login() {
     let mut bot = bot_with(config, handlers);
     bot.startup_head(Instant::now()).unwrap();
     assert!(russel_core::bot::testing::script_is_over(&bot));
-    assert_eq!(ok(&mut bot, "list"), "trusted\tAvatar\t1");
+    assert_eq!(ok(&mut bot, &line("handler tp param")), "trusted\tset<Avatar>\t1");
     assert_eq!(ok(&mut bot, "handler\tlist"), "tp\trequest:tp\tenabled");
     // Scenario "A value that does not read".
     let head = |text: &str| {
@@ -187,18 +90,20 @@ fn lists_and_the_handlers_that_name_them_are_there_before_the_first_login() {
         let handlers = crate::all(&config);
         bot_with(config, handlers).startup_head(Instant::now()).unwrap_err()
     };
-    let error = head("list harmless type RequestKind\nlist harmless add dance\n");
+    let error = head("global harmless type set<RequestKind>\nglobal harmless add dance\n");
     assert_eq!(error.line, 2);
     assert!(
         error.reason.contains("`RequestKind`") && error.reason.contains("`dance`"),
         "{}",
         error.reason
     );
-    // A handler that names a list the script has not made is one too.
-    let error =
-        head("handler tp event request:tp\nhandler tp filter add $ev.sender in trusted\nhandler tp action accept $ev\nhandler tp enable\n");
+    // A handler that names a global the script has not made is one too.
+    let error = head(
+        "handler tp event request:tp\nhandler tp filter add $ev.sender in $globals.trusted\nhandler tp action accept $ev\n\
+         handler tp enable\n",
+    );
     assert_eq!(error.line, 4);
-    assert!(error.reason.contains("`list trusted type"), "{}", error.reason);
+    assert!(error.reason.contains("`global trusted type"), "{}", error.reason);
 }
 
 #[test]
@@ -320,10 +225,10 @@ fn one_handler_accepts_every_sort_of_request() {
     // Scenario "Every sort with one handler".
     let mut rig = Rig::rslbot(full());
     rig.set(&[
-        "list trusted type Avatar",
-        "list trusted add \"Jane Doe\"",
+        "global trusted type set<Avatar>",
+        "global trusted add \"Jane Doe\"",
         "handler all event request",
-        "handler all filter add $ev.sender.person in trusted",
+        "handler all filter add $ev.sender.person in $globals.trusted",
         "handler all action accept $ev",
         "handler all enable",
     ]);
@@ -668,7 +573,7 @@ pub(super) fn readme_block(first: &str) -> Vec<&'static str> {
 
 #[test]
 fn the_readmes_handlers_for_requests_do_what_the_readme_says() {
-    let lines = readme_block("startup = '''\nlist trusted type Avatar\n");
+    let lines = readme_block("startup = '''\n# Teleport offers of friends.\n");
     assert_eq!(lines.len(), 16, "{lines:?}");
     let mut rig = Rig::rslbot(Config {
         startup: script(&lines.join("\n")),
@@ -704,9 +609,8 @@ fn the_readmes_handlers_for_requests_do_what_the_readme_says() {
 fn the_readmes_other_request_handlers_can_be_enabled() {
     // The handler for every sort, and the action that answers and writes.
     let mut rig = Rig::rslbot(full());
-    rig.set(&["list trusted type Avatar", "list trusted add \"Jane Doe\""]);
     let every_sort = readme_block("handler all event request\n");
-    assert_eq!(every_sort.len(), 4, "{every_sort:?}");
+    assert_eq!(every_sort.len(), 6, "{every_sort:?}");
     rig.set(&every_sort);
     rig.gives(jane(), "Jane Doe", false, false, 1);
     rig.files();
@@ -724,15 +628,16 @@ fn the_readmes_other_request_handlers_can_be_enabled() {
     rig.told();
     assert_eq!(rig.calls(), [Call::AcceptTp(lure(3)), Call::AutoIm(jane(), "coming".to_string())]);
     // The tests the README gives for a filter are ones `enable` takes.
-    let tests = readme_block("handler tp filter add $ev.sender in trusted\n");
+    let tests = readme_block("handler tp filter add $ev.sender in $params.trusted\n");
     assert_eq!(tests.len(), 8, "{tests:?}");
     let mut rig = Rig::rslbot(full());
     rig.set(&[
-        "list trusted type Avatar",
-        "list banned type Avatar",
-        "list harmless type RequestKind",
+        "global banned type set<Avatar>",
         "handler tp event request:tp",
+        "handler tp param trusted type set<Avatar>",
         "handler scripts event request:script",
+        "handler scripts param trusted type set<Avatar>",
+        "handler scripts param harmless type set<RequestKind>",
         "handler deeded event request:script",
         "handler clubs event request:group",
         "handler here event im:avatar",

@@ -1834,7 +1834,7 @@ mod tests {
     }
 
     #[test]
-    fn the_lists_of_the_startup_script_are_made_before_the_first_login() {
+    fn the_variables_of_the_startup_script_are_made_before_the_first_login() {
         // Scenario "Lists from the start" of "Setting commands run before
         // the first login", up to the login.
         let head = |lines: &str| {
@@ -1847,17 +1847,21 @@ mod tests {
             (bot, outcome)
         };
         let (mut bot, outcome) = head(
-            "list trusted type Avatar\nlist trusted add \"Jane Doe\"\nhandler tp event request:tp\n\
-             handler tp filter add $ev.sender in trusted\nhandler tp action accept $ev\nhandler tp enable\n",
+            "handler tp event request:tp\nhandler tp param trusted type set<Avatar>\n\
+             handler tp param trusted add \"Jane Doe\"\nhandler tp filter add $ev.sender in $params.trusted\n\
+             handler tp action accept $ev\nhandler tp enable\n",
         );
         assert_eq!(outcome, Ok(()));
         let ok = russel_core::bot::testing::ok;
-        assert_eq!(ok(&mut bot, "list"), "trusted\tAvatar\t1");
-        assert_eq!(ok(&mut bot, "list\ttrusted\tshow"), "trusted\tAvatar\t1\njane doe");
+        assert_eq!(ok(&mut bot, "handler\ttp\tparam"), "trusted\tset<Avatar>\t1");
+        assert_eq!(
+            ok(&mut bot, "handler\ttp\tparam\ttrusted\tshow"),
+            "trusted\tset<Avatar>\t1\njane doe"
+        );
         assert_eq!(ok(&mut bot, "handler\tlist"), "tp\trequest:tp\tenabled");
         // Scenario "A value that does not read": a config error that names
         // the line of `add`.
-        let (_, outcome) = head("list harmless type RequestKind\nlist harmless add dance\n");
+        let (_, outcome) = head("global harmless type set<RequestKind>\nglobal harmless add dance\n");
         let error = outcome.unwrap_err();
         assert_eq!(error.line, 2);
         assert!(error.reason.contains("`RequestKind`"), "{}", error.reason);

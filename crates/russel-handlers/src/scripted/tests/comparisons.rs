@@ -97,20 +97,23 @@ fn a_parameter_can_be_an_amount() {
     // Scenario "An amount" of "Parameters".
     let mut rig = Rig::new();
     rig.ok("club event request:group");
-    assert_eq!(rig.ok("club param add limit amount"), "handler club: parameter limit, an `amount`");
-    rig.ok("club param set limit 100");
+    assert_eq!(
+        rig.ok("club param limit type amount"),
+        "handler club param limit: made, of the type amount"
+    );
+    rig.ok("club param limit set 100");
     assert_eq!(rig.handlers.param("club", "limit"), Some(Some(&Value::Amount(100))));
-    let reason = rig.err("club param set limit -5");
+    let reason = rig.err("club param limit set -5");
     assert!(reason.contains("`amount`") && reason.contains("`-5`"), "{reason}");
     assert_eq!(rig.handlers.param("club", "limit"), Some(Some(&Value::Amount(100))));
     // `show` gives the value in digits.
     assert!(rig.ok("club show").contains("\nparameters:\n  limit (amount) = 100\n"));
     // An amount is a sum in digits and nothing else.
     for word in ["L$100", "1.5", "100 200", "ten", "+5"] {
-        let reason = rig.err(&format!("club param set limit {word}"));
+        let reason = rig.err(&format!("club param limit set {word}"));
         assert!(reason.contains("`amount`"), "{word}: {reason}");
     }
-    rig.ok("club param set limit 0");
+    rig.ok("club param limit set 0");
     assert!(rig.ok("club show").contains("  limit (amount) = 0\n"));
 }
 
@@ -476,8 +479,8 @@ fn a_comparison_takes_a_parameter_of_the_left_sides_type() {
     rig.set(&[
         "club event request:group",
         "club action decline $ev",
-        "club param add limit amount",
-        "club param set limit 100",
+        "club param limit type amount",
+        "club param limit set 100",
         "club filter add $ev.fee <= $params.limit",
     ]);
     // Scenario "A value on the right" of "Comparisons of numbers".
@@ -487,15 +490,15 @@ fn a_comparison_takes_a_parameter_of_the_left_sides_type() {
     rig.invited(dancers(), true, 101);
     assert!(!rig.acted());
     // The value is the parameter's as the event arrives.
-    rig.ok("club param set limit 250");
+    rig.ok("club param limit set 250");
     rig.invited(dancers(), true, 101);
     assert!(rig.acted());
     // Scenario "Two types": an `int` is not compared with an `amount`.
     rig.set(&[
         "sums event request:group",
         "sums action decline $ev",
-        "sums param add limit int",
-        "sums param set limit 100",
+        "sums param limit type int",
+        "sums param limit set 100",
         "sums filter add $ev.fee <= $params.limit",
     ]);
     let reason = rig.err("sums enable");
@@ -503,11 +506,7 @@ fn a_comparison_takes_a_parameter_of_the_left_sides_type() {
         reason.contains("`$ev.fee` is an `amount`") && reason.contains("`$params.limit` an `int`"),
         "{reason}"
     );
-    // Nor is a parameter without a type, or one there is none of.
-    rig.set(&["sums filter clear", "sums param add any_limit", "sums param set any_limit 100"]);
-    rig.ok("sums filter add $ev.fee <= $params.any_limit");
-    let reason = rig.err("sums enable");
-    assert!(reason.contains("`amount`") && reason.contains("`any`"), "{reason}");
+    // Nor is a parameter there is none of.
     rig.set(&["sums filter clear", "sums filter add $ev.fee <= $params.cap"]);
     assert!(rig.err("sums enable").contains("no parameter `cap`"));
     // A parameter on the left has its own type.
@@ -540,19 +539,17 @@ fn a_test_on_text_has_a_string_on_both_sides() {
         let reason = rig.unseeing(event, test);
         assert!(reason.contains(ty) && reason.contains("`string`"), "{test}: {reason}");
     }
-    // A parameter of the type `any` is no text, on either side.
+    // A parameter there is none of is no text, on either side.
     rig.set(&[
         "greet event im",
         "greet action im jane.doe seen",
-        "greet param add word",
-        "greet param set word help",
         "greet filter add $ev.text contains $params.word",
     ]);
     let reason = rig.err("greet enable");
-    assert!(reason.contains("`word` needs the type `string`"), "{reason}");
+    assert!(reason.contains("handler greet param word type"), "{reason}");
     rig.set(&["greet filter clear", "greet filter add $params.word starts he"]);
     let reason = rig.err("greet enable");
-    assert!(reason.contains("`word` needs the type `string`"), "{reason}");
+    assert!(reason.contains("handler greet param word type"), "{reason}");
     // A written right side is taken as it is, whatever it looks like.
     rig.set(&["seen delete"]);
     rig.seeing(
@@ -732,15 +729,15 @@ fn spans_and_moments_are_put_in_order() {
     rig.set(&[
         "seen event im",
         "seen action im jane.doe seen",
-        "seen param add wait duration",
-        "seen param set wait 90s",
+        "seen param wait type duration",
+        "seen param wait set 90s",
         "seen filter add $params.wait < 2m",
         "seen enable",
     ]);
     assert!(rig.sees(&janes("hi")));
-    rig.ok("seen param set wait 2m");
+    rig.ok("seen param wait set 2m");
     assert!(!rig.sees(&janes("hi")));
-    rig.ok("seen param set wait 119s");
+    rig.ok("seen param wait set 119s");
     assert!(rig.sees(&janes("hi")));
     // Scenario "Moments": a message stored an hour before.
     let mut rig = testing("$ev.sent_at < $ev.time");
@@ -837,8 +834,8 @@ fn an_empty_value_on_the_right_holds_under_no_operator() {
     rig.set(&[
         "help event im:avatar",
         "help action im $ev.sender hello",
-        "help param add word string",
-        "help param set word \"\"",
+        "help param word type string",
+        "help param word set \"\"",
         "help filter add $ev.text not contains $params.word",
     ]);
     assert_eq!(rig.handlers.param("help", "word"), Some(Some(&Value::Text(String::new()))));
@@ -858,7 +855,7 @@ fn an_empty_value_on_the_right_holds_under_no_operator() {
         assert_eq!(rig.count(), 0, "{op}");
     }
     // With a text in the parameter the same test is decided again.
-    rig.ok("help param set word x");
+    rig.ok("help param word set x");
     rig.fire(&janes("hi"));
     assert_eq!(rig.count(), 1);
     // An empty text on the left is a text: it contains nothing.
@@ -929,7 +926,7 @@ fn no_operator_holds_on_an_absent_side() {
     // does not know its friends.
     let absent_left = |op: FilterOp| match op.kind() {
         OpKind::Equality | OpKind::Order => format!("$ev.sent_at {} $ev.time", op.name()),
-        OpKind::Membership => format!("$ev.sender.Object {} things", op.name()),
+        OpKind::Membership => format!("$ev.sender.Object {} $params.things", op.name()),
         OpKind::Text => format!("$ev.sender.display_name.quick() {} a", op.name()),
         // A type: `is null` is the one test an absent value passes.
         OpKind::Is => format!("$ev.sender.Object {} Object", op.name()),
@@ -945,8 +942,9 @@ fn no_operator_holds_on_an_absent_side() {
     for op in FilterOp::ALL {
         for test in [absent_left(op), absent_right(op)] {
             let mut rig = logged_in();
-            rig.list_ok("things type Object");
-            rig.list_ok(&format!("things add {}", Uuid::from_bytes([7; 16])));
+            rig.ok("seen event im");
+            rig.ok("seen param things type set<Object>");
+            rig.ok(&format!("seen param things add {}", Uuid::from_bytes([7; 16])));
             rig.seeing("im", &[&test]);
             assert!(!rig.sees(&janes("hi")), "{test}");
             assert_eq!(rig.log(), [] as [String; 0], "{test}");
@@ -973,13 +971,13 @@ fn no_operator_holds_on_an_absent_side() {
 #[test]
 fn a_test_of_every_operator_is_shown_as_it_was_added() {
     let mut rig = Rig::new();
-    rig.set(&["greet event im", "greet param add count int"]);
+    rig.set(&["greet event im", "greet param count type int"]);
     // The words given, and the test as it is written again: a word that
     // needs no quotes has none.
     let tests = [
         ("$ev.text == hello", "$ev.text == hello"),
         ("$ev.text != \"good bye\"", "$ev.text != \"good bye\""),
-        ("$ev.sender in trusted", "$ev.sender in trusted"),
+        ("$ev.sender in $params.trusted", "$ev.sender in $params.trusted"),
         ("$ev.sender not in $friends", "$ev.sender not in $friends"),
         ("$ev.sent_at < $ev.time", "$ev.sent_at < $ev.time"),
         ("$params.count <= 10", "$params.count <= 10"),

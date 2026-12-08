@@ -287,7 +287,7 @@ fn the_group_of_group_chat_is_a_group_and_its_words_are_text() {
     rig.ok("help action group chat $ev.to hello");
     assert!(rig.err("help enable").contains("`to`"));
     // A parameter: a text among the words, and none in the group's place.
-    rig.set(&["help param add words string", "help param set words \"I answer\""]);
+    rig.set(&["help param words type string", "help param words set \"I answer\""]);
     rig.set(&[
         "help action group chat $ev.group $params.words !help",
         "help enable",

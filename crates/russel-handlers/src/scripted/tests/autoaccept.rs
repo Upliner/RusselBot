@@ -13,23 +13,28 @@ const OBJECT: &str = "01234567-9abc-defe-dcba-987654321000";
 
 /// The entries of `accept-script` on the lists of entries of each script
 /// permission.
-const SCRIPT_ANIM: &str = "$ev.permissions not contains anim or $ev.sender.person in accept-anim or \
-                           $ev.sender in accept-anim-objects";
+const SCRIPT_ANIM: &str = "$ev.permissions not contains anim or $ev.sender.person in $params.anim_avatars or \
+                           $ev.sender in $params.anim_objects";
 const SCRIPT_ATTACH: &str = "$ev.permissions not contains attach or $ev.granted contains attach or \
-                             $ev.sender.person in accept-attach or $ev.sender in accept-attach-objects";
+                             $ev.sender.person in $params.attach_avatars or $ev.sender in $params.attach_objects";
 const SCRIPT_CONTROLS: &str = "$ev.permissions not contains controls or $ev.granted contains controls or \
-                               $ev.sender.person in accept-controls or $ev.sender in accept-controls-objects";
-const SCRIPT_CAMERA: &str = "$ev.permissions not contains camera or $ev.sender.person in accept-camera or \
-                             $ev.sender in accept-camera-objects";
+                               $ev.sender.person in $params.controls_avatars or $ev.sender in $params.controls_objects";
+const SCRIPT_CAMERA: &str = "$ev.permissions not contains camera or $ev.sender.person in $params.camera_avatars or \
+                             $ev.sender in $params.camera_objects";
 
 impl Rig {
     /// Carries out `perms LINE`, split as the startup script splits it.
     fn perms(&mut self, line: &str) -> Result<String, String> {
         let args = split(&format!("perms {line}")).unwrap();
-        match Request::decode(request_line(&args).as_bytes())? {
+        let globals = self.global_ok("");
+        let answer = match Request::decode(request_line(&args).as_bytes())? {
             Request::Perms(request) => self.handlers.perms(&request).expect("the handlers answer it"),
             other => panic!("{line}: not a perms command: {other:?}"),
-        }
+        };
+        // No `perms` command makes or changes a global, whether it was
+        // carried out or refused: where the test made none, there are none.
+        assert_eq!(self.global_ok(""), globals, "perms {line}");
+        answer
     }
 
     fn perms_ok(&mut self, line: &str) -> String {
@@ -54,11 +59,16 @@ impl Rig {
         found.expect("a line for every kind").clone()
     }
 
-    /// The lists, as `list` names them.
-    fn list_names(&mut self) -> Vec<String> {
-        let listed = self.list_ok("");
-        let names = listed.lines().filter(|line| line.contains('\t'));
-        names.map(|line| line.split('\t').next().unwrap().to_string()).collect()
+    /// The parameters of a handler, as `handler NAME param` lists them:
+    /// the name, the type and how many elements each holds.
+    fn params_of(&mut self, name: &str) -> Vec<String> {
+        let listed = self.ok(&format!("{name} param"));
+        listed.lines().filter(|line| line.contains('\t')).map(str::to_string).collect()
+    }
+
+    /// That no `perms` command made a global.
+    fn no_globals(&mut self) {
+        assert_eq!(self.global_ok(""), "there are no globals");
     }
 
     /// The tests of a handler, as `handler NAME show` gives them.
@@ -72,15 +82,17 @@ impl Rig {
             .collect()
     }
 
-    /// The elements of a list, as `list NAME show` gives them.
-    fn elements(&mut self, name: &str) -> Vec<String> {
-        let shown = self.list_ok(&format!("{name} show"));
+    /// The elements of a set of a handler, as `handler NAME param PARAM
+    /// show` gives them.
+    fn elements(&mut self, name: &str, param: &str) -> Vec<String> {
+        let shown = self.ok(&format!("{name} param {param} show"));
         shown.lines().skip(1).map(str::to_string).collect()
     }
 
-    /// The type of a list, as `list NAME show` gives it.
-    fn list_type(&mut self, name: &str) -> String {
-        let shown = self.list_ok(&format!("{name} show"));
+    /// The type of a parameter, as `handler NAME param PARAM show` gives
+    /// it.
+    fn param_type(&mut self, name: &str, param: &str) -> String {
+        let shown = self.ok(&format!("{name} param {param} show"));
         shown.lines().next().unwrap().split('\t').nth(1).unwrap().to_string()
     }
 
@@ -155,11 +167,17 @@ fn the_handler_of_a_list() {
     // As the README shows it.
     assert_eq!(
         rig.ok("accept-tp show"),
-        "handler accept-tp: enabled\nevent: request:tp\nparameters: none\nfilter:\n  1. $ev.sender.person in accept-tp\n\
+        "handler accept-tp: enabled\nevent: request:tp\nparameters:\n  avatars (set<Avatar>) = jane doe\n  \
+         except_avatars (set<Avatar>): empty\nfilter:\n  1. $ev.sender.person in $params.avatars\n\
          pause: 0, key: none, running: 0\nrate limit: 50 in 1m\naction:\n  accept $ev"
     );
-    assert_eq!(rig.list_ok("accept-tp show"), "accept-tp\tAvatar\t1\njane doe");
-    assert_eq!(rig.list_names(), ["accept-tp"]);
+    assert_eq!(rig.ok("accept-tp param avatars show"), "avatars\tset<Avatar>\t1\njane doe");
+    // Scenario "The parameters of a rule's handler".
+    assert_eq!(
+        rig.params_of("accept-tp"),
+        ["avatars\tset<Avatar>\t1", "except_avatars\tset<Avatar>\t0"]
+    );
+    rig.no_globals();
 }
 
 #[test]
@@ -175,34 +193,32 @@ fn everyone() {
         shown.contains("\nfilter: none\n") && shown.ends_with("action:\n  accept $ev"),
         "{shown}"
     );
-    assert_eq!(rig.elements("accept-inventory"), [] as [String; 0]);
+    assert_eq!(rig.elements("accept-inventory", "avatars"), [] as [String; 0]);
 }
 
 #[test]
 fn a_uuid_in_every_list() {
     let mut rig = Rig::new();
     rig.perms_ok(&format!("autoaccept experience {OBJECT}"));
-    for (list, ty) in [
-        ("accept-experience", "Avatar"),
-        ("accept-experience-objects", "Object"),
-        ("accept-experience-ids", "Experience"),
+    for (param, ty) in [
+        ("avatars", "set<Avatar>"),
+        ("objects", "set<Object>"),
+        ("experiences", "set<Experience>"),
     ] {
-        assert_eq!(rig.list_type(list), ty);
-        assert_eq!(rig.elements(list), [OBJECT], "{list}");
+        assert_eq!(rig.param_type("accept-experience", param), ty);
+        assert_eq!(rig.elements("accept-experience", param), [OBJECT], "{param}");
     }
     // One handler, with the expression that names the three lists.
     assert_eq!(rig.ok("list"), "accept-experience\trequest:experience\tenabled");
     assert_eq!(
         rig.tests_of("accept-experience"),
-        [
-            "$ev.sender.person in accept-experience or $ev.sender in accept-experience-objects or \
-          $ev.experience in accept-experience-ids"
-        ]
+        ["$ev.sender.person in $params.avatars or $ev.sender in $params.objects or \
+          $ev.experience in $params.experiences"]
     );
     // A name goes into the list of avatars alone, and the UUID is one
     // entry however many lists hold it.
     rig.perms_ok("autoaccept experience \"Jane Doe\"");
-    assert_eq!(rig.elements("accept-experience-objects"), [OBJECT]);
+    assert_eq!(rig.elements("accept-experience", "objects"), [OBJECT]);
     assert_eq!(rig.rule(Kind::Experience), format!("experience: {OBJECT}, Jane Doe"));
     // The object, the experience and the owner each match.
     let realms_ball = |owner| asked(object(ball(), owner), super::measure::experience(ball(), None));
@@ -228,13 +244,13 @@ fn the_handlers_of_every_kind_have_their_events_and_fixed_tests() {
         rig.tests_of("accept-group"),
         [
             "$ev.fee == 0",
-            "$ev.sender.person in accept-group or $ev.group in accept-group-groups"
+            "$ev.sender.person in $params.avatars or $ev.group in $params.groups"
         ]
     );
-    assert_eq!(rig.list_type("accept-anim-objects"), "Object");
-    assert_eq!(rig.list_type("accept-group-groups"), "Group");
+    assert_eq!(rig.param_type("accept-script", "anim_objects"), "set<Object>");
+    assert_eq!(rig.param_type("accept-group", "groups"), "set<Group>");
     // A name is in the list of avatars alone.
-    assert_eq!(rig.elements("accept-anim-objects"), [] as [String; 0]);
+    assert_eq!(rig.elements("accept-script", "anim_objects"), [] as [String; 0]);
 }
 
 #[test]
@@ -246,7 +262,7 @@ fn the_sender_or_the_group() {
         rig.tests_of("accept-group"),
         [
             "$ev.fee == 0",
-            "$ev.sender.person in accept-group or $ev.group in accept-group-groups"
+            "$ev.sender.person in $params.avatars or $ev.group in $params.groups"
         ]
     );
     assert!(!rig.ok("list").contains("accept-group:group"));
@@ -283,19 +299,19 @@ fn no_dependent_handler_after_a_rule_of_every_sort() {
             "accept-experience"
         ]
     );
-    assert!(!rig.list_names().contains(&"accept-script-kinds".to_string()));
+    rig.no_globals();
 }
 
 #[test]
 fn no_rule_no_handler() {
     let mut rig = configured(Rules::default());
     assert_eq!(rig.ok("list"), "there are no handlers");
-    assert_eq!(rig.list_ok(""), "there are no lists");
+    rig.no_globals();
     // A command that changes nothing makes nothing either.
     assert!(rig.perms_ok("revoke tp all").starts_with("warning:"));
     assert!(rig.perms_ok("revoke anim \"Jane Doe\"").starts_with("warning:"));
     assert_eq!(rig.ok("list"), "there are no handlers");
-    assert_eq!(rig.list_ok(""), "there are no lists");
+    rig.no_globals();
 }
 
 // ------------------------------- script requests for several permissions
@@ -309,10 +325,10 @@ fn the_script_permissions_share_one_handler() {
     // entries, empty.
     assert_eq!(rig.tests_of("accept-script"), [SCRIPT_ATTACH, SCRIPT_CONTROLS, SCRIPT_CAMERA]);
     for kind in ["anim", "attach", "controls", "camera"] {
-        assert_eq!(rig.elements(&format!("accept-{kind}")), [] as [String; 0]);
-        assert_eq!(rig.list_type(&format!("accept-{kind}-objects")), "Object");
+        assert_eq!(rig.elements("accept-script", &format!("{kind}_avatars")), [] as [String; 0]);
+        assert_eq!(rig.param_type("accept-script", &format!("{kind}_objects")), "set<Object>");
     }
-    assert!(!rig.list_names().contains(&"accept-script-kinds".to_string()));
+    rig.no_globals();
     rig.perms_ok("autoaccept controls all");
     assert_eq!(rig.tests_of("accept-script"), [SCRIPT_ATTACH, SCRIPT_CAMERA]);
     // Both from everyone, then one alone; not with another.
@@ -355,10 +371,12 @@ fn the_names_that_are_no_longer_made() {
             format!("there is no handler `{name}`; `handler {name} event EVENT` makes one")
         );
     }
-    assert!(!rig.list_names().contains(&"accept-script-kinds".to_string()));
-    // The list is made as any list is, and no rule reads it.
+    rig.no_globals();
+    // A global of the old name is made as any global is, and no rule
+    // reads it.
     let mut rig = Rig::new();
-    rig.list_ok("accept-script-kinds add anim");
+    rig.global_ok("accept_script_kinds type set<RequestKind>");
+    rig.global_ok("accept_script_kinds add anim");
     assert_eq!(rig.rule(Kind::Anim), "anim: none");
     assert_eq!(rig.ok("list"), "there are no handlers");
 }
@@ -387,12 +405,28 @@ fn the_handler_as_it_is_shown() {
         rig.tests_of("accept-script"),
         [SCRIPT_ANIM, SCRIPT_ATTACH, SCRIPT_CONTROLS, SCRIPT_CAMERA]
     );
-    assert_eq!(rig.elements("accept-anim"), ["jane doe"]);
-    // As the README shows it.
+    assert_eq!(rig.elements("accept-script", "anim_avatars"), ["jane doe"]);
+    // As the README shows it: every set of every permission, in order.
+    let mut params = String::new();
+    for kind in ["anim", "attach", "controls", "camera"] {
+        for (set, ty) in [
+            ("avatars", "Avatar"),
+            ("except_avatars", "Avatar"),
+            ("objects", "Object"),
+            ("except_objects", "Object"),
+        ] {
+            let value = if (kind, set) == ("anim", "avatars") {
+                " = jane doe"
+            } else {
+                ": empty"
+            };
+            params.push_str(&format!("\n  {kind}_{set} (set<{ty}>){value}"));
+        }
+    }
     assert_eq!(
         rig.ok("accept-script show"),
         format!(
-            "handler accept-script: enabled\nevent: request:script\nparameters: none\nfilter:\n  1. {SCRIPT_ANIM}\n  \
+            "handler accept-script: enabled\nevent: request:script\nparameters:{params}\nfilter:\n  1. {SCRIPT_ANIM}\n  \
              2. {SCRIPT_ATTACH}\n  3. {SCRIPT_CONTROLS}\n  4. {SCRIPT_CAMERA}\npause: 0, key: none, running: 0\n\
              rate limit: 50 in 1m\naction:\n  accept $ev"
         )
@@ -499,10 +533,10 @@ fn revoked_under_all_and_auto_accepted_again() {
         rig.perms_ok("revoke inventory \"John Roe\""),
         "inventory: John Roe is not auto-accepted any more (an exception to `all`)"
     );
-    assert_eq!(rig.elements("except-inventory"), ["john roe"]);
+    assert_eq!(rig.elements("accept-inventory", "except_avatars"), ["john roe"]);
     assert_eq!(
         rig.tests_of("accept-inventory"),
-        ["$ev.sender.person is null or $ev.sender.person not in except-inventory"]
+        ["$ev.sender.person is null or $ev.sender.person not in $params.except_avatars"]
     );
     assert!(!rig.accepts(asked(avatar(john(), "John Roe"), notecard())));
     assert!(!rig.accepts(asked(super::measure::vendor(johns()), notecard())));
@@ -516,7 +550,7 @@ fn revoked_under_all_and_auto_accepted_again() {
         rig.perms_ok("autoaccept inventory \"John Roe\""),
         "inventory: John Roe is auto-accepted"
     );
-    assert_eq!(rig.elements("except-inventory"), [] as [String; 0]);
+    assert_eq!(rig.elements("accept-inventory", "except_avatars"), [] as [String; 0]);
     assert_eq!(rig.tests_of("accept-inventory"), [] as [String; 0]);
     assert_eq!(rig.rule(Kind::Inventory), "inventory: all");
 }
@@ -528,7 +562,7 @@ fn an_avatar_that_offers_a_teleport() {
     let mut rig = Rig::new();
     rig.perms_ok("autoaccept tp all");
     rig.perms_ok("revoke tp \"John Roe\"");
-    assert_eq!(rig.tests_of("accept-tp"), ["$ev.sender.person not in except-tp"]);
+    assert_eq!(rig.tests_of("accept-tp"), ["$ev.sender.person not in $params.except_avatars"]);
     let handler = rig.handlers.list.iter().find(|handler| handler.name == "accept-tp").unwrap();
     assert!(matches!(handler.filter[..], [super::super::Entry::Test(_)]));
     // Nor an invitation, or a friendship.
@@ -536,7 +570,7 @@ fn an_avatar_that_offers_a_teleport() {
     rig.perms_ok("revoke group \"John Roe\"");
     assert_eq!(
         rig.tests_of("accept-group"),
-        ["$ev.fee == 0", "$ev.sender.person not in except-group"]
+        ["$ev.fee == 0", "$ev.sender.person not in $params.except_avatars"]
     );
 }
 
@@ -548,16 +582,16 @@ fn exceptions_of_an_experience() {
     assert_eq!(
         rig.tests_of("accept-experience"),
         [
-            "$ev.sender.person is null or $ev.sender.person not in except-experience",
-            "$ev.sender not in except-experience-objects",
-            "$ev.experience not in except-experience-ids"
+            "$ev.sender.person is null or $ev.sender.person not in $params.except_avatars",
+            "$ev.sender not in $params.except_objects",
+            "$ev.experience not in $params.except_experiences"
         ]
     );
     // A list that holds nothing has no entry.
     rig.perms_ok(&format!("autoaccept experience {OBJECT}"));
     assert_eq!(
         rig.tests_of("accept-experience"),
-        ["$ev.sender.person is null or $ev.sender.person not in except-experience"]
+        ["$ev.sender.person is null or $ev.sender.person not in $params.except_avatars"]
     );
 }
 
@@ -573,7 +607,7 @@ fn one_object_of_a_listed_owner() {
     assert_eq!(rig.rule(Kind::Anim), format!("anim: Jane Doe except {ball_text}"));
     let tests = rig.tests_of("accept-script");
     assert!(
-        tests.contains(&"$ev.permissions not contains anim or $ev.sender not in except-anim-objects".to_string()),
+        tests.contains(&"$ev.permissions not contains anim or $ev.sender not in $params.anim_except_objects".to_string()),
         "{tests:?}"
     );
     assert!(!rig.accepts(asked(object(ball(), janes()), script(ball(), ANIM))));
@@ -592,7 +626,7 @@ fn an_exception_under_a_script_permission_from_everyone() {
     rig.perms_ok("autoaccept anim all");
     rig.perms_ok("revoke anim \"John Roe\"");
     let exception = "$ev.permissions not contains anim or $ev.sender.person is null or \
-                     $ev.sender.person not in except-anim";
+                     $ev.sender.person not in $params.anim_except_avatars";
     let tests = rig.tests_of("accept-script");
     assert!(tests.contains(&exception.to_string()), "{tests:?}");
     assert!(!tests.iter().any(|test| test.contains("accept-anim")), "{tests:?}");
@@ -678,7 +712,7 @@ fn an_invitation_keeps_the_plain_test() {
     rig.perms_ok("autoaccept group all");
     rig.perms_ok("revoke group \"John Roe\"");
     let tests = rig.tests_of("accept-group");
-    assert_eq!(tests, ["$ev.fee == 0", "$ev.sender.person not in except-group"]);
+    assert_eq!(tests, ["$ev.fee == 0", "$ev.sender.person not in $params.except_avatars"]);
     assert!(!tests.iter().any(|test| test.contains("is null")), "{tests:?}");
     assert!(!rig.accepts(invitation("Jane Doe", None, Some("Builders"), 0)));
     assert!(rig.accepts(invitation("Jane Doe", Some(jane()), Some("Builders"), 0)));
@@ -689,7 +723,7 @@ fn an_invitation_keeps_the_plain_test() {
         rig.perms_ok(&format!("revoke {kind} \"John Roe\""));
         assert_eq!(
             rig.tests_of(&format!("accept-{kind}")),
-            [format!("$ev.sender.person not in except-{kind}")]
+            ["$ev.sender.person not in $params.except_avatars"]
         );
     }
 }
@@ -709,7 +743,7 @@ fn an_expression_of_the_operators() {
         rig.tests_of("accept-tp"),
         [
             "$ev.sender in $friends or $ev.text contains please",
-            "$ev.sender.person not in except-tp"
+            "$ev.sender.person not in $params.except_avatars"
         ]
     );
     assert_eq!(rig.state("accept-tp"), "enabled");
@@ -722,7 +756,7 @@ fn an_expression_of_the_operators() {
     // for one's own entries.
     rig.set(&[
         "accept-tp disable",
-        "accept-tp filter expression $ev.sender in accept-tp or $ev.text contains please",
+        "accept-tp filter expression $ev.sender in $params.avatars or $ev.text contains please",
     ]);
     assert_eq!(rig.rule(Kind::Tp), "tp: none");
     rig.perms_ok("autoaccept tp all");
@@ -811,21 +845,26 @@ fn malformed_perms_commands_change_nothing() {
     rig.perms_err("autoaccept anim");
     assert_eq!(rig.status(), printed(&Rules::default()));
     assert_eq!(rig.ok("list"), "there are no handlers");
-    assert_eq!(rig.list_ok(""), "there are no lists");
+    rig.no_globals();
 }
 
 #[test]
 fn a_name_that_is_taken_makes_nothing() {
     let mut rig = Rig::new();
-    rig.list_ok("accept-tp type string");
-    rig.list_ok("accept-tp add hello");
+    // Scenario "A name that is taken".
+    rig.set(&[
+        "accept-tp event request:tp",
+        "accept-tp param avatars type string",
+        "accept-tp param avatars set hello",
+    ]);
     let error = rig.perms_err("autoaccept tp \"Jane Doe\"");
     assert!(
-        error.contains("the list `accept-tp`") && error.contains("`string`") && error.contains("`Avatar`"),
+        error.contains("`avatars`") && error.contains("`string`") && error.contains("`set<Avatar>`"),
         "{error}"
     );
-    assert_eq!(rig.ok("list"), "there are no handlers");
-    assert_eq!(rig.list_ok(""), "accept-tp\tstring\t1");
+    assert_eq!(rig.ok("list"), "accept-tp\trequest:tp\tdisabled");
+    assert_eq!(rig.params_of("accept-tp"), ["avatars\tstring\thello"]);
+    rig.no_globals();
     // A handler of the operator's for another event: its own error, and
     // the list the command made is gone again.
     let mut rig = Rig::new();
@@ -834,7 +873,7 @@ fn a_name_that_is_taken_makes_nothing() {
     assert!(error.starts_with("test 1 of `accept-tp`: `$ev.sender.person`"), "{error}");
     assert_eq!(rig.ok("list"), "accept-tp\tteleport\tdisabled");
     assert_eq!(rig.tests_of("accept-tp"), [] as [String; 0]);
-    assert_eq!(rig.list_ok(""), "there are no lists");
+    rig.no_globals();
     assert_eq!(rig.rule(Kind::Tp), "tp: none");
 }
 
@@ -845,8 +884,8 @@ fn from_everyone_to_a_list() {
     assert_eq!(rig.tests_of("accept-tp"), [] as [String; 0]);
     rig.perms_ok("revoke tp all");
     rig.perms_ok("autoaccept tp \"Jane Doe\"");
-    assert_eq!(rig.tests_of("accept-tp"), ["$ev.sender.person in accept-tp"]);
-    assert_eq!(rig.elements("accept-tp"), ["jane doe"]);
+    assert_eq!(rig.tests_of("accept-tp"), ["$ev.sender.person in $params.avatars"]);
+    assert_eq!(rig.elements("accept-tp", "avatars"), ["jane doe"]);
 }
 
 #[test]
@@ -857,10 +896,10 @@ fn a_further_test_stays() {
     rig.perms_ok("autoaccept tp \"John Roe\"");
     assert_eq!(
         rig.tests_of("accept-tp"),
-        ["$ev.sender.person in accept-tp", "$ev.sender in $friends"]
+        ["$ev.sender.person in $params.avatars", "$ev.sender in $friends"]
     );
     assert_eq!(rig.state("accept-tp"), "enabled");
-    assert_eq!(rig.elements("accept-tp"), ["jane doe", "john roe"]);
+    assert_eq!(rig.elements("accept-tp", "avatars"), ["jane doe", "john roe"]);
     // Only while he is a friend.
     rig.sight.friends = Some(Vec::new());
     assert!(!rig.accepts(asked(avatar(john(), "John Roe"), tp())));
@@ -876,12 +915,30 @@ fn deleted_and_made_again() {
     let mut rig = Rig::new();
     rig.perms_ok("autoaccept tp \"John Roe\"");
     rig.ok("accept-tp delete");
-    assert_eq!(rig.rule(Kind::Tp), "tp: John Roe (off: accept-tp)");
+    // Scenario "Deleted with its handler" of "Auto-accept rules": the
+    // rule went with it.
+    assert_eq!(rig.rule(Kind::Tp), "tp: none");
+    assert!(!rig.accepts(asked(avatar(john(), "John Roe"), tp())));
     rig.perms_ok("autoaccept tp \"Jane Doe\"");
     assert_eq!(rig.ok("list"), "accept-tp\trequest:tp\tenabled");
-    assert_eq!(rig.tests_of("accept-tp"), ["$ev.sender.person in accept-tp"]);
-    assert_eq!(rig.elements("accept-tp"), ["john roe", "jane doe"]);
-    assert_eq!(rig.rule(Kind::Tp), "tp: John Roe, Jane Doe");
+    assert_eq!(rig.tests_of("accept-tp"), ["$ev.sender.person in $params.avatars"]);
+    assert_eq!(rig.elements("accept-tp", "avatars"), ["jane doe"]);
+    assert_eq!(rig.rule(Kind::Tp), "tp: Jane Doe");
+    rig.no_globals();
+}
+
+#[test]
+fn a_parameter_that_is_gone_is_made_again() {
+    // Scenario "A parameter that is gone" of "Perms autoaccept and
+    // revoke commands".
+    let mut rig = Rig::new();
+    rig.perms_ok("autoaccept tp all");
+    rig.set(&["accept-tp disable", "accept-tp param except_avatars delete"]);
+    rig.perms_ok("revoke tp \"John Roe\"");
+    assert_eq!(rig.elements("accept-tp", "except_avatars"), ["john roe"]);
+    assert_eq!(rig.state("accept-tp"), "enabled");
+    assert_eq!(rig.rule(Kind::Tp), "tp: all except John Roe");
+    rig.no_globals();
 }
 
 #[test]
@@ -991,8 +1048,8 @@ fn a_uuid_in_three_lists_is_printed_once() {
     rig.perms_ok(&format!("autoaccept experience {OBJECT}"));
     rig.perms_ok("autoaccept experience all");
     rig.perms_ok(&format!("revoke experience {OBJECT}"));
-    for list in ["except-experience", "except-experience-objects", "except-experience-ids"] {
-        assert_eq!(rig.elements(list), [OBJECT], "{list}");
+    for param in ["except_avatars", "except_objects", "except_experiences"] {
+        assert_eq!(rig.elements("accept-experience", param), [OBJECT], "{param}");
     }
     assert_eq!(rig.rule(Kind::Experience), format!("experience: all except {OBJECT}"));
 }
@@ -1038,7 +1095,7 @@ fn the_rate_limit_is_shared_by_the_script_permissions() {
 fn a_list_changed_by_hand() {
     let mut rig = Rig::new();
     rig.perms_ok("autoaccept tp \"Jane Doe\"");
-    rig.list_ok("accept-tp add \"John Roe\"");
+    rig.ok("accept-tp param avatars add \"John Roe\"");
     assert_eq!(rig.rule(Kind::Tp), "tp: Jane Doe, John Roe");
     assert!(rig.accepts(asked(avatar(john(), "John Roe"), tp())));
 }
@@ -1054,10 +1111,7 @@ fn rules_of_the_config_are_set_up_with_the_handlers() {
     let mut handlers = Handlers::from_config(&config);
     let answer = handlers.command(HandlerRequest::List, Instant::now()).unwrap();
     assert_eq!(answer, "accept-tp\trequest:tp\tenabled");
-    assert_eq!(
-        handlers.take_log(),
-        ["the config's rule for tp made the list accept-tp, the handler accept-tp"]
-    );
+    assert_eq!(handlers.take_log(), ["the config's rule for tp made the handler accept-tp"]);
 }
 
 #[test]
@@ -1076,7 +1130,7 @@ fn a_config_without_a_perms_table_makes_nothing() {
     let mut handlers = Handlers::from_config(&config);
     let answer = handlers.command(HandlerRequest::List, Instant::now()).unwrap();
     assert_eq!(answer, "there are no handlers");
-    assert_eq!(handlers.list_command(ListRequest::All), Ok("there are no lists".to_string()));
+    assert_eq!(handlers.global_command(GlobalRequest::All), Ok("there are no globals".to_string()));
 }
 
 // ------------------------------------- the handlers held to the measure
