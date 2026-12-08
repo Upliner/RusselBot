@@ -18,7 +18,7 @@ use crate::txlog::{self, Transaction};
 use russel_protocol::inventory;
 use russel_protocol::names::{full_name, Names};
 use russel_protocol::session::{Message, Source};
-use russel_protocol::surroundings::{Location, Sitting};
+use russel_protocol::surroundings::{coordinate, Location, Sitting};
 use russel_protocol::udp::messages::Vector3;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -83,6 +83,14 @@ pub enum Type {
     Sitting,
     /// Where the bot's avatar is and how it sits.
     AvatarState,
+    /// A place in a region: the region's name, and metres east, north
+    /// and up inside it.
+    Location,
+    /// `holding` or `manual`: whether the bot works towards the
+    /// placement it holds.
+    PlacementMode,
+    /// `object`, `ground`, `stand` or `unchanged`: the held sit state.
+    HeldSit,
     /// Values of one type, in order.
     List(&'static Type),
     /// A value the bot may have to look up first: one it has as the
@@ -160,6 +168,13 @@ const AVATAR_STATE: [Field; 5] = [
     has("sitting", Type::Sitting),
     may("seat", Type::Object),
 ];
+/// Flat, as `docs/objects.md` has it: no `Vector` under a field.
+const LOCATION: [Field; 4] = [
+    has("region", Type::String),
+    has("x", Type::Float),
+    has("y", Type::Float),
+    has("z", Type::Float),
+];
 
 /// The methods of a lazy value, as a path writes them.
 pub const METHODS: [&str; 4] = ["quick()", "get()", "must()", "ready()"];
@@ -172,6 +187,10 @@ const DIALOG_KINDS: [&str; 2] = ["buttons", "text"];
 const SENT_BY: [&str; 4] = ["operator", "handler", "rlv", "bot"];
 /// The names of `Sitting`, as `SitKind::name` gives them.
 const SITTING: [&str; 3] = ["object", "ground", "none"];
+/// The names of `PlacementMode`, as `PlacementMode::name` gives them.
+const PLACEMENT_MODES: [&str; 2] = ["holding", "manual"];
+/// The names of `HeldSit`, one for each kind of `persist::SitState`.
+const HELD_SIT: [&str; 4] = ["object", "ground", "stand", "unchanged"];
 
 /// The names of `RequestKind`: the kinds of `perms`, and `multiple`.
 fn request_kinds() -> &'static [&'static str] {
@@ -240,6 +259,9 @@ impl Type {
             Type::Vector => "Vector",
             Type::Sitting => "Sitting",
             Type::AvatarState => "AvatarState",
+            Type::Location => "Location",
+            Type::PlacementMode => "PlacementMode",
+            Type::HeldSit => "HeldSit",
             // The only lists an event carries.
             Type::List(Type::RequestKind) => "list<RequestKind>",
             Type::List(Type::String) => "list<string>",
@@ -281,6 +303,7 @@ impl Type {
             Type::Dialog => &DIALOG_VALUE,
             Type::Vector => &VECTOR,
             Type::AvatarState => &AVATAR_STATE,
+            Type::Location => &LOCATION,
             _ => &[],
         }
     }
@@ -304,6 +327,8 @@ impl Type {
             Type::TransactionKind => Some(transaction_kinds()),
             Type::DialogKind => Some(&DIALOG_KINDS),
             Type::Sitting => Some(&SITTING),
+            Type::PlacementMode => Some(&PLACEMENT_MODES),
+            Type::HeldSit => Some(&HELD_SIT),
             _ => None,
         }
     }
@@ -327,8 +352,8 @@ impl Type {
 
     /// Whether `==` and `!=` take a value of this type on their left, and
     /// a pause key one as a value: a scalar other than `any`, an enum, an
-    /// `Avatar`, an `Object`, a `Group` or an `Experience`. A `Vector` and
-    /// an `AvatarState` are read through their fields.
+    /// `Avatar`, an `Object`, a `Group` or an `Experience`. A `Vector`,
+    /// an `AvatarState` and a `Location` are read through their fields.
     pub fn comparable(self) -> bool {
         !matches!(
             self,
@@ -342,6 +367,7 @@ impl Type {
                 | Type::Dialog
                 | Type::Vector
                 | Type::AvatarState
+                | Type::Location
                 | Type::List(_)
                 | Type::Lazy(_)
         )
@@ -533,6 +559,46 @@ const MONEY: [Field; 10] = [
     may("by", Type::SentBy),
 ];
 
+/// Whose a movement was, as every `moved` event has it: the handler's
+/// name with `by` as `handler`, the sender of a forced command with `by`
+/// as `rlv`.
+const fn moved_fields<const N: usize, const M: usize>(adds: [Field; N]) -> [Field; M] {
+    let common = [
+        has("type", Type::String),
+        has("time", Type::Time),
+        has("by", Type::SentBy),
+        may("handler", Type::String),
+        may("sender", Type::Uuid),
+    ];
+    assert!(M == common.len() + N);
+    let mut fields = [common[0]; M];
+    let mut at = 0;
+    while at < M {
+        fields[at] = if at < common.len() { common[at] } else { adds[at - common.len()] };
+        at += 1;
+    }
+    fields
+}
+
+/// Where a `tp` command goes, and what a sit is on: absent on the
+/// movements that have none.
+const MOVED_TP: [Field; 6] = moved_fields([may("to", Type::Location)]);
+const MOVED_SIT: [Field; 6] = moved_fields([may("object", Type::Uuid)]);
+const MOVED_STAND: [Field; 5] = moved_fields([]);
+const MOVED: [Field; 7] = moved_fields([may("to", Type::Location), may("object", Type::Uuid)]);
+
+/// The placement mode and the held placement, its parts as fields: the
+/// held location, absent while none is held, and the held sit state as
+/// an enum and the seat's UUID, which is there while `sit` is `object`.
+const PLACEMENT: [Field; 6] = [
+    has("type", Type::String),
+    has("time", Type::Time),
+    has("mode", Type::PlacementMode),
+    may("location", Type::Location),
+    has("sit", Type::HeldSit),
+    may("seat", Type::Uuid),
+];
+
 /// `placed` carries nothing of its own.
 const PLACED: [Field; 2] = [has("type", Type::String), has("time", Type::Time)];
 
@@ -681,9 +747,8 @@ const ALERT: [Field; 3] = [has("type", Type::String), has("time", Type::Time), h
 
 /// Every name a handler can be made for with the `handler` command: the
 /// events, and the families that stand for the events below them. The
-/// `state`, `moved` and `placement` events are not among them: they are
-/// for handlers written in Rust.
-static EVENTS: [EventDef; 62] = [
+/// `state` event is not among them: it is for handlers written in Rust.
+static EVENTS: [EventDef; 67] = [
     plain("im", &IM),
     plain("im:avatar", &IM_AVATAR),
     plain("im:object", &IM_OBJECT),
@@ -703,6 +768,11 @@ static EVENTS: [EventDef; 62] = [
     plain("sent:im", &SENT_IM),
     plain("sent:chat", &SENT_CHAT),
     plain("sent:group", &SENT_GROUP),
+    plain("moved", &MOVED),
+    plain("moved:tp", &MOVED_TP),
+    plain("moved:sit", &MOVED_SIT),
+    plain("moved:stand", &MOVED_STAND),
+    plain("placement", &PLACEMENT),
     plain("placed", &PLACED),
     asking("request", &REQUEST),
     asking("request:tp", &REQUEST_AVATAR),
@@ -1386,6 +1456,15 @@ impl Value {
                 let axes = ["x", "y", "z"].map(|axis| record.field(axis).show());
                 axes.join(", ")
             }
+            // `Region/X/Y/Z`, as a `Location` prints.
+            Value::Record(record) if record.ty == Type::Location => {
+                let region = record.field("region").show();
+                let axes = ["x", "y", "z"].map(|axis| match record.field(axis) {
+                    Value::Float(number) => coordinate(*number),
+                    other => other.show(),
+                });
+                format!("{region}/{}", axes.join("/"))
+            }
             Value::Record(record) => {
                 let name = match record.ready("name") {
                     Value::Text(name) => name.as_str(),
@@ -1569,7 +1648,15 @@ pub fn read(ty: Type, word: &str) -> Result<Value, String> {
                 .map(Value::Channel)
                 .ok_or_else(|| not(&format!("a channel in digits, from {} to {}", i32::MIN, i32::MAX)))
         }
-        Type::EntityKind | Type::SentBy | Type::RequestKind | Type::ItemType | Type::TransactionKind | Type::DialogKind | Type::Sitting => {
+        Type::EntityKind
+        | Type::SentBy
+        | Type::RequestKind
+        | Type::ItemType
+        | Type::TransactionKind
+        | Type::DialogKind
+        | Type::Sitting
+        | Type::PlacementMode
+        | Type::HeldSit => {
             let names = ty.names().unwrap_or_default();
             match names.iter().find(|name| **name == word) {
                 Some(name) => Ok(Value::Enum(ty, name)),
@@ -1606,6 +1693,7 @@ pub fn read(ty: Type, word: &str) -> Result<Value, String> {
         | Type::Dialog
         | Type::Vector
         | Type::AvatarState
+        | Type::Location
         | Type::List(_)
         | Type::Lazy(_) => Err(format!("{} `{ty}` has no written form", article(ty))),
     }
@@ -1972,6 +2060,32 @@ impl AvatarState {
                 ("seat", self.seat.as_ref().map_or(Value::Absent, Object::value)),
             ],
         })
+    }
+}
+
+/// A place as the `Location` a filter reads: the region's name, and
+/// each coordinate a `float`.
+pub fn location(location: &Location) -> Value {
+    let [x, y, z] = location.position;
+    Value::Record(Record {
+        ty: Type::Location,
+        fields: vec![
+            ("region", Value::Text(location.region.clone())),
+            ("x", Value::Float(x)),
+            ("y", Value::Float(y)),
+            ("z", Value::Float(z)),
+        ],
+    })
+}
+
+/// The name of the `HeldSit` a held sit state is: `object` for a seat,
+/// whose UUID is the `seat` of a `placement` event.
+fn held_sit(sit: &SitState) -> &'static str {
+    match sit {
+        SitState::Object(_) => "object",
+        SitState::Ground => "ground",
+        SitState::Stand => "stand",
+        SitState::Unchanged => "unchanged",
     }
 }
 
@@ -2769,8 +2883,39 @@ impl Event {
             Event::Attachment(change) => vec![("item", Value::Uuid(change.item)), ("point", Value::Int(i64::from(change.point)))],
             Event::Friend(change) => vec![("avatar", change.avatar.value())],
             Event::Alert(alert) => vec![("text", Value::Text(alert.text.clone()))],
-            // The table of the events has no types for what they carry.
-            Event::State(_) | Event::Moved(_) | Event::Placement(_) => return None,
+            Event::Moved(moved) => {
+                // The operator's own `rlv cmd` has no sender.
+                let sender = match moved.sender {
+                    Some(Who::Object(object)) => Value::Uuid(object),
+                    Some(Who::Operator) | None => Value::Absent,
+                };
+                let mut fields = vec![
+                    ("by", Value::Enum(Type::SentBy, moved.by.name())),
+                    ("handler", moved.handler.clone().map_or(Value::Absent, Value::Text)),
+                    ("sender", sender),
+                ];
+                match moved.kind {
+                    MoveKind::Tp => fields.push(("to", moved.to.as_ref().map_or(Value::Absent, location))),
+                    MoveKind::Sit => fields.push(("object", moved.object.map_or(Value::Absent, Value::Uuid))),
+                    MoveKind::Stand => {}
+                }
+                fields
+            }
+            Event::Placement(change) => vec![
+                ("mode", Value::Enum(Type::PlacementMode, change.mode.name())),
+                ("location", change.location.as_ref().map_or(Value::Absent, location)),
+                ("sit", Value::Enum(Type::HeldSit, held_sit(&change.sit))),
+                (
+                    "seat",
+                    match change.sit {
+                        SitState::Object(seat) => Value::Uuid(seat),
+                        _ => Value::Absent,
+                    },
+                ),
+            ],
+            // The state event is for handlers written in Rust: no filter
+            // reads it.
+            Event::State(_) => return None,
         };
         let mut all = vec![("type", Value::Text(self.name().to_string())), ("time", Value::Time(self.time()))];
         all.extend(fields);
@@ -4051,6 +4196,85 @@ mod tests {
         );
     }
 
+    fn lagoon() -> Location {
+        Location {
+            region: "Blue Lagoon".to_string(),
+            position: [128.0, 64.0, 25.5],
+        }
+    }
+
+    #[test]
+    fn a_location_is_read_through_its_fields() {
+        let place = |at: &str| resolve(Type::Location, &path(at));
+        assert_eq!(place("region"), Ok(Type::String));
+        for axis in ["x", "y", "z"] {
+            assert_eq!(place(axis), Ok(Type::Float), "{axis}");
+        }
+        let error = place("position").unwrap_err();
+        assert!(error.contains("`position`") && error.contains("`Location`"), "{error}");
+        assert!(place("region.x").is_err());
+        // Not compared as a whole, no order, no written form.
+        assert!(!Type::Location.comparable() && !Type::Location.ordered());
+        let error = read(Type::Location, "Home/128/128/25").unwrap_err();
+        assert_eq!(error, "a `Location` has no written form");
+        assert_eq!((Type::Location.name(), article(Type::Location)), ("Location", "a"));
+        assert!(Type::parameter("Location").is_none());
+    }
+
+    #[test]
+    fn a_held_location_as_a_value() {
+        // Scenario "A held location" of "Location", on the record.
+        let held = location(&lagoon());
+        assert_eq!(held.at(&path("region")), text("Blue Lagoon"));
+        assert_eq!(held.at(&path("x")), Value::Float(128.0));
+        assert_eq!(held.at(&path("y")), Value::Float(64.0));
+        assert_eq!(held.at(&path("z")), Value::Float(25.5));
+        assert_eq!(held.at(&path("position")), Value::Absent);
+        // Shown as a `Location` prints, and no key.
+        assert_eq!(held.show(), "Blue Lagoon/128/64/25.5");
+        assert_eq!(held.show(), lagoon().to_string());
+        assert_eq!(key(&held), None);
+        assert_eq!(held.pending(), [] as [Lookup; 0]);
+    }
+
+    #[test]
+    fn the_placement_mode_and_the_held_sit_are_enums() {
+        assert_eq!(read(Type::PlacementMode, "manual"), Ok(Value::Enum(Type::PlacementMode, "manual")));
+        assert_eq!(read(Type::HeldSit, "unchanged"), Ok(Value::Enum(Type::HeldSit, "unchanged")));
+        // Scenario "What the bot holds" of "Enum types", on the word.
+        let error = read(Type::HeldSit, "sitting").unwrap_err();
+        for name in ["`sitting`", "`HeldSit`", "`object`", "`ground`", "`stand`", "`unchanged`"] {
+            assert!(error.contains(name), "{name}: {error}");
+        }
+        let error = read(Type::PlacementMode, "held").unwrap_err();
+        for name in ["`held`", "`PlacementMode`", "`holding`", "`manual`"] {
+            assert!(error.contains(name), "{name}: {error}");
+        }
+        // The names are those of the code.
+        assert_eq!(
+            Type::PlacementMode.names(),
+            Some(&[PlacementMode::Holding, PlacementMode::Manual].map(PlacementMode::name)[..])
+        );
+        assert_eq!(
+            Type::HeldSit.names(),
+            Some(
+                &[
+                    SitState::Object(Uuid::nil()),
+                    SitState::Ground,
+                    SitState::Stand,
+                    SitState::Unchanged
+                ]
+                .map(|sit| held_sit(&sit))[..]
+            )
+        );
+        for ty in [Type::PlacementMode, Type::HeldSit] {
+            assert!(ty.comparable() && !ty.ordered(), "{ty}");
+            assert_eq!(article(ty), "a");
+            assert!(Type::parameter(ty.name()).is_none());
+        }
+        assert_eq!(read_key(Type::HeldSit, "stand"), Ok(Key::Enum("stand")));
+    }
+
     #[test]
     fn a_path_from_me_has_state_and_online() {
         assert_eq!(own(&[]), Ok(Type::Avatar));
@@ -4256,33 +4480,225 @@ mod tests {
         assert!(!covers("placed", "placement") && !covers("place", "placed"));
     }
 
-    #[test]
-    fn of_the_placements_events_only_placed_is_for_the_handler_command() {
-        let placement = Event::Placement(PlacementChange {
+    /// A movement of `kind` by `by`, with nothing else told.
+    fn movement(kind: MoveKind, by: SentBy) -> Moved {
+        Moved {
             time: 1_700_000_000,
-            mode: PlacementMode::Manual,
-            location: None,
-            sit: SitState::Stand,
-        });
-        assert_eq!((placement.name(), placement.time()), ("placement", 1_700_000_000));
-        assert_eq!(
-            [PlacementMode::Holding, PlacementMode::Manual].map(PlacementMode::name),
-            ["holding", "manual"]
-        );
-        // No filter can read these, and no handler can be made for them.
-        for event in [placement, moved(MoveKind::Tp)] {
-            assert_eq!(event.record(), None, "{}", event.name());
-            assert_eq!(event.time(), 1_700_000_000);
+            kind,
+            by,
+            handler: None,
+            sender: None,
+            to: None,
+            object: None,
         }
+    }
+
+    fn home_at(x: f32, y: f32, z: f32) -> Location {
+        Location {
+            region: "Home".to_string(),
+            position: [x, y, z],
+        }
+    }
+
+    fn held(mode: PlacementMode, location: Option<Location>, sit: SitState) -> Event {
+        Event::Placement(PlacementChange {
+            time: 1_700_000_000,
+            mode,
+            location,
+            sit,
+        })
+    }
+
+    #[test]
+    fn the_movements_and_the_placement_are_in_the_table() {
         let listed = event_names();
-        for name in ["moved", "moved:tp", "moved:sit", "moved:stand", "placement"] {
-            assert!(super::event(name).is_none(), "{name}");
-            assert!(!listed.contains(&format!("`{name}`")), "{listed}");
+        for name in ["moved", "moved:tp", "moved:sit", "moved:stand", "placement", "placed"] {
+            assert_eq!(super::event(name).map(|event| event.ty), Some(Type::Event), "{name}");
+            assert!(listed.contains(&format!("`{name}`")), "{name}: {listed}");
         }
-        // `placed` is: it carries its type and its time, and nothing else.
+        assert_eq!(EVENTS.len(), 67);
+        // Scenarios "State is not for the handler command" and "Movements
+        // are not for the handler command": neither names an event.
+        for name in ["state", "moved:walk", "moved:", "move", "placements"] {
+            assert!(super::event(name).is_none(), "{name}");
+            assert!(!listed.contains(&format!("`{name}`")), "{name}: {listed}");
+        }
+        // The family stands for its three names, and for nothing else.
+        for name in ["moved:tp", "moved:sit", "moved:stand"] {
+            assert!(covers("moved", name), "{name}");
+        }
+        assert!(!covers("moved", "placement") && !covers("placement", "placed"));
+    }
+
+    #[test]
+    fn every_field_of_a_movement_and_of_the_placement_has_its_type() {
+        for name in ["moved", "moved:tp", "moved:sit", "moved:stand", "placement"] {
+            assert_eq!(ty(name, "type"), Ok(Type::String), "{name}");
+            assert_eq!(ty(name, "time"), Ok(Type::Time), "{name}");
+            assert_eq!(ty(name, ""), Ok(Type::Event), "{name}");
+        }
+        for name in ["moved", "moved:tp", "moved:sit", "moved:stand"] {
+            assert_eq!(ty(name, "by"), Ok(Type::SentBy), "{name}");
+            assert_eq!(ty(name, "handler"), Ok(Type::String), "{name}");
+            assert_eq!(ty(name, "sender"), Ok(Type::Uuid), "{name}");
+            assert!(ty(name, "mode").is_err(), "{name}");
+        }
+        for name in ["moved", "moved:tp"] {
+            assert_eq!(ty(name, "to"), Ok(Type::Location), "{name}");
+            assert_eq!(ty(name, "to.region"), Ok(Type::String), "{name}");
+            assert_eq!(ty(name, "to.z"), Ok(Type::Float), "{name}");
+        }
+        for name in ["moved", "moved:sit"] {
+            assert_eq!(ty(name, "object"), Ok(Type::Uuid), "{name}");
+        }
+        for name in ["moved:sit", "moved:stand"] {
+            assert_eq!(ty(name, "to"), Err(format!("a `{name}` event has no field `to`")));
+        }
+        assert_eq!(
+            ty("moved:tp", "object"),
+            Err("a `moved:tp` event has no field `object`".to_string())
+        );
+        assert_eq!(
+            ty("moved:stand", "object"),
+            Err("a `moved:stand` event has no field `object`".to_string())
+        );
+        assert_eq!(ty("placement", "mode"), Ok(Type::PlacementMode));
+        assert_eq!(ty("placement", "location"), Ok(Type::Location));
+        assert_eq!(ty("placement", "location.region"), Ok(Type::String));
+        assert_eq!(ty("placement", "location.z"), Ok(Type::Float));
+        assert_eq!(ty("placement", "sit"), Ok(Type::HeldSit));
+        assert_eq!(ty("placement", "seat"), Ok(Type::Uuid));
+        assert!(ty("placement", "by").is_err() && ty("placement", "seat.name").is_err());
+        let error = ty("placement", "location.position").unwrap_err();
+        assert!(error.contains("`position`") && error.contains("`Location`"), "{error}");
+        // Which of them may be absent.
+        for (name, wanted) in [("by", false), ("handler", true), ("sender", true), ("to", true), ("object", true)] {
+            assert_eq!(field("moved", name).optional, wanted, "{name}");
+        }
+        for (name, wanted) in [("mode", false), ("location", true), ("sit", false), ("seat", true)] {
+            assert_eq!(field("placement", name).optional, wanted, "{name}");
+        }
+    }
+
+    #[test]
+    fn whose_movement_it_was() {
+        let names = [MoveKind::Tp, MoveKind::Sit, MoveKind::Stand].map(|kind| {
+            let event = Event::Moved(movement(kind, SentBy::Operator));
+            at(&event, "type")
+        });
+        assert_eq!(names, ["moved:tp", "moved:sit", "moved:stand"].map(text));
+        // Scenario "Whose command": an object's forced stand.
+        let stand = Event::Moved(Moved {
+            sender: Some(Who::Object(object_id())),
+            ..movement(MoveKind::Stand, SentBy::Rlv)
+        });
+        assert_eq!(at(&stand, "by"), Value::Enum(Type::SentBy, "rlv"));
+        assert_eq!(at(&stand, "sender"), Value::Uuid(object_id()));
+        assert_eq!(at(&stand, "handler"), Value::Absent);
+        // Scenario "The operator's forced command": no sender.
+        let own = Event::Moved(Moved {
+            sender: Some(Who::Operator),
+            ..movement(MoveKind::Stand, SentBy::Rlv)
+        });
+        assert_eq!(at(&own, "by"), Value::Enum(Type::SentBy, "rlv"));
+        assert_eq!(at(&own, "sender"), Value::Absent);
+        // Scenarios "A handler's own" and "The name of the handler that
+        // holds the placement".
+        let sit = Event::Moved(Moved {
+            handler: Some("placement".to_string()),
+            object: Some(object_id()),
+            ..movement(MoveKind::Sit, SentBy::Handler)
+        });
+        assert_eq!(at(&sit, "by"), Value::Enum(Type::SentBy, "handler"));
+        assert_eq!(at(&sit, "handler"), text("placement"));
+        assert_eq!(at(&sit, "sender"), Value::Absent);
+        // Scenario "An offer the rules accept".
+        let accepted = Event::Moved(Moved {
+            handler: Some("accept-tp".to_string()),
+            ..movement(MoveKind::Tp, SentBy::Handler)
+        });
+        assert_eq!(at(&accepted, "handler"), text("accept-tp"));
+        assert_eq!(at(&accepted, "to"), Value::Absent);
+        // Scenario "An offer accepted for RLV".
+        let rlv = Event::Moved(movement(MoveKind::Tp, SentBy::Bot));
+        assert_eq!(at(&rlv, "by"), Value::Enum(Type::SentBy, "bot"));
+        // Scenarios "The operator through a module" and "No handler and
+        // no sender".
+        let tp = Event::Moved(Moved {
+            to: Some(home_at(128.0, 128.0, 25.0)),
+            ..movement(MoveKind::Tp, SentBy::Operator)
+        });
+        assert_eq!(at(&tp, "by"), Value::Enum(Type::SentBy, "operator"));
+        assert_eq!((at(&tp, "handler"), at(&tp, "sender")), (Value::Absent, Value::Absent));
+        assert_eq!(at(&tp, "time"), Value::Time(1_700_000_000));
+    }
+
+    #[test]
+    fn where_a_movement_goes() {
+        // Scenario "Object of a sit".
+        let sit = Event::Moved(Moved {
+            object: Some(object_id()),
+            ..movement(MoveKind::Sit, SentBy::Operator)
+        });
+        assert_eq!(at(&sit, "object"), Value::Uuid(object_id()));
+        assert_eq!(at(&sit, "to"), Value::Absent);
+        // Scenario "The ground".
+        let ground = Event::Moved(movement(MoveKind::Sit, SentBy::Operator));
+        assert_eq!(at(&ground, "object"), Value::Absent);
+        // Scenarios "Destination of a teleport" and "The parts of a
+        // destination".
+        let tp = Event::Moved(Moved {
+            to: Some(home_at(100.0, 120.0, 30.5)),
+            ..movement(MoveKind::Tp, SentBy::Operator)
+        });
+        assert_eq!(at(&tp, "to.region"), text("Home"));
+        assert_eq!(at(&tp, "to.x"), Value::Float(100.0));
+        assert_eq!(at(&tp, "to.y"), Value::Float(120.0));
+        assert_eq!(at(&tp, "to.z"), Value::Float(30.5));
+        assert_eq!(at(&tp, "to").show(), "Home/100/120/30.5");
+        assert_eq!(at(&tp, "object"), Value::Absent);
+        // Scenarios "No destination" and "No destination for a request".
+        let offer = Event::Moved(movement(MoveKind::Tp, SentBy::Handler));
+        assert_eq!((at(&offer, "to"), at(&offer, "to.region")), (Value::Absent, Value::Absent));
+        // A stand carries neither.
+        let stand = Event::Moved(movement(MoveKind::Stand, SentBy::Operator));
+        assert_eq!((at(&stand, "to"), at(&stand, "object")), (Value::Absent, Value::Absent));
+    }
+
+    #[test]
+    fn what_a_placement_event_carries() {
+        // Scenario "A held seat".
+        let seat = held(PlacementMode::Holding, Some(lagoon()), SitState::Object(object_id()));
+        assert_eq!(at(&seat, "type"), text("placement"));
+        assert_eq!(at(&seat, "mode"), Value::Enum(Type::PlacementMode, "holding"));
+        assert_eq!(at(&seat, "sit"), Value::Enum(Type::HeldSit, "object"));
+        assert_eq!(at(&seat, "seat"), Value::Uuid(object_id()));
+        // Scenario "A held location" of "Location".
+        assert_eq!(at(&seat, "location.region"), text("Blue Lagoon"));
+        assert_eq!(at(&seat, "location.x"), Value::Float(128.0));
+        assert_eq!(at(&seat, "location.y"), Value::Float(64.0));
+        assert_eq!(at(&seat, "location.z"), Value::Float(25.5));
+        // Scenario "No seat held".
+        let stand = held(PlacementMode::Manual, Some(lagoon()), SitState::Stand);
+        assert_eq!(at(&stand, "mode"), Value::Enum(Type::PlacementMode, "manual"));
+        assert_eq!(at(&stand, "sit"), Value::Enum(Type::HeldSit, "stand"));
+        assert_eq!(at(&stand, "seat"), Value::Absent);
+        for (sit, name) in [(SitState::Ground, "ground"), (SitState::Unchanged, "unchanged")] {
+            let event = held(PlacementMode::Holding, None, sit);
+            assert_eq!(at(&event, "sit"), Value::Enum(Type::HeldSit, name));
+            assert_eq!(at(&event, "seat"), Value::Absent);
+        }
+        // Scenario "Nothing held" of "Location".
+        let nothing = held(PlacementMode::Holding, None, SitState::Unchanged);
+        assert_eq!(at(&nothing, "location"), Value::Absent);
+        assert_eq!(at(&nothing, "location.region"), Value::Absent);
+        assert_eq!(nothing.time(), 1_700_000_000);
+    }
+
+    #[test]
+    fn of_the_placements_own_events_placed_carries_nothing() {
         let placed = Event::Placed { time: 1_700_000_000 };
         assert_eq!(placed.name(), "placed");
-        assert!(listed.contains("`placed`"), "{listed}");
         let def = super::event("placed").expect("an event of the table");
         assert_eq!(def.resolve(&path("type")), Ok(Type::String));
         assert_eq!(def.resolve(&path("time")), Ok(Type::Time));
@@ -6473,7 +6889,7 @@ mod tests {
             assert!(listed.contains(&format!("`{name}`")), "{name}: {listed}");
             assert_eq!(super::event(name).map(|event| event.ty), Some(Type::Event), "{name}");
         }
-        assert_eq!(EVENTS.len(), 62);
+        assert_eq!(EVENTS.len(), 67);
         // Scenarios "Not an event yet" and "State is not for the handler
         // command".
         for name in ["session:logout", "state", "session:", "sessions", "friend:request", "alerts"] {

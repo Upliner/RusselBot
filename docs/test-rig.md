@@ -3710,3 +3710,54 @@ that moves the avatar while the firing sleeps; and `$me.online` before
 the first login. A position compared with `==` was not tried: the
 simulator's heights here were not round numbers. Nothing of this has
 been tried on Second Life.
+
+## Handlers for movements and the placement
+
+Run on 2026-12-08 after the `moved` events and `placement` became events
+of the `handler` command (`add-moved-placement-events`), with `Location`,
+`PlacementMode` and `HeldSit` as types a filter knows. The debug build
+was used on a simulator started fresh on a pipe, the bot holding the
+`Seat` in `Target` (`d26dc640-...`) and wearing the `Relay` of earlier
+runs on its chest (`47ec53e4-...`); the `Relay box` of earlier runs is
+still rezzed in `Target`. `<home prim>` is `Home prim PH`
+(`ca01799e-...`) in `Home`. `ctl` is `rslbot ctl` on the run's own
+socket. The config is `login_url`, `user`, `password`, `region =
+"Target"`, `position = [128.0, 128.0, 25.0]`, `sit` the `Seat`, `persist
+= "cfg"`, `rlv = true`, `socket = true`, and a startup script whose head
+makes these handlers, each with the action `sleep 10s` and then `say` of
+its own name, so that a firing shows in the log at once as `acting on`
+and in chat after the arrival: `watch` (`moved`); `forced` (`moved:tp`,
+`$ev.by == rlv`); `unsent` (`moved:tp`, `$ev.by == rlv` and `$ev.sender
+is null`); `away` (`moved:tp`, `$ev.to.region == Home`); `own`
+(`moved`, `$ev.handler == placement`); `accepted` (`moved:tp`,
+`$ev.handler == accept-tp`); `flying` (`moved:tp`, `$me.state is
+null`); `holding` and `manual` (`placement`, `$ev.mode == holding` and
+`== manual`); `stands` (`placement`, `$ev.sit == stand` and `$ev.seat is
+null`); and `gone` (`moved:tp`, with the action `say gone` alone).
+
+| # | Inject | Expected | Result (2026-12-08, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 853 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-moved-placement-events --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 2915 tests in the default build (2874 before the change, 41 new: 25 in `scripted/tests/moved.rs`, 7 in `bot_tests/moved.rs`, 8 in `events.rs` and 1 in `scripted/tests/lists.rs`); of the tests of before, the three that expected `moved:tp`, `moved` and `placement` refused by the `handler` command (`events.rs`, `scripted/tests.rs`, `scripted/tests/session.rs`) now expect them taken and `state` alone refused, and the table's 62 entries are 67; 108, 126 and 126 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy`; the change is valid |
+| 854 | The bot started with the startup script above | Every handler enabled before the login; the first `placement` fires no handler | Pass: `placement: holding Target/128/128/25 d26dc640-...` is the sixth line of the log, before the first `handler` command; no `acting on placement` at the start. The bot's own sit on the `Seat` after the login fired `watch` and `own` (`acting on moved:sit`), each saying its name ten seconds later |
+| 855 | `ctl tp 128 128 25 Home` | `watch`, `away` and `flying` act once; `gone`'s `say` refused as not connected; `manual` acts | Pass: `acting on moved:tp` of `watch`, `away`, `flying` and `gone`, `acting on placement` of `manual`, and `handler gone: say gone refused: the avatar is not connected to a region`, all in the second of `teleporting to "Home"`; `connected, in region "Home"` a second later, and the four says ten seconds after the firing |
+| 856 | `ctl sit <home prim>` | `watch` acts once; `flying` does not | Pass: `seated on <home prim>`; `watch` alone acted |
+| 857 | `ctl sit ground` | Likewise | Pass |
+| 858 | `ctl stand` | `watch` acts on `moved:stand` once | Pass |
+| 859 | `ctl say /77 @tpto:Home/128/100/25=force`, which the worn `Relay` says back | `forced` acts and `unsent` does not | Pass: `rlv: Relay <47ec53e4-...>: tpto:Home/128/100/25=force: as \`tp 128 100 25 Home\``, and `watch`, `forced`, `away`, `flying` and `gone` acted; `gone` refused again. A forced `@tpto` is a `tp` command, so `to` is there and `away` acts. `flying` acts on a teleport inside the region too |
+| 860 | `ctl rlv cmd @tpto:Home/128/110/25=force` | `forced` and `unsent` both act | Pass: `rlv: operator: tpto:...: as \`tp 128 110 25 Home\``, and `unsent` beside the five of item 859 |
+| 861 | `ctl home` | `own` acts for each step the bot gives; `holding` once | Pass: `placement: holding ...`, then `handler: teleporting to "Target"` with `own`, `watch`, `flying` and `gone` acting on its `moved:tp` and `holding` on the `placement`; the bot's sit on the `Seat` fired `own` and `watch` again, whose firings waited until the first had said their names |
+| 862 | `ctl stand` | `manual` acts | Pass: `placement: manual; ...` and `handler manual: acting on placement`; `watch` on `moved:stand` |
+| 863 | `ctl perms autoaccept tp all`; `listen.py 25 offer=4` | The offer accepted by `accept-tp`; `accepted` acts | Pass: `handler accept-tp: acting on request:tp`, and `watch`, `accepted`, `flying` and `gone` on the `moved:tp` of its acceptance; `listen.py` heard `watch`, `accepted` and `flying` from `Sit Bot` after the arrival. `away` did not act: the acceptance has no `to` |
+| 864 | `ctl persist Home/128/128/25 stand` | `stands` acts | Pass: `placement: holding Home/128/128/25 stand`, and `holding` and `stands` acted; the bot then teleported to `Home` by itself, which fired `own`, `watch`, `away`, `flying` and `gone` |
+| 865 | `ctl handler back event moved:tp`; `ctl handler back action home`; `ctl handler back enable` | `enable` refused, the handler stays disabled | Pass: `rslbot: the action of \`back\`: \`home\`: a handler for \`moved\` does not move the avatar: its movement would fire it, or another handler for \`moved\`, again` with status 1; `handler back: disabled` |
+
+Not covered on this rig: a `moved:tp` of `tplm`, `requesttp` or a teleport
+to a place on the map, whose `to` is absent as an accepted offer's is (the
+bot tests have `requesttp`); the `moved` event of a scripted handler's own
+movement and the `placement` it brings about, and a handler for
+`placement` with `home` in its action, which the bot tests in
+`bot_tests/moved.rs` drive; the bot's sit after a failed one again every
+10, 20 and 40 seconds, as the `Seat` was always there; a region written
+in another letter case than the simulator's; and the forced stand of
+`@unsit=force` from an object, which item 109 shows as a stand. Nothing
+of this has been tried on Second Life.

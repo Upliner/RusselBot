@@ -31,7 +31,10 @@ session carry a `string`, a `uuid`, an `int` or an `Avatar`. The change
 `add-lazy-fields` has built `lazy<T>`, its four methods and the seven
 lazy fields (see "Lazy fields"). The change `add-me-state` has built the
 scalar `float`, `Vector`, `Sitting` and `AvatarState` as types a filter
-knows, and `$me.state` and `$me.online`.
+knows, and `$me.state` and `$me.online`. The change
+`add-moved-placement-events` has built `Location` and the enums
+`PlacementMode` and `HeldSit` as types a filter knows, as the `moved` and
+`placement` events carry them.
 Everything else here is design, for later changes.
 
 Built:
@@ -48,8 +51,8 @@ Built:
   the right of `$ev.fee <= $params.limit` and of
   `$me.state.position.z > $params.floor`.
 - The enums `EntityKind`, `SentBy`, `RequestKind`, `ItemType`,
-  `TransactionKind`, `DialogKind` and `Sitting`, each also a type of a
-  list. The names of `RequestKind`,
+  `TransactionKind`, `DialogKind`, `Sitting`, `PlacementMode` and
+  `HeldSit`, each also a type of a list. The names of `RequestKind`,
   `ItemType` and `TransactionKind` are read off `perms::Kind`,
   `inventory::type_name` and `txlog::Kind`.
 - `list<T>` as the type of a field: `kinds`, `permissions` and `granted`
@@ -87,10 +90,17 @@ Built:
   a whole, stands in a pause key or fits an argument: they are read
   through their fields, and `is null` tests them. `$me.state.seat` is an
   `Object` as any other, whose `owner` is looked up by its UUID.
-- `Location`, as `to` of `moved:tp` and `location` of `placement` carry
-  it, and the held placement with the enum `PlacementMode`, as the
-  `placement` event carries them (see "The held placement"): likewise as
-  typed values for a handler written in Rust, which no filter can read.
+- `Location`, with `region` and `x`, `y` and `z`, as `to` of `moved:tp`
+  and `location` of `placement` carry it: as typed values for a handler
+  written in Rust (`surroundings::Location`), and as a type a filter
+  knows, read through its fields as a `Vector` is. It is not compared as
+  a whole, stands in no pause key and fits no argument, and `is null`
+  tests it. It is shown as `Region/X/Y/Z`.
+- The held placement as the `placement` event carries it (see "The held
+  placement"): `mode`, a `PlacementMode`; `location`, a `Location`; and
+  the held sit state as two fields, `sit`, a `HeldSit`, and `seat`, a
+  `uuid` present while `sit` is `object`. The held placement as a whole
+  is no type.
 - `Request` with every field of its table, `granted` among them, the enum
   `RequestKind`, `Item` and `Experience`, as the `request` events carry
   them: as typed values for a handler written in Rust
@@ -134,9 +144,9 @@ parameter; a `float` as an argument of a command or as text; a
 handler parameter or as an argument of a command; the other enums; casts;
 `$nearby`; `state` and `online` of an
 `Avatar` other than `$me`; `placement` and
-`distance` of an `Object`; `Location`, the held placement and
-`PlacementMode` as types a filter knows; a `Dialog` written out, by its
-number or otherwise.
+`distance` of an `Object`, with the enum `Placement`; a `Location` as an
+argument of a command; the held placement as a type; a `Dialog` written
+out, by its number or otherwise.
 
 The types follow what the bot already keeps, not the handler examples of
 the sketch. Where the bot's own types disagree with each other (three
@@ -182,6 +192,7 @@ type, and in a filter when the handler is checked.
 | `SentBy` | `operator`, `handler`, `rlv`, `bot` | `by` of the `sent`, the `moved` and the `money` events. A `sent:im` and a `money` event give `operator` or `handler`; a `moved` gives any of the four | `events::SentBy`, from `commands::Origin::sent_by` |
 | `Sitting` | `object`, `ground`, `none` | `AvatarState.sitting` | `events::SitKind`; the name `Sitting` is taken in the code by what the session tells (`surroundings::Sitting`) |
 | `PlacementMode` | `holding`, `manual` | `mode` of the `placement` event | `events::PlacementMode` |
+| `HeldSit` | `object`, `ground`, `stand`, `unchanged` | `sit` of the `placement` event: the held sit state | `persist::SitState`, whose `Object` carries the seat's UUID, which the event gives as `seat` |
 
 The names of the types are decided as the table gives them.
 
@@ -750,8 +761,13 @@ an avatar and never the owner of an object.
 In the code: `surroundings::Location`. As text it is `Region/X/Y/Z`, the
 form `persist` takes.
 
-Built for handlers written in Rust: `to` of a `moved:tp` event and
-`location` of a `placement` event are such values.
+Built: `to` of a `moved:tp` event and `location` of a `placement` event
+are such values, for handlers written in Rust and for a filter. Flat, as
+the table has it: `$ev.to.z`, not a `Vector` under a field. A type a
+filter knows, read through its fields: not compared as a whole, in no
+pause key and no argument. `region` is the name as the command or the
+config wrote it, which can differ in letter case from the one the
+simulator gives in `$me.state.region`.
 
 ### The held placement
 
@@ -761,18 +777,23 @@ What the bot holds the avatar to: where, and how it is to sit. The
 | Field | Type | Notes |
 |---|---|---|
 | `location` | `Location?` | Absent while no location is held |
-| `sit` | the held sit state | An object's UUID, `ground`, `stand` or `unchanged` |
+| `sit` | `HeldSit` | `object`, `ground`, `stand` or `unchanged` |
+| `seat` | `uuid?` | The held seat, while `sit` is `object` |
 
 In the code: `persist::Placement`, with `persist::SitState`. As text it
 is `Region/X/Y/Z SIT`, as `persist` answers and `status` shows on its
 `persist` line.
 
-The code calls this record `Placement`, a name the enum of "Enums" has in
-this document for where an object is (`Object.placement`). Neither is a
-type a filter knows yet; the change that makes one of them such a type
-has to settle which keeps the name. The sit state has no type here
-either: it is a UUID or one of three words, which the type rules of this
-document have no form for.
+Decided (`add-moved-placement-events`): **the held placement is no
+type.** The `placement` event carries its parts as fields beside the
+mode, and nothing else hands the record to a handler. **`Placement`
+stays the name of the enum of `Object.placement`** (`hud`, `worn`,
+`worn_by`, `in_world`), which a later change builds; this document calls
+the record of the code (`persist::Placement`) "the held placement". The
+held sit state, a UUID or one of three words, is the enum `HeldSit` and
+the `uuid` `seat`, as `AvatarState` has `sitting` and `seat`; the enum is
+not named `SitState`, the name of the code, so that it is not mixed up
+with `Sitting`.
 
 ### Item
 
@@ -931,6 +952,18 @@ the bot keeps anywhere but on the right of `in` and `not in`, the
 friends that are online as a list, and asking the grid for the avatar's
 groups again where the list did not come. `docs/events.md` lists what is
 still open there.
+
+Decided for the `moved` and `placement` events
+(`add-moved-placement-events`):
+
+- **Their UUIDs stay `uuid` values.** `object` of a `moved:sit`, `seat`
+  of a `placement` and `sender` of a forced movement are compared with a
+  UUID written out or with `$me.state.seat.uuid`. An `Object` made from
+  a UUID alone would have an empty `name`, which reads as a name the
+  simulator gave.
+- **A `Location` fits no argument**: not the place of a `tp`, and no
+  text in a message. A coordinate of `tp` as a value waits with the
+  `float` as an argument.
 
 Decided for `float` (`add-me-state`):
 

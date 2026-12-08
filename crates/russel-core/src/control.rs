@@ -295,6 +295,9 @@ message of an avatar, of a script, of the grid; `im` for all three),
 its kind; `chat` for all seven; never a line the avatar said itself, nor
 one RLV hides from it), `sent:im` (an instant message the bot sent) or
 `sent:chat` (a line of chat it said on command; `sent` for both),
+`moved:tp`, `moved:sit` or `moved:stand` (a command that moves the
+avatar was handed to the simulator, whoever gave it; `moved` for all
+three), `placement` (the placement mode or what the bot holds changed),
 `placed` (the avatar is in
 the place the bot holds), or a request that begins to wait: `request:tp`,
 `request:tprequest`, `request:friend`, `request:inventory`,
@@ -308,7 +311,8 @@ as in `say /5 open`, and `//` is refused; `accept $ev` and `decline $ev`
 in a handler for a
 request, which answer that request and never pay a fee; and `handler NAME
 pause start` and `pause reset` on its own handler and those that depend
-on it. A handler for a `sent` event neither sends nor says anything. In
+on it. A handler for a `sent` event neither sends nor says anything, and
+one for a `moved` event moves nothing. In
 an action, a test and a
 pause key, `$ev.FIELD` stands for a value of the event, such as
 `$ev.sender` and `$ev.text`, `$me` for the bot's own avatar, with

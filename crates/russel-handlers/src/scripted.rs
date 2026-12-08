@@ -919,6 +919,17 @@ enum Command {
 }
 
 impl Command {
+    /// Whether it moves the avatar, or has the bot move it: `tp`, `tplm`,
+    /// `requesttp`, `sit`, `stand` and `home`, each of which fires a
+    /// `moved` event.
+    fn moves(&self) -> bool {
+        match self {
+            Command::Tp { .. } | Command::Tplm(_) | Command::Sit(_) | Command::Stand | Command::Home => true,
+            Command::ToAvatar { name, .. } => *name == "requesttp",
+            _ => false,
+        }
+    }
+
     /// The words it reads, in the order they are written.
     fn words(&self) -> Vec<&Word> {
         let mut words: Vec<&Word> = Vec::new();
@@ -2460,6 +2471,13 @@ impl Handlers {
             .map_err(|reason| format!("the pause key of `{name}`: {reason}"))?;
         for step in &handler.action {
             let fail = |reason: String| format!("the action of `{name}`: `{step}`: {reason}");
+            if step.command.moves() && events::covers("moved", handler.event.name) {
+                return Err(fail(
+                    "a handler for `moved` does not move the avatar: its movement would fire it, or another handler \
+                     for `moved`, again"
+                        .to_string(),
+                ));
+            }
             match &step.command {
                 Command::Im { to, text, .. } => {
                     if events::covers("sent", handler.event.name) {

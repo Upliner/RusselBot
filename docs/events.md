@@ -62,7 +62,10 @@ The change `add-me-state` has built `$me.state` and `$me.online`, read
 as the event arrived as `$me` is, with the types the `state` event needs
 in the table of types: the scalar `float` with its order, `Vector`, the
 enum `Sitting` and `AvatarState`, whose `seat` is an `Object` with a lazy
-`owner`.
+`owner`. The change `add-moved-placement-events` has opened the `moved`
+events and `placement` to the `handler` command, with `Location`, the
+enums `PlacementMode` and `HeldSit` in the table of types, and the
+movement commands refused to a handler for `moved`.
 Everything else here is design, for later changes.
 
 Built:
@@ -115,10 +118,14 @@ Built:
 - The `state` event, for handlers written in Rust only: the `handler`
   command does not accept its name, and no filter can read what it
   carries (see "The avatar and its session").
-- The `moved:tp`, `moved:sit` and `moved:stand` events, with `by`, `to`
-  and `object`: for handlers written in Rust only, as `state` is (see
-  "`moved`: a command moved the avatar"). The family `moved` stands for
-  them.
+- The `moved:tp`, `moved:sit` and `moved:stand` events, with `by`,
+  `handler`, `sender`, `to` and `object`, and the family `moved` that
+  stands for them, for every handler: one for every movement command
+  handed to the simulator, whoever gave it, an action's own among them
+  (rule 5), handed over before the movement is done (see "`moved`: a
+  command moved the avatar"). `to` is a `Location`; `sender` and
+  `object` are `uuid` values. A handler for one of them is refused `tp`,
+  `tplm`, `requesttp`, `sit`, `stand` and `home` by `enable`.
 - The events of the avatar and its session, for every handler (see "The
   avatar and its session"): `session:login`, with `region`, and
   `session:lost`, with `reason`; `region:entered`, with `region`, and
@@ -132,10 +139,12 @@ Built:
   handler made for one reads a field that only some of its events carry
   as an optional one. None carries `by`.
 - The `placement` event, which the handler that holds the placement
-  raises, for handlers written in Rust only; and the `placed` event, which
-  it raises too and which the `handler` command accepts: the first event
-  of the bot's own doing that a scripted handler can be made for (see
-  "`placement` and `placed`: what the bot holds").
+  raises, with `mode`, a `PlacementMode`, `location`, a `Location`, and
+  the held sit state as `sit`, a `HeldSit`, and `seat`, a `uuid`; and the
+  `placed` event, which it raises too. The `handler` command accepts
+  both, and a handler for `placement` may move the avatar. The first
+  `placement` of a run comes before any handler of the startup script is
+  enabled (see "`placement` and `placed`: what the bot holds").
 - The seven `request` events, with what a `Request` of
   `docs/objects.md` carries: as typed values for a handler written in
   Rust, and with the fields of its table for a scripted handler (see
@@ -251,8 +260,8 @@ Built:
   commands of an action, and `accept $ev` pays no fee.
 
 Not built: every other event of this document, a line of a conference
-as a `group:chat` event and `session:logout` among them; `state`,
-`moved` and `placement` for the `handler` command;
+as a `group:chat` event and `session:logout` among them; `state` for
+the `handler` command; a `Location` as an argument of a command;
 a `float` as an argument of a command, as text and as the type of a list;
 the volume of a `sent:chat`; a notice's attachment as an `Item`;
 `state` and `online` of an avatar other than `$me`; any command but `im`, `say`, `shout`,
@@ -350,7 +359,11 @@ matches something the bot already does for the operator.
    - The `sent` events fire, and say whose doing it was in `by`. So do
      the `moved` events, for a movement command that was handed to the
      simulator: a handler that holds the avatar somewhere has to tell
-     its own teleport from the operator's.
+     its own teleport from the operator's. A `moved` event of an action's
+     command names the handler in `handler` too. A handler for a `moved`
+     event moves nothing: `enable` refuses it `tp`, `tplm`, `requesttp`,
+     `sit`, `stand` and `home`, so that no movement fires a movement
+     again.
    - `state` always fires. It says what is, not what was done, and a
      handler that holds the avatar somewhere has to see where its own
      command left it. So do the events of the avatar and its session
@@ -905,7 +918,7 @@ one, and as `region:left` and `region:entered`. In the code:
 
 | Type | Fires for | Status |
 |---|---|---|
-| `moved:tp` | `tp`; a teleport to a landmark (`tplm`); a teleport to a place on the map (a forced `@tpto` by global coordinates); a teleport offer that was accepted, by `accept tp`, by the handler that holds the auto-accept rules, or by the bot itself for `accepttp`; a `requesttp` that was sent (the offer that answers it fires none) | built (`commands::Move`), for handlers written in Rust |
+| `moved:tp` | `tp`; a teleport to a landmark (`tplm`); a teleport to a place on the map (a forced `@tpto` by global coordinates); a teleport offer that was accepted, by `accept tp`, by the handler that holds the auto-accept rules, or by the bot itself for `accepttp`; a `requesttp` that was sent (the offer that answers it fires none) | built (`commands::Move`); the `handler` command accepts it |
 | `moved:sit` | `sit`, on an object or on the ground | built, likewise |
 | `moved:stand` | `stand` | built, likewise |
 
@@ -936,22 +949,38 @@ Decided:
   `moved:tp` though nothing moves yet: the bot stops holding the avatar
   in its place for it. That event stands for the teleport that follows:
   the offer that answers the request, accepted for it, fires none.
-- **Not for the `handler` command yet.** `to` needs a `Location` in the
-  table of types. `handler x event moved:tp` is refused with the list of
-  the events.
+- **For the `handler` command** since `add-moved-placement-events`,
+  with `to` a `Location` and `sender` and `object` `uuid` values. A
+  scripted handler is handed every `moved` event, whoever gave the
+  command, an action's own among them with `by` as `handler` and the
+  handler's name as `handler`; the steps of the handler that holds the
+  placement name `placement`.
+- **Handed over while the teleport is under way.** A `moved:tp` comes
+  when the command has been handed to the simulator, so in a handler for
+  it `$me.state` is absent and a command that needs the avatar in a
+  region, an `im` or a `say`, is refused as not connected. An action
+  that is to tell of the teleport sleeps first. Handing the event over
+  once the teleport has ended would make it another event:
+  `teleport:arrived`, `region:entered` and `teleport:failed` are there
+  for that. A `requesttp`, a sit and a stand have no such gap.
+- **A handler for `moved` moves nothing.** `enable` refuses `tp`,
+  `tplm`, `requesttp`, `sit`, `stand` and `home` in its action, whatever
+  its filter: the movement would fire it, or another handler for
+  `moved`, again.
 
 ### `placement` and `placed`: what the bot holds
 
 | Type | Fires for | Status |
 |---|---|---|
-| `placement` | The placement mode or the held placement is not what the last such event said | built, raised by the handler that holds the placement (`placement::Keeper`), for handlers written in Rust |
+| `placement` | The placement mode or the held placement is not what the last such event said | built, raised by the handler that holds the placement (`placement::Keeper`); the `handler` command accepts it |
 | `placed` | The bot, holding a placement, found the avatar where it holds it | built, raised by the same handler; the `handler` command accepts it |
 
 | Field | Type | On | Notes |
 |---|---|---|---|
 | `mode` | `PlacementMode` | `placement` | `holding` or `manual` |
 | `location` | `Location?` | `placement` | The held location; absent while none is held, which is until the first login of a config without `region` |
-| `sit` | the held sit state | `placement` | An object's UUID, `ground`, `stand` or `unchanged`. In the code a `persist::SitState`; no type of `docs/objects.md` stands for it yet |
+| `sit` | `HeldSit` | `placement` | The held sit state: `object`, `ground`, `stand` or `unchanged`. In the code a `persist::SitState` |
+| `seat` | `uuid?` | `placement` | The held seat's UUID, while `sit` is `object`; absent otherwise |
 
 `placed` carries nothing beside `type` and `time`.
 
@@ -976,10 +1005,17 @@ Decided:
 - **The first `placed` of a run starts the rest of the startup script**,
   and comes before the config's `persist` setting is applied, which
   raises a `placement` of its own.
-- **`placement` is not for the `handler` command yet.** It needs
-  `Location`, `PlacementMode` and a type for the sit state in the table
-  of types. `handler x event placement` is refused with the list of the
-  events.
+- **`placement` is for the `handler` command** since
+  `add-moved-placement-events`. A scripted handler is handed every one
+  raised while it is enabled, whatever changed the mode or what is held,
+  an action of a handler among it, and a handler for it may move the
+  avatar: one with `home` ends by itself, since the next event says
+  `holding`. The held placement is no type: the event carries its parts
+  as fields, the held sit state as the enum `sit` and the UUID `seat`.
+- **The first `placement` of a run reaches no handler of the startup
+  script.** It is queued when the handlers are first asked for their
+  next step, at the end of the first command of the script's head, and a
+  scripted handler needs three commands to be enabled.
 
 ## Candidates nothing raises yet
 
@@ -1674,6 +1710,17 @@ type of a parameter; `Vector`, `Sitting` and `AvatarState` as types a
 filter knows, read through their fields; and `state` and `online` of
 another avatar refused by `enable`.
 
+After that, `add-moved-placement-events`, which is built: `moved:tp`,
+`moved:sit`, `moved:stand`, the family `moved` and `placement` for the
+`handler` command, with every field typed; `Location`, a record of a
+`string` region and three `float` coordinates, read through its fields;
+the enums `PlacementMode` and `HeldSit`, both types of a list; the held
+sit state as the two fields `sit` and `seat`; a `moved` event of an
+action's command handed on with `by` as `handler`; a `moved` event
+handed over while the teleport is under way; and `tp`, `tplm`,
+`requesttp`, `sit`, `stand` and `home` refused by `enable` to a handler
+for `moved`. Nothing changed in when the two events fire.
+
 Decided to wait for later changes:
 
 - `not` over an expression, and an expression in a pause key or an
@@ -1681,9 +1728,9 @@ Decided to wait for later changes:
   whether a list or a text is empty; `is` with a scalar type, an enum or
   an event's name;
 - further events for the `handler` command: `state`, with a rate limit
-  of its own, `moved` and `placement` (see "The avatar and its
-  session"), and with them `Location`, `PlacementMode` and the held sit
-  state as types a filter knows; `float` is built (`add-me-state`);
+  of its own (see "The avatar and its session"); `float` is built
+  (`add-me-state`), and `moved` and `placement` with their types are
+  built (`add-moved-placement-events`);
 - `session:logout`, which nothing could act on since the bot exits on
   it;
 - `removefriend`, which the bot does not have, in an action;
@@ -1694,9 +1741,12 @@ Decided to wait for later changes:
 - the commands that only answer with text, such as `inventory`, `scan`
   and `status`, in an action, which cannot read an answer;
 - a path or a body part as a value: a `string` is never read as one;
-- a coordinate of `tp` as a value, which needs a `float` to fit an
-  argument; and a teleport to where an avatar or an object is, which
-  needs `Location` and the state of others;
+- a coordinate of `tp` as a value, and a `Location` as the place of a
+  `tp`, which need a `float` and a `Location` to fit an argument; and a
+  teleport to where an avatar or an object is, which needs the state of
+  others; `persist` in an action; the object of a sit, the held seat and
+  the sender of a forced command as an `Object`; and an event for the
+  bot finding the avatar out of its place;
 - an attachment as an `Item` with its name. The seat is an `Object`, as
   `$me.state.seat` (`add-me-state`);
 - a share of an amount, or a sum worked out from one, in an action,

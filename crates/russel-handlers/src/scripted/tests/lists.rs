@@ -78,6 +78,8 @@ fn a_list_has_the_type_it_is_given() {
         "TransactionKind",
         "DialogKind",
         "Sitting",
+        "PlacementMode",
+        "HeldSit",
         "Avatar",
         "Object",
         "Group",
@@ -156,7 +158,7 @@ fn every_enum_is_a_type_of_a_list_and_a_float_is_not() {
     rig.list_ok("kinds add text");
     // A `float` is compared exactly, and is no type of a list; nor is a
     // state or a position.
-    for ty in ["float", "Vector", "AvatarState"] {
+    for ty in ["float", "Vector", "AvatarState", "Location"] {
         let reason = rig.list_err(&format!("heights type {ty}"));
         assert!(reason.contains(&format!("`{ty}` is no type of a list")), "{reason}");
         for listed in ["`Sitting`", "`DialogKind`", "`amount`", "`Avatar`", "`any`"] {
@@ -164,6 +166,25 @@ fn every_enum_is_a_type_of_a_list_and_a_float_is_not() {
         }
         assert!(!reason.contains("`float`,"), "{reason}");
     }
+}
+
+#[test]
+fn the_placement_mode_and_the_held_sit_are_types_of_a_list() {
+    // The two enums of `add-moved-placement-events`.
+    let mut rig = Rig::new();
+    assert_eq!(
+        rig.list_ok("modes type PlacementMode"),
+        "list modes: made, of the type PlacementMode"
+    );
+    assert_eq!(rig.list_ok("sits type HeldSit"), "list sits: made, of the type HeldSit");
+    assert_eq!(rig.list_ok("sits add stand ground"), "list sits: added 2 values; it holds 2 values");
+    assert_eq!(rig.list_ok("sits show"), "sits\tHeldSit\t2\nstand\nground");
+    let reason = rig.list_err("sits add sitting");
+    assert!(reason.contains("`sitting`") && reason.contains("`HeldSit`"), "{reason}");
+    rig.list_ok("modes add manual");
+    let reason = rig.list_err("modes add held");
+    assert!(reason.contains("`held`") && reason.contains("`PlacementMode`"), "{reason}");
+    assert_eq!(rig.list_ok("modes show"), "modes\tPlacementMode\t1\nmanual");
 }
 
 // ------------------------------------------------------- adding values

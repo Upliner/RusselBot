@@ -3121,6 +3121,8 @@ rslbot ctl handler greet show
 | `sent:im` | An instant message an `im` command sent, whoever gave it: you, an XMPP owner, or a handler |
 | `sent:chat` | A line of local chat a `say`, `shout` or `whisper` command said, whoever gave it |
 | `sent:group` | A line a `group chat` command said in a group's chat, whoever gave it |
+| `moved:tp`, `moved:sit`, `moved:stand` | A command that moves the avatar was handed to the simulator, whoever gave it: you, an XMPP owner, a forced RLV command, the bot itself or a handler. See [Movements and the placement](#movements-and-the-placement) |
+| `placement` | The placement mode, or what the bot holds the avatar to, changed. See [Movements and the placement](#movements-and-the-placement) |
 | `placed` | The bot, [holding a place](#holding-a-place), found the avatar there: in the held region, and seated as it is to be |
 | `request:tp`, `request:tprequest`, `request:friend`, `request:inventory`, `request:group`, `request:script`, `request:experience` | A [request](#permission-requests) began to wait: a teleport offer, an avatar's request to be teleported to the bot, a friendship offer, an inventory offer, an invitation into a group, a script's request for permissions, its request to take part in an experience. See [Requests](#requests) |
 | `money:received`, `money:spent`, `money:paid`, `money:failed`, `money:unconfirmed` | A [transaction](#payments) the bot recorded, by its kind: the avatar was paid, it paid and not by `pay`, the bot's payment was confirmed, a transaction failed, the bot's payment was neither confirmed nor refused in time. See [Money](#money) |
@@ -3152,7 +3154,8 @@ handler back enable
 
 `im` stands for the three events that start with it, `chat` for the
 seven, `group` for `group:chat` and `group:notice`, `sent` for `sent:im`,
-`sent:chat` and `sent:group`, `request` for the seven
+`sent:chat` and `sent:group`, `moved` for `moved:tp`, `moved:sit` and
+`moved:stand`, `request` for the seven
 that start with it, `money` for the five, `dialog` for `dialog:buttons`
 and `dialog:text`, and `dialog_closed` for its two, which are no `dialog`
 events. `session`, `region`, `teleport`, `sit`, `attachment` and `friend`
@@ -3183,6 +3186,8 @@ to a hidden message fires no `sent:im`.
 | `kind`, `amount`, `balance`, `party`, `object`, `text`, `code` | | `money` | See [Money](#money) |
 | `number`, `object`, `text`, `channel`, `kind`, `buttons` | | `dialog` | See [Dialogs](#dialogs) |
 | `dialog`, `answer`, `by` | | `dialog_closed` | See [Dialogs](#dialogs) |
+| `by`, `handler`, `sender`, `to`, `object` | | `moved` | See [Movements and the placement](#movements-and-the-placement) |
+| `mode`, `location`, `sit`, `seat` | | `placement` | See [Movements and the placement](#movements-and-the-placement) |
 | `region`, `reason`, `object`, `requested`, `item`, `point`, `avatar`, `text` | | `session`, `region`, `teleport`, `sit`, `attachment`, `friend`, `alert` | See [The avatar and its session](#the-avatar-and-its-session) |
 
 A handler for the family `sent` can read both `to` and `channel`: each is
@@ -3974,12 +3979,14 @@ bot's.
 | `ItemType` | `notecard`, `object`, `folder`, `landmark`, ... as [`inventory`](#inventory) prints the type |
 | `TransactionKind` | `paid`, `unconfirmed`, `failed`, `received`, `spent` |
 | `DialogKind`, `Sitting` | `buttons`, `text`; `object`, `ground`, `none` |
+| `PlacementMode`, `HeldSit` | `holding`, `manual`; `object`, `ground`, `stand`, `unchanged` |
 | `EntityKind`, `SentBy` | `avatar`, `object`, `group`, `system`; `operator`, `handler`, `rlv`, `bot` |
 | `string`, `int`, `bool`, `uuid`, `duration`, `amount` | As on the right of `==`; an `amount` is a sum of L$ in digits |
 | `any` | Any word, kept as text. A new list has this type until `type` sets one, and no test takes such a list |
 
 A `float` is no type of a list: two of them are compared exactly, so a
-list of heights would rarely hold the one an event carries.
+list of heights would rarely hold the one an event carries. Nor are a
+`Vector`, an `AvatarState` and a `Location`, which have no written form.
 
 * A value is read as the list's type when it is added. When one of them
   does not read, `add` is refused and adds none.
@@ -4916,7 +4923,10 @@ held back is not counted towards a rate limit, does not wait and has no
 line in the log. Everything else goes on: an `alert` that comes during a
 teleport is handed on. A handler written in Rust, the one that holds the
 placement among them, is handed every event. The arrival that `home`
-brings about is the bot's own and is handed on.
+brings about is the bot's own and is handed on. So is the `moved` event
+of every movement an action begins, with `by` as `handler` and the
+handler's name as `handler`, and the `placement` event it brings about:
+see [Movements and the placement](#movements-and-the-placement).
 
 This handler takes the avatar to the club when a trusted avatar asks,
 and says so when it is there; another one sends it back:
@@ -4989,6 +4999,122 @@ Cautions:
   a teleport, the next `sit:stood`, of your own `stand` say, is held
   back in its place. A `sit:seated` and a lost session make the bot
   forget it.
+
+#### Movements and the placement
+
+A `moved` event fires each time a command that moves the avatar has been
+handed to the simulator, whatever comes of it: `moved:tp` for `tp`,
+`tplm`, `requesttp`, a teleport to a place on the map and an accepted
+teleport offer, `moved:sit` for a sit on an object or on the ground, and
+`moved:stand` for a stand. A `placement` event fires when the [placement
+mode](#holding-a-place), or what the bot holds the avatar to, is not what
+the last one said: after a `persist`, after a movement of yours or a
+handler's that puts the bot in manual mode, and after a `home` that puts
+it in holding mode again.
+
+| Event | Field | Type | Holds |
+|---|---|---|---|
+| `moved` | `by` | `SentBy` | Whose command it was: `operator` for yours, an XMPP owner's or the web page's; `rlv` for a forced RLV command; `handler` for a handler's; `bot` for what the bot does by itself, such as accepting an offer for RLV's `accepttp` |
+| `moved` | `handler` | `string`, optional | With `by` as `handler`, the name of the handler that gave the command: `placement` for the bot's own steps towards its place, `accept-tp` for an offer the [rules](#permission-requests) accept |
+| `moved` | `sender` | `uuid`, optional | With `by` as `rlv`, the object that sent the forced command; absent for your own `rlv cmd` |
+| `moved:tp` | `to` | `Location`, optional | Where a `tp` command goes, as it resolved the place; absent on every other teleport: a landmark, an offer, a `requesttp` |
+| `moved:sit` | `object` | `uuid`, optional | What the sit is on; absent for a sit on the ground |
+| `placement` | `mode` | `PlacementMode` | `holding` or `manual` |
+| `placement` | `location` | `Location`, optional | The held location; absent while none is held, before the first login of a config without `region` |
+| `placement` | `sit` | `HeldSit` | The held sit state: `object`, `ground`, `stand` or `unchanged` |
+| `placement` | `seat` | `uuid`, optional | The held seat, while `sit` is `object` |
+
+A handler for the family `moved` reads `to` and `object` as fields that
+are absent on the events without them. In a handler for `moved:stand`,
+`$ev.to.region` is refused by `enable`: `` a `moved:stand` event has no
+field `to` ``. `object`, `sender` and `seat` are UUIDs: compare them with
+a UUID written out, or with `$me.state.seat.uuid`.
+
+A `Location` is a place in a region: `region`, a `string`, and `x`, `y`
+and `z`, each a `float`, metres east, north and up. It is read through
+its fields, as a `Vector` is: `$ev.location == Home/128/128/25` is
+refused naming `Location`, and so is `pause key $ev.location`, where
+`$ev.location.region == Home` and `pause key $ev.location.region` are
+taken. It fits no argument: `tp $ev.location` is refused, since a
+coordinate is written out. `is null` and `is not null` test it.
+
+```toml
+startup = '''
+handler forced event moved:stand
+handler forced filter add $ev.by == rlv
+handler forced action im "Rig Owner" stood up
+handler forced enable
+handler alone event placement
+handler alone filter add $ev.mode == manual
+handler alone action im "Rig Owner" manual
+handler alone enable
+handler far event placement
+handler far filter add $ev.location.region != $me.state.region
+handler far action im "Rig Owner" $ev.location.region
+handler far enable
+'''
+```
+
+`forced` tells your account when a collar or a relay stands the avatar
+up, and nothing of your own `rslbot ctl stand`. `alone` tells it when the
+bot stops holding the avatar in its place, and nothing when a `home`
+makes it hold again. `far` tells it when a `persist` holds a place in
+another region than the avatar's.
+
+Cautions:
+
+* **A `moved` event comes before the movement is done**: as soon as the
+  command has been handed to the simulator. In a handler for `moved:tp`
+  the teleport is under way, so `$me.state` is absent, and an `im` or a
+  `say` of the action is refused with `the avatar is not connected to a
+  region`. An action that is to tell of a teleport sleeps first:
+
+  ```toml
+  startup = '''
+  handler gone event moved:tp
+  handler gone filter add $ev.by == rlv
+  handler gone action "
+    sleep 10s
+    im \"Rig Owner\" teleported by RLV
+  "
+  handler gone enable
+  '''
+  ```
+
+  A `requesttp` moves nothing yet, and a sit and a stand have no such
+  gap. The same holds for a `placement` event that a teleport brought
+  about. A handler that wants to know where the avatar arrived is made for
+  `region:entered` or `teleport:arrived`.
+* **The bot's own steps are `moved` events too**: each sit and teleport
+  the bot gives to bring the avatar back to its place, a sit that fails
+  again every 10, 20 and 40 seconds among them, with `handler` as
+  `placement`. `$ev.handler is null or $ev.handler != placement` leaves
+  them out; `$ev.handler != placement` alone does not hold for a movement
+  that has no handler, such as yours.
+* **A handler for `moved` moves nothing**: its movement would fire it, or
+  another handler for `moved`, again. `enable` refuses `tp`, `tplm`,
+  `requesttp`, `sit`, `stand` and `home` in its action, whatever its
+  filter: `` the action of `back`: `home`: a handler for `moved` does not
+  move the avatar: its movement would fire it, or another handler for
+  `moved`, again ``. `sendtp`, `touch` and `im` are taken. A handler that
+  is to bring the avatar back is made for `placement`, `teleport:arrived`
+  or `region:entered`.
+* **A handler for `placement` may move the avatar.** One with `home`
+  ends by itself: the bot holds again, the next event has `mode` as
+  `holding`, and a second `home` changes nothing. Two that undo each
+  other, one with `home` and one with `stand`, go round until the [rate
+  limit](#rate-limit) disables one of them.
+* **The first `placement` of a run reaches no handler of the startup
+  script**: the bot raises it before any of them is enabled. A handler
+  learns what is held at the start from `placed` or `session:login`, with
+  `$me.state`.
+* **`$ev.to.region` and `$ev.location.region` are the region's name as
+  the command or the config wrote it**, and `$me.state.region` the name
+  the simulator gives. They can differ in letter case, and a test that
+  compares them sees that: write the region in the config and in commands
+  as `status` shows it.
+* **A scripted handler named `placement`** gives movements that read as
+  the bot's own. Give your handlers other names.
 
 #### More commands in an action
 

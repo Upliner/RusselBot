@@ -23,6 +23,7 @@ mod group_chat;
 mod lazy;
 mod lazy_lists;
 mod money;
+mod moved;
 mod movement;
 #[path = "bot_tests/session.rs"]
 mod own_events;

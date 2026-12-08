@@ -341,6 +341,7 @@ mod lazy_lists;
 mod lists;
 mod measure;
 mod money;
+mod moved;
 mod movement;
 mod pay;
 mod requests;
@@ -450,22 +451,26 @@ fn an_event_is_one_of_the_table() {
 }
 
 #[test]
-fn placed_is_an_event_of_the_table_and_the_movements_are_not() {
+fn placed_the_movements_and_the_placement_are_events_of_the_table() {
     let mut rig = Rig::new();
     // Made for `placed`, as for any event of the table.
     rig.ok("back event placed");
     assert_eq!(rig.ok("list"), "back\tplaced\tdisabled");
-    // The movements and the placement are for handlers written in Rust:
-    // refused with the list of the events.
-    for name in ["moved:tp", "moved", "placement", "state"] {
-        let reason = rig.err(&format!("x event {name}"));
-        assert!(reason.contains(&format!("`{name}`")) && reason.contains("`placed`"), "{reason}");
-        let listed = reason.split_once("the events are").map_or(reason.as_str(), |(_, listed)| listed);
-        for other in ["`moved", "`placement`", "`state`"] {
-            assert!(!listed.contains(other), "{reason}");
-        }
+    // And for the movements and the placement.
+    for name in ["moved:tp", "moved", "placement"] {
+        rig.ok(&format!("{} event {name}", name.replace(':', "-")));
     }
-    assert_eq!(rig.ok("list"), "back\tplaced\tdisabled");
+    assert_eq!(
+        rig.ok("list"),
+        "back\tplaced\tdisabled\nmoved-tp\tmoved:tp\tdisabled\nmoved\tmoved\tdisabled\nplacement\tplacement\tdisabled"
+    );
+    // `state` is for handlers written in Rust: refused with the list of
+    // the events, which does not name it.
+    let reason = rig.err("x event state");
+    assert!(reason.contains("`state`") && reason.contains("`placed`"), "{reason}");
+    let listed = reason.split_once("the events are").map_or(reason.as_str(), |(_, listed)| listed);
+    assert!(!listed.contains("`state`"), "{reason}");
+    assert!(listed.contains("`moved`") && listed.contains("`placement`"), "{reason}");
 }
 
 #[test]

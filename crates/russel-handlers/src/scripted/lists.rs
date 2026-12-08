@@ -12,7 +12,7 @@ use russel_core::events::{self, Type, Value};
 const MAX_NAME: usize = 32;
 
 /// The types a list may have: those with a written form.
-const TYPES: [Type; 18] = [
+const TYPES: [Type; 20] = [
     Type::String,
     Type::Int,
     Type::Bool,
@@ -26,6 +26,8 @@ const TYPES: [Type; 18] = [
     Type::TransactionKind,
     Type::DialogKind,
     Type::Sitting,
+    Type::PlacementMode,
+    Type::HeldSit,
     Type::Avatar,
     Type::Object,
     Type::Group,
