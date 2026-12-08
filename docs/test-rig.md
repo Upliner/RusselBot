@@ -3804,3 +3804,54 @@ region the simulator gives in other capitals than a command wrote, as
 `any` with `lower()`, refused by `enable` in the unit tests; and a list
 that holds a capital against a text in lower case, which the unit tests
 show holding for nothing. Nothing of this has been tried on Second Life.
+
+## The avatars nearby
+
+Run on 2026-12-08 after `$nearby.avatars` became a third list the bot
+keeps (`add-nearby-avatars`): the other avatars in the avatar's region,
+ready once the simulator has listed them since the avatar entered the
+region, waited for where it is not ready, and hidden whole while RLV
+holds `shownearby` or hides an avatar in it. The debug build was used on
+a simulator started fresh on a pipe, with `Rig Owner` as the second
+avatar through `listen.py`, which logs in to `Target`; every message of
+the rows below is `Rig Owner`'s, sent by `listen.py 10 im=4 text=...`,
+and the answers are the helper's `autoresponse` lines. The RLV
+restrictions are sent to the avatar by the `Relay box` of earlier runs,
+rezzed in `Target`, and by the worn `Relay`, both of which say back what
+`ctl say /77 ...` says. `ctl` is `rslbot ctl` on the run's own socket.
+The config is `login_url`, `user`, `password`, `region = "Target"`,
+`position = [128.0, 128.0, 25.0]`, `rlv = true` and `socket = true`, and
+a startup script that makes, before the login, the handlers `early` and
+`late` (`session:login`, `$nearby.avatars.ready() == false` and `==
+true`, `try say early` and `try say late`), `here` (`im:avatar`,
+`$ev.sender in $nearby.avatars`, `im $ev.sender here`), `away`
+(`im:avatar`, `$ev.sender not in $nearby.avatars`, `im $ev.sender away`)
+and `quiet` (`im:avatar`, `$ev.sender in $nearby.avatars.quick()`, `im
+$ev.sender quiet`).
+
+| # | Inject | Expected | Result (2026-12-08, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 875 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`, with `--features web` and with `--features xmpp`; `openspec validate add-nearby-avatars --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 2988 tests in the default build (2937 before the change, 51 new: 18 in `scripted/tests/nearby.rs`, 14 in `bot_tests/nearby.rs`, 18 in `bot.rs` and 1 in `lookups.rs`); of the tests of before, the two answers that name the lists the bot keeps (`scripted/tests/lazy_lists.rs`, `scripted/tests/requests.rs`) now name `$nearby.avatars` too, the README's block of membership tests has 8 lines where it had 7 (`bot_tests/requests.rs`), the test of the short forms (`bot_tests/lazy_lists.rs`) has the simulator not list the region's avatars, so that a lookup of them would show, and the two that build a `Values` by hand (`lazy.rs`, `lazy_lists.rs`) give it `nearby_ready`; 108, 126 and 126 in `russel-bot` without the modules, with the web interface only and with the gateway only; no warning of `clippy`; the change is valid |
+| 876 | The bot started with the startup script above | Every handler enabled before the login; `early` or `late` acts, and says which of the two the rig makes true at the login | `early`: `handler early: acting on session:login` and `chat [say] Sit Bot (Sit Bot): early` in the second of `connected, in region "Target"`; `late` did not act. On this simulator `session:login` comes before its list of the region's avatars |
+| 877 | A message, with `Rig Owner` in `Target` beside the bot | `here` answers; `away` does not | Pass: `here` and `quiet`, with `handler here: acting on im:avatar` and `handler quiet: acting on im:avatar`; no `lookup of` line |
+| 878 | `ctl tp 128 128 25 Home`; a message five seconds later from `Rig Owner` in `Target` | `away` answers | Pass: `away` alone. The rig cannot have `Rig Owner` send a message while logged out, so the bot's avatar was moved instead: `Rig Owner` in the other region is the same test |
+| 879 | `ctl tp 128 128 25 Target` 0.3 s before a message from `Rig Owner` in `Target` | The message is answered once the simulator has listed `Target`'s avatars | Pass: `connected, in region "Target"` and the message in the same second, 09:49:51; `handler here: acting on im:avatar` at 09:49:54, three seconds later, and the answer `here`; `quiet` did not act, the list not being ready as the message arrived; no `lookup of` line |
+| 880 | `ctl handler shown event im:avatar`; the tests `$ev.sender in $nearby.avatars.quick()`, `$ev.sender not in $nearby.avatars.get()`, `$ev.sender in $nearby.avatars.must()` and `$nearby.avatars.ready() == true` added with `ctl handler shown filter add`, each word its own argument; `ctl handler shown show`; then `$ev.sender in $nearby` and `$ev.sender in $nearby.objects` | The four come back as written; the two are refused | Pass: `1.` to `4.` as written; status 1 for both, with ``rslbot: `$nearby`: `$nearby` has the field `avatars` and no other: `$nearby.avatars` is the list of the avatars in the region`` and the same for `` `$nearby.objects` `` |
+| 881 | `ctl say /77 @shownearby=n`; a message from `Rig Owner` in `Target` | `here` and `away` both silent; the log names `shownearby`; `quiet` writes nothing | Pass: `rlv: Relay box <c9bac0b5-...>: shownearby=n: set` and the same for `Relay <43ddc4b7-...>`; no answer, and the one line `handler here: lookup of \`$nearby.avatars\` failed: RLV hides the avatars nearby (shownearby)`. `away` writes none: the lookup is the event's, and `away` reads that it failed (see the unit test `hidden_by_rlv` of `bot_tests/nearby.rs`) |
+| 882 | `ctl say /77 @clear`, `ctl say /77 @shownames=n`; a message from `Rig Owner` in `Target` | The same: `Rig Owner`, whose name is hidden, is in the region | Pass: no answer, and `handler here: lookup of \`$nearby.avatars\` failed: RLV hides the avatars nearby (shownames)` |
+| 883 | `ctl say /77 @shownames:<Rig Owner>=add`; a message | `here` answers again | Pass: `rlv status` lists `shownames` and `shownames:7e570000-...-0000000000aa` of both relays; `here` and `quiet` answered, and no `lookup of` line |
+| 884 | `ctl say /77 @clear`, `ctl say /77 @shownearby=n`, `ctl rlv mode override`; a message; `ctl rlv status`; `ctl scan avatars`; `ctl rlv status` | The list still hidden, the override left in place; the scan lets it through | Pass: no answer, `handler here: lookup of \`$nearby.avatars\` failed: RLV hides the avatars nearby (shownearby)`, and `rlv: override` after the message; the scan listed `Rig Owner` in full and `rlv status` then said `rlv: on` |
+
+Not covered on this rig: a list that does not come within 5 seconds,
+since the simulator lists a region's avatars within about three seconds
+of an arrival; a session lost while a filter waits for the list; a
+message from an avatar that has just logged out, which the rig cannot
+send, replaced by moving the bot's avatar to the other region (item 878);
+an avatar that arrives in the region while `shownames` hides it after
+the list was ready with nobody in it; `shownametags`, `shownames_sec` and
+`showminimap`, which act through the same `Limits` as `shownames` and
+`scan avatars`; `rlv mode off`; and a restriction held by an object other
+than the two relays, which repeat every command, so that each was held
+twice. Each is unit-tested, through the handlers with a `View` whose
+lookups the tests answer, and through a bot on the stand-in grid. Nothing
+of this has been tried on Second Life.

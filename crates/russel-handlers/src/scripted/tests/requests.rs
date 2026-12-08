@@ -353,7 +353,7 @@ fn a_list_stands_where_a_list_is_asked_for_and_nowhere_else() {
         for op in ["in", "not in"] {
             let reason = rig.err(&format!("tp filter add $ev.sender {op} {right}"));
             assert!(
-                reason.contains("is a list's name, `$friends` or `$groups`"),
+                reason.contains("is a list's name, `$friends`, `$groups` or `$nearby.avatars`"),
                 "{op} {right}: {reason}"
             );
         }

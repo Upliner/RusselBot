@@ -1642,8 +1642,10 @@ impl Bot {
     /// next, a command, an event or a look for an object, until none has
     /// more to ask for. Returns whether anything was done.
     fn service_handlers(&mut self, now: Instant) -> bool {
-        // A lookup that ran out of time has failed, for whoever waits.
+        // A lookup that ran out of time has failed, for whoever waits,
+        // and one of the avatars nearby may be answered by now.
         self.wanted.due(now);
+        self.settle_nearby(now);
         let mut acted = false;
         loop {
             // A command is out of the handlers while it is carried out:
@@ -1674,6 +1676,45 @@ impl Bot {
         self.session.is_some()
     }
 
+    /// What the bot knows of the avatars nearby (`$nearby.avatars`): on a
+    /// session, and on the stand-in for one in tests.
+    fn nearby_avatars(&self) -> Nearby {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(grid) = &self.grid {
+            use commands::Grid;
+            if grid.present().is_err() || !grid.avatars_known() {
+                return Nearby::Unknown;
+            }
+            // The stand-in keeps restrictions of its own. Where the bot
+            // keeps some, they are the ones in force, as on a session.
+            let kept = self.rlv.in_force().filter(|kept| kept.count() > 0).or(grid.restrictions());
+            return Nearby::of(kept, grid.avatars());
+        }
+        let Some(session) = &self.session else {
+            return Nearby::Unknown;
+        };
+        if session.present().is_err() || !session.avatars_known() {
+            return Nearby::Unknown;
+        }
+        Nearby::of(self.rlv.in_force(), session.avatars())
+    }
+
+    /// A lookup of the avatars nearby that is under way is answered once
+    /// the bot knows the list, or fails once RLV hides it. True when it
+    /// was.
+    fn settle_nearby(&mut self, now: Instant) -> bool {
+        use events::{Found, Lookup};
+        if !self.wanted.waits(&Lookup::Nearby) {
+            return false;
+        }
+        let outcome = match self.nearby_avatars() {
+            Nearby::Unknown => return false,
+            Nearby::Hidden(rule) => Err(nearby_hidden(&rule)),
+            Nearby::Known(_) => Ok(Found::Listed),
+        };
+        self.wanted.answer(Lookup::Nearby, outcome, now)
+    }
+
     /// Looks a value up for a handler (`Act::Lookup`). What the bot knows
     /// is the answer at once, without the grid; otherwise it asks, unless
     /// the same lookup is under way, and the answer comes in with what
@@ -1681,6 +1722,11 @@ impl Bot {
     /// once. The handler learns what came of it when it asks again.
     fn look_up(&mut self, lookup: events::Lookup, now: Instant) {
         use events::{Found, Lookup};
+        // A list of the avatars nearby found lately is of the region the
+        // avatar was in then, and of the restrictions then.
+        if lookup == Lookup::Nearby && !matches!(self.nearby_avatars(), Nearby::Known(_)) {
+            self.wanted.forget_found(&lookup);
+        }
         if !self.wanted.ask(lookup, now) {
             return;
         }
@@ -1707,6 +1753,14 @@ impl Bot {
             // The login gives the friends.
             Lookup::Friends => Some(Found::Listed),
             Lookup::Groups => self.commands.groups_known().then_some(Found::Listed),
+            Lookup::Nearby => match self.nearby_avatars() {
+                Nearby::Known(_) => Some(Found::Listed),
+                Nearby::Hidden(rule) => {
+                    self.wanted.answer(lookup, Err(nearby_hidden(&rule)), now);
+                    return;
+                }
+                Nearby::Unknown => None,
+            },
         };
         if let Some(found) = known {
             self.wanted.answer(lookup, Ok(found), now);
@@ -1731,9 +1785,11 @@ impl Bot {
                 grid.map_or(Err(session::NOT_CONNECTED.to_string()), |grid| grid.object_owner(object, now))
             }),
             // Nothing to ask: the grid lists the groups after a login by
-            // itself, and `group_event` answers the lookup then. The
-            // friends are answered above.
-            Lookup::Friends | Lookup::Groups => Ok(()),
+            // itself, and `group_event` answers the lookup then; the
+            // simulator lists the avatars of a region by itself, and
+            // `settle_nearby` answers the lookup then. The friends are
+            // answered above.
+            Lookup::Friends | Lookup::Groups | Lookup::Nearby => Ok(()),
         };
         if let Err(why) = asked {
             self.wanted.answer(lookup, Err(why), now);
@@ -2581,6 +2637,11 @@ impl Bot {
         // The requests that began to wait with what the session told.
         self.take_arrivals(now);
         self.look_at_state(now);
+        // The simulator may have listed the region's avatars, which a
+        // handler may wait for.
+        if self.settle_nearby(now) {
+            self.service_handlers(now);
+        }
         Flow::Continue
     }
 
@@ -2849,6 +2910,42 @@ fn own_verdict(
     }
 }
 
+/// What the bot knows of the avatars in the avatar's region.
+#[derive(Debug, Clone, PartialEq)]
+enum Nearby {
+    /// There is no session; the avatar is not in a region, or is on its
+    /// way out of it; or the simulator has not listed the region's
+    /// avatars since the avatar entered it.
+    Unknown,
+    /// RLV hides the list, by this restriction: `shownearby`, or one
+    /// that hides an avatar the list would hold.
+    Hidden(String),
+    /// The other avatars in the region, as the simulator last told.
+    Known(Vec<Uuid>),
+}
+
+impl Nearby {
+    /// The list of `avatars`, the bot's own left out, as the restrictions
+    /// in force let it be known: every holder's, as for what the bot does
+    /// by itself, so that an override exempts nothing of it. The list is
+    /// hidden whole, never given without the hidden ones.
+    fn of(kept: Option<&Restrictions>, avatars: Vec<avatars::Seen>) -> Nearby {
+        let limits = Limits::new(kept, None);
+        if let Err(refusal) = limits.nearby() {
+            return Nearby::Hidden(refusal.rule);
+        }
+        if let Some(refusal) = avatars.iter().find_map(|seen| limits.hidden_by(seen.id)) {
+            return Nearby::Hidden(refusal.rule);
+        }
+        Nearby::Known(avatars.into_iter().map(|seen| seen.id).collect())
+    }
+}
+
+/// Why the lookup of the avatars nearby failed under this restriction.
+fn nearby_hidden(rule: &str) -> String {
+    format!("RLV hides the avatars nearby ({rule})")
+}
+
 /// The bot as a handler sees it.
 impl handler::View for Bot {
     fn state(&self) -> Option<&events::AvatarState> {
@@ -2917,6 +3014,13 @@ impl handler::View for Bot {
         }
         self.session.as_ref()?;
         self.commands.member(group)
+    }
+
+    fn nearby(&self, avatar: Uuid) -> Option<bool> {
+        match self.nearby_avatars() {
+            Nearby::Known(avatars) => Some(avatars.contains(&avatar)),
+            Nearby::Unknown | Nearby::Hidden(_) => None,
+        }
     }
 
     fn waits(&self, request: u64) -> bool {
@@ -10115,5 +10219,264 @@ mod tests {
         bot.drop_session();
         pass(&mut bot, now);
         assert_eq!(got.seen().looked_up, [Some(Err("the session was lost".to_string()))]);
+    }
+
+    // ------------------------------------------------- the avatars nearby
+
+    mod nearby {
+        use super::*;
+        use crate::config::testing::rlv_on;
+        use crate::handler::testing::Recording;
+
+        /// An avatar the simulator has listed in the region, 50 metres
+        /// from where the stand-in puts the bot's avatar.
+        fn listed(id: Uuid) -> avatars::Seen {
+            avatars::Seen {
+                id,
+                position: [60.0, 20.0],
+                height: None,
+                hidden: false,
+            }
+        }
+
+        /// A bot with RLV on, on a stand-in simulator that has listed
+        /// these avatars in the region, or has not listed them yet; and a
+        /// recording handler that asks whether Jane Doe and John Roe are
+        /// in the region whenever the bot calls it.
+        fn among(avatars: &[Uuid], known: bool) -> (Bot, Recording) {
+            let (mut bot, got) = recorded_by(rlv_on(), &["im:avatar"]);
+            let grid = bot.grid_mut();
+            grid.avatars = avatars.iter().copied().map(listed).collect();
+            grid.avatars_known = known;
+            got.ask_nearby(&[jane_id(), john_id()]);
+            pass(&mut bot, Instant::now());
+            (bot, got)
+        }
+
+        /// The same with Jane Doe in the region, listed, and a collar that
+        /// holds these restrictions.
+        fn held(held: &str) -> (Bot, Recording) {
+            let (mut bot, got) = among(&[jane_id()], true);
+            says(&mut bot, &collar(), held);
+            pass(&mut bot, Instant::now());
+            (bot, got)
+        }
+
+        /// What the handler was told of Jane Doe and of John Roe.
+        fn told(got: &Recording) -> Vec<Option<bool>> {
+            got.seen().nearby
+        }
+
+        #[test]
+        fn someone_in_the_region() {
+            // Scenario "Someone in the region" of "What a handler can ask
+            // the bot": Jane Doe is here, John Roe in another region.
+            let (mut bot, got) = among(&[jane_id()], true);
+            hear(&mut bot, janes("hi"));
+            assert_eq!(got.events().len(), 1);
+            assert_eq!(told(&got), [Some(true), Some(false)]);
+        }
+
+        #[test]
+        fn the_region_not_listed_yet() {
+            let (mut bot, got) = among(&[jane_id()], false);
+            assert_eq!(told(&got), [None, None]);
+            // Once the simulator has listed them.
+            bot.grid_mut().avatars_known = true;
+            pass(&mut bot, Instant::now());
+            assert_eq!(told(&got), [Some(true), Some(false)]);
+        }
+
+        #[test]
+        fn hidden_by_rlv() {
+            // Scenario "Hidden by RLV" of "What a handler can ask the bot",
+            // and "The nearby list held" of "The avatars nearby as a list".
+            let (_, got) = held("@shownearby=n");
+            assert_eq!(told(&got), [None, None]);
+        }
+
+        #[test]
+        fn a_teleport_under_way() {
+            let (mut bot, got) = among(&[jane_id()], true);
+            let _answer = send(&mut bot, "tp\t128\t128\t25\tHome");
+            pass(&mut bot, Instant::now());
+            assert!(asked(&mut bot).contains(&commands::testing::Call::Teleport("Home".to_string(), [128.0, 128.0, 25.0])));
+            assert_eq!(told(&got), [None, None], "the region left is not read");
+        }
+
+        #[test]
+        fn a_session_that_is_lost() {
+            let (mut bot, got) = among(&[jane_id()], true);
+            bot.grid_mut().offline = true;
+            pass(&mut bot, Instant::now());
+            assert_eq!(told(&got), [None, None]);
+        }
+
+        #[test]
+        fn one_hidden_avatar_hides_the_list() {
+            // Scenario "One hidden avatar".
+            let (mut bot, got) = among(&[jane_id(), john_id()], true);
+            says(&mut bot, &collar(), &format!("@shownames=n,shownames:{}=add", jane_id()));
+            pass(&mut bot, Instant::now());
+            assert_eq!(told(&got), [None, None]);
+        }
+
+        #[test]
+        fn nobody_hidden() {
+            // Scenario "Nobody hidden".
+            let (_, got) = held(&format!("@shownames=n,shownames:{}=add", jane_id()));
+            assert_eq!(told(&got), [Some(true), Some(false)]);
+        }
+
+        #[test]
+        fn nobody_there_to_hide() {
+            // Scenario "Nobody there to hide": the list is known, empty.
+            let (mut bot, got) = among(&[], true);
+            says(&mut bot, &collar(), "@shownametags=n");
+            pass(&mut bot, Instant::now());
+            assert_eq!(told(&got), [Some(false), Some(false)]);
+        }
+
+        #[test]
+        fn hidden_once_someone_arrives() {
+            // Scenario "Hidden once someone arrives".
+            let (mut bot, got) = among(&[], true);
+            says(&mut bot, &collar(), "@shownames=n");
+            pass(&mut bot, Instant::now());
+            assert_eq!(told(&got), [Some(false), Some(false)]);
+            bot.grid_mut().avatars = vec![listed(john_id())];
+            pass(&mut bot, Instant::now());
+            assert_eq!(told(&got), [None, None]);
+        }
+
+        #[test]
+        fn rlv_off_hides_nothing() {
+            // Scenario "RLV off".
+            let (mut bot, got) = held("@shownearby=n,shownames=n");
+            assert_eq!(told(&got), [None, None]);
+            ok(&mut bot, "rlv\tmode\toff");
+            pass(&mut bot, Instant::now());
+            assert_eq!(told(&got), [Some(true), Some(false)]);
+        }
+
+        #[test]
+        fn the_minimap_hides_nothing() {
+            // Scenario "The minimap".
+            let (_, got) = held("@showminimap=n");
+            assert_eq!(told(&got), [Some(true), Some(false)]);
+        }
+
+        // ------------------------------------------------------ the lookup
+
+        /// `among`, with the handler having the bot look the list up and
+        /// asking what came of it.
+        fn looking(avatars: &[Uuid], known: bool, now: Instant) -> (Bot, Recording) {
+            let (mut bot, got) = among(avatars, known);
+            asked(&mut bot);
+            got.look_up(Lookup::Nearby);
+            got.ask_lookups(&[Lookup::Nearby]);
+            pass(&mut bot, now);
+            (bot, got)
+        }
+
+        #[test]
+        fn the_avatars_nearby_looked_up_for_a_handler() {
+            // Scenario "The avatars nearby looked up for a handler" of
+            // "Looking a value up", and "Nothing asked" of "The lookup of
+            // the avatars nearby".
+            let now = Instant::now();
+            let (mut bot, got) = looking(&[jane_id()], false, now);
+            assert_eq!(got.seen().looked_up, [None], "still asking");
+            assert_eq!(told(&got), [None, None]);
+            assert_eq!(asked(&mut bot), [], "nothing is asked of the simulator");
+            assert_eq!(bot.next_deadline(), Some(now + msglog::NAME_WAIT));
+            got.nexts();
+            bot.grid_mut().avatars_known = true;
+            pass(&mut bot, now + Duration::from_secs(1));
+            assert!(got.nexts() > 0, "the handler is asked for its next step");
+            assert_eq!(got.seen().looked_up, [Some(Ok(Found::Listed))]);
+            assert_eq!(told(&got), [Some(true), Some(false)]);
+            assert_eq!(bot.next_deadline(), None);
+            assert_eq!(asked(&mut bot), []);
+        }
+
+        #[test]
+        fn the_avatars_listed_already_are_told_at_once() {
+            let now = Instant::now();
+            let (bot, got) = looking(&[jane_id()], true, now);
+            assert_eq!(got.seen().looked_up, [Some(Ok(Found::Listed))]);
+            assert_eq!(bot.next_deadline(), None);
+        }
+
+        #[test]
+        fn the_avatars_nearby_under_a_restriction_fail_at_once() {
+            // Scenario "The avatars nearby under a restriction".
+            let now = Instant::now();
+            let (mut bot, got) = held("@shownearby=n");
+            got.look_up(Lookup::Nearby);
+            got.ask_lookups(&[Lookup::Nearby]);
+            pass(&mut bot, now);
+            let why = "RLV hides the avatars nearby (shownearby)".to_string();
+            assert_eq!(got.seen().looked_up, [Some(Err(why))]);
+            assert_eq!(bot.next_deadline(), None, "nothing is waited for");
+        }
+
+        #[test]
+        fn the_list_that_does_not_come_has_failed() {
+            // Scenario "The list does not come" of "The lookup of the
+            // avatars nearby".
+            let now = Instant::now();
+            let (mut bot, got) = looking(&[jane_id()], false, now);
+            got.nexts();
+            pass(&mut bot, now + msglog::NAME_WAIT - Duration::from_millis(1));
+            assert_eq!(got.seen().looked_up, [None]);
+            pass(&mut bot, now + msglog::NAME_WAIT);
+            assert!(got.nexts() > 0);
+            assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late()))]);
+            assert_eq!(asked(&mut bot), [], "nothing was asked of the simulator");
+        }
+
+        #[test]
+        fn a_list_that_comes_with_a_hidden_avatar_fails_the_lookup() {
+            let now = Instant::now();
+            let (mut bot, got) = looking(&[jane_id()], false, now);
+            says(&mut bot, &collar(), "@shownames=n");
+            pass(&mut bot, now);
+            assert_eq!(got.seen().looked_up, [None], "nobody is hidden in no list");
+            bot.grid_mut().avatars_known = true;
+            pass(&mut bot, now + Duration::from_secs(1));
+            let why = "RLV hides the avatars nearby (shownames)".to_string();
+            assert_eq!(got.seen().looked_up, [Some(Err(why))]);
+        }
+
+        #[test]
+        fn a_lookup_of_the_avatars_nearby_fails_when_the_session_is_lost() {
+            let now = Instant::now();
+            let (mut bot, got) = looking(&[jane_id()], false, now);
+            bot.drop_session();
+            pass(&mut bot, now);
+            assert_eq!(got.seen().looked_up, [Some(Err("the session was lost".to_string()))]);
+        }
+
+        #[test]
+        fn a_list_found_in_one_region_is_not_told_after_an_arrival() {
+            // Scenario "The next region" as far as the bot goes: the list
+            // found before the teleport is no answer within `NAME_WAIT`.
+            let now = Instant::now();
+            let (mut bot, got) = looking(&[jane_id()], true, now);
+            assert_eq!(got.seen().looked_up, [Some(Ok(Found::Listed))]);
+            // The avatar has arrived in another region.
+            bot.grid_mut().avatars_known = false;
+            got.look_up(Lookup::Nearby);
+            pass(&mut bot, now + Duration::from_secs(2));
+            assert_eq!(got.seen().looked_up, [None], "the bot is still asking");
+            // The list of that region answers it.
+            let grid = bot.grid_mut();
+            grid.avatars = vec![listed(john_id())];
+            grid.avatars_known = true;
+            pass(&mut bot, now + Duration::from_secs(3));
+            assert_eq!(got.seen().looked_up, [Some(Ok(Found::Listed))]);
+            assert_eq!(told(&got), [Some(false), Some(true)]);
+        }
     }
 }

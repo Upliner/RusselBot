@@ -97,8 +97,8 @@ fn what_stands_after_a_kept_list_is_refused_when_the_test_is_added() {
     let reason = rig.err("tp filter add $ev.sender in trusted.get()");
     assert_eq!(
         reason,
-        "`trusted.get()`: only `$friends` and `$groups` take a method; `trusted` is a list the operator made, \
-         and is read as it is"
+        "`trusted.get()`: only `$friends`, `$groups` and `$nearby.avatars` take a method; `trusted` is a list \
+         the operator made, and is read as it is"
     );
     // A field after a method, and a field of a list.
     let reason = rig.err("clubs filter add $ev.group in $groups.get().name");
@@ -278,6 +278,7 @@ fn decide(event: &str, test: &str, fired: &Event, outcomes: &[(Lookup, Outcome)]
         state: Value::Absent,
         online: true,
         groups_ready: groups.is_some(),
+        nearby_ready: true,
         outcomes: Rc::new(RefCell::new(outcomes.iter().cloned().collect())),
     };
     rig.handlers.filter_holds(0, &values, &rig.sight)

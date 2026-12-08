@@ -72,7 +72,14 @@ const PAY_FORMS: &str = "`pay` in an action is `pay AMOUNT avatar AVATAR [-d DES
      each of AMOUNT, AVATAR and OBJECT one word";
 
 /// What stands on the right of `in` and `not in`, as an error says it.
-const LIST_SIDE: &str = "the right of `in` and `not in` is a list's name, `$friends` or `$groups`";
+fn list_side() -> String {
+    format!("the right of `in` and `not in` is a list's name, {}", Listed::names("or"))
+}
+
+/// What `$nearby` is followed by where it is not `.avatars`, as an error
+/// says it.
+const NEARBY_FIELDS: &str = "`$nearby` has the field `avatars` and no other: `$nearby.avatars` is the list of the avatars in the \
+     region";
 
 /// An argument of a command as it is written: a word, or a value.
 #[derive(Debug, Clone, PartialEq)]
@@ -85,8 +92,8 @@ enum Word {
     Param { name: String, lower: bool },
     /// `$me`, the bot's own avatar, and the path of fields after it.
     Me(Vec<String>),
-    /// `$friends.ready()` or `$groups.ready()`: whether the list the bot
-    /// keeps was ready as the event arrived.
+    /// `$friends.ready()`, `$groups.ready()` or `$nearby.avatars.ready()`:
+    /// whether the list the bot keeps was ready as the event arrived.
     Ready(Listed),
 }
 
@@ -95,19 +102,20 @@ impl Word {
     /// value, and has to be one of the forms.
     fn read(text: &str) -> Result<Word, String> {
         // A list the bot keeps, alone or with a method or a field after
-        // it, but for `ready()`.
-        let base = text.split('.').next().unwrap_or(text);
-        let no_value = || match Listed::kept(base) {
-            // A list is no value: no command takes one.
-            Some(_) => format!(
-                "`{base}` is a list the bot keeps and no value: it stands on the right of `in` and `not in` only, \
-                 and `{base}.ready()` is a `bool`"
-            ),
-            None => format!("`{text}` is no value: a value is `$ev`, `$ev.FIELD`, `$params.PARAM`, `$me` or `$me.FIELD`"),
-        };
-        if let (Some(kept), Some("ready()")) = (Listed::kept(base), text.strip_prefix(base).and_then(|rest| rest.strip_prefix('.'))) {
-            return Ok(Word::Ready(kept));
+        // it, but for `ready()`: a list is no value, and no command takes
+        // one.
+        match Listed::split(text) {
+            Some(Ok((kept, Some("ready()")))) => return Ok(Word::Ready(kept)),
+            Some(Ok((kept, _))) => {
+                return Err(format!(
+                    "`{kept}` is a list the bot keeps and no value: it stands on the right of `in` and `not in` only, \
+                     and `{kept}.ready()` is a `bool`"
+                ))
+            }
+            Some(Err(reason)) => return Err(reason),
+            None => {}
         }
+        let no_value = || format!("`{text}` is no value: a value is `$ev`, `$ev.FIELD`, `$params.PARAM`, `$me` or `$me.FIELD`");
         let named = |step: &str| !step.is_empty() && step.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         // A step of a path: a field, or a method, which has to be one of
         // the four of a lazy field or `lower()`.
@@ -257,6 +265,8 @@ struct Values {
     online: bool,
     /// `$groups.ready()`.
     groups_ready: bool,
+    /// `$nearby.avatars.ready()`.
+    nearby_ready: bool,
     outcomes: Outcomes,
 }
 
@@ -266,6 +276,7 @@ impl Values {
         match list {
             Listed::Friends => self.online,
             Listed::Groups => self.groups_ready,
+            Listed::Nearby => self.nearby_ready,
             Listed::Named(_) => true,
         }
     }
@@ -358,6 +369,8 @@ enum Listed {
     Friends,
     /// `$groups`: the groups the avatar is in.
     Groups,
+    /// `$nearby.avatars`: the other avatars in the avatar's region.
+    Nearby,
 }
 
 /// The methods of a list the bot keeps on the right of `in` and `not
@@ -411,13 +424,41 @@ impl fmt::Display for ListSide {
 }
 
 impl Listed {
-    /// The list of the bot's that is written so.
-    fn kept(text: &str) -> Option<Listed> {
-        match text {
-            "$friends" => Some(Listed::Friends),
-            "$groups" => Some(Listed::Groups),
-            _ => None,
+    /// The lists the bot keeps, in the order errors name them.
+    const KEPT: [Listed; 3] = [Listed::Friends, Listed::Groups, Listed::Nearby];
+
+    /// The lists the bot keeps as an error names them, the last joined
+    /// by `last`: "`$friends`, `$groups` and `$nearby.avatars`".
+    fn names(last: &str) -> String {
+        let names: Vec<String> = Listed::KEPT.iter().map(|list| format!("`{list}`")).collect();
+        match names.split_last() {
+            Some((final_name, [])) => final_name.clone(),
+            Some((final_name, rest)) => format!("{} {last} {final_name}", rest.join(", ")),
+            None => String::new(),
         }
+    }
+
+    /// Splits an argument into the list the bot keeps that it starts
+    /// with and what follows that list's name after a `.`: `None` where
+    /// it starts with none, and an error for `$nearby` with no field or
+    /// another one than `avatars`.
+    fn split(text: &str) -> Option<Result<(Listed, Option<&str>), String>> {
+        for list in Listed::KEPT {
+            let name = list.to_string();
+            let Some(rest) = text.strip_prefix(name.as_str()) else {
+                continue;
+            };
+            match rest {
+                "" => return Some(Ok((list, None))),
+                _ => {
+                    if let Some(after) = rest.strip_prefix('.') {
+                        return Some(Ok((list, Some(after))));
+                    }
+                }
+            }
+        }
+        let nearby = text == "$nearby" || text.starts_with("$nearby.");
+        nearby.then(|| Err(format!("`{text}`: {NEARBY_FIELDS}")))
     }
 
     /// The lookup behind a list the bot keeps.
@@ -425,6 +466,7 @@ impl Listed {
         match self {
             Listed::Friends => Some(Lookup::Friends),
             Listed::Groups => Some(Lookup::Groups),
+            Listed::Nearby => Some(Lookup::Nearby),
             Listed::Named(_) => None,
         }
     }
@@ -432,20 +474,24 @@ impl Listed {
     /// Reads the right side of a membership test: a list, and after one
     /// the bot keeps, `quick()`, `get()` or `must()`.
     fn read(text: &str) -> Result<ListSide, String> {
-        let (base, rest) = match text.split_once('.') {
-            Some((base, rest)) => (base, Some(rest)),
-            None => (text, None),
-        };
-        let list = match Listed::kept(base) {
-            Some(kept) => kept,
-            None if lists::is_name(base) && rest.is_some_and(|rest| rest.split('.').next().is_some_and(events::is_method)) => {
-                return Err(format!(
-                    "`{text}`: only `$friends` and `$groups` take a method; `{base}` is a list the operator made, \
-                     and is read as it is"
-                ))
+        let (list, rest) = match Listed::split(text) {
+            Some(split) => split?,
+            None => {
+                let (base, rest) = match text.split_once('.') {
+                    Some((base, rest)) => (base, Some(rest)),
+                    None => (text, None),
+                };
+                if lists::is_name(base) && rest.is_some_and(|rest| rest.split('.').next().is_some_and(events::is_method)) {
+                    return Err(format!(
+                        "`{text}`: only {} take a method; `{base}` is a list the operator made, and is read as it is",
+                        Listed::names("and")
+                    ));
+                }
+                if !lists::is_name(text) {
+                    return Err(format!("`{text}` is no list: {}", list_side()));
+                }
+                (Listed::Named(text.to_string()), None)
             }
-            None if lists::is_name(text) => Listed::Named(text.to_string()),
-            None => return Err(format!("`{text}` is no list: {LIST_SIDE}")),
         };
         let Some(rest) = rest else {
             return Ok(ListSide { list, method: None });
@@ -462,7 +508,7 @@ impl Listed {
         };
         Err(match (step, after) {
             ("ready()", None) => format!(
-                "`{text}`: `ready()` gives a `bool`, and the right of `in` and `not in` is a list: `{base}` alone, \
+                "`{text}`: `ready()` gives a `bool`, and the right of `in` and `not in` is a list: `{list}` alone, \
                  or with {LIST_METHODS}"
             ),
             (step, Some(_)) if ListMethod::read(step).is_some() || step == "ready()" => {
@@ -483,6 +529,7 @@ impl fmt::Display for Listed {
             Listed::Named(name) => f.write_str(name),
             Listed::Friends => f.write_str("$friends"),
             Listed::Groups => f.write_str("$groups"),
+            Listed::Nearby => f.write_str("$nearby.avatars"),
         }
     }
 }
@@ -2891,7 +2938,7 @@ impl Handlers {
     /// that has it as a member, or a list of such values.
     fn check_member(&self, word: &Word, left: Type, list: &Listed) -> Result<(), String> {
         let holds = match list {
-            Listed::Friends => Type::Avatar,
+            Listed::Friends | Listed::Nearby => Type::Avatar,
             Listed::Groups => Type::Group,
             Listed::Named(name) => match self.lists.get(name).map(lists::List::ty) {
                 None => return Err(Lists::none(name)),
@@ -3112,6 +3159,7 @@ impl Handlers {
         let state = view.state().map_or(Value::Absent, |state| state.value());
         let online = view.friend(uuid::Uuid::nil()).is_some();
         let groups_ready = view.member(uuid::Uuid::nil()).is_some();
+        let nearby_ready = view.nearby(uuid::Uuid::nil()).is_some();
         let outcomes = Outcomes::default();
         // A request waited for the names and the owner it carries, and
         // for the name of its experience, before it fired: what did not
@@ -3123,7 +3171,7 @@ impl Handlers {
                 // lookup.
                 let waited = match lookup {
                     Lookup::Names(_) | Lookup::Experience(_) | Lookup::Owner(_) => true,
-                    Lookup::Group(_) | Lookup::Friends | Lookup::Groups => false,
+                    Lookup::Group(_) | Lookup::Friends | Lookup::Groups | Lookup::Nearby => false,
                 };
                 if waited {
                     let why = "the request waited for it and it did not come".to_string();
@@ -3137,6 +3185,7 @@ impl Handlers {
             state,
             online,
             groups_ready,
+            nearby_ready,
             outcomes,
         };
         for index in 0..self.list.len() {
@@ -3389,6 +3438,7 @@ impl Handlers {
         match list {
             Listed::Friends => view.friend(uuid::Uuid::nil()).is_some(),
             Listed::Groups => view.member(uuid::Uuid::nil()).is_some(),
+            Listed::Nearby => view.nearby(uuid::Uuid::nil()).is_some(),
             Listed::Named(_) => true,
         }
     }
@@ -3458,6 +3508,11 @@ impl Handlers {
             Listed::Groups => match uuid_of(Type::Group) {
                 Some(group) => view.member(group),
                 None => view.member(uuid::Uuid::nil()).map(|_| false),
+            },
+            // What is no avatar is no avatar nearby, likewise.
+            Listed::Nearby => match uuid_of(Type::Avatar) {
+                Some(avatar) => view.nearby(avatar),
+                None => view.nearby(uuid::Uuid::nil()).map(|_| false),
             },
             Listed::Named(name) => {
                 let list = self.lists.get(name)?;

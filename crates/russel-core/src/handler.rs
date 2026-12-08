@@ -113,6 +113,12 @@ pub trait View {
     /// bot does not know: there is no session, or the grid has not
     /// listed the groups since the login.
     fn member(&self, group: Uuid) -> Option<bool>;
+    /// Whether `avatar` is in the region with the bot's avatar. `None`
+    /// while the bot does not know: there is no session, the avatar is
+    /// not in a region or on its way out of it, the simulator has not
+    /// listed the region's avatars since the avatar entered it, or RLV
+    /// hides the list.
+    fn nearby(&self, avatar: Uuid) -> Option<bool>;
     /// Whether the request of this number still waits.
     fn waits(&self, request: u64) -> bool;
     /// Whether the dialog of this number still waits.
@@ -282,6 +288,9 @@ pub mod testing {
         /// each group one of the avatar's, and each request waits.
         pub friends: Vec<Option<bool>>,
         pub members: Vec<Option<bool>>,
+        /// Whether each avatar the test has it ask about is in the
+        /// region.
+        pub nearby: Vec<Option<bool>>,
         pub waits: Vec<bool>,
         /// Whether each dialog the test has it ask about waits.
         pub dialogs: Vec<bool>,
@@ -316,6 +325,8 @@ pub mod testing {
         avatars: Vec<Uuid>,
         groups: Vec<Uuid>,
         requests: Vec<u64>,
+        /// The avatars it asks the bot whether they are in the region.
+        nearby: Vec<Uuid>,
         /// The dialogs it asks about.
         dialogs: Vec<u64>,
         /// The lookups it asks about.
@@ -334,6 +345,7 @@ pub mod testing {
                 regions: self.objects.iter().map(|object| view.region_of(*object)).collect(),
                 friends: self.avatars.iter().map(|avatar| view.friend(*avatar)).collect(),
                 members: self.groups.iter().map(|group| view.member(*group)).collect(),
+                nearby: self.nearby.iter().map(|avatar| view.nearby(*avatar)).collect(),
                 waits: self.requests.iter().map(|request| view.waits(*request)).collect(),
                 dialogs: self.dialogs.iter().map(|dialog| view.dialog_waits(*dialog)).collect(),
                 me: view.me(),
@@ -412,6 +424,12 @@ pub mod testing {
             tape.avatars = avatars.to_vec();
             tape.groups = groups.to_vec();
             tape.requests = requests.to_vec();
+        }
+
+        /// Whenever the bot calls the handler from now on, it asks
+        /// whether these avatars are in the region.
+        pub fn ask_nearby(&self, avatars: &[Uuid]) {
+            self.0.borrow_mut().nearby = avatars.to_vec();
         }
 
         /// Whenever the bot calls the handler from now on, it asks
@@ -540,6 +558,9 @@ pub mod testing {
         /// bot does not know.
         pub friends: Option<Vec<Uuid>>,
         pub groups: Option<Vec<Uuid>>,
+        /// The avatars in the region; `None` where the bot does not know
+        /// them.
+        pub nearby: Option<Vec<Uuid>>,
         /// The numbers of the requests that wait.
         pub waiting: Vec<u64>,
         /// The numbers of the dialogs that wait.
@@ -588,6 +609,10 @@ pub mod testing {
 
         fn member(&self, group: Uuid) -> Option<bool> {
             self.groups.as_ref().map(|groups| groups.contains(&group))
+        }
+
+        fn nearby(&self, avatar: Uuid) -> Option<bool> {
+            self.nearby.as_ref().map(|nearby| nearby.contains(&avatar))
         }
 
         fn waits(&self, request: u64) -> bool {

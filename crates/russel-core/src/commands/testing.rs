@@ -126,7 +126,9 @@ pub struct FakeGrid {
     pub own: Uuid,
     /// The other avatars in the region.
     pub avatars: Vec<Seen>,
-    /// The simulator has said who is in the region.
+    /// The simulator has said who is in the region. A teleport begun
+    /// makes it false: the test sets it again once the avatar has arrived
+    /// and the simulator has listed the avatars there.
     pub avatars_known: bool,
     pub friends: Friends,
     /// The objects the simulator has described as far as payments go:
@@ -278,11 +280,17 @@ impl Grid for FakeGrid {
     }
     fn teleport(&mut self, region: &str, position: Vector3, _: Instant) -> Result<(), String> {
         self.check()?;
+        // The avatar is on its way out of the region: what the simulator
+        // listed of its avatars is not read, as on a session.
+        self.avatars_known = false;
         self.calls.push(Call::Teleport(region.to_string(), position));
         Ok(())
     }
     fn teleport_to(&mut self, handle: u64, position: Vector3, _: Instant) -> Result<(), String> {
         self.check()?;
+        // The avatar is on its way out of the region: what the simulator
+        // listed of its avatars is not read, as on a session.
+        self.avatars_known = false;
         self.calls.push(Call::TeleportTo(handle, position));
         Ok(())
     }
@@ -304,11 +312,17 @@ impl Grid for FakeGrid {
     }
     fn accept_teleport(&mut self, lure: Uuid, _: Instant) -> Result<(), String> {
         self.check()?;
+        // The avatar is on its way out of the region: what the simulator
+        // listed of its avatars is not read, as on a session.
+        self.avatars_known = false;
         self.calls.push(Call::AcceptTp(lure));
         Ok(())
     }
     fn teleport_landmark(&mut self, asset: Uuid, _: Instant) -> Result<(), String> {
         self.check()?;
+        // The avatar is on its way out of the region: what the simulator
+        // listed of its avatars is not read, as on a session.
+        self.avatars_known = false;
         self.calls.push(Call::Landmark(asset));
         Ok(())
     }

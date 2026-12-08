@@ -725,7 +725,7 @@ fn the_readmes_other_request_handlers_can_be_enabled() {
     assert_eq!(rig.calls(), [Call::AcceptTp(lure(3)), Call::AutoIm(jane(), "coming".to_string())]);
     // The tests the README gives for a filter are ones `enable` takes.
     let tests = readme_block("handler tp filter add $ev.sender in trusted\n");
-    assert_eq!(tests.len(), 7, "{tests:?}");
+    assert_eq!(tests.len(), 8, "{tests:?}");
     let mut rig = Rig::rslbot(full());
     rig.set(&[
         "list trusted type Avatar",
@@ -735,10 +735,13 @@ fn the_readmes_other_request_handlers_can_be_enabled() {
         "handler scripts event request:script",
         "handler deeded event request:script",
         "handler clubs event request:group",
+        "handler here event im:avatar",
     ]);
     rig.set(&tests);
     for name in ["tp", "scripts", "deeded", "clubs"] {
         ok(&mut rig.bot, &line(&format!("handler {name} action accept $ev")));
         ok(&mut rig.bot, &line(&format!("handler {name} enable")));
     }
+    ok(&mut rig.bot, &line("handler here action im $ev.sender hi"));
+    ok(&mut rig.bot, &line("handler here enable"));
 }

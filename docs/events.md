@@ -68,7 +68,11 @@ enums `PlacementMode` and `HeldSit` in the table of types, and the
 movement commands refused to a handler for `moved`. The change
 `add-lower-method` has given a `string` the method `lower()`, so that a
 test, a pause key and an action read a text without regard to its
-capitals.
+capitals. The change `add-nearby-avatars` has built `$nearby.avatars`,
+the other avatars in the avatar's region, as a third list the bot keeps,
+with its lookup (`Lookup::Nearby`), `$nearby.avatars.ready()` and
+`View::nearby` for a handler written in Rust; RLV that hides the list
+or an avatar in it makes the list unknown.
 Everything else here is design, for later changes.
 
 Built:
@@ -1058,8 +1062,9 @@ A filter says which events of its name a handler acts on. Without one,
   with `$ev.sender.person in LIST`.
 - A list has a type, set with `list NAME type TYPE`.
 - The bot keeps lists of its own beside those the operator makes: its
-  friends, `$friends`, and the groups the avatar is in, `$groups` (see
-  `docs/objects.md`, "Lists the bot keeps").
+  friends, `$friends`, the groups the avatar is in, `$groups`, and the
+  other avatars in its region, `$nearby.avatars` (see
+  `docs/objects.md`, "Lists the bot keeps" and "`$nearby`").
 - Numbers can be compared, and text can be tested for what it contains.
 - An expression is tests joined with `and` and `or`, with `(` and `)`
   around a part, each a word of its own; `&&` is read as `and` and `||`
@@ -1503,7 +1508,7 @@ none is left open. What waits for a later change is under "The changes".
 
 1. **What filters can test.** The rules are under "Filters": comparisons
    of numbers, tests on text, and the lists the bot keeps itself,
-   `$friends` and `$groups`. A test on text makes an instant message a
+   `$friends`, `$groups` and `$nearby.avatars`. A test on text makes an instant message a
    trigger for an action, and question 3 says what such an action may do.
    When several handlers answer one request, they run in the order they
    were made, and an answer to a request already answered is a quiet
@@ -1792,17 +1797,18 @@ Decided to wait for later changes:
   another dialog than the event's; the label of a button by its place as
   a value, such as `$ev.buttons.0`; and an event for a dialog that was
   replaced or dropped;
-- `state` and `online` of an avatar other than `$me`, and `$nearby`
+- `state` and `online` of an avatar other than `$me`, an element of
+  `$nearby.avatars` among them, and `$nearby.objects`
   (`docs/objects.md`); a margin for comparing two `float`s, and
-  arithmetic, with it a distance between two positions;
+  arithmetic, with it a distance between two positions and the avatars
+  within some distance;
 - patterns; `upper()` and other methods of a text; `lower()` of a list
   of values; and text compared without regard to accents or width;
 - explicit casts;
 - lazy fields of later events, such as `state` of another avatar and
-  `placement` and `distance` of an object, when an event carries them,
-  and `$nearby.avatars`, which would be a lazy list from the start.
+  `placement` and `distance` of an object, when an event carries them.
   `lazy<T>` is built (`add-lazy-fields`), and so are the lists the bot
-  keeps as lazy values (`add-lazy-kept-lists`); `docs/objects.md`, "Open
+  keeps as lazy values (`add-lazy-kept-lists`, `add-nearby-avatars`); `docs/objects.md`, "Open
   questions", lists what is still open, casts and a longer or a
   configured time limit among it, and a list the bot keeps as a value,
   the friends that are online as a list and asking the grid for the

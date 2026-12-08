@@ -3,7 +3,7 @@
 //! that has not listed the avatar's groups yet: an invitation that a
 //! handler waits to read until the grid lists them, the line of a list
 //! that does not come, `quick()`, which does not wait, and the short
-//! forms, which look neither list up.
+//! forms, which look none of the lists up.
 
 use super::autoaccept::{fishers, invitation, lure, usual, Rig};
 use super::requests::line;
@@ -119,10 +119,12 @@ fn quick_turns_the_invitation_away_at_once() {
 }
 
 #[test]
-fn the_short_forms_look_neither_list_up() {
+fn the_short_forms_look_no_list_up() {
     // The handlers of `perms autoaccept`: a teleport offer and an
-    // invitation before the grid has listed the groups.
+    // invitation before the grid has listed the groups, and before the
+    // simulator has listed the avatars of the region.
     let mut rig = Rig::new();
+    rig.bot.grid_mut().avatars_known = false;
     rig.allow("tp", &["Jane Doe"]);
     rig.allow("group", &["Jane Doe"]);
     rig.offer(super::autoaccept::jane(), "Jane Doe", lure(1));
@@ -132,6 +134,7 @@ fn the_short_forms_look_neither_list_up() {
     assert_eq!(handler_lookups(&rig.bot), [] as [Lookup; 0]);
     // `autoreply`.
     let mut bot = answering(full());
+    bot.grid_mut().avatars_known = false;
     hear_at(&mut bot, janes("hi"), Instant::now());
     assert_eq!(answers(&mut bot).len(), 1);
     assert_eq!(handler_lookups(&bot), [] as [Lookup; 0]);

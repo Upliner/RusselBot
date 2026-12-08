@@ -93,6 +93,21 @@ impl Table {
             .retain(|lookup, entry| !(lookup.is_list() && matches!(entry, Entry::Done(Ok(_), _))));
     }
 
+    /// Whether `lookup` is under way.
+    pub fn waits(&self, lookup: &Lookup) -> bool {
+        matches!(self.entries.get(lookup), Some(Entry::Asking(_)))
+    }
+
+    /// What `lookup` found is no longer so, as a list of the avatars
+    /// nearby once the avatar has left the region: it is forgotten, and
+    /// the next handler that asks for it has it asked for again. A
+    /// lookup under way, or one that failed, stays as it is.
+    pub fn forget_found(&mut self, lookup: &Lookup) {
+        if matches!(self.entries.get(lookup), Some(Entry::Done(Ok(_), _))) {
+            self.entries.remove(lookup);
+        }
+    }
+
     fn asking(&self) -> impl Iterator<Item = Lookup> + '_ {
         let asking = |(lookup, entry): (&Lookup, &Entry)| matches!(entry, Entry::Asking(_)).then_some(*lookup);
         self.entries.iter().filter_map(asking)
@@ -220,5 +235,28 @@ mod tests {
         assert_eq!(table.outcome(&Lookup::Groups), None);
         // What a name came to is no list's, and stays.
         assert_eq!(table.outcome(&jane()), Some(named()));
+    }
+
+    #[test]
+    fn a_list_found_that_is_no_longer_so_is_dropped() {
+        let now = Instant::now();
+        let mut table = Table::default();
+        table.ask(Lookup::Nearby, now);
+        assert!(table.waits(&Lookup::Nearby));
+        table.answer(Lookup::Nearby, Ok(Found::Listed), now);
+        assert!(!table.waits(&Lookup::Nearby));
+        // Found lately: asking again would not ask.
+        assert!(!table.ask(Lookup::Nearby, now));
+        table.forget_found(&Lookup::Nearby);
+        assert_eq!(table.outcome(&Lookup::Nearby), None);
+        assert!(table.ask(Lookup::Nearby, now), "asked for again");
+        assert!(table.waits(&Lookup::Nearby));
+        // A lookup under way stays under way, and one that failed stays
+        // failed for those that waited.
+        table.forget_found(&Lookup::Nearby);
+        assert!(table.waits(&Lookup::Nearby));
+        table.answer(Lookup::Nearby, Err(too_late()), now);
+        table.forget_found(&Lookup::Nearby);
+        assert_eq!(table.outcome(&Lookup::Nearby), Some(Err(too_late())));
     }
 }

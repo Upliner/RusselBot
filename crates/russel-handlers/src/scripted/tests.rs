@@ -344,6 +344,7 @@ mod measure;
 mod money;
 mod moved;
 mod movement;
+mod nearby;
 mod pay;
 mod requests;
 mod session;

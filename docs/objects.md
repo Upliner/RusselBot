@@ -34,7 +34,8 @@ scalar `float`, `Vector`, `Sitting` and `AvatarState` as types a filter
 knows, and `$me.state` and `$me.online`. The change
 `add-moved-placement-events` has built `Location` and the enums
 `PlacementMode` and `HeldSit` as types a filter knows, as the `moved` and
-`placement` events carry them.
+`placement` events carry them. The change `add-nearby-avatars` has
+built `$nearby.avatars` as a third list the bot keeps (see "`$nearby`").
 Everything else here is design, for later changes.
 
 Built:
@@ -127,7 +128,8 @@ Built:
   test, pause key or list takes one as a whole. Of "Literals and `$`
   values", for `dialog answer` in an action: a `string` in the label's
   place and an `int` in the index's, and a written index read as digits.
-- "Lists" and "Lists the bot keeps" as they stand.
+- "Lists" and "Lists the bot keeps" as they stand, `$nearby.avatars`
+  among the lists the bot keeps as "`$nearby`" says.
 - `lazy<T>` as "Lazy fields" describes it: the seven fields marked
   `lazy<T>` in the tables below, the methods `quick()`, `get()`,
   `must()` and `ready()` at the end of a field or in the middle of a
@@ -142,8 +144,9 @@ Not built: `channel` as the type of a
 parameter; a `float` as an argument of a command or as text; a
 `list<T>` as a
 handler parameter or as an argument of a command; the other enums; casts;
-`$nearby`; `state` and `online` of an
-`Avatar` other than `$me`; `placement` and
+`$nearby` as a root, `$nearby.objects` and `$nearby.avatars` as a
+value; `state` and `online` of an
+`Avatar` other than `$me`, an element of `$nearby.avatars` among them; `placement` and
 `distance` of an `Object`, with the enum `Placement`; a `Location` as an
 argument of a command; the held placement as a type; a `Dialog` written
 out, by its number or otherwise.
@@ -277,14 +280,15 @@ field alone it reads it as `get()` does, so
 `ready()`.
 
 The lists the bot keeps, `$friends` and `$groups`, are lazy too, built by
-`add-lazy-kept-lists`: see "Lists the bot keeps". They are no fields, and
-take three of the methods, on the right of `in` and `not in`.
+`add-lazy-kept-lists`, and so is `$nearby.avatars`, built by
+`add-nearby-avatars` as a lazy list from the start: see "Lists the bot
+keeps" and "`$nearby`". They are no fields, and take three of the
+methods, on the right of `in` and `not in`.
 
 Not lazy, and to be looked at when each is built: `placement` and
 `distance` of an `Object` and `state` of another `Avatar`, which are
-there once the simulator has described the object or the avatar; and
-`$nearby.avatars`, which is not built, and would read as null until the
-simulator has listed the avatars. A field that is absent
+there once the simulator has described the object or the avatar. A
+field that is absent
 because the grid's message leaves it out, such as `uuid` of an `Object`
 or of an `Item`, is no lazy field: no lookup gives it.
 
@@ -543,13 +547,14 @@ Built, with the rest of this section, by `add-scripted-requests`
 ### Lists the bot keeps
 
 Decided: beside the lists the operator makes, the bot keeps lists of its
-own for the right side of `in` and `not in`: its friends, and the groups
-the avatar is in.
+own for the right side of `in` and `not in`: its friends, the groups the
+avatar is in, and the other avatars in its region.
 
 | List | Type | Holds | In the code |
 |---|---|---|---|
 | `$friends` | `Avatar` | The avatar's friends: those the login named, as the grid's notices have changed them since | `friends::Friends` (`is_friend`) |
 | `$groups` | `Group` | The groups the avatar is in, as the grid last listed them | `groups::Groups` (`get`, `known`) |
+| `$nearby.avatars` | `Avatar` | The other avatars in the avatar's region, as the simulator last told (see "`$nearby`") | `Session::avatars`, `Session::avatars_known` |
 
 ```
 handler friends_tp filter add $ev.sender in $friends
@@ -569,7 +574,8 @@ Also decided:
   the bot keeps is one it has, can wait for, or cannot get. `$friends` is
   ready whenever there is a session: the login gives the friends.
   `$groups` is ready once the grid has listed the groups since the login
-  (`Groups::known`). Neither is ready while there is no session.
+  (`Groups::known`). `$nearby.avatars` is ready as "`$nearby`" says.
+  None is ready while there is no session.
 - **Three methods, on the right of `in` and `not in`.** `quick()` reads
   the list as it is: where it is not ready the test does not hold, `not
   in` included, with no wait and no line. `get()` waits for it first, and
@@ -578,18 +584,20 @@ Also decided:
   left side is absent waits for nothing.
 - **`ready()` is a `bool` value** wherever a `bool` stands:
   `$groups.ready() == false` is a test. It never waits.
-- **The lookup behind a list** (`Lookup::Friends`, `Lookup::Groups`) is
-  one of the handlers' lookups, with their 5 seconds and their lines: the
-  lookup of `$groups` waits for the list the grid sends after a login,
-  that of `$friends` has nothing to wait for and fails at once without a
-  session. A list is looked up once for an event; its elements are read
-  when the test is read. A Rust handler can have the bot look either up
+- **The lookup behind a list** (`Lookup::Friends`, `Lookup::Groups`,
+  `Lookup::Nearby`) is one of the handlers' lookups, with their 5
+  seconds and their lines: the lookup of `$groups` waits for the list the
+  grid sends after a login, that of `$nearby.avatars` for the
+  simulator's list of the region's avatars, and that of `$friends` has
+  nothing to wait for and fails at once without a session. A list is
+  looked up once for an event; its elements are read when the test is
+  read. A Rust handler can have the bot look any of them up
   (`Act::Lookup`), and is told that the bot has the list
-  (`Found::Listed`); `View::friend` and `View::member` still answer about
-  one avatar or group.
+  (`Found::Listed`); `View::friend`, `View::member` and `View::nearby`
+  still answer about one avatar or group.
 - **A list is no value.** `is null` does not ask it, and `$friends is not
   null` and `im $friends.get() hello` are refused.
-- **Compared by UUID.** Both lists hold UUIDs, so no name is looked up and
+- **Compared by UUID.** The lists hold UUIDs, so no name is looked up and
   none is compared.
 - **For filters only.** No command takes a list as an argument yet.
 
@@ -598,23 +606,47 @@ them, and are not designed here.
 
 ### `$nearby`
 
-Decided, for later changes: `$nearby` is what is around the avatar.
+Decided: `$nearby` is what is around the avatar.
 
 | Field | Type | Holds | In the code |
 |---|---|---|---|
-| `$nearby.avatars` | `list<Avatar>` | Every avatar in the region, as the simulator last listed them | `surroundings::Seen`, which `scan avatars` reads |
+| `$nearby.avatars` | `list<Avatar>` | Every other avatar in the region, as the simulator last told: those its list of the region names and those it has described, however far away | `surroundings::Seen`, which `scan avatars` reads (`Session::avatars`) |
 | `$nearby.objects` | | Reserved: the objects the simulator has described. Not designed | `surroundings::Sighting` |
 
-`$nearby.avatars` is null, and a test on it does not hold, as with a list
-the bot does not know:
+Built by `add-nearby-avatars`: `$nearby.avatars` is a list the bot keeps
+(see "Lists the bot keeps"), of the type `Avatar`, and not yet a field of
+a root. It stands on the right of `in` and `not in`, alone or with
+`quick()`, `get()` or `must()`, and `$nearby.avatars.ready()` is a
+`bool`. `$nearby` alone, `$nearby.objects` and a field after `avatars`
+are refused when a test is added. The bot's own avatar is not in it. It
+becomes a field of the type `list<Avatar>` once a list can be a value;
+the spelling stays.
 
+The list is unknown, its lookup fails, and a test on it does not hold, as
+with a list the bot does not know:
+
+- without a session, and while the avatar is not in a region or is on
+  its way out of it (`Session::present` fails);
 - after a login or an arrival in a region, until the simulator's first
-  list of the avatars there has come;
+  list of the avatars there has come (`Session::avatars_known`). The
+  lookup waits for it, and asks the simulator nothing; what it found is
+  of one region, and is waited for again after the next arrival;
 - while RLV holds `shownearby`;
-- whenever RLV hides any avatar's name. A list that left the hidden ones
-  out would tell who they are not.
+- while `shownames`, `shownames_sec` or `shownametags` hides any avatar
+  the list would hold (`Limits::hides`, with the exceptions of each): the
+  list is hidden whole, since one that left the hidden ones out would
+  tell who they are not. With nobody hidden in the region it is known,
+  restriction or not. The rule considered and not chosen was to hide it
+  whenever one of the three is in force at all (`Limits::names_hidden`),
+  which exceptions could never open.
 
-Each element has its `state` and `online` as "Avatar" says.
+The restrictions are every holder's, as for what the bot does by itself:
+`rlv mode override` exempts nothing of the list. `showminimap` does not
+change it. Its lookup fails at once under RLV, with the restriction in
+the line.
+
+Each element's `state` and `online` wait for a later change, as "Avatar"
+says.
 
 ## Who and what
 
@@ -627,8 +659,8 @@ An avatar other than the bot's own, or the bot's own where an event says so.
 | `uuid` | `uuid` | |
 | `name` | `lazy<string>` | The legacy name, `First Last`. Present at once where the grid's message carries it (instant messages, chat, offers), otherwise after a lookup |
 | `display_name` | `lazy<string>` | Present only after a name lookup has answered |
-| `state` | `AvatarState?` | Where the avatar is and how it sits. Read of `$me` only for now (see "`$me`"); of another avatar for later changes |
-| `online` | `bool?` | Whether the avatar is online, as far as the bot can tell. Read of `$me` only for now, where it is a `bool` and never null; of another avatar for later changes |
+| `state` | `AvatarState?` | Where the avatar is and how it sits. Read of `$me` only for now (see "`$me`"); of another avatar, an element of `$nearby.avatars` among them, for later changes |
+| `online` | `bool?` | Whether the avatar is online, as far as the bot can tell. Read of `$me` only for now, where it is a `bool` and never null; of another avatar, an element of `$nearby.avatars` among them, for later changes |
 
 In the code: `session::Source::Avatar`, `perms::Sender::Avatar`,
 `names::Names` (`legacy`, `display`), the `avatar_name`, `display_name` and

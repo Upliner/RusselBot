@@ -25,6 +25,7 @@ mod lazy_lists;
 mod money;
 mod moved;
 mod movement;
+mod nearby;
 #[path = "bot_tests/session.rs"]
 mod own_events;
 mod pay;

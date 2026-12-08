@@ -1687,6 +1687,9 @@ limits a viewer's radar and minimap:
 * `shownearby` refuses `scan avatars`.
 * `showminimap` makes every position `?`; distances, the order and
   `DISTANCE` are as without it.
+* `shownearby`, and `shownames`, `shownames_sec` or `shownametags` while
+  they hide an avatar in the region, make the handlers'
+  [`$nearby.avatars`](#lists-the-bot-keeps) unknown.
 
 `camdrawmax` does not cut `scan avatars`. Under an [override](#override) it
 lists as with no restriction kept, and uses the override up.
@@ -2265,8 +2268,8 @@ These restrictions have an effect:
 | `addoutfit`, `addoutfit:KIND`, `remoutfit`, `remoutfit:KIND` | No clothing, or none of that kind, can be put on, or taken off |
 | `acceptpermission`, `denypermission` | A script's request to attach or to take controls is granted by itself, or dropped, whatever the `perms` rules say |
 | `showinv` | `inventory` is refused; items can still be named in other commands |
-| `shownames`, `shownames_sec`, `shownametags` | [`scan avatars`](#scanning-for-avatars) writes `?` for the UUID and names of the avatars they hide, and [`scan`](#scanning-for-objects) for such an owner; `scan -o` is refused, and so is `scan --of` naming an avatar they hide. `shownames:UUID` and `shownametags:UUID` are exceptions, each to its own restriction |
-| `shownearby` | `scan avatars` is refused |
+| `shownames`, `shownames_sec`, `shownametags` | [`scan avatars`](#scanning-for-avatars) writes `?` for the UUID and names of the avatars they hide, and [`scan`](#scanning-for-objects) for such an owner; `scan -o` is refused, and so is `scan --of` naming an avatar they hide. While they hide an avatar in the region, a handler's [`$nearby.avatars`](#lists-the-bot-keeps) is unknown. `shownames:UUID` and `shownametags:UUID` are exceptions, each to its own restriction |
+| `shownearby` | `scan avatars` is refused, and a handler's `$nearby.avatars` is unknown |
 | `showminimap` | `scan avatars` writes `?` for every position |
 | `camdrawmax:DISTANCE`, `camdrawalphamax:ALPHA` | `scan` lists nothing farther than the smallest `camdrawmax`, unless the largest `camdrawalphamax` held is below 0.99 |
 | `permissive` | Every restriction counts only the exceptions of its own holder, as the `_sec` ones always do |
@@ -3221,11 +3224,12 @@ otherwise, so `$ev.sender.Avatar.uuid` is the UUID of an avatar only.
 
 In a test, a pause key and an action, an argument that is `$ev`,
 `$ev.FIELD`, `$params.PARAM`, `$me` or `$me.FIELD` stands for a value. Any
-other word that starts with `$` and a letter is refused. `$friends` and `$groups` are no
-values but lists the bot keeps: they stand on the right of `in` and
-`not in` and nowhere else, so `im $friends hello` is refused.
-`$friends.ready()` and `$groups.ready()` are values, of the type `bool`
-(see [Lists the bot keeps](#lists-the-bot-keeps)).
+other word that starts with `$` and a letter is refused. `$friends`,
+`$groups` and `$nearby.avatars` are no values but lists the bot keeps:
+they stand on the right of `in` and `not in` and nowhere else, so
+`im $friends hello` is refused. `$friends.ready()`, `$groups.ready()` and
+`$nearby.avatars.ready()` are values, of the type `bool` (see [Lists the
+bot keeps](#lists-the-bot-keeps)).
 
 A value that is a `string` takes `lower()`, which gives the text with
 every letter in lower case: `$ev.text.lower()`,
@@ -3677,9 +3681,10 @@ Lagoon`, and `high` answers only above a height of 100 metres.
 #### Membership tests
 
 `in` and `not in` test a value against a list: one you made with
-[`list`](#lists), written by its name, or one of the two the bot keeps
-itself, `$friends` (the avatar's friends) and `$groups` (the groups the
-avatar is in).
+[`list`](#lists), written by its name, or one of the three the bot keeps
+itself, `$friends` (the avatar's friends), `$groups` (the groups the
+avatar is in) and `$nearby.avatars` (the other avatars in the avatar's
+region).
 
 ```
 handler tp filter add $ev.sender in trusted
@@ -3689,6 +3694,7 @@ handler scripts filter add $ev.permissions in harmless
 handler tp filter add $ev.sender in $friends
 handler deeded filter add $ev.sender.owner in $groups
 handler clubs filter add $ev.group not in $groups
+handler here filter add $ev.sender in $nearby.avatars
 ```
 
 A list is read as it is, so one that a text in lower case is tested
@@ -3701,7 +3707,7 @@ handler help filter add $ev.text.lower() in words
 
 | Left | Right | `in` holds when | `not in` holds when |
 |---|---|---|---|
-| A value of the list's type: an `Avatar` for a list of the type `Avatar` and for `$friends`, a `Group` for `$groups`, `$ev.kind` for a list of `RequestKind` | The list | The value equals one of its elements | It equals none of them |
+| A value of the list's type: an `Avatar` for a list of the type `Avatar`, for `$friends` and for `$nearby.avatars`, a `Group` for `$groups`, `$ev.kind` for a list of `RequestKind` | The list | The value equals one of its elements | It equals none of them |
 | A value that is one of several types, the list's type among them: a `Sender` (`$ev.sender` in a handler for `request`) or the owner of an object (`$ev.sender.owner`) | The list | The value is of the list's type and equals an element | It equals none: an object is in no list of avatars |
 | A list of values: `$ev.kinds`, `$ev.permissions`, `$ev.granted` | A list of the type `RequestKind` | Every one of them is in the list | None of them is in the list |
 
@@ -3717,8 +3723,9 @@ handler help filter add $ev.text.lower() in words
   type `any`, or whose left side is of another type than the list. A list
   of values is read by these two operators and by `contains` and `not
   contains` only: `$ev.kinds == anim` is refused.
-* `$friends` and `$groups` are compared by UUID, and read as they are
-  when the test is read. `list` commands cannot make, change or show them.
+* `$friends`, `$groups` and `$nearby.avatars` are compared by UUID, and
+  read as they are when the test is read. `list` commands cannot make,
+  change or show them.
 
 A membership test may be undecided, and then it does not hold, whether it
 says `in` or `not in`; the handler does not act and nothing is logged but
@@ -3729,9 +3736,11 @@ the line of a lookup that failed:
   [Tests with is](#tests-with-is).
 * The list is one the bot keeps, read with `quick()` while it is not
   ready: `$groups` from a login until the grid has listed the avatar's
-  groups, and both `$friends` and `$groups` while the avatar is not
-  connected. Read with `get()` or without a method, it is undecided only
-  where it did not come (see [Lists the bot keeps](#lists-the-bot-keeps)).
+  groups, `$nearby.avatars` from an arrival until the simulator has listed
+  the region's avatars and while RLV hides it, and all three while the
+  avatar is not connected. Read with `get()` or without a method, it is
+  undecided only where it did not come (see [Lists the bot
+  keeps](#lists-the-bot-keeps)).
 * The list holds an avatar by name, the left side equals no element, and
   the lookup of the name of the avatar on the left has failed. With
   `John Roe` on the list `banned`,
@@ -3748,13 +3757,15 @@ the line of a lookup that failed:
 
 #### Lists the bot keeps
 
-`$friends` and `$groups` are lazy, as a [lazy field](#lazy-fields) is: a
-list the bot has, can wait for, or cannot get. `$friends` is ready
-whenever the avatar is connected, from the login on. `$groups` is ready
-once the grid has listed the avatar's groups since the login, which it
-does by itself a moment after it. Neither is ready while the avatar is
-not connected. The bot asks the grid nothing for either: `$groups` waits
-for the list the grid sends.
+`$friends`, `$groups` and `$nearby.avatars` are lazy, as a [lazy
+field](#lazy-fields) is: a list the bot has, can wait for, or cannot get.
+`$friends` is ready whenever the avatar is connected, from the login on.
+`$groups` is ready once the grid has listed the avatar's groups since the
+login, which it does by itself a moment after it. `$nearby.avatars` is
+ready once the simulator has listed the avatars of the region the avatar
+is in (see below). None is ready while the avatar is not connected. The
+bot asks the grid nothing for any of them: `$groups` and
+`$nearby.avatars` wait for the list the grid sends.
 
 On the right of `in` and `not in`, a list the bot keeps takes one of
 three methods:
@@ -3798,8 +3809,9 @@ were lazy, write `.quick()`:
 handler clubs filter add $ev.group not in $groups.quick()
 ```
 
-`$friends.ready()` and `$groups.ready()` are values of the type `bool`,
-`true` where the list was ready as the event arrived, and stand wherever
+`$friends.ready()`, `$groups.ready()` and `$nearby.avatars.ready()` are
+values of the type `bool`, `true` where the list was ready as the event
+arrived, and stand wherever
 a `bool` may: in a test, a pause key and an action. They never wait.
 `$groups.ready() == false` says that the event came before the list, and
 holds for it also in a filter that is read after the list has come:
@@ -3814,6 +3826,53 @@ made, and anything after the method. A list the bot keeps is no value
 otherwise: `im $friends.get() hello` and `$friends.quick() is null` are
 refused. `show` gives the list back as it was written: `$groups` as
 `$groups`, `$groups.get()` as `$groups.get()`.
+
+**The avatars nearby.** `$nearby.avatars` holds every other avatar in the
+region the avatar is in, however far from it: those the simulator lists
+for the region and those it has described, which are the avatars `scan
+avatars` lists. The bot's own avatar is not in it, and neither is anyone
+in another region. This handler answers only those who are in the region:
+
+```
+handler here event im:avatar
+handler here filter add $ev.sender in $nearby.avatars
+handler here action im $ev.sender come over, I am right here
+handler here enable
+```
+
+and `$ev.sender not in $nearby.avatars` answers those who are not. The
+list is ready while the avatar is in a region and not on its way out of
+it, once the simulator has listed the region's avatars since the avatar
+entered it, which it does by itself about a second after an arrival. A
+test right after a login or a teleport waits for that list, up to 5
+seconds; nothing is asked of the simulator. What the lookup found is of
+one region: after the next arrival the list is waited for again, and
+during a teleport `$nearby.avatars.ready()` is `false`. The list is the
+simulator's of a moment ago: an avatar that sends a message as it
+arrives may not be in it yet, and the bot does not wait for the next
+list. `$nearby` has the field `avatars` and no other: `$nearby` alone
+and `$nearby.objects` are refused.
+
+While [RLV](#rlv) is on, the list is held to what limits a viewer's radar,
+and is hidden whole, never given in part: it is not ready while
+`shownearby` is held, and while `shownames`, `shownames_sec` or
+`shownametags` hides any avatar in the region (an exception such as
+`shownames:UUID` shows that avatar, as in `scan avatars`). Its lookup then
+fails at once, neither `in` nor `not in` holds, and the log says which
+restriction hides it:
+
+```
+handler here: lookup of `$nearby.avatars` failed: RLV hides the avatars nearby (shownearby)
+```
+
+An [override](#override) exempts nothing of it, as it exempts nothing a
+handler does; `showminimap` does not change it. A handler that is to
+write no such line while a restriction hides the list writes `.quick()`
+after it, or has a test of its own that lets nothing through then:
+
+```
+handler here filter add $nearby.avatars.ready() == true
+```
 
 #### One of a list's values
 

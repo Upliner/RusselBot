@@ -308,6 +308,9 @@ impl View for Counting {
     fn member(&self, group: Uuid) -> Option<bool> {
         self.sight.member(group)
     }
+    fn nearby(&self, avatar: Uuid) -> Option<bool> {
+        self.sight.nearby(avatar)
+    }
     fn waits(&self, request: u64) -> bool {
         self.sight.waits(request)
     }

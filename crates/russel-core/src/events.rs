@@ -1127,7 +1127,8 @@ pub enum Value {
 /// about: the names of an avatar, which give its `name` and its
 /// `display_name`; the name of a group, by its profile; the name of an
 /// experience; and who owns an object. And, without a UUID, the lists
-/// the bot keeps: the avatar's friends and the groups it is in.
+/// the bot keeps: the avatar's friends, the groups it is in and the
+/// avatars in its region.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Lookup {
     Names(Uuid),
@@ -1139,13 +1140,17 @@ pub enum Lookup {
     /// `$groups`: the grid has listed the avatar's groups since the
     /// login. Nothing is asked of the grid for it.
     Groups,
+    /// `$nearby.avatars`: the simulator has listed the avatars of the
+    /// region the avatar is in since it entered it, and RLV hides none of
+    /// them. Nothing is asked of the simulator for it.
+    Nearby,
 }
 
 impl Lookup {
     /// Whether it is the lookup of a list the bot keeps.
     pub fn is_list(&self) -> bool {
         match self {
-            Lookup::Friends | Lookup::Groups => true,
+            Lookup::Friends | Lookup::Groups | Lookup::Nearby => true,
             Lookup::Names(_) | Lookup::Group(_) | Lookup::Experience(_) | Lookup::Owner(_) => false,
         }
     }

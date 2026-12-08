@@ -58,6 +58,7 @@ fn read(word: &str, event: &Event, outcomes: &[(Lookup, Outcome)]) -> Read {
         state: Value::Absent,
         online: true,
         groups_ready: true,
+        nearby_ready: true,
         outcomes: Rc::new(RefCell::new(outcomes.iter().cloned().collect())),
     };
     Word::read(word).expect("a value").value_in(&values, &[])
