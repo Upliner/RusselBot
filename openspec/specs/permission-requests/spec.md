@@ -59,16 +59,16 @@ A script permission request that names an experience SHALL have the kind `experi
 ### Requirement: Auto-accept rules
 For every kind the bot SHALL have an auto-accept rule, which is either `all` or a list of entries, and a list of exceptions, which are entries too. An entry SHALL be a UUID or an avatar's name. A name SHALL be accepted as `First Last`, as `first.last`, or as a single word, which stands for last name `Resident`; names SHALL be compared without regard to letter case. Two entries SHALL be the same entry when they are the same UUID or, compared that way, the same name; a name and a UUID SHALL be different entries even when they belong to one avatar.
 
-A rule SHALL be kept as a handler of `event-handlers` and lists of `value-lists`, the handler with the action `accept $ev`:
+A rule SHALL be kept as a handler of `event-handlers`, with the action `accept $ev`, and as parameters of that handler, each a set (see `variables`):
 
-| Kind | Handler | Event | Entries of its filter it always has | The entry on the kind's lists |
+| Kind | Handler | Event | Entries of its filter it always has | The entry on the kind's sets |
 |---|---|---|---|---|
-| `tp`, `tprequest`, `friend`, `inventory` | `accept-KIND` | the kind's `request` event | none | `$ev.sender.person in accept-KIND` |
-| `group` | `accept-group` | `request:group` | `$ev.fee == 0` | `$ev.sender.person in accept-group or $ev.group in accept-group-groups` |
-| `experience` | `accept-experience` | `request:experience` | none | `$ev.sender.person in accept-experience or $ev.sender in accept-experience-objects or $ev.experience in accept-experience-ids` |
+| `tp`, `tprequest`, `friend`, `inventory` | `accept-KIND` | the kind's `request` event | none | `$ev.sender.person in $params.avatars` |
+| `group` | `accept-group` | `request:group` | `$ev.fee == 0` | `$ev.sender.person in $params.avatars or $ev.group in $params.groups` |
+| `experience` | `accept-experience` | `request:experience` | none | `$ev.sender.person in $params.avatars or $ev.sender in $params.objects or $ev.experience in $params.experiences` |
 | `anim`, `attach`, `controls`, `camera` | `accept-script` | `request:script` | none | one for each of the four, as "Script requests for several permissions" says |
 
-The list `accept-KIND` SHALL have the type `Avatar`, a list of objects the type `Object`, `accept-group-groups` the type `Group` and `accept-experience-ids` the type `Experience`. A name entry SHALL be an element of `accept-KIND`, and a UUID entry an element of `accept-KIND` and of every other list of entries the kind has. The rule of a kind SHALL be `all` when its handler exists and has no entry on the kind's lists of entries. "Exceptions of a rule" says how exceptions are kept. A handler SHALL be made when a rule first needs it, with every list its filter names: a kind whose rule and exceptions were never anything but empty SHALL have none, but for the script permissions, which share a handler.
+The parameter `avatars` SHALL have the type `set<Avatar>`, `objects` the type `set<Object>`, `groups` the type `set<Group>` and `experiences` the type `set<Experience>`. In `accept-script` each permission SHALL have sets of its own, named with the permission and `_` in front: `anim_avatars` and `anim_objects`, and so for `attach`, `controls` and `camera`. A name entry SHALL be an element of the kind's set of avatars, and a UUID entry an element of every set of entries the kind has. The rule of a kind SHALL be `all` when its handler exists and has no entry on the kind's sets of entries. "Exceptions of a rule" says how exceptions are kept. A handler SHALL be made when a rule first needs it, with every parameter its kinds keep entries and exceptions in: a kind whose rule and exceptions were never anything but empty SHALL have none, but for the script permissions, which share a handler. A rule SHALL go with its handler: a kind whose handler is deleted has an empty list and no exceptions. The rules SHALL make no global variable.
 
 The bot SHALL start with the rules and exceptions its config gives (see `bot-config`), set up before the first command of the startup script is carried out, which without a `perms` table are an empty list and no exceptions for every kind. The `perms` commands SHALL change them while the bot runs; such a change SHALL last until the bot process ends, across session losses and logins, and SHALL NOT be written to the config.
 
@@ -86,7 +86,7 @@ The bot SHALL start with the rules and exceptions its config gives (see `bot-con
 
 #### Scenario: The handler of a list
 - **WHEN** the config has no `perms` table and `rslbot ctl perms autoaccept tp "Jane Doe"` is run
-- **THEN** `handler list` names `accept-tp`, enabled, `handler accept-tp show` gives the event `request:tp`, the test `$ev.sender.person in accept-tp` and the action `accept $ev`, and `list accept-tp show` gives the type `Avatar` and Jane Doe
+- **THEN** `handler list` names `accept-tp`, enabled, `handler accept-tp show` gives the event `request:tp`, the test `$ev.sender.person in $params.avatars` and the action `accept $ev`, and `handler accept-tp param avatars show` gives the type `set<Avatar>` and Jane Doe
 
 #### Scenario: Everyone
 - **WHEN** `rslbot ctl perms autoaccept inventory all` is run
@@ -94,11 +94,11 @@ The bot SHALL start with the rules and exceptions its config gives (see `bot-con
 
 #### Scenario: A UUID in every list
 - **WHEN** `rslbot ctl perms autoaccept experience 01234567-9abc-defe-dcba-987654321000` is run
-- **THEN** the lists `accept-experience`, `accept-experience-objects` and `accept-experience-ids` each hold that UUID, and the one handler `accept-experience` is enabled with the expression that names the three lists
+- **THEN** the parameters `avatars`, `objects` and `experiences` of `accept-experience` each hold that UUID, and the handler is enabled with the expression that names the three
 
 #### Scenario: No rule, no handler
 - **WHEN** the config has no `perms` table and no `perms` command was run
-- **THEN** `handler list` names no handler that starts with `accept-`, and `list` no list that starts with `accept-` or `except-`
+- **THEN** `handler list` names no handler that starts with `accept-`, and `global` answers that there are no globals
 
 #### Scenario: Rules of the config
 - **WHEN** the config says `tp = ["Jane Doe"]` under `[perms.autoaccept]` and the startup script's first line is `handler list`
@@ -106,7 +106,15 @@ The bot SHALL start with the rules and exceptions its config gives (see `bot-con
 
 #### Scenario: The sender or the group
 - **WHEN** `rslbot ctl perms autoaccept group "Jane Doe"` is run
-- **THEN** `handler accept-group show` gives the test `$ev.fee == 0` and the expression `$ev.sender.person in accept-group or $ev.group in accept-group-groups`, and `handler list` names no `accept-group:group`
+- **THEN** `handler accept-group show` gives the test `$ev.fee == 0` and the expression `$ev.sender.person in $params.avatars or $ev.group in $params.groups`, and `handler list` names no `accept-group:group`
+
+#### Scenario: The parameters of a rule's handler
+- **WHEN** the config has no `perms` table and `rslbot ctl perms autoaccept tp "Jane Doe"` is run
+- **THEN** `handler accept-tp param` names `avatars`, a `set<Avatar>` with one element, and `except_avatars`, a `set<Avatar>` with none, and `global` answers that there are no globals
+
+#### Scenario: Deleted with its handler
+- **WHEN** the rule for `tp` is the list `Jane Doe` and `rslbot ctl handler accept-tp delete` is run
+- **THEN** `perms status` prints `tp: none`, and Jane Doe's teleport offer waits
 
 ### Requirement: Whom an entry stands for
 An entry SHALL match a request as this table says, and in no other way; "Where a rule's handlers accept less" says which of these matches the handlers of a rule leave waiting all the same:
@@ -330,7 +338,7 @@ Every request the bot reads SHALL begin to wait, but one that RLV has the bot dr
 - **THEN** the page never lists that request
 
 ### Requirement: Perms autoaccept and revoke commands
-The control socket SHALL take `perms autoaccept <kind> <who>...` and `perms revoke <kind> <who>...`, where `<kind>` is one of the kinds and each `<who>` is one argument holding an entry, a UUID or an avatar's name, or the single argument `all`. They SHALL be a short form: each SHALL make the handlers and lists the kind's rule needs when there are none, enable the kind's handlers, and change the rule by what `handler` and `list` commands would do to them, as "Auto-accept rules" keeps a rule. A command that a list of that name no longer fits, being of another type, SHALL be answered with an error naming the list, its type and the type the rule keeps in it; one that a handler of that name no longer fits SHALL be answered with the error `handler NAME enable` gives for it. Either SHALL change nothing. They SHALL be carried out whether or not the avatar is connected, and SHALL change the rules as follows:
+The control socket SHALL take `perms autoaccept <kind> <who>...` and `perms revoke <kind> <who>...`, where `<kind>` is one of the kinds and each `<who>` is one argument holding an entry, a UUID or an avatar's name, or the single argument `all`. They SHALL be a short form: each SHALL make the handler the kind's rule needs when there is none, with its parameters, enable it, and change the rule by what `handler` commands would do to it, as "Auto-accept rules" keeps a rule. A parameter of the handler that is gone SHALL be made again. A command that a parameter of that name no longer fits, being of another type, SHALL be answered with an error naming the parameter, its type and the type the rule keeps in it; one that a handler of that name no longer fits SHALL be answered with the error `handler NAME enable` gives for it. Either SHALL change nothing. They SHALL be carried out whether or not the avatar is connected, and SHALL change the rules as follows:
 
 | Command | Effect | Warning when |
 |---|---|---|
@@ -386,15 +394,19 @@ A command that is carried out SHALL be answered with success and one line for ea
 - **THEN** the command exits with status 0 and the rule applies from the next login on
 
 #### Scenario: A name that is taken
-- **WHEN** the operator has made the list `accept-tp` with the type `string`, and `rslbot ctl perms autoaccept tp "Jane Doe"` is run
-- **THEN** the command exits with status 1 with an error that names the list `accept-tp` and the types `string` and `Avatar`, the list is as it was, and no handler `accept-tp` is made
+- **WHEN** the operator has made the handler `accept-tp` with the parameter `avatars` of the type `string`, and `rslbot ctl perms autoaccept tp "Jane Doe"` is run
+- **THEN** the command exits with status 1 with an error that names the parameter `avatars` and the types `string` and `set<Avatar>`, and the handler and its parameter are as they were
 
 #### Scenario: From everyone to a list
 - **WHEN** the rule for `tp` is `all` and `rslbot ctl perms revoke tp all` and then `rslbot ctl perms autoaccept tp "Jane Doe"` are run
-- **THEN** the handler `accept-tp` has the test `$ev.sender.person in accept-tp` again, and the list holds Jane Doe only
+- **THEN** the handler `accept-tp` has the test `$ev.sender.person in $params.avatars` again, and `avatars` holds Jane Doe only
+
+#### Scenario: A parameter that is gone
+- **WHEN** the operator has run `handler accept-tp disable` and `handler accept-tp param except_avatars delete` under the rule `all`, and `rslbot ctl perms revoke tp "John Roe"` is run
+- **THEN** the parameter `except_avatars` is made again and holds John Roe, and the handler is enabled
 
 ### Requirement: Perms status command
-`perms status` SHALL take no arguments and SHALL be carried out whether or not the avatar is connected. It SHALL answer with one line for every kind, in the order `tp`, `inventory`, `anim`, `attach`, `controls`, `camera`, `group`, `tprequest`, `friend`, `experience`: the kind, a colon, and the rule as `all`, as `none` for an empty list, or as its entries separated by commas, followed by the word `except` and the exceptions separated by commas when the kind has exceptions. A rule and its exceptions SHALL be read off the handlers and lists of "Auto-accept rules", a UUID that several lists of the kind hold being one entry. When a handler the kind's rule needs is disabled or gone, the kind's line SHALL end with `(off: `, the handler's name and `)`. After these it SHALL print one line for every waiting request, oldest first, that starts with `waiting:` and gives the request's kinds, who sent it and, for an inventory offer, what is offered; for an experience request it gives the experience by its UUID and, once known, its name; for an invitation it gives the group by name and UUID, the inviter and, when joining costs L$, the fee.
+`perms status` SHALL take no arguments and SHALL be carried out whether or not the avatar is connected. It SHALL answer with one line for every kind, in the order `tp`, `inventory`, `anim`, `attach`, `controls`, `camera`, `group`, `tprequest`, `friend`, `experience`: the kind, a colon, and the rule as `all`, as `none` for an empty list, or as its entries separated by commas, followed by the word `except` and the exceptions separated by commas when the kind has exceptions. A rule and its exceptions SHALL be read off the handlers of "Auto-accept rules" and their parameters, a UUID that several sets of the kind hold being one entry. When the handler of the kind's rule is disabled, the kind's line SHALL end with `(off: `, the handler's name and `)`. After these it SHALL print one line for every waiting request, oldest first, that starts with `waiting:` and gives the request's kinds, who sent it and, for an inventory offer, what is offered; for an experience request it gives the experience by its UUID and, once known, its name; for an invitation it gives the group by name and UUID, the inviter and, when joining costs L$, the fee.
 
 #### Scenario: Rules from the config
 - **WHEN** the config says `tp = ["Jane Doe"]` and `anim = "all"` under `[perms.autoaccept]` and `anim = ["01234567-9abc-defe-dcba-987654321000"]` under `[perms.except]`, and `rslbot ctl perms status` is run
@@ -421,7 +433,7 @@ A command that is carried out SHALL be answered with success and one line for ea
 - **THEN** `perms status` prints `tp: Jane Doe (off: accept-tp)`, and Jane Doe's teleport offer waits
 
 #### Scenario: A list changed by hand
-- **WHEN** the rule for `tp` is the list `Jane Doe` and `rslbot ctl list accept-tp add "John Roe"` is run
+- **WHEN** the rule for `tp` is the list `Jane Doe` and `rslbot ctl handler accept-tp param avatars add "John Roe"` is run
 - **THEN** `perms status` prints `tp: Jane Doe, John Roe`, and John Roe's teleport offer is accepted
 
 ### Requirement: Accept command
@@ -985,7 +997,7 @@ The fourth field SHALL be `avatar` or `object`, as the sender is, the fifth the 
 - **THEN** the seventh and eighth fields of its line are `?` and the ninth is `Jane Doe`
 
 ### Requirement: Script requests for several permissions
-The handler `accept-script`, for `request:script`, SHALL have one entry for each of `anim`, `attach`, `controls` and `camera` whose rule is not `all`: `$ev.permissions not contains KIND or $ev.sender.person in accept-KIND or $ev.sender in accept-KIND-objects`, and for `attach` and `controls` with `or $ev.granted contains KIND` after its first test. A request SHALL so be accepted by itself when, for every permission it asks for, the rule is `all`, an entry of the rule matches the request, or RLV grants the permission (see `rlv-restrictions`, "Acceptances that RLV switches on").
+The handler `accept-script`, for `request:script`, SHALL have one entry for each of `anim`, `attach`, `controls` and `camera` whose rule is not `all`: `$ev.permissions not contains KIND or $ev.sender.person in $params.KIND_avatars or $ev.sender in $params.KIND_objects`, and for `attach` and `controls` with `or $ev.granted contains KIND` after its first test. A request SHALL so be accepted by itself when, for every permission it asks for, the rule is `all`, an entry of the rule matches the request, or RLV grants the permission (see `rlv-restrictions`, "Acceptances that RLV switches on").
 
 #### Scenario: Both from everyone
 - **WHEN** `perms autoaccept anim all` and `perms autoaccept controls all` were run, and a script asks for permission to trigger animations and to take controls in one request
@@ -1005,7 +1017,7 @@ The handler `accept-script`, for `request:script`, SHALL have one entry for each
 
 #### Scenario: Back to a list
 - **WHEN** the rule for `anim` is `all` and `rslbot ctl perms revoke anim all` is run
-- **THEN** `accept-script` has the entry `$ev.permissions not contains anim or $ev.sender.person in accept-anim or $ev.sender in accept-anim-objects` again, and `perms status` prints `anim: none`
+- **THEN** `accept-script` has the entry `$ev.permissions not contains anim or $ev.sender.person in $params.anim_avatars or $ev.sender in $params.anim_objects` again, and `perms status` prints `anim: none`
 
 #### Scenario: On one list and not on the other
 - **WHEN** the rule for `anim` is the list `Jane Doe`, the rule for `controls` is the list `John Roe`, and a script in an object of Jane Doe asks for both in one request
@@ -1017,30 +1029,30 @@ The handler `accept-script`, for `request:script`, SHALL have one entry for each
 
 #### Scenario: The handler as it is shown
 - **WHEN** the config has no `perms` table and `rslbot ctl perms autoaccept anim "Jane Doe"` is run
-- **THEN** `handler list` names `accept-script` and no `accept-anim`, `handler accept-script show` gives four expressions, one for each script permission, and `list accept-anim show` gives Jane Doe
+- **THEN** `handler list` names `accept-script` and no `accept-anim`, `handler accept-script show` gives four expressions, one for each script permission, and `handler accept-script param anim_avatars show` gives Jane Doe
 
 ### Requirement: Exceptions of a rule
-An exception SHALL be an element of the kind's lists `except-KIND`, `except-KIND-objects`, `except-group-groups` and `except-experience-ids`, as an entry is of its lists of entries. While such a list holds an element, the kind's handler SHALL have an entry that the request's value is `not in` it: `$ev.sender.person`, `$ev.sender`, `$ev.group` or `$ev.experience`. For a kind an object can ask for, the entry on `except-KIND` SHALL be `$ev.sender.person is null or $ev.sender.person not in except-KIND`, so that a request with no avatar behind it, which no avatar's entry matches, passes it. In `accept-script` each such entry SHALL begin as the kind's entry on its lists does, with the tests that the request does not ask for the permission or that RLV grants it. For a list that holds nothing there SHALL be no entry.
+An exception SHALL be an element of the kind's sets of exceptions, as an entry is of its sets of entries: parameters of the kind's handler named as those are, with `except_` in front, `except_avatars`, `except_objects`, `except_groups` and `except_experiences`, and in `accept-script` `KIND_except_avatars` and `KIND_except_objects`. While such a set holds an element, the kind's handler SHALL have an entry that the request's value is `not in` it: `$ev.sender.person`, `$ev.sender`, `$ev.group` or `$ev.experience`. For a kind an object can ask for, the entry on the set of avatars SHALL be `$ev.sender.person is null or $ev.sender.person not in $params.except_avatars`, so that a request with no avatar behind it, which no avatar's entry matches, passes it. In `accept-script` each such entry SHALL begin as the kind's entry on its lists does, with the tests that the request does not ask for the permission or that RLV grants it. For a set that holds nothing there SHALL be no entry.
 
 #### Scenario: Revoked under all
 - **WHEN** the rule for `inventory` is `all` and `rslbot ctl perms revoke inventory "John Roe"` is run
-- **THEN** the list `except-inventory` holds John Roe, the handler `accept-inventory` has the expression `$ev.sender.person is null or $ev.sender.person not in except-inventory`, and a notecard John Roe gives the avatar waits
+- **THEN** the parameter `except_avatars` of `accept-inventory` holds John Roe, the handler has the expression `$ev.sender.person is null or $ev.sender.person not in $params.except_avatars`, and a notecard John Roe gives the avatar waits
 
 #### Scenario: Auto-accepted again
 - **WHEN** `rslbot ctl perms autoaccept inventory "John Roe"` is then run
-- **THEN** the list `except-inventory` holds nothing and the handler `accept-inventory` has no entry in its filter
+- **THEN** `except_avatars` holds nothing and the handler `accept-inventory` has no entry in its filter
 
 #### Scenario: One object of a listed owner
 - **WHEN** the rule for `anim` is the list `Jane Doe`, its exceptions list the UUID of one of her objects, and a script in that object asks for permission to trigger animations
-- **THEN** the handler `accept-script` has the expression `$ev.permissions not contains anim or $ev.sender not in except-anim-objects`, and the request waits
+- **THEN** the handler `accept-script` has the expression `$ev.permissions not contains anim or $ev.sender not in $params.anim_except_objects`, and the request waits
 
 #### Scenario: An exception under a script permission from everyone
 - **WHEN** the rule for `anim` is `all` and its exceptions list `John Roe`
-- **THEN** the handler `accept-script` has the expression `$ev.permissions not contains anim or $ev.sender.person is null or $ev.sender.person not in except-anim`, and no entry on the lists `accept-anim` and `accept-anim-objects`
+- **THEN** the handler `accept-script` has the expression `$ev.permissions not contains anim or $ev.sender.person is null or $ev.sender.person not in $params.anim_except_avatars`, and no entry on `anim_avatars` and `anim_objects`
 
 #### Scenario: An avatar that offers a teleport
 - **WHEN** the rule for `tp` is `all` and `rslbot ctl perms revoke tp "John Roe"` is run
-- **THEN** the handler `accept-tp` has the test `$ev.sender.person not in except-tp`, and no expression
+- **THEN** the handler `accept-tp` has the test `$ev.sender.person not in $params.except_avatars`, and no expression
 
 #### Scenario: An exception RLV overrides
 - **WHEN** the rule for `controls` is `all`, its exceptions list `John Roe`, a collar holds `acceptpermission`, and a script in an object of John Roe asks for permission to take controls and to trigger animations, whose rule is `all` too
@@ -1048,7 +1060,7 @@ An exception SHALL be an element of the kind's lists `except-KIND`, `except-KIND
 
 #### Scenario: An invitation keeps the plain test
 - **WHEN** the rule for `group` is `all` and `rslbot ctl perms revoke group "John Roe"` is run
-- **THEN** the handler `accept-group` has the test `$ev.sender.person not in except-group` and no test with `is null`, and an invitation whose inviter the bot has not learned waits
+- **THEN** the handler `accept-group` has the test `$ev.sender.person not in $params.except_avatars` and no test with `is null`, and an invitation whose inviter the bot has not learned waits
 
 ### Requirement: Where a rule's handlers accept less
 The handlers of a rule SHALL accept no request that the rule's entries and exceptions do not. They SHALL leave waiting these that an entry matches: an invitation whose inviter the bot has not learned, once `group` has an exception that is an avatar; and an invitation that a name entry matches by an inviter the grid does not know (see "Whom an entry stands for").
@@ -1089,7 +1101,7 @@ Each handler of a rule SHALL have the rate limit of `event-handlers`: 50 firings
 - **THEN** the command warns that `anim` was auto-accepted already, the handler `accept-script` is enabled, and `perms status` prints `anim: all`
 
 ### Requirement: A rule's handler that the operator changes
-A handler or a list of a rule SHALL be one like any other: the operator MAY add tests and commands to the handler, give it a pause, disable it or delete it, and change the list. The short form SHALL add and remove only the entries of the filter that name the kind's own lists, tests and expressions alike, and SHALL make again a handler or a list that is gone when a command needs it.
+A handler of a rule SHALL be one like any other, and so SHALL its parameters: the operator MAY add tests and commands to the handler, give it a pause, disable it or delete it, and change what its parameters hold. The short form SHALL add and remove only the entries of the filter that name the kind's own parameters, tests and expressions alike, and SHALL make again a handler or a parameter that is gone when a command needs it.
 
 #### Scenario: A further command
 - **WHEN** the rule for `tp` is the list `Jane Doe`, the operator sets the action of `accept-tp` to `accept $ev` followed by `im $ev.sender "I am here"`, and Jane Doe offers the avatar a teleport
@@ -1097,12 +1109,12 @@ A handler or a list of a rule SHALL be one like any other: the operator MAY add 
 
 #### Scenario: A further test
 - **WHEN** the operator has added the test `$ev.sender in $friends` to `accept-tp` and `rslbot ctl perms autoaccept tp "John Roe"` is run
-- **THEN** the handler still has that test, the list `accept-tp` holds John Roe, and John Roe's offer is accepted only while he is a friend
+- **THEN** the handler still has that test, its parameter `avatars` holds John Roe, and John Roe's offer is accepted only while he is a friend
 
 #### Scenario: Deleted and made again
 - **WHEN** the operator has run `handler accept-tp delete` and `rslbot ctl perms autoaccept tp "Jane Doe"` is run
-- **THEN** the handler `accept-tp` is made as "Auto-accept rules" has it, and the list `accept-tp` holds what it held and Jane Doe
+- **THEN** the handler `accept-tp` is made as "Auto-accept rules" has it, and its parameter `avatars` holds Jane Doe alone, since what it held went with the handler
 
 #### Scenario: An expression of the operator's
 - **WHEN** the operator has added the expression `$ev.sender in $friends or $ev.text contains please` to `accept-tp`, and `rslbot ctl perms revoke tp "John Roe"` is run under the rule `all`
-- **THEN** the handler has that expression and the test `$ev.sender.person not in except-tp`
+- **THEN** the handler has that expression and the test `$ev.sender.person not in $params.except_avatars`

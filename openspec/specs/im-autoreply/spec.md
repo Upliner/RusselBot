@@ -133,7 +133,7 @@ The control socket SHALL accept the command `autoreply` with these forms, each a
 
 | Form | Effect | As `handler autoreply` |
 |---|---|---|
-| `autoreply message TEXT...` | Sets the autoreply text to the remaining arguments joined with single spaces, and switches autoreply on | `param set message TEXT...`, then `enable` |
+| `autoreply message TEXT...` | Sets the autoreply text to the remaining arguments joined with single spaces, and switches autoreply on | `param message set TEXT...`, then `enable` |
 | `autoreply pause DURATION` | Sets the pause; DURATION is one argument in the duration form `bot-config` gives | `pause period DURATION` |
 | `autoreply refresh` | Forgets the pause of every avatar, so that the next message from any avatar is answered | `pause reset` |
 | `autoreply on` | Switches autoreply on with the text it has | `enable` |
@@ -184,10 +184,10 @@ Every form SHALL answer with success and a text that gives what it changed; `sta
 
 #### Scenario: A handler that no longer fits
 - **WHEN** the operator has made a handler `autoreply` that has no parameter `message`, and `rslbot ctl autoreply message Away` is run
-- **THEN** the command exits with status 1 with the error `handler autoreply param set message Away` gives
+- **THEN** the command exits with status 1 with the error `handler autoreply param message set Away` gives
 
 ### Requirement: The autoreply handler
-When a form of `autoreply` other than `status` is run and no handler named `autoreply` exists, the bot SHALL first make one, disabled, as these forms of `handler autoreply` would: `event im:avatar`, `param add message string`, `filter add $ev.offline == false`, `pause period 1h`, `pause key $ev.sender`, `pause on sent:im $ev.to` and `action im $ev.sender $params.message`. It SHALL NOT change a handler `autoreply` that exists.
+When a form of `autoreply` other than `status` is run and no handler named `autoreply` exists, the bot SHALL first make one, disabled, as these forms of `handler autoreply` would: `event im:avatar`, `param message type string`, `filter add $ev.offline == false`, `pause period 1h`, `pause key $ev.sender`, `pause on sent:im $ev.to` and `action im $ev.sender $params.message`. It SHALL NOT change a handler `autoreply` that exists.
 
 #### Scenario: Set up by the first command
 - **WHEN** the bot has no handler `autoreply` and `rslbot ctl autoreply message Away` is run

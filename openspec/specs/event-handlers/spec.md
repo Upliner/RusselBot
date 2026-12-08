@@ -59,26 +59,46 @@ The `handler` command SHALL be carried out whether or not the bot is in a region
 - **THEN** `greet` is for `im:avatar`
 
 ### Requirement: Parameters
-`handler NAME param add PARAM [TYPE]` SHALL give the handler a parameter. TYPE SHALL be `string`, `int`, `float`, `bool`, `duration`, `uuid`, `amount` or `any`, and `any` when it is left out. `handler NAME param set PARAM VALUE...` SHALL set its value: the arguments joined with single spaces, read as the parameter's type. A value that does not read as the type, a parameter that exists already on `add`, and one that does not exist on `set` SHALL be answered with an error.
+`handler NAME param PARAM FORM` SHALL make, change, show and delete a parameter of the handler: a variable of `variables`, which says what its types and its forms are. `handler NAME param` with no further argument SHALL answer with one line for each parameter of the handler, in the order they were made: its name, its type, and its value or, for a list or a set, how many elements it holds. A parameter SHALL be read by its own handler only, as `$params.PARAM` (see "Values in a command"), and SHALL be deleted with its handler.
 
 #### Scenario: Text of several words
-- **WHEN** `handler greet param add message string` and `handler greet param set message back in  an hour` are run
+- **WHEN** `handler greet param message type string` and `handler greet param message set back in  an hour` are run
 - **THEN** the value of `message` is `back in an hour`
 
 #### Scenario: Wrong type
-- **WHEN** the parameter `count` has the type `int` and `handler greet param set count many` is run
+- **WHEN** the parameter `count` has the type `int` and `handler greet param count set many` is run
 - **THEN** the command is answered with an error naming `int`, and the value is unchanged
 
 #### Scenario: An amount
-- **WHEN** `handler club param add limit amount` and `handler club param set limit 100` are run
-- **THEN** the value of `limit` is L$100, and `handler club param set limit -5` is answered with an error naming `amount`
+- **WHEN** `handler club param limit type amount` and `handler club param limit set 100` are run
+- **THEN** the value of `limit` is L$100, and `handler club param limit set -5` is answered with an error naming `amount`
 
 #### Scenario: A float
-- **WHEN** `handler high param add floor float` and `handler high param set floor 100.5` are run
-- **THEN** the value of `floor` is 100.5, and `handler high param set floor high` is answered with an error naming `float`
+- **WHEN** `handler high param floor type float` and `handler high param floor set 100.5` are run
+- **THEN** the value of `floor` is 100.5, and `handler high param floor set high` is answered with an error naming `float`
+
+#### Scenario: A set of the handler's own
+- **WHEN** `handler tp param trusted type set<Avatar>` and `handler tp param trusted add "Jane Doe"` are run, and `tp` for `request:tp` has the test `$ev.sender in $params.trusted`
+- **THEN** the test holds for Jane Doe's teleport offer and not for John Roe's
+
+#### Scenario: The parameters of a handler
+- **WHEN** `tp` has the parameter `trusted`, a `set<Avatar>` with one element, and the parameter `note`, a `string` with the value `coming`, and `rslbot ctl handler tp param` is run
+- **THEN** the answer has two lines, `trusted` first with its type and 1, then `note` with its type and `coming`
+
+#### Scenario: The old order
+- **WHEN** `rslbot ctl handler greet param set message Away` is run
+- **THEN** the command exits with status 1 with a text saying that `set` is a form and no name, and that the name comes first, as in `handler greet param message set Away`
+
+#### Scenario: Another handler's parameter
+- **WHEN** `greet` has the parameter `message`, `note` has none of that name and the action `im $ev.sender $params.message`, and `handler note enable` is run
+- **THEN** the command is answered with an error saying that `note` has no parameter `message`
+
+#### Scenario: Deleted with its handler
+- **WHEN** `handler greet delete` is run and a handler `greet` is made again
+- **THEN** the new handler has no parameter
 
 ### Requirement: Values in a command
-In a filter test, a pause key and an action, an argument that is `$ev`, `$ev.` with a path of fields, `$params.` with a parameter's name, or `$me`, alone or with a path of fields, SHALL stand for that value. A field of a path that is lazy MAY be followed by a method (see "Methods of a lazy value"), and a value that is a `string`, a parameter among them, by `lower()` (see "Text in lower case"), and a value that is a `time` by `zone(ZONE)` and a field of the `localtime` it gives (see "A time in a zone"). On the right of `in` and `not in`, `$friends`, `$groups` and `$nearby.avatars` SHALL stand for the lists the bot keeps (see `value-lists`), alone or with a method, and `$friends.ready()`, `$groups.ready()` and `$nearby.avatars.ready()` SHALL stand for a `bool` wherever a value may stand (see "Methods of a list the bot keeps", "Whether a kept list is ready" and "Writing the avatars nearby"). An argument that starts with `$` and a letter and is none of these SHALL be an error. A value SHALL be put in as one argument, with its type, and SHALL NOT be read again as text: not split into arguments, and not read for a channel, an option or a name.
+In a filter test, a pause key and an action, an argument that is `$ev`, `$ev.` with a path of fields, `$params.` with a parameter's name, `$globals.` with a global variable's name, or `$me`, alone or with a path of fields, SHALL stand for that value. A field of a path that is lazy MAY be followed by a method (see "Methods of a lazy value"), and a value that is a `string`, a parameter and a global among them, by `lower()` (see "Text in lower case"), and a value that is a `time` by `zone(ZONE)` and a field of the `localtime` it gives (see "A time in a zone"). "A variable as a value" says what a parameter and a global stand for, and "Membership tests" where one that is a list or a set stands. On the right of `in` and `not in`, `$friends`, `$groups` and `$nearby.avatars` SHALL stand for the lists the bot keeps (see `value-lists`), alone or with a method, and `$friends.ready()`, `$groups.ready()` and `$nearby.avatars.ready()` SHALL stand for a `bool` wherever a value may stand (see "Methods of a list the bot keeps", "Whether a kept list is ready" and "Writing the avatars nearby"). An argument that starts with `$` and a letter and is none of these SHALL be an error. A value SHALL be put in as one argument, with its type, and SHALL NOT be read again as text: not split into arguments, and not read for a channel, an option or a name.
 
 #### Scenario: Text with spaces
 - **WHEN** the parameter `message` is `back in an hour` and the action `im $ev.sender $params.message` is carried out
@@ -120,6 +140,14 @@ In a filter test, a pause key and an action, an argument that is `$ev`, `$ev.` w
 - **WHEN** `handler morning filter add $ev.time.zone(SLT).hour == 8` is run and `morning`, which is for `timer`, is enabled
 - **THEN** both succeed
 
+#### Scenario: A global as a value
+- **WHEN** the global `greeting` of the type `string` has the value `Hello there`, and `greet` for `im:avatar` has the action `im $ev.sender $globals.greeting`
+- **THEN** Jane Doe, who sends the avatar `hi`, receives the one message `Hello there`
+
+#### Scenario: A global and a parameter of one name
+- **WHEN** the global `greeting` is `Hello`, the parameter `greeting` of `greet` is `Hi`, and the action is `im $ev.sender $params.greeting`
+- **THEN** the sender receives `Hi`
+
 ### Requirement: Types of values in a command
 A value's type SHALL be the type the command's argument asks for, or a member of it. A value of the type `any` SHALL fit no argument that asks for a type. A handler whose values do not fit SHALL be refused by `enable` (see "Enabling a handler").
 
@@ -136,8 +164,12 @@ A value's type SHALL be the type the command's argument asks for, or a member of
 - **THEN** `enable` succeeds
 
 #### Scenario: Parameter without a type
-- **WHEN** the parameter `message` was added without a type and the action is `im $ev.sender $params.message`
-- **THEN** `enable` is answered with an error saying that `message` needs the type `string`
+- **WHEN** `greet` has the action `im $ev.sender $params.message` and no parameter `message`, and `handler greet enable` is run
+- **THEN** the command is answered with an error naming `message` and `handler greet param message type`
+
+#### Scenario: A parameter of another type
+- **WHEN** `greet` has the parameter `count` of the type `int` and the action `im $ev.sender $params.count`, and `handler greet enable` is run
+- **THEN** the command is answered with an error naming `int` and `string`
 
 ### Requirement: Filter
 A handler SHALL have a filter: a set of entries, numbered from 1 in the order they were added, each a test or an expression of tests (see "Filter expressions"). `handler NAME filter add LEFT OP RIGHT` SHALL add a test, `handler NAME filter expression EXPRESSION...` SHALL add an expression, `handler NAME filter remove N` SHALL remove entry N, and `handler NAME filter clear` SHALL remove them all. A handler SHALL act on an event only when every entry holds, and a handler with no entry SHALL act on every event it is handed.
@@ -155,7 +187,7 @@ A handler SHALL have a filter: a set of entries, numbered from 1 in the order th
 - **THEN** the test that was second is test 1
 
 #### Scenario: A test and an expression
-- **WHEN** `scripts` for `request:script` has the test `$ev.kind == anim` and the expression `$ev.sender in balls or $ev.sender.person in trusted`
+- **WHEN** `scripts` for `request:script` has the test `$ev.kind == anim` and the expression `$ev.sender in $params.balls or $ev.sender.person in $params.trusted`
 - **THEN** `scripts` acts on a request for animations from an object in `balls` and on one from an object Jane Doe, who is in `trusted`, owns, and on no request for controls
 
 #### Scenario: An expression removed by number
@@ -197,8 +229,8 @@ A test that reads an absent value SHALL NOT hold, whatever its operator, but for
 - **THEN** `greet` does not act on it
 
 #### Scenario: Not in and absent
-- **WHEN** `greet` for `im` has the test `$ev.sender.person not in banned` and an object with no known owner sends the avatar an instant message
-- **THEN** `greet` does not act on it, and with the expression `$ev.sender.person is null or $ev.sender.person not in banned` in its place it does
+- **WHEN** `greet` for `im` has the test `$ev.sender.person not in $params.banned` and an object with no known owner sends the avatar an instant message
+- **THEN** `greet` does not act on it, and with the expression `$ev.sender.person is null or $ev.sender.person not in $params.banned` in its place it does
 
 ### Requirement: Pause
 `handler NAME pause period DURATION` SHALL set the handler's pause, `0` for none, which is what a new handler has. `handler NAME pause key VALUE...` SHALL set the pause key: one or more values of the types `==` takes on its left. While a pause is running the handler SHALL NOT act. Without a key the handler has one pause. With a key it has one for each key it met, two keys being the same when their values are equal one by one.
@@ -484,11 +516,11 @@ When the pause key or a command of an action reads an absent value, the firing S
 - **THEN** no lookup is waited for, no instant message goes out, and the operator log names `greet` and the value
 
 ### Requirement: Enabling a handler
-`handler NAME enable` SHALL be answered with an error, and leave the handler disabled, unless: the handler has an action; every parameter has a value; a handler for `timer` has a pace; every field its tests, pause key and action name exists on its event; every test and every command of the action fits its types; every list its tests name exists and has a type other than `any`; and, for every enabled handler of its family, the values of each `pause start` fit the pause key of the handler it names. `enable` on an enabled handler SHALL succeed and say that nothing changed.
+`handler NAME enable` SHALL be answered with an error, and leave the handler disabled, unless: the handler has an action; a handler for `timer` has a pace; every field its tests, pause key and action name exists on its event; every parameter and every global they read exists and, where it is neither a list nor a set, has a value; every test and every command of the action fits its types; and, for every enabled handler of its family, the values of each `pause start` fit the pause key of the handler it names. A parameter the handler does not read SHALL NOT be asked for a value. `enable` on an enabled handler SHALL succeed and say that nothing changed.
 
 #### Scenario: Parameter without a value
-- **WHEN** `greet` has the parameter `message` with no value and `handler greet enable` is run
-- **THEN** the command is answered with an error naming `message` and `param set`
+- **WHEN** `greet` has the parameter `message` with no value and the action `im $ev.sender $params.message`, and `handler greet enable` is run
+- **THEN** the command is answered with an error naming `message` and `handler greet param message set`
 
 #### Scenario: No action
 - **WHEN** `greet` has an event and no action and `handler greet enable` is run
@@ -499,35 +531,55 @@ When the pause key or a command of an action reads an absent value, the firing S
 - **THEN** the command is answered with an error naming `greet:pause` and the two values of the key
 
 #### Scenario: No such list
-- **WHEN** `tp` for `request:tp` has the test `$ev.sender in trusted`, there is no list `trusted`, and `handler tp enable` is run
-- **THEN** the command is answered with an error naming `trusted` and `list trusted type`
+- **WHEN** `tp` for `request:tp` has the test `$ev.sender in $globals.trusted`, there is no global `trusted`, and `handler tp enable` is run
+- **THEN** the command is answered with an error naming `trusted` and `global trusted type`
 
 #### Scenario: A list without a type
-- **WHEN** the list `trusted` was made by `list trusted add "Jane Doe"` alone, `tp` has the test `$ev.sender in trusted`, and `handler tp enable` is run
-- **THEN** the command is answered with an error saying that `trusted` needs a type
+- **WHEN** the global `trusted` has the type `Avatar`, which is no list, `tp` has the test `$ev.sender in $globals.trusted`, and `handler tp enable` is run
+- **THEN** the command is answered with an error saying that `trusted` is an `Avatar`, and that the right of `in` is a list or a set
 
 #### Scenario: A timer without a pace
 - **WHEN** `hourly` for `timer` has the action `say Still here.` and no pace, and `handler hourly enable` is run
 - **THEN** the command is answered with an error naming `handler hourly rate pace`, and after `handler hourly rate pace 1h` it succeeds
 
+#### Scenario: A global without a value
+- **WHEN** the global `greeting` of the type `string` was made and never set, `greet` has the action `im $ev.sender $globals.greeting`, and `handler greet enable` is run
+- **THEN** the command is answered with an error naming `greeting` and `global greeting set`
+
+#### Scenario: A parameter nothing reads
+- **WHEN** `greet` has the parameter `spare` with no value, which neither its filter, its pause key nor its action names, and `handler greet enable` is run
+- **THEN** the command succeeds
+
+#### Scenario: A set that holds nothing
+- **WHEN** `tp` has the parameter `trusted` of the type `set<Avatar>`, which holds nothing, and the test `$ev.sender in $params.trusted`, and `handler tp enable` is run
+- **THEN** the command succeeds, and the test holds for no offer
+
 ### Requirement: Changing a handler
-The forms `event`, `action`, `param add`, `filter add`, `filter expression`, `filter remove`, `filter clear`, `pause key` and `pause on` SHALL be answered with an error for an enabled handler, the error naming `disable`. The forms `param set`, `pause period`, `rate period`, `rate limit` and `rate pace` SHALL work on an enabled handler and apply at once.
+The forms `event`, `action`, `filter add`, `filter expression`, `filter remove`, `filter clear`, `pause key` and `pause on` SHALL be answered with an error for an enabled handler, the error naming `disable`. The forms `pause period`, `rate period`, `rate limit` and `rate pace`, and every form of `param`, SHALL work on an enabled handler and apply at once, but for a `param PARAM delete` and a `param PARAM type` that `variables`, "A variable an enabled handler reads", refuses.
 
 #### Scenario: Filter of an enabled handler
 - **WHEN** `greet` is enabled and `handler greet filter clear` is run
 - **THEN** the command is answered with an error naming `handler greet disable`, and the filter is unchanged
 
 #### Scenario: Value of an enabled handler
-- **WHEN** `greet` is enabled and `handler greet param set message Away` is run
+- **WHEN** `greet` is enabled and `handler greet param message set Away` is run
 - **THEN** the next action of `greet` uses `Away`
 
 #### Scenario: An expression for an enabled handler
-- **WHEN** `handler scripts filter expression $ev.sender in balls or $ev.sender.person in trusted` is run while `scripts` is enabled
+- **WHEN** `handler scripts filter expression $ev.sender in $params.balls or $ev.sender.person in $params.trusted` is run while `scripts` is enabled
 - **THEN** the command is answered with an error naming `disable`, and the filter is unchanged
 
 #### Scenario: The pace of an enabled handler
 - **WHEN** `fall` for `state` is enabled with the pace `1s`, and `handler fall rate pace 10s` is run
 - **THEN** the command succeeds, and `fall` is handed its next `state` event no sooner than ten seconds after the one it was last handed
+
+#### Scenario: A set of an enabled handler
+- **WHEN** `tp` is enabled with the test `$ev.sender in $params.trusted`, `handler tp param trusted add "John Roe"` is run, and John Roe then offers the avatar a teleport
+- **THEN** the command succeeds, and the test holds for his offer
+
+#### Scenario: A parameter made for an enabled handler
+- **WHEN** `greet` is enabled and `handler greet param note type string` is run
+- **THEN** the command succeeds, `greet` stays enabled, and it has the parameter `note` with no value
 
 ### Requirement: Disabling and deleting
 `handler NAME disable` SHALL stop the handler from acting, drop the firings that wait, and keep everything else: its parameters and their values, its filter, its pauses and its rate limit. A firing being carried out SHALL end after the command it is carrying out, and at once where that command is a `sleep`. `disable` on a disabled handler SHALL succeed and say that nothing changed. `handler NAME delete` SHALL remove the handler and its dependent handlers, enabled or not, and SHALL end a `sleep` of theirs at once.
@@ -618,8 +670,8 @@ An event that a command of an action causes SHALL be handed to no handler of thi
 - **THEN** the answer says so and gives the limit
 
 #### Scenario: An expression as it is shown
-- **WHEN** `handler scripts filter expression ( $ev.sender in balls || $ev.sender.person in trusted ) && $ev.text != ""` was run
-- **THEN** `handler scripts show` gives the entry as `( $ev.sender in balls or $ev.sender.person in trusted ) and $ev.text != ""`
+- **WHEN** `handler scripts filter expression ( $ev.sender in $params.balls || $ev.sender.person in $params.trusted ) && $ev.text != ""` was run
+- **THEN** `handler scripts show` gives the entry as `( $ev.sender in $params.balls or $ev.sender.person in $params.trusted ) and $ev.text != ""`
 
 #### Scenario: The pace of a handler for state
 - **WHEN** `fall` is for `state`, `greet` is for `im`, and `handler fall show` and `handler greet show` are run
@@ -649,35 +701,35 @@ The bot SHALL write to the operator log a line starting with `handler` and the h
 - **THEN** the operator log has one line for it, which starts with `handler nofriends` and says that the offer was declined
 
 ### Requirement: Membership tests
-`LEFT in LIST` SHALL hold when LEFT equals one of the list's elements, and `LEFT not in LIST` when it equals none. LIST SHALL be the name of a list of `value-lists`, or `$friends`, `$groups` or `$nearby.avatars`, each of the three alone or with `quick()`, `get()` or `must()` (see "Methods of a list the bot keeps"). LEFT SHALL be a value of the list's type, or of a union that has that type as a member, which equals an element only when it is that member. Anything else on either side, a list that does not exist and a list of the type `any` SHALL be refused by `enable`.
+`LEFT in LIST` SHALL hold when LEFT equals one of the list's elements, and `LEFT not in LIST` when it equals none. LIST SHALL be `$params.NAME` or `$globals.NAME`, naming a variable that is a list or a set (see `variables`), or `$friends`, `$groups` or `$nearby.avatars`, each of the three alone or with `quick()`, `get()` or `must()` (see "Methods of a list the bot keeps"). A list and a set SHALL be read alike. LEFT SHALL be a value of the type of the list's elements, or of a union that has that type as a member, which equals an element only when it is that member. A word written out as LIST SHALL be refused when the test is written, with an error naming `$params.NAME` and `$globals.NAME`. Anything else on either side, a variable that does not exist and one that is neither a list nor a set SHALL be refused by `enable`.
 
 #### Scenario: A listed avatar
-- **WHEN** the list `trusted` of the type `Avatar` holds Jane Doe, `tp` for `request:tp` has the test `$ev.sender in trusted`, and Jane Doe and John Roe each offer the avatar a teleport
+- **WHEN** the parameter `trusted` of the type `set<Avatar>` holds Jane Doe, `tp` for `request:tp` has the test `$ev.sender in $params.trusted`, and Jane Doe and John Roe each offer the avatar a teleport
 - **THEN** the test holds for Jane Doe's offer only
 
 #### Scenario: The sender itself, or who answers for it
-- **WHEN** `scripts` for `request:script` has the test `$ev.sender.person in trusted` and a script in an object the grid says Jane Doe owns asks for permissions
-- **THEN** the test holds, and a test `$ev.sender in trusted` in a handler for `request` does not hold for that request, since an object is no avatar
+- **WHEN** `scripts` for `request:script` has the test `$ev.sender.person in $params.trusted` and a script in an object the grid says Jane Doe owns asks for permissions
+- **THEN** the test holds, and a test `$ev.sender in $params.trusted` in a handler for `request` does not hold for that request, since an object is no avatar
 
 #### Scenario: Not in
-- **WHEN** the list `banned` of the type `Avatar` holds John Roe and `tp` has the test `$ev.sender not in banned`
+- **WHEN** the parameter `banned` of the type `set<Avatar>` holds John Roe and `tp` has the test `$ev.sender not in $params.banned`
 - **THEN** the test holds for Jane Doe's offer and not for John Roe's
 
 #### Scenario: An empty list
-- **WHEN** the list `trusted` holds nothing
-- **THEN** `$ev.sender in trusted` holds for no offer, and `$ev.sender not in trusted` for every offer
+- **WHEN** the parameter `trusted` holds nothing
+- **THEN** `$ev.sender in $params.trusted` holds for no offer, and `$ev.sender not in $params.trusted` for every offer
 
 #### Scenario: An object of one of the avatar's groups
 - **WHEN** `deeded` for `request:script` has the test `$ev.sender.owner in $groups` and a script in an object that one of the avatar's groups owns asks for permissions
 - **THEN** the test holds, and it does not hold for an object an avatar owns
 
 #### Scenario: Wrong type
-- **WHEN** `tp` has the test `$ev.text in trusted`, the list `trusted` has the type `Avatar`, and `handler tp enable` is run
+- **WHEN** `tp` has the test `$ev.text in $params.trusted`, the parameter `trusted` has the type `set<Avatar>`, and `handler tp enable` is run
 - **THEN** the command is answered with an error naming `string` and `Avatar`
 
 #### Scenario: A value on the right
 - **WHEN** `handler tp filter add $ev.sender in $ev.kinds` is run
-- **THEN** the command is answered with an error saying that the right of `in` is a list's name, `$friends`, `$groups` or `$nearby.avatars`
+- **THEN** the command is answered with an error saying that the right of `in` is a parameter or a global that is a list or a set, `$friends`, `$groups` or `$nearby.avatars`
 
 #### Scenario: A kept list with a method
 - **WHEN** `tp` for `request:tp` has the test `$ev.sender in $friends.quick()`
@@ -691,11 +743,23 @@ The bot SHALL write to the operator log a line starting with `handler` and the h
 - **WHEN** a handler for `im` has the test `$ev.sender not in $nearby.avatars`, the list is ready, and an object in the region sends the avatar a message
 - **THEN** the test holds, since an object is no avatar
 
+#### Scenario: A list named by a bare word
+- **WHEN** `handler tp filter add $ev.sender in trusted` is run
+- **THEN** the command is answered with an error naming `$params.trusted` and `$globals.trusted`, and the filter is unchanged
+
+#### Scenario: A global that two handlers read
+- **WHEN** the global `trusted` of the type `set<Avatar>` holds Jane Doe, and `tp` for `request:tp` and `friend` for `request:friend` each have the test `$ev.sender in $globals.trusted`
+- **THEN** the test holds for Jane Doe's teleport offer and for her friendship offer, and for neither of John Roe's
+
+#### Scenario: Held twice
+- **WHEN** the parameter `trusted` of the type `list<Avatar>` holds Jane Doe twice
+- **THEN** `$ev.sender in $params.trusted` holds for her offer, as it does where the list holds her once
+
 ### Requirement: Membership of a list of values
-When LEFT is a list of values, as `kinds` of a `request` event is, `LEFT in LIST` SHALL hold when every value of LEFT is in the list, and `LEFT not in LIST` when none of them is. The values of LEFT SHALL have the list's type. For a LEFT that holds no value both SHALL hold.
+When LEFT is a list of values, as `kinds` of a `request` event is and as a parameter or a global that is a list or a set is, `LEFT in LIST` SHALL hold when every value of LEFT is in the list, and `LEFT not in LIST` when none of them is. The values of LEFT SHALL have the list's type. For a LEFT that holds no value both SHALL hold.
 
 #### Scenario: Every permission is listed
-- **WHEN** the list `harmless` of the type `RequestKind` holds `anim` and `controls`, `scripts` for `request:script` has the test `$ev.permissions in harmless`, and a script asks for permission to trigger animations and to take controls in one request
+- **WHEN** the parameter `harmless` of the type `set<RequestKind>` holds `anim` and `controls`, `scripts` for `request:script` has the test `$ev.permissions in $params.harmless`, and a script asks for permission to trigger animations and to take controls in one request
 - **THEN** the test holds
 
 #### Scenario: One permission is not listed
@@ -703,18 +767,22 @@ When LEFT is a list of values, as `kinds` of a `request` event is, `LEFT in LIST
 - **THEN** the test does not hold
 
 #### Scenario: Not in is not the opposite
-- **WHEN** the list `dangerous` holds `attach`, and a script asks to trigger animations and to attach in one request
-- **THEN** neither `$ev.permissions in dangerous` nor `$ev.permissions not in dangerous` holds
+- **WHEN** the parameter `dangerous` holds `attach`, and a script asks to trigger animations and to attach in one request
+- **THEN** neither `$ev.permissions in $params.dangerous` nor `$ev.permissions not in $params.dangerous` holds
 
 #### Scenario: Nothing granted
-- **WHEN** RLV is off and a handler for `request:script` has the test `$ev.granted in harmless`
+- **WHEN** RLV is off and a handler for `request:script` has the test `$ev.granted in $params.harmless`
 - **THEN** the test holds for every script's request, since `granted` holds nothing
+
+#### Scenario: One variable in another
+- **WHEN** the parameter `asked` of the type `list<RequestKind>` holds `anim` and `controls`, and the global `harmless` of the type `set<RequestKind>` holds `anim`, `controls` and `camera`
+- **THEN** the test `$params.asked in $globals.harmless` holds, and no longer once `handler scripts param asked add attach` is run
 
 ### Requirement: A membership test that cannot be decided
 A membership test SHALL NOT hold, whatever its operator, when LEFT is absent, when LIST is a list the bot keeps that is not ready and is read with `quick()`, or one whose lookup has failed (see `value-lists`), or when LEFT equals no element while the list holds an avatar by name and the lookup of the name of the avatar on the left has failed (see "An avatar compared by name"). The handler SHALL NOT act on the event, and nothing SHALL be written to the operator log for it but the line of a lookup that failed.
 
 #### Scenario: No confirmed owner
-- **WHEN** `scripts` has the test `$ev.sender.person not in banned` and a script asks for permissions whose object has no owner the grid has confirmed
+- **WHEN** `scripts` has the test `$ev.sender.person not in $params.banned` and a script asks for permissions whose object has no owner the grid has confirmed
 - **THEN** the test does not hold
 
 #### Scenario: Groups not listed yet
@@ -722,7 +790,7 @@ A membership test SHALL NOT hold, whatever its operator, when LEFT is absent, wh
 - **THEN** the test does not hold, nothing is waited for, and the operator log has no line
 
 #### Scenario: A name the bot does not know
-- **WHEN** the list `banned` holds `John Roe` by name, a handler for `im` has the test `$ev.sender.person not in banned`, an object sends the avatar a message whose owner the bot knows by UUID and not by name, and the lookup of the owner's name fails
+- **WHEN** the parameter `banned` holds `John Roe` by name, a handler for `im` has the test `$ev.sender.person not in $params.banned`, an object sends the avatar a message whose owner the bot knows by UUID and not by name, and the lookup of the owner's name fails
 - **THEN** the test does not hold, and the operator log has the line of the failed lookup
 
 #### Scenario: Groups that do not come
@@ -741,7 +809,7 @@ A membership test SHALL NOT hold, whatever its operator, when LEFT is absent, wh
 - **THEN** John Roe's viewer is told that the offer was declined, and `perms waiting` does not list it
 
 #### Scenario: Every sort with one handler
-- **WHEN** the handler `all` is for `request`, has the test `$ev.sender.person in trusted` and the action `accept $ev`, and Jane Doe, who is in `trusted`, gives the avatar a notecard and then offers a teleport
+- **WHEN** the handler `all` is for `request`, has the test `$ev.sender.person in $params.trusted` and the action `accept $ev`, and Jane Doe, who is in `trusted`, gives the avatar a notecard and then offers a teleport
 - **THEN** both are accepted
 
 #### Scenario: A kind written out
@@ -856,7 +924,7 @@ When the turn of a firing for a `request` event comes and its request no longer 
 - **THEN** the test holds for no message
 
 ### Requirement: Text in lower case
-`lower()`, written after a value of the type `string`, SHALL give that text with every letter in lower case, and an absent value for an absent one. Its value SHALL be a `string`. It SHALL stand wherever a value may, in a filter test on either side, in a pause key and in a command of an action: after a field, after `quick()`, `get()` or `must()` of a lazy field, and after `$params.NAME`.
+`lower()`, written after a value of the type `string`, SHALL give that text with every letter in lower case, and an absent value for an absent one. Its value SHALL be a `string`. It SHALL stand wherever a value may, in a filter test on either side, in a pause key and in a command of an action: after a field, after `quick()`, `get()` or `must()` of a lazy field, and after `$params.NAME` and `$globals.NAME`.
 
 #### Scenario: Equal but for the capitals
 - **WHEN** a handler for `im` has the test `$ev.text.lower() == "come home"`
@@ -940,8 +1008,8 @@ Where one side of `==`, `!=`, `contains`, `starts` or `ends`, with `not` or with
 - **THEN** `enable` succeeds, the test holds for no message, and with `$params.word.lower()` on the right it holds for `HELP me`
 
 #### Scenario: A list is read as it is
-- **WHEN** the list `words` of the type `string` holds `Help`, and a handler for `im` has the test `$ev.text.lower() in words`
-- **THEN** the test does not hold for the message `help`, and holds for it after `rslbot ctl list words add help`
+- **WHEN** the parameter `words` of the type `set<string>` holds `Help`, and the handler `help` for `im` has the test `$ev.text.lower() in $params.words`
+- **THEN** the test does not hold for the message `help`, and holds for it after `rslbot ctl handler help param words add help`
 
 ### Requirement: The bot's own avatar
 `$me` SHALL be the bot's own avatar, of the type `Avatar`: its `uuid` the one the login gave, its `name` the name the bot logs in with, and its `display_name` lazy, as every avatar's is. It SHALL have `state` and `online` beside them (see "The state of the bot's own avatar" and "Whether the bot's own avatar is online"). A test, a pause key and an action SHALL read it as it is when the event arrives. It SHALL be absent until a login has succeeded, and SHALL stay known when a session ends.
@@ -1329,7 +1397,7 @@ A `pay` of an action SHALL be answered as `payments` answers the command: when t
 - **THEN** the second payment is sent when the first has been answered, and neither waits for the other's turn
 
 ### Requirement: A value among a list's values
-`LEFT contains RIGHT`, with a list of values as LEFT, SHALL hold when one of the list's values equals RIGHT, and `LEFT not contains RIGHT` when none does. RIGHT SHALL be written out and read as the type of the list's values, or be a value of that type. `starts` and `ends` SHALL NOT take a list, and a RIGHT of another type SHALL be refused by `enable`.
+`LEFT contains RIGHT`, with a list of values as LEFT, an event's or a parameter or a global that is a list or a set, SHALL hold when one of the list's values equals RIGHT, and `LEFT not contains RIGHT` when none does. RIGHT SHALL be written out and read as the type of the list's values, or be a value of that type. `starts` and `ends` SHALL NOT take a list, and a RIGHT of another type SHALL be refused by `enable`.
 
 #### Scenario: A button
 - **WHEN** a handler for `dialog:buttons` has the test `$ev.buttons contains Yes`
@@ -1359,11 +1427,15 @@ A `pay` of an action SHALL be answered as `payments` answers the command: when t
 - **WHEN** a handler for `dialog` has the test `$ev.buttons starts Yes` and is enabled
 - **THEN** `enable` is answered with an error naming `$ev.buttons` and `string`
 
+#### Scenario: A set of the handler's own on the left
+- **WHEN** `help` for `im` has the parameter `words` of the type `set<string>`, which holds `help` and `hello`, and the test `$params.words contains $ev.text`
+- **THEN** the test holds for the message `help` and not for `hi`, as `$ev.text in $params.words` does
+
 ### Requirement: Answering a dialog
 `dialog answer DIALOG LABEL [INDEX]` in an action SHALL answer the dialog DIALOG stands for as the `dialog answer` command of `script-dialogs` does for the dialog of that number, with what "Whose commands an action's are" says. DIALOG SHALL be a value of the type `Dialog` (see `bot-events`, "The dialog as a value"). A written word in its place and any other number of arguments SHALL be answered with an error when the action is set.
 
 #### Scenario: A seat that asks
-- **WHEN** the list `trusted` of the type `Avatar` holds Jane Doe, the handler `seat` for `dialog:buttons` has the tests `$ev.object.owner in trusted` and `$ev.buttons contains Yes` and the action `dialog answer $ev Yes`, and a bench of Jane Doe sends the avatar a menu with `Yes` and `No`
+- **WHEN** the parameter `trusted` of the type `set<Avatar>` holds Jane Doe, the handler `seat` for `dialog:buttons` has the tests `$ev.object.owner in $params.trusted` and `$ev.buttons contains Yes` and the action `dialog answer $ev Yes`, and a bench of Jane Doe sends the avatar a menu with `Yes` and `No`
 - **THEN** the simulator is sent an answer with the bench, the menu's channel, the place 0 and the label `Yes`, and the dialog is closed as answered with `Yes`
 
 #### Scenario: A number written out
@@ -1409,7 +1481,7 @@ LABEL SHALL be one word, written out or a `$` value of the type `string`, and IN
 `dialog ignore DIALOG` in an action SHALL close the dialog DIALOG stands for as ignored, as the `dialog ignore` command of `script-dialogs` does, and SHALL send nothing. DIALOG SHALL be a value of the type `Dialog`, and a written word in its place or any further argument SHALL be answered with an error when the action is set.
 
 #### Scenario: Menus of strangers
-- **WHEN** the handler `strangers` for `dialog` has the test `$ev.object.owner not in trusted` and the action `dialog ignore $ev`, and an object of John Roe, who is not in `trusted`, sends the avatar a menu
+- **WHEN** the handler `strangers` for `dialog` has the test `$ev.object.owner not in $params.trusted` and the action `dialog ignore $ev`, and an object of John Roe, who is not in `trusted`, sends the avatar a menu
 - **THEN** nothing is sent, `dialog list` does not list the menu, and `dialog list all` lists it as `ignored`
 
 #### Scenario: Not held back by RLV
@@ -1439,7 +1511,7 @@ When the turn of a firing for a `dialog` event comes and its dialog no longer wa
 `tp`, `sit`, `stand` and `home` in an action SHALL be carried out as the commands of those names in `avatar-commands` are, with what "Whose commands an action's are" says, and SHALL be answered as those are: `tp` when the avatar has arrived or the teleport has failed, and `sit` on an object when the simulator has confirmed or refused the sit. `stand` and `home` SHALL take no argument, and one written with an argument SHALL be answered with an error when the action is set.
 
 #### Scenario: Come when called
-- **WHEN** the list `trusted` holds Jane Doe, the handler `club` for `im:avatar` has the tests `$ev.sender in trusted` and `$ev.text == "go club"` and the commands `tp 128 128 25 Club` and `im $ev.sender "I am there"`, and Jane Doe sends the avatar `go club`
+- **WHEN** the parameter `trusted` holds Jane Doe, the handler `club` for `im:avatar` has the tests `$ev.sender in $params.trusted` and `$ev.text == "go club"` and the commands `tp 128 128 25 Club` and `im $ev.sender "I am there"`, and Jane Doe sends the avatar `go club`
 - **THEN** the avatar is teleported to 128, 128, 25 in `Club`, and Jane Doe receives `I am there` after it has arrived and not before
 
 #### Scenario: A teleport that fails
@@ -1447,7 +1519,7 @@ When the turn of a firing for a `dialog` event comes and its dialog no longer wa
 - **THEN** the `tp` is refused saying that the region was not found, no instant message goes out, the action has failed, and the operator log names `club` and the reason
 
 #### Scenario: Back to its place
-- **WHEN** the handler `back` for `im:avatar` has the tests `$ev.sender in trusted` and `$ev.text == "go home"` and the action `home`, and Jane Doe sends the avatar `go home`
+- **WHEN** the handler `back` for `im:avatar` has the tests `$ev.sender in $params.trusted` and `$ev.text == "go home"` and the action `home`, and Jane Doe sends the avatar `go home`
 - **THEN** the bot holds its last placement again and takes the avatar there
 
 #### Scenario: Stand up
@@ -1561,7 +1633,7 @@ When the turn of a firing for a `dialog` event comes and its dialog no longer wa
 - **THEN** the avatar sits on the sofa
 
 #### Scenario: The object that asked
-- **WHEN** the handler `seat` for `im:object` has the tests `$ev.sender.owner in trusted` and `$ev.text == "sit on me"` and the action `sit $ev.sender`, and a bench of Jane Doe sends the avatar that instant message
+- **WHEN** the handler `seat` for `im:object` has the tests `$ev.sender.owner in $params.trusted` and `$ev.text == "sit on me"` and the action `sit $ev.sender`, and a bench of Jane Doe sends the avatar that instant message
 - **THEN** the avatar sits on the bench
 
 #### Scenario: On the ground
@@ -1639,15 +1711,15 @@ While a `tp`, a `tplm` or a `sit` of an action, or its `accept` of a teleport of
 An expression SHALL be tests joined with `and` and `or`, with `(` and `)` around a part of it and `not` before a test or a bracket (see "Not in an expression"), each a word of its own. `&&` SHALL be read as `and` and `||` as `or`, and `and` SHALL bind before `or`. A test in an expression SHALL be written as one that `filter add` takes. An expression that does not read so SHALL be answered with an error when it is added, naming the word it stopped at, and SHALL change nothing.
 
 #### Scenario: This object or its owner
-- **WHEN** `handler scripts filter expression $ev.sender in balls or $ev.sender.person in trusted` is run
+- **WHEN** `handler scripts filter expression $ev.sender in $params.balls or $ev.sender.person in $params.trusted` is run
 - **THEN** the filter has one entry, which holds for a request from an object in `balls` and for one from an object whose owner is in `trusted`
 
 #### Scenario: And before or
-- **WHEN** the expression is `$ev.fee == 0 and $ev.sender in trusted or $ev.group in clubs`
-- **THEN** it holds for an invitation into a group in `clubs` that costs L$250, and with brackets around `$ev.sender in trusted or $ev.group in clubs` it does not
+- **WHEN** the expression is `$ev.fee == 0 and $ev.sender in $params.trusted or $ev.group in $params.clubs`
+- **THEN** it holds for an invitation into a group in `clubs` that costs L$250, and with brackets around `$ev.sender in $params.trusted or $ev.group in $params.clubs` it does not
 
 #### Scenario: The other spelling
-- **WHEN** `handler scripts filter expression $ev.sender in balls || $ev.sender.person in trusted` is run
+- **WHEN** `handler scripts filter expression $ev.sender in $params.balls || $ev.sender.person in $params.trusted` is run
 - **THEN** the entry is the one the words `or` would give
 
 #### Scenario: A word that is a value
@@ -1655,15 +1727,15 @@ An expression SHALL be tests joined with `and` and `or`, with `(` and `)` around
 - **THEN** it holds for the message `or` and for the message `and`, since the word after an operator is the test's right side
 
 #### Scenario: A bracket that is not closed
-- **WHEN** `handler scripts filter expression ( $ev.sender in balls or $ev.sender.person in trusted` is run
+- **WHEN** `handler scripts filter expression ( $ev.sender in $params.balls or $ev.sender.person in $params.trusted` is run
 - **THEN** the command is answered with an error saying that a `)` is missing, and the filter is unchanged
 
 #### Scenario: Two tests with nothing between
-- **WHEN** `handler scripts filter expression $ev.sender in balls $ev.sender.person in trusted` is run
+- **WHEN** `handler scripts filter expression $ev.sender in $params.balls $ev.sender.person in $params.trusted` is run
 - **THEN** the command is answered with an error naming `$ev.sender.person` and saying that `and` or `or` is expected
 
 #### Scenario: A bracket inside a word
-- **WHEN** `handler scripts filter expression ($ev.sender in balls)` is run
+- **WHEN** `handler scripts filter expression ($ev.sender in $params.balls)` is run
 - **THEN** the command is answered with an error naming `($ev.sender` and saying that a bracket is a word of its own
 
 #### Scenario: Nothing in the brackets
@@ -1671,42 +1743,42 @@ An expression SHALL be tests joined with `and` and `or`, with `(` and `)` around
 - **THEN** the command is answered with an error saying that a test is expected
 
 ### Requirement: The tests of an expression
-What this capability and `value-lists` say of a handler's tests SHALL hold for the tests of its expressions: `enable` SHALL check each of them as "Enabling a handler" says, an enabled handler SHALL name the lists they name, and a `$` value in one SHALL be read as "Values in a command" says. An expression SHALL be no value: neither a pause key nor a command of an action SHALL take one.
+What this capability, `variables` and `value-lists` say of a handler's tests SHALL hold for the tests of its expressions: `enable` SHALL check each of them as "Enabling a handler" says, an enabled handler SHALL read the variables they name, and a `$` value in one SHALL be read as "Values in a command" says. An expression SHALL be no value: neither a pause key nor a command of an action SHALL take one.
 
 #### Scenario: A field the event does not have
-- **WHEN** `scripts` for `request:script` has the expression `$ev.sender in balls or $ev.price == 0` and `handler scripts enable` is run
+- **WHEN** `scripts` for `request:script` has the expression `$ev.sender in $params.balls or $ev.price == 0` and `handler scripts enable` is run
 - **THEN** the command is answered with an error naming `price`
 
 #### Scenario: A list that does not exist
-- **WHEN** the expression names the list `balls`, which was never made, and `handler scripts enable` is run
+- **WHEN** the expression names `$globals.balls`, and no global `balls` was ever made, and `handler scripts enable` is run
 - **THEN** the command is answered with an error naming `balls`
 
 #### Scenario: A list an expression names
-- **WHEN** `scripts` is enabled with an expression that names `balls`, and `list balls delete` is run
+- **WHEN** `scripts` is enabled with an expression that names `$globals.balls`, and `global balls delete` is run
 - **THEN** the command is answered with an error naming `scripts` and `handler scripts disable`
 
 ### Requirement: When an expression holds
 `A and B` SHALL hold when both parts hold, and `A or B` when at least one does. A test that does not hold for the reason "A test on an absent value" or "A membership test that cannot be decided" gives SHALL not hold in an expression either, and SHALL be not decided there (see "The three outcomes of a test"): neither it nor `not` over it holds, so that an expression holds only where it would hold whichever way that test had come out. Nothing SHALL be written to the operator log for an event an expression turns away.
 
 #### Scenario: The other branch
-- **WHEN** the expression is `$ev.sender in balls or $ev.sender.person in trusted` and an object in `balls` that a group owns asks for permissions
+- **WHEN** the expression is `$ev.sender in $params.balls or $ev.sender.person in $params.trusted` and an object in `balls` that a group owns asks for permissions
 - **THEN** the expression holds, though `$ev.sender.person` is absent
 
 #### Scenario: Absent on every branch
-- **WHEN** the expression is `$ev.sender.person in trusted or $ev.sender.person not in banned` and an object that a group owns asks for permissions
+- **WHEN** the expression is `$ev.sender.person in $params.trusted or $ev.sender.person not in $params.banned` and an object that a group owns asks for permissions
 - **THEN** the expression does not hold
 
 #### Scenario: A list the bot does not know
-- **WHEN** the expression is `$ev.group in $groups.quick() or $ev.group in clubs`, the grid has not listed the avatar's groups yet, and an invitation arrives into a group that the list `clubs` holds
+- **WHEN** the expression is `$ev.group in $groups.quick() or $ev.group in $params.clubs`, the grid has not listed the avatar's groups yet, and an invitation arrives into a group that the parameter `clubs` holds
 - **THEN** the expression holds
 
 #### Scenario: No not
-- **WHEN** the expression has no `not`, as `$ev.sender.person in banned and $ev.kind == anim` has none, and a script in an object that a group owns asks for permissions
+- **WHEN** the expression has no `not`, as `$ev.sender.person in $params.banned and $ev.kind == anim` has none, and a script in an object that a group owns asks for permissions
 - **THEN** the first test, which is not decided, is as one that does not hold: the expression does not hold, whatever the script asks for
 
 #### Scenario: Not over an absent value
-- **WHEN** the expression is `not ( $ev.sender.person in banned )` and an object that a group owns asks for permissions
-- **THEN** the expression does not hold, as the test `$ev.sender.person not in banned` does not
+- **WHEN** the expression is `not ( $ev.sender.person in $params.banned )` and an object that a group owns asks for permissions
+- **THEN** the expression does not hold, as the test `$ev.sender.person not in $params.banned` does not
 
 ### Requirement: Null tests
 `LEFT is null` SHALL hold when LEFT is absent, and `LEFT is not null` when it has a value (see `bot-events`, "Absent values"): `null` SHALL be how an absent value is written, and SHALL be written after `is` and `is not` only. LEFT SHALL be a value of any type. A list that holds nothing and a text that is empty SHALL NOT be null.
@@ -1732,7 +1804,7 @@ What this capability and `value-lists` say of a handler's tests SHALL hold for t
 - **THEN** the test holds, and for an ignored dialog, which has no `answer`, a handler for `dialog_closed` with that test does not act
 
 #### Scenario: In an expression
-- **WHEN** a handler for `request:inventory` has the expression `$ev.sender.person is null or $ev.sender.person not in banned`
+- **WHEN** a handler for `request:inventory` has the expression `$ev.sender.person is null or $ev.sender.person not in $params.banned`
 - **THEN** it holds for an offer from a group's object and for one from Jane Doe, who is not in `banned`, and not for one from John Roe, who is
 
 #### Scenario: Null after another operator
@@ -1821,7 +1893,7 @@ A test with `is` SHALL be checked by `enable` as "Enabling a handler" says of a 
 `tplm ITEM`, `requesttp AVATAR [WORD...]` and `sendtp AVATAR [WORD...]` in an action SHALL be carried out and answered as the commands of those names in `avatar-commands` are. AVATAR SHALL be one word, written out as `im` in an action takes its recipient, or a value that is an `Avatar`; the words after it, each written out or a `$` value of the type `string`, SHALL be the message, joined with single spaces. "The inventory in an action" says how ITEM is given.
 
 #### Scenario: Bring me to you
-- **WHEN** the handler `fetch` for `im:avatar` has the tests `$ev.sender in trusted` and `$ev.text == "come here"` and the action `requesttp $ev.sender`, and Jane Doe, who is in `trusted`, sends the avatar `come here`
+- **WHEN** the handler `fetch` for `im:avatar` has the tests `$ev.sender in $params.trusted` and `$ev.text == "come here"` and the action `requesttp $ev.sender`, and Jane Doe, who is in `trusted`, sends the avatar `come here`
 - **THEN** Jane Doe is asked for a teleport, and the bot follows the offer she then sends
 
 #### Scenario: Come to me
@@ -1906,7 +1978,7 @@ A test with `is` SHALL be checked by `enable` as "Enabling a handler" says of a 
 - **THEN** the first attaches the collar to the neck, and the second takes off what is on the left hand
 
 #### Scenario: What was just given
-- **WHEN** a handler for `request:inventory` has the test `$ev.sender in trusted` and the commands `accept $ev` and `try wear $ev.item`, and Jane Doe gives the avatar an object
+- **WHEN** a handler for `request:inventory` has the test `$ev.sender in $params.trusted` and the commands `accept $ev` and `try wear $ev.item`, and Jane Doe gives the avatar an object
 - **THEN** the offer is accepted and the object is attached, and for an offer that does not say which item it is the `wear` gives the firing up after the offer was accepted
 
 #### Scenario: A text is no path
@@ -1949,7 +2021,7 @@ An action SHALL use `sleep DURATION` (see `command-timing`), with DURATION writt
 
 #### Scenario: A duration as a value
 - **WHEN** `greet` has the parameter `delay` of the type `duration` with the value `10s`, and its action starts with `sleep $params.delay`
-- **THEN** `handler greet enable` succeeds, a firing sleeps ten seconds, and after `handler greet param set delay 1m` the next firing sleeps a minute
+- **THEN** `handler greet enable` succeeds, a firing sleeps ten seconds, and after `handler greet param delay set 1m` the next firing sleeps a minute
 
 #### Scenario: Not a duration
 - **WHEN** `handler greet action sleep soon` is run
@@ -2110,7 +2182,7 @@ A lazy field that is read without a method SHALL be read with `get()`: in a filt
 A filter SHALL wait for the lookups its tests need. Its entries SHALL be read in their order and the parts of an expression from left to right, and a test whose outcome cannot change whether the filter holds SHALL NOT be read, so that it makes no lookup.
 
 #### Scenario: No lookup that is not needed
-- **WHEN** a handler for `im:object` has the expression `$ev.sender in boxes or $ev.sender.person in trusted` and an object in `boxes` that does not say who owns it sends a message
+- **WHEN** a handler for `im:object` has the expression `$ev.sender in $params.boxes or $ev.sender.person in $params.trusted` and an object in `boxes` that does not say who owns it sends a message
 - **THEN** the expression holds, and the simulator is not asked who owns the object
 
 #### Scenario: An entry that already fails
@@ -2155,7 +2227,7 @@ When a lookup that `get()` or a lazy field read without a method made fails, the
 Where an `Avatar` is compared with an avatar written by name, on the right of `==` or `!=` or in a list that holds one by name, the `name` of the avatar on the left SHALL be read with `get()` when no element was equal by UUID. A list that holds avatars by UUID only SHALL make no lookup.
 
 #### Scenario: A payer by name
-- **WHEN** the list `trusted` holds `Jane Doe` by name, a handler for `money:received` has the test `$ev.party in trusted`, and Jane Doe, whose names the bot has not looked up, pays the avatar
+- **WHEN** the parameter `trusted` holds `Jane Doe` by name, a handler for `money:received` has the test `$ev.party in $params.trusted`, and Jane Doe, whose names the bot has not looked up, pays the avatar
 - **THEN** her name is looked up, and the test holds
 
 #### Scenario: Equal to a written name
@@ -2163,8 +2235,8 @@ Where an `Avatar` is compared with an avatar written by name, on the right of `=
 - **THEN** her name is looked up, and the test holds
 
 #### Scenario: A list of UUIDs
-- **WHEN** the list `trusted` holds avatars by UUID only
-- **THEN** a test `$ev.party in trusted` is decided at once, and nothing is asked of the grid
+- **WHEN** the parameter `trusted` holds avatars by UUID only
+- **THEN** a test `$ev.party in $params.trusted` is decided at once, and nothing is asked of the grid
 
 ### Requirement: Methods of a list the bot keeps
 On the right of `in` and `not in`, `$friends`, `$groups` and `$nearby.avatars` SHALL each take `quick()`, `get()` or `must()`. `quick()` SHALL read the list as it is and SHALL never wait: where the list is not ready, the test does not hold. `get()` SHALL wait for the list first where it is not ready (see `value-lists`, "The lookup behind a list the bot keeps"). `must()` SHALL do as `get()` and turn the event away where the list does not come.
@@ -2209,11 +2281,11 @@ A list the bot keeps that is written without a method SHALL be read with `get()`
 - **THEN** the test does not hold at once, `$groups` is not waited for, and the operator log has no line
 
 #### Scenario: No wait that is not needed
-- **WHEN** a handler has the expression `$ev.group in clubs or $ev.group in $groups` and an invitation into a group in `clubs` arrives before the grid has listed the avatar's groups
+- **WHEN** a handler has the expression `$ev.group in $params.clubs or $ev.group in $groups` and an invitation into a group in `clubs` arrives before the grid has listed the avatar's groups
 - **THEN** the expression holds at once, and `$groups` is not waited for
 
 ### Requirement: Whether a kept list is ready
-`$friends.ready()`, `$groups.ready()` and `$nearby.avatars.ready()` SHALL be values of the type `bool`, true exactly where the list was ready as the event arrived, and SHALL stand wherever a `bool` may, as `ready()` of a lazy field does. They SHALL never wait. On the right of `in` and `not in`, `ready()` SHALL be refused when the test is added, and so SHALL any other name before `()`, a method after the name of a list of `value-lists`, and a field after a method.
+`$friends.ready()`, `$groups.ready()` and `$nearby.avatars.ready()` SHALL be values of the type `bool`, true exactly where the list was ready as the event arrived, and SHALL stand wherever a `bool` may, as `ready()` of a lazy field does. They SHALL never wait. On the right of `in` and `not in`, `ready()` SHALL be refused when the test is added, and so SHALL any other name before `()`, a method after a parameter or a global, and a field after a method.
 
 #### Scenario: Ready or not
 - **WHEN** a handler for `request:group` has the test `$groups.ready() == false`
@@ -2232,7 +2304,7 @@ A list the bot keeps that is written without a method SHALL be read with `get()`
 - **THEN** the command is answered with an error naming `fetch` and the methods of a list the bot keeps
 
 #### Scenario: A list the operator made
-- **WHEN** `handler tp filter add $ev.sender in trusted.get()` is run
+- **WHEN** `handler tp filter add $ev.sender in $params.trusted.get()` is run
 - **THEN** the command is answered with an error saying that only `$friends`, `$groups` and `$nearby.avatars` take a method
 
 #### Scenario: Still no value
@@ -2511,7 +2583,7 @@ A handler for `avatar`, `avatar:arrived` or `avatar:left` SHALL be handed every 
 - **THEN** the bot asks the grid for her names, and says `Welcome, Ann Poe` once they have come
 
 #### Scenario: Gone
-- **WHEN** `gone` for `avatar:left` has the test `$ev.avatar in staff` and the action `im "Rig Owner" $ev.avatar.name`, and Jane Doe, who is in the list `staff`, leaves the region
+- **WHEN** `gone` for `avatar:left` has the test `$ev.avatar in $params.staff` and the action `im "Rig Owner" $ev.avatar.name`, and Jane Doe, whom the parameter `staff` holds, leaves the region
 - **THEN** Rig Owner receives `Jane Doe`
 
 #### Scenario: The family
@@ -2664,28 +2736,28 @@ The events of a handler for `timer` SHALL stay a pace apart, counted from the fi
 In an expression, `not` SHALL stand before a test or before a `(`, as a word of its own, and `!` SHALL be read as `not`. It SHALL take the one test or the one bracket after it, and so bind before `and`. `handler NAME show` SHALL give the word `not` wherever either was written. An expression in which neither a test nor a `(` follows `not` SHALL be answered with an error when it is added, and SHALL change nothing.
 
 #### Scenario: Over a bracket
-- **WHEN** `handler scripts filter expression not ( $ev.sender in balls or $ev.sender.person in trusted )` is run on the handler for `request:script`
+- **WHEN** `handler scripts filter expression not ( $ev.sender in $params.balls or $ev.sender.person in $params.trusted )` is run on the handler for `request:script`
 - **THEN** the filter has one entry, which holds for a request from an object that is not in `balls` and that John Roe owns, who is not in `trusted`, and holds neither for one from an object in `balls` nor for one from an object of Jane Doe, who is in `trusted`
 
 #### Scenario: Before a test
-- **WHEN** the expression is `not $ev.kind == anim and $ev.sender in balls`
+- **WHEN** the expression is `not $ev.kind == anim and $ev.sender in $params.balls`
 - **THEN** it holds for a request for controls from an object in `balls` and for no request for animations, since `not` takes the first test alone
 
 #### Scenario: The other spelling of not
-- **WHEN** `handler scripts filter expression ! ( $ev.sender in balls || $ev.sender.person in trusted )` is run
+- **WHEN** `handler scripts filter expression ! ( $ev.sender in $params.balls || $ev.sender.person in $params.trusted )` is run
 - **THEN** the entry is the one the word `not` would give
 
 #### Scenario: Not as it is shown
-- **WHEN** `handler scripts filter expression ! ( $ev.sender in balls || $ev.sender.person in trusted ) && ! $ev.kind == anim` was run
-- **THEN** `handler scripts show` gives the entry as `not ( $ev.sender in balls or $ev.sender.person in trusted ) and not $ev.kind == anim`, and that line is read back to the same expression
+- **WHEN** `handler scripts filter expression ! ( $ev.sender in $params.balls || $ev.sender.person in $params.trusted ) && ! $ev.kind == anim` was run
+- **THEN** `handler scripts show` gives the entry as `not ( $ev.sender in $params.balls or $ev.sender.person in $params.trusted ) and not $ev.kind == anim`, and that line is read back to the same expression
 
 #### Scenario: Twice
 - **WHEN** the expression is `not not $ev.kind == anim`
 - **THEN** it holds for a request for animations and for no other, and `show` gives both words
 
 #### Scenario: Before an operator's own not
-- **WHEN** the expression is `not $ev.sender not in balls`
-- **THEN** it is `not` over the test of four words `$ev.sender not in balls`, and holds for a request from an object in `balls`
+- **WHEN** the expression is `not $ev.sender not in $params.balls`
+- **THEN** it is `not` over the test of four words `$ev.sender not in $params.balls`, and holds for a request from an object in `balls`
 
 #### Scenario: Not as a value
 - **WHEN** a handler for `im` has the expression `$ev.text == not or $ev.text == !`
@@ -2696,44 +2768,44 @@ In an expression, `not` SHALL stand before a test or before a `(`, as a word of 
 - **THEN** the command is answered with an error saying that a test or a `(` is expected after `not`, and the filter is unchanged
 
 #### Scenario: Not inside a word
-- **WHEN** `handler scripts filter expression !( $ev.sender in balls )` or `handler scripts filter expression !$ev.kind == anim` is run
+- **WHEN** `handler scripts filter expression !( $ev.sender in $params.balls )` or `handler scripts filter expression !$ev.kind == anim` is run
 - **THEN** the command is answered with an error naming the word and saying that `!` is a word of its own
 
 ### Requirement: No not in filter add
 `handler NAME filter add` SHALL take one test and no `not` before it: `handler NAME filter add not LEFT OP RIGHT`, and the same with `!`, SHALL be answered with an error naming `filter expression`, and SHALL change nothing. The forms an operator has of its own, `not in`, `not contains`, `not starts`, `not ends` and `is not`, SHALL stay as they are, in `filter add` and in an expression.
 
 #### Scenario: Not before the test of filter add
-- **WHEN** `handler scripts filter add not $ev.sender in balls` is run
+- **WHEN** `handler scripts filter add not $ev.sender in $params.balls` is run
 - **THEN** the command is answered with an error naming `handler scripts filter expression`, and `scripts` has no new test
 
 #### Scenario: The operator's own form
-- **WHEN** `handler scripts filter add $ev.sender not in balls` is run
+- **WHEN** `handler scripts filter add $ev.sender not in $params.balls` is run
 - **THEN** the test is added as before
 
 ### Requirement: The three outcomes of a test
 A test SHALL come out in one of three ways: it holds, it does not hold, or it is not decided. It SHALL be not decided exactly where "A test on an absent value", "A membership test that cannot be decided", "An empty text on the right", "Empty tests" or "A kept list that is not known, in an empty test" says that it does not hold whatever its operator. A test with `is null` or `is not null` SHALL always be decided. An entry of a filter SHALL hold only where it comes out as holding.
 
 #### Scenario: Each of the three
-- **WHEN** the list `banned` holds John Roe, and a handler for `request:script` has the test `$ev.sender.person in banned`
-- **THEN** the test holds for a script in an object John Roe owns, does not hold for one in an object Jane Doe owns, and is not decided for one in an object that a group owns, for which `$ev.sender.person not in banned` is not decided either
+- **WHEN** the parameter `banned` holds John Roe, and a handler for `request:script` has the test `$ev.sender.person in $params.banned`
+- **THEN** the test holds for a script in an object John Roe owns, does not hold for one in an object Jane Doe owns, and is not decided for one in an object that a group owns, for which `$ev.sender.person not in $params.banned` is not decided either
 
 #### Scenario: Null is decided
 - **WHEN** the expression is `not ( $ev.sender.person is null )`
 - **THEN** it holds for a script in an object Jane Doe owns and not for one in an object that a group owns, as `$ev.sender.person is not null` does
 
 #### Scenario: Neither form holds, and both are decided
-- **WHEN** the list `dangerous` holds `attach`, and a script asks to trigger animations and to attach in one request
-- **THEN** `$ev.permissions in dangerous` and `$ev.permissions not in dangerous` both do not hold and both are decided: `not` over either holds
+- **WHEN** the parameter `dangerous` holds `attach`, and a script asks to trigger animations and to attach in one request
+- **THEN** `$ev.permissions in $params.dangerous` and `$ev.permissions not in $params.dangerous` both do not hold and both are decided: `not` over either holds
 
 ### Requirement: What not gives
 `not` over a part that holds SHALL NOT hold, and over a part that does not hold SHALL hold. Over a part that is not decided it SHALL be not decided, so that neither the part nor `not` over it lets an event through. `not` over a test on a single value SHALL therefore hold exactly where the negative form that the test's operator has of its own holds.
 
 #### Scenario: No avatar behind it
-- **WHEN** the list `banned` holds John Roe, and a handler for `request:script` has the expression `not ( $ev.sender.person in banned )`
+- **WHEN** the parameter `banned` holds John Roe, and a handler for `request:script` has the expression `not ( $ev.sender.person in $params.banned )`
 - **THEN** the expression holds for a script in an object Jane Doe owns, and holds neither for one in an object John Roe owns nor for one in an object that a group owns
 
 #### Scenario: Let through on purpose
-- **WHEN** the expression is `$ev.sender.person is null or not ( $ev.sender.person in banned )`
+- **WHEN** the expression is `$ev.sender.person is null or not ( $ev.sender.person in $params.banned )`
 - **THEN** it holds for a script in an object that a group owns and for one in an object Jane Doe owns, and not for one in an object John Roe owns
 
 #### Scenario: Not over a list the bot does not know
@@ -2753,41 +2825,41 @@ A test SHALL come out in one of three ways: it holds, it does not hold, or it is
 - **THEN** it holds for the message `hello` and not for `!help`, as the test `$ev.text not starts "!"` does
 
 #### Scenario: One of them is listed
-- **WHEN** the list `dangerous` holds `attach`, and a handler for `request:script` has the expression `not ( $ev.permissions not in dangerous )`
+- **WHEN** the parameter `dangerous` holds `attach`, and a handler for `request:script` has the expression `not ( $ev.permissions not in $params.dangerous )`
 - **THEN** it holds for a script that asks to trigger animations and to attach, and not for one that asks to trigger animations only
 
 #### Scenario: Not every one of them
-- **WHEN** the list `harmless` holds `anim` and `controls`, and a handler for `request:script` has the expression `not ( $ev.permissions in harmless )`
+- **WHEN** the parameter `harmless` holds `anim` and `controls`, and a handler for `request:script` has the expression `not ( $ev.permissions in $params.harmless )`
 - **THEN** it holds for a script that asks to trigger animations and to attach, and not for one that asks to trigger animations and to take controls
 
 ### Requirement: And and or over a part that is not decided
 `A and B` SHALL NOT hold when a part does not hold; otherwise it SHALL be not decided when a part is not decided, and SHALL hold when every part holds. `A or B` SHALL hold when a part holds; otherwise it SHALL be not decided when a part is not decided, and SHALL NOT hold when no part holds. Without a `not` above it, a part that is not decided SHALL so be as one that does not hold, as "When an expression holds" says.
 
 #### Scenario: Decided by the other part of and
-- **WHEN** the list `banned` holds John Roe, a handler for `request:script` has the expression `not ( $ev.sender.person in banned and $ev.kind == anim )`, and a script in an object that a group owns asks to take controls
+- **WHEN** the parameter `banned` holds John Roe, a handler for `request:script` has the expression `not ( $ev.sender.person in $params.banned and $ev.kind == anim )`, and a script in an object that a group owns asks to take controls
 - **THEN** the expression holds, since the second test does not hold; and for the same object asking to trigger animations it does not hold, since the first test is not decided
 
 #### Scenario: Decided by the other part of or
-- **WHEN** the expression is `not ( $ev.sender.person in banned or $ev.sender in balls )`
+- **WHEN** the expression is `not ( $ev.sender.person in $params.banned or $ev.sender in $params.balls )`
 - **THEN** it holds for a script in an object Jane Doe owns that is not in `balls`, and holds neither for one in a group's object that is in `balls`, where the `or` holds, nor for one in a group's object that is not, where the `or` is not decided
 
 ### Requirement: No part of an expression read that cannot matter
 An expression with `not` SHALL be read as "A filter that waits" says of any: from left to right, and no part SHALL be read whose outcome cannot change whether the entry holds, so that it makes no lookup. A part that follows one that is not decided SHALL be read where it can still decide the entry, as inside a `not` over an `and`.
 
 #### Scenario: Settled under not
-- **WHEN** a handler for `im:object` has the expression `not ( $ev.sender in boxes or $ev.sender.person in banned )` and an object in `boxes` that does not say who owns it sends a message
+- **WHEN** a handler for `im:object` has the expression `not ( $ev.sender in $params.boxes or $ev.sender.person in $params.banned )` and an object in `boxes` that does not say who owns it sends a message
 - **THEN** the expression does not hold at once, and the simulator is not asked who owns the object
 
 #### Scenario: Read on under not
-- **WHEN** a handler for `im:object` has the expression `not ( $ev.sender.person.quick() in banned and $ev.text == "!go" )` and an object whose owner the bot has not been told sends `hello`
+- **WHEN** a handler for `im:object` has the expression `not ( $ev.sender.person.quick() in $params.banned and $ev.text == "!go" )` and an object whose owner the bot has not been told sends `hello`
 - **THEN** the second test is read though the first is not decided, and the expression holds
 
 #### Scenario: Not read without not
-- **WHEN** a handler for `im:object` has the expression `$ev.sender.person.quick() in banned and $ev.sender.owner in $groups`, and an object whose owner the bot has not been told sends a message before the grid has listed the avatar's groups
+- **WHEN** a handler for `im:object` has the expression `$ev.sender.person.quick() in $params.banned and $ev.sender.owner in $groups`, and an object whose owner the bot has not been told sends a message before the grid has listed the avatar's groups
 - **THEN** the expression does not hold at once, and `$groups` is not waited for
 
 ### Requirement: Empty tests
-`LEFT is empty` SHALL hold when LEFT is a text of no characters or a list that holds nothing, and `LEFT is not empty` when LEFT is a text or a list that holds something. `empty` SHALL be written out, and SHALL have this meaning after `is` and `is not` only. For an absent LEFT neither SHALL hold, whatever the operator: an absent value is not empty, and is tested with `is null`.
+`LEFT is empty` SHALL hold when LEFT is a text of no characters or a list or a set that holds nothing, and `LEFT is not empty` when LEFT is a text or a list that holds something. `empty` SHALL be written out, and SHALL have this meaning after `is` and `is not` only. For an absent LEFT neither SHALL hold, whatever the operator: an absent value is not empty, and is tested with `is null`.
 
 #### Scenario: A text box
 - **WHEN** a handler for `dialog` has the test `$ev.buttons is empty`
@@ -2811,7 +2883,7 @@ An expression with `not` SHALL be read as "A filter that waits" says of any: fro
 
 #### Scenario: A parameter
 - **WHEN** `help` has the parameter `word` of the type `string` and the test `$params.word is empty`
-- **THEN** the test holds while `word` is set to the empty text, and no longer once `handler help param set word hi` is run
+- **THEN** the test holds while `word` is set to the empty text, and no longer once `handler help param word set hi` is run
 
 #### Scenario: Empty in an expression
 - **WHEN** a handler for `dialog` has the expression `$ev.buttons is empty or $ev.buttons contains OK`
@@ -2821,16 +2893,20 @@ An expression with `not` SHALL be read as "A filter that waits" says of any: fro
 - **WHEN** a handler for `dialog_closed` has the expression `not ( $ev.answer is empty )`
 - **THEN** it holds for a dialog answered with `hi`, and holds neither for a text box answered with the empty text nor for an ignored dialog
 
+#### Scenario: A set of the handler's own
+- **WHEN** `tp` has the parameter `trusted` of the type `set<Avatar>` and the test `$params.trusted is empty`
+- **THEN** the test holds while `trusted` holds nothing, and no longer once `handler tp param trusted add "Jane Doe"` is run
+
 ### Requirement: What an empty test may read
-LEFT of `is empty` and `is not empty` SHALL be a value of the type `string`, a list of values, or a list the bot keeps (see "Empty tests on a list the bot keeps"). `enable` SHALL refuse a LEFT of any other type, naming the type. After any other operator the word `empty` SHALL be the word it is, read as that operator reads its right side. `is empty` SHALL be for a filter only, as "What a test with is may read" says of `is`.
+LEFT of `is empty` and `is not empty` SHALL be a value of the type `string`, a list of values, a parameter or a global that is a list or a set among them, or a list the bot keeps (see "Empty tests on a list the bot keeps"). `enable` SHALL refuse a LEFT of any other type, naming the type. After any other operator the word `empty` SHALL be the word it is, read as that operator reads its right side. `is empty` SHALL be for a filter only, as "What a test with is may read" says of `is`.
 
 #### Scenario: Neither a text nor a list
 - **WHEN** a handler for `request:group` has the test `$ev.sender is empty` or the test `$ev.fee is empty`, and is enabled
 - **THEN** `enable` is answered with an error naming the value and its type, and saying that `is empty` asks about a text or a list
 
 #### Scenario: A parameter without a type
-- **WHEN** `help` has the parameter `word` with no type and the test `$params.word is empty`, and is enabled
-- **THEN** `enable` is answered with an error saying that `word` needs the type `string`
+- **WHEN** `help` has the test `$params.word is empty` and no parameter `word`, and is enabled
+- **THEN** `enable` is answered with an error naming `word` and `handler help param word type`
 
 #### Scenario: The word after another operator
 - **WHEN** a handler for `im` has the test `$ev.text == empty`
@@ -2842,7 +2918,11 @@ LEFT of `is empty` and `is not empty` SHALL be a value of the type `string`, a l
 
 #### Scenario: A list the operator made
 - **WHEN** `handler tp filter add trusted is empty` is run
-- **THEN** the command is answered with an error saying that `trusted` is no value
+- **THEN** the command is answered with an error saying that `trusted` is no value, and `handler tp filter add $params.trusted is empty` is taken
+
+#### Scenario: A number
+- **WHEN** `help` has the parameter `count` of the type `int` and the test `$params.count is empty`, and is enabled
+- **THEN** `enable` is answered with an error naming `int`, and saying that `is empty` asks about a text or a list
 
 ### Requirement: Empty tests on a list the bot keeps
 Before `is empty` and `is not empty`, LEFT MAY be `$friends`, `$groups` or `$nearby.avatars`, alone or with `quick()`, `get()` or `must()`. The test SHALL ask whether the list holds anything as the bot knows it when the test is read, and the methods SHALL do there what "Methods of a list the bot keeps" and "A kept list read without a method" say of a list on the right of `in`. No other operator SHALL take a list the bot keeps on its left.
@@ -2918,7 +2998,7 @@ Where a list the bot keeps is not ready and is read with `quick()`, or its looku
 - **THEN** it holds for a message that arrives at 2026-12-08 21:30:00 UTC, which is 22:30 there, and not for one at 12:00:00 UTC
 
 #### Scenario: Working days
-- **WHEN** the list `workdays` of the type `Weekday` holds `mon`, `tue`, `wed`, `thu` and `fri`, and a handler for `im:avatar` has the test `$ev.time.zone(UTC).weekday in workdays`
+- **WHEN** the parameter `workdays` of the type `set<Weekday>` holds `mon`, `tue`, `wed`, `thu` and `fri`, and a handler for `im:avatar` has the test `$ev.time.zone(UTC).weekday in $params.workdays`
 - **THEN** the test holds for a message of Tuesday 2026-12-08 and not for one of Saturday 2026-12-12
 
 #### Scenario: A part as a pause key
@@ -3024,3 +3104,52 @@ An `rslbot` built without the feature `timezones` (see `workspace-crates`) SHALL
 #### Scenario: A startup script in such a build
 - **WHEN** the startup script of that build has a handler with a test on `$ev.time.zone(SLT).hour`
 - **THEN** the command is refused as any command of the script that is refused is, and the handler has no such test
+
+### Requirement: A variable as a value
+`$params.NAME` and `$globals.NAME` SHALL stand for the value of a variable that is neither a list nor a set, with the variable's type, wherever a value of that type may stand. Nothing SHALL follow the name but `lower()` after a `string`. A variable that is a list or a set SHALL be no value for a command or a pause key, and `enable` SHALL refuse it there.
+
+#### Scenario: A number two handlers share
+- **WHEN** the global `floor` of the type `amount` is L$100, and `thanks` and `big` for `money:received` each have a test on `$ev.amount` against `$globals.floor`
+- **THEN** both read L$100, and both read L$500 for the next payment after `global floor set 500`
+
+#### Scenario: An enum
+- **WHEN** `scripts` for `request:script` has the parameter `wanted` of the type `RequestKind` with the value `anim` and the test `$ev.kind == $params.wanted`
+- **THEN** the test holds for a request to trigger animations and not for one to take controls
+
+#### Scenario: A field after a variable
+- **WHEN** `handler club filter add $params.spot.x > 100` is run
+- **THEN** the command is answered with an error saying that nothing follows a parameter or a global but `lower()`
+
+#### Scenario: A set where a value is asked for
+- **WHEN** `tp` has the parameter `trusted` of the type `set<Avatar>` and the action `im $params.trusted hello`, and `handler tp enable` is run
+- **THEN** the command is answered with an error naming `set<Avatar>` and `Avatar`
+
+### Requirement: An avatar kept in a variable
+A variable of the type `Avatar` SHALL be compared as the avatar it was written as is: by its UUID, or by its name as "An avatar compared by name" says. A command that asks for an avatar SHALL be handed that UUID, or that name as it is handed a name written out. `enable` SHALL refuse it as a value of a pause key and of `pause start`, since an avatar kept by name has no UUID to tell pauses by.
+
+#### Scenario: The owner by name
+- **WHEN** `relay` for `im:avatar` has the parameter `boss` of the type `Avatar`, set with `handler relay param boss set "Jane Doe"`, the test `$ev.sender != $params.boss` and the action `im $params.boss $ev.text`
+- **THEN** John Roe's message is sent on to Jane Doe, as `im "Jane Doe"` would send it, and her own is not
+
+#### Scenario: The owner by UUID
+- **WHEN** `boss` is set to Jane Doe's UUID
+- **THEN** the test is decided with no lookup of a name, and the message goes to that UUID
+
+#### Scenario: As a pause key
+- **WHEN** `relay` has the pause key `$params.boss` and `handler relay enable` is run
+- **THEN** the command is answered with an error naming `$params.boss` and saying that an avatar kept in a variable is no pause key
+
+### Requirement: A position kept in a variable
+A variable of the type `Vector` SHALL stand where a command takes a position as one value: as POSITION of `tp` (see "The place of an action's teleport"). No test SHALL compare it, and no field SHALL be read off it.
+
+#### Scenario: A place to go
+- **WHEN** `club` has the parameter `spot` of the type `Vector`, set with `handler club param spot set 128 128 25`, and the action `tp $params.spot Club`
+- **THEN** a firing teleports the avatar to 128, 128, 25 in `Club`
+
+#### Scenario: Moved while the handler is enabled
+- **WHEN** `handler club param spot set 60 200 30` is run while `club` is enabled
+- **THEN** the next firing teleports the avatar to 60, 200, 30 in `Club`
+
+#### Scenario: A position in a test
+- **WHEN** `club` has the test `$params.spot == $me.state.position` and is enabled
+- **THEN** `enable` is answered with an error naming `Vector`
