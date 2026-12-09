@@ -1543,6 +1543,12 @@ tell you: it does not see textures. Try the faces in turn, or read them
 off in a viewer's edit window with "Select Face". (Until 2026-12-01 a
 touch said neither, which such scripts took for no click at all.)
 
+A handler touches an object by its name with
+`${nearby.objects.by_name(...)}`, and one whose UUID a variable keeps
+through the cast, `touch $params.box.into<Object>()`, which waits for
+the object where the bot has not been told of it yet (see [The objects nearby, looked
+up](#the-objects-nearby-looked-up)).
+
 An object the bot has not learned of is an error naming the distance. On
 OpenSimulator the distance makes little difference: it describes objects
 regardless. `scan` with a larger distance widens the scan until the avatar
@@ -3491,6 +3497,7 @@ $ev.amount` is refused, since an `amount` is no text. The casts there are:
 | `string` | `int`, `float`, `uuid` | The text read as a word written out of that type is read: `21`, `-0.5`; no blank, no `+` before a `float`, no `1e3` |
 | `string`, `uuid` | `Avatar` | The avatar of that name or UUID, looked up: see below |
 | `string`, `uuid` | `Group` | The group of that name or UUID, looked up: see below |
+| `string`, `uuid` | `Object` | The object nearby of that name or UUID, looked up: see below |
 
 A value that does not convert gives null: a text that is no number, an
 `int` below 0 or past 2147483647 as an `amount`, a `float` that is no
@@ -3528,7 +3535,7 @@ message that is no UUID.
   quotes: `rslbot ctl handler thanks action say Received
   '$ev.amount.into<string>()'`.
 
-**`into<Avatar>()` and `into<Group>()` are the two casts that wait.**
+**`into<Avatar>()`, `into<Group>()` and `into<Object>()` are the casts that wait.**
 `into<Avatar>()` is the lookup
 `${grid.avatars.lookup(...)}` of the value before it (see [The avatars of
 the grid](#the-avatars-of-the-grid)): a text that is a UUID is looked up
@@ -3576,8 +3583,22 @@ handler club action accept $ev
 `$ev.text.into<Group>() in $groups` holds for a message that is the name
 of one of the avatar's groups, and `$ev.text.into<Group>().quick() is not
 null` for the name of a group the bot has, without asking the grid.
-`into<Object>()` is refused by `enable`, as every cast the table does not
-have.
+
+`into<Object>()` is the lookup `${nearby.objects.lookup(...)}` of the
+value before it (see [The objects nearby, looked
+up](#the-objects-nearby-looked-up)), with the same methods after it and
+the fields of an `Object`. It stands as the object of `touch` and `sit`:
+this handler sits on the object a message names, by its name or by its
+UUID,
+
+```
+handler seat event im:avatar
+handler seat action sit $ev.text.into<Object>()
+handler seat enable
+```
+
+and `touch $params.box.into<Object>()` touches the object whose UUID the
+parameter `box` holds.
 
 #### Lazy fields
 
@@ -4535,6 +4556,105 @@ handler club: lookup of `${grid.groups.by_name("No Such Club")}` failed: the gri
 Nothing is remembered of a failure. `$grid.groups` alone, after `in`,
 with `count()` or `find()`, and a lookup without braces are refused as
 for `$grid.avatars`.
+
+#### The objects nearby, looked up
+
+`$nearby.objects` is a list (see [Lists the bot keeps](#lists-the-bot-keeps)),
+and one object of it is also looked up by itself, as an avatar of
+`$grid.avatars` is, by the same three lookups, each with one argument and
+written in braces:
+
+| Lookup | Its argument | Finds |
+|---|---|---|
+| `${nearby.objects.by_name(NAME)}` | A `string` | The nearest object of the list whose name it is |
+| `${nearby.objects.by_uuid(UUID)}` | A `uuid` | The object of that UUID the simulator has described |
+| `${nearby.objects.lookup(TEXT)}` | A `string` or a `uuid` | By UUID where the text is one, and by name otherwise |
+
+A lookup gives an `Object`, with its `uuid`, `name`, `owner`, `placement`
+and `distance`, which stands wherever one does: as the object of `touch`
+and `sit`, beside `$ev.sender`, in a pause key, and kept in a variable by
+its UUID. This handler touches the box named `Radio box`:
+
+```
+handler knob event im:avatar
+handler knob action touch ${nearby.objects.by_name("Radio box")}
+handler knob enable
+```
+
+and `im $ev.sender ${nearby.objects.by_name(Bench).owner.name}` answers
+with the name of the bench's owner. `scan(DISTANCE)` may come before the
+lookup, as before the list (see [Within a
+distance](#lists-the-bot-keeps)): `touch
+${nearby.objects.scan(96).by_name(Sign)}` looks within 96 metres, and
+raises the object scan that far where it reaches less. Without a
+`scan()`, and after `scan()` without a distance, a lookup looks as far as
+the object scan of the region reaches.
+
+**What a name matches.** A name is matched as a whole, whatever the case,
+and the blanks around it do not count: `radio box` and ` RADIO BOX ` find
+`Radio box`, and `Radio` finds neither `Radio box` nor `Radio Box 2`. It
+is looked for among the elements of `$nearby.objects`: the root prims in
+the world and what the bot's own avatar wears, its HUDs among them, and
+not what another avatar wears nor a child prim. Where two have the name,
+the nearer is found. An object's name has at most 63 bytes: a longer
+text, and an empty one, is no object's name, and its lookup fails at once
+without asking the simulator.
+
+**What a UUID reaches.** By its UUID an object is found wherever the
+simulator has described it within the distance: a root prim, a child
+prim (as the button of a door, with the distance of the door), something
+the bot's avatar wears, and something another avatar wears, with the
+placement `worn_by`. `touch ${nearby.objects.by_uuid($params.button)}`
+touches the button whose UUID the parameter `button` holds, and `im
+$ev.sender ${nearby.objects.lookup($ev.text).name}` answers a UUID with
+the name of its object.
+
+**A first read costs a little time, and less than the list's.** Where the
+bot has the object, described, within the distance and with its name,
+the lookup is answered at once. Otherwise it starts the object scan of
+the region where none runs, asks the simulator for the properties it
+lacks (by a name, those of the list; by a UUID, those of that one
+object), and is answered as soon as it has the object, without waiting
+for the rest of the list or for the name of the owner. A lookup is made
+once for an event, and the object is read as it is when the value is
+read. After a `tp` in an action the lookup is made again in the new
+region.
+
+The four methods are those of a lazy field: `quick()` gives the object
+where the bot has it and asks nothing, so `${nearby.objects.by_name("Radio
+box").quick().distance} < 10` holds only where the box was described and
+named already; `get()`, and the lookup without a method, waits for it;
+`must()` waits, and gives the firing up or turns the event away where
+it does not come; `ready()` is true where `quick()` gives it.
+
+**An object that is not found is a lookup that failed**: a name no object
+within the distance has, once the list is complete; a UUID the simulator
+has not described once the surroundings have settled; no answer within
+30 seconds; no session, a teleport while it waits, and a distance out of
+1 to 1024. The value is null and the log says so, once for an event:
+
+```
+handler near: lookup of `${nearby.objects.by_name("No such thing")}` failed: no object within 32 m is named `no such thing`
+```
+
+and with `must()` the firing is given up, or the event turned away.
+Nothing is remembered of a failure: the next event looks again.
+
+**`find()` or `by_name()`.** Both find an object by its name, and differ
+in what they wait for and how they fail:
+
+| | `${nearby.objects.find(name, NAME)}` | `${nearby.objects.by_name(NAME)}` |
+|---|---|---|
+| Waits for | The whole list: every object described and named | The object of the name alone |
+| The name | Compared letter for letter with the whole name | The whole name, whatever the case and the blanks around it |
+| Two of the name | The nearest | The nearest of those named when it is answered: the further, where the simulator named it first |
+| Nothing found | Null, without a line in the log | A failed lookup, with its line |
+| By UUID | `find(uuid, ...)`, among the list | `by_uuid()`, a child prim and what another avatar wears too |
+
+A handler that expects to find nothing reads with `find()` or with
+`quick()`, which write no line. `$nearby.objects.by_name(Bench)` without
+braces, a lookup of `$nearby.avatars`, and a lookup after a method of the
+list are refused.
 
 #### One of a list's values
 

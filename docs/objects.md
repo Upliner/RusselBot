@@ -53,7 +53,9 @@ and an experience of an event by its UUID (see "Lists"). The change
 avatars, with its three lookups, and `into<Avatar>()`, a cast that waits;
 `add-group-directory` has built `$grid.groups`, the grid's directory of
 groups, in the same form, and `into<Group>()`, the second cast that waits
-(see "`$grid`").
+(see "`$grid`"). The change `add-object-lookups` has built the same
+three lookups after `$nearby.objects` and its `scan()`, and
+`into<Object>()`, the third cast that waits (see "`$nearby`").
 Everything else here is design, for later changes.
 
 Built:
@@ -187,18 +189,21 @@ Built:
 - `$grid.groups` and the same three lookups, each a `Group` read as a
   lazy field is, and `into<Group>()` of a `string` or a `uuid`, the
   lookup `lookup()` of the groups (`add-group-directory`; see "`$grid`").
+- The same three lookups after `$nearby.objects` and its `scan()`, each
+  an `Object` read as a lazy field is, and `into<Object>()` of a
+  `string` or a `uuid`, the lookup `lookup()` of the objects nearby
+  (`add-object-lookups`; see "`$nearby`").
 
 Not built: `channel`, `time` and `Location` as the type of a variable;
 a field after a variable; a `float` as an argument of a command (as text
 it is `into<string>()`); a `list<T>` or a `set<T>` as an argument of a
-command; the other enums; a cast into an `Object` or an `Experience`
-(`into<Object>()`, `into<Experience>()`), a `time` and a `Location` as
+command; the other enums; a cast into an `Experience`
+(`into<Experience>()`), a `time` and a `Location` as
 text, `into()` with its type left out, and a cast after a word written
 out; `$nearby` as a root, `$nearby.objects` and `$nearby.avatars` as a
 value; `state` and `online` of an
 `Avatar` other than `$me`, an element of `$nearby.avatars` among them;
-`by_name()`, `by_uuid()` and `lookup()` after `$nearby.objects`, what
-other avatars wear as its elements, and `placement` and `distance`
+what other avatars wear as elements of `$nearby.objects`, and `placement` and `distance`
 filled as an event is made (see "`$nearby`"); a `Location` as an
 argument of a command but the place of a `tp`, and a `Location` written
 out; the held placement as a type; a `Dialog` written
@@ -605,9 +610,11 @@ makes the lookup `${grid.avatars.lookup(...)}` of it, whose argument is
 the value before the cast, with the method and the steps after it (see
 "`$grid`"). `show` writes it back as a cast. Built by
 `add-group-directory`: `string` and `uuid` into `Group`, the second cast
-that waits, read likewise as `${grid.groups.lookup(...)}`. What is still
-to come: a cast into an `Object` or an `Experience` (`into<Object>()`,
-`into<Experience>()`), each a lookup of its own, a `time`, a `Location`
+that waits, read likewise as `${grid.groups.lookup(...)}`. Built by
+`add-object-lookups`: `string` and `uuid` into `Object`, the third, read
+as `${nearby.objects.lookup(...)}` with the object scan's own distance
+(`Scan::Region`). What is still to come: a cast into an `Experience`
+(`into<Experience>()`), a lookup of its own, a `time`, a `Location`
 and a `Vector` as text, `string` into `bool`, `duration`, `amount` or an
 enum, and `into()` with its type left out.
 
@@ -913,10 +920,66 @@ bot does not know, and one out of range a lookup that fails at once. RLV's
 `camdrawmax` cuts the list, and an owner that `shownames` hides is left
 out of an element, the bot's own avatar and a group never.
 
-Not built yet, and the next change: `by_name()`, `by_uuid()` and
-`lookup()` after `$nearby.objects`, and `into<Object>()`. Open: what other
-avatars wear, as a list of its own or a switch of `scan()`; `placement`
-and `distance` filled as an event is made.
+Built by `add-object-lookups`: `$nearby.objects`, and its `scan()`, is
+followed by the three lookups of `$grid`, each with one argument and
+written in braces, and each an `Object` read as a lazy field is, with
+`quick()`, `get()`, `must()` and `ready()`; `into<Object>()` of a
+`string` or a `uuid` is `lookup()` of the value before it. `by_name()`
+takes an object's name (`events::ObjectName`, a third inline name: the
+text without the blanks around it and in lower case, none where it is
+empty or longer than 63 bytes); `by_uuid()` a UUID; `lookup()` either.
+A lookup after a method of the list, as `$nearby.objects.quick()`, and a
+lookup of `$nearby.avatars` are refused.
+
+- **By a name among the list, by a UUID among everything described.** A
+  name is looked for among the elements of `$nearby.objects`, the
+  nearest first, then the lowest UUID: the bot has names for those only,
+  since it asks for the properties of the list and of nothing else. A
+  UUID names one prim, whose properties the bot can ask for alone, so it
+  finds whatever the simulator has described under that UUID: a child
+  prim, with the distance of its root, and what another avatar wears,
+  with the placement `worn_by`. That is what `touch` with the UUID
+  written out reaches, and a button of a linkset is what a kept UUID
+  most often is. The price: `${nearby.objects.by_uuid(X)}` may give an
+  object that `in $nearby.objects` does not hold. Not taken: a UUID
+  among the list only, the tidier rule, which would leave `touch
+  $params.button.into<Object>()` failing for the commonest case.
+- **A name is compared whole, whatever its case**, as a group's is, the
+  rule a name typed into a message needs; `find(name, ...)` stays the
+  comparison letter for letter. Of several objects of one name the
+  nearest is taken: an object's name is often shared, and failing there,
+  as a group's lookup does, would make it useless for a row of chairs.
+- **Answered as soon as the bot has the object.** The lookups
+  (`Lookup::ObjectNamed` and `Lookup::ObjectOf`, each with its `Reach`)
+  are looked at where the lists are (`Bot::settle_objects`): at once,
+  and then every `SCAN_POLL`. They start the scan and raise its distance
+  as a lookup of the list does (`reach_for_list`), and ask for the
+  properties the list within the reach lacks, by a name, or for those of
+  the one prim, by a UUID. A lookup by a name fails once its list is
+  complete without the name, and one by a UUID once the surroundings
+  have settled without the prim; both have the list's 30 seconds, since
+  both may wait for a scan just started, and fail with the stay. Not
+  taken: waiting for the whole list, as `find()` does, which in a slow
+  region answers after up to 30 seconds where the one object wanted is
+  named within the first. The price is that of two objects of one name
+  the lookup may give the further one where its properties came first;
+  `find()` waits and gives the nearest. A lookup that runs to its end
+  does not make the list ready.
+- **Answered without a value.** Both are answered with `Found::Here`,
+  which carries no object; the reader takes it from the `View`
+  (`View::object_named` and `View::object_of`), as far as the bot has
+  it: described, within the reach and RLV's vision limit, and with its
+  properties. An answer the table kept would be given to the next event
+  though the object had moved or gone; read from the `View`, the
+  distance is that of the moment. Where the `View` gives none for an
+  event that keeps the lookup as found, as after a `tp` in the action,
+  the event drops it and asks once more. Not taken: `Lookup::Object(uuid)`
+  for `by_uuid()`, which asks no properties, has no reach and fails
+  after 5 seconds, as the object of an event needs it.
+
+Open: what other avatars wear, as a list of its own or a switch of
+`scan()`, and so by a name; `placement` and `distance` filled as an
+event is made.
 
 The events `avatar:arrived` and `avatar:left` (`add-avatar-arrival-events`)
 are read off this list: an avatar has arrived when the list has come to
@@ -1384,13 +1447,15 @@ a `time` as the type of a variable, a counter for each avatar, and
 variables that are saved wait. The casts that need no lookup are built
 (`add-value-expressions`), and so are `into<Avatar>()` and
 `into<Group>()`, lookups of the grid's directory (`add-avatar-directory`,
-`add-group-directory`), with `$grid.groups`; `into<Object>()`,
-`into<Experience>()`, a `time` and a `Location` as text, and `into()`
+`add-group-directory`), with `$grid.groups`, and `into<Object>()`, a
+lookup of the objects nearby (`add-object-lookups`); `into<Experience>()`,
+a `time` and a `Location` as text, and `into()`
 with its type left out wait, and so do a search of the directory that
 gives a list, whether Second Life answers the search for groups as
 OpenSim does, and, for the lazy values, a configured time limit (the
-list of the objects nearby has 30 seconds, `add-nearby-objects`, and
-every other lookup 5), a lazy parameter, a list
+list of the objects nearby and the lookups of one of them have 30
+seconds, `add-nearby-objects` and `add-object-lookups`, and every other
+lookup 5), a lazy parameter, a list
 the bot keeps as a value of its own, the friends that are online as a
 list, and asking the grid for the avatar's groups again where the list
 did not come. The count of a list the bot keeps, its elements and the
@@ -1399,9 +1464,10 @@ searches `find()` and `find_quick()` are built
 search of a list inside a record and of a variable, `filter()` that
 gives every element that matches, an element by its place, a search
 that turns the event away where it finds nothing, and a kept list as an
-argument of a command. `$nearby.objects` is built (`add-nearby-objects`);
-`by_name()`, `by_uuid()` and `lookup()` after it, what other avatars wear
-as a list of its own or a switch of `scan()`, and `placement` and
+argument of a command. `$nearby.objects` is built (`add-nearby-objects`),
+and so are `by_name()`, `by_uuid()` and `lookup()` after it
+(`add-object-lookups`); what other avatars wear as a list of its own or
+a switch of `scan()`, and `placement` and
 `distance` filled as an event is made wait. `is empty` on
 a variable is
 built (`replace-lists-with-variables`). A zone as a value, a `time` and a

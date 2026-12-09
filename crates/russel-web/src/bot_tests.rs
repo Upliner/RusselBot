@@ -462,6 +462,34 @@ fn a_lookup_of_a_group_and_a_cast_are_shown_as_written_by_the_console_and_the_so
     assert_eq!(shown, by_socket(&mut twin, "handler\tclub\tshow"));
 }
 
+#[test]
+fn a_lookup_of_an_object_and_a_cast_are_shown_as_written_by_the_console_and_the_socket() {
+    let mut rig = Rig::new(true);
+    let mut twin = bot_with(full(), russel_handlers::all(&full()));
+    assert_eq!(
+        rig.console("handler radio event im:avatar"),
+        by_socket(&mut twin, "handler\tradio\tevent\tim:avatar")
+    );
+    // `rslbot ctl handler radio action touch '${nearby.objects.scan( "64" ).by_name( "Radio box" )}'`
+    let ctl = by_socket(
+        &mut twin,
+        "handler\tradio\taction\ttouch\t${nearby.objects.scan( \"64\" ).by_name( \"Radio box\" )}",
+    );
+    assert!(ctl.starts_with("ok\t"), "{ctl}");
+    assert_eq!(
+        rig.console("handler radio action touch ${nearby.objects.scan( \"64\" ).by_name( \"Radio box\" )}"),
+        ctl
+    );
+    // `rslbot ctl handler radio filter add '$ev.text.into<Object>()' is not null`
+    let ctl = by_socket(&mut twin, "handler\tradio\tfilter\tadd\t$ev.text.into<Object>()\tis\tnot\tnull");
+    assert!(ctl.starts_with("ok\t"), "{ctl}");
+    assert_eq!(rig.console("handler radio filter add $ev.text.into<Object>() is not null"), ctl);
+    let shown = rig.console("handler radio show");
+    assert!(shown.contains("touch ${nearby.objects.scan(64).by_name(\"Radio box\")}"), "{shown}");
+    assert!(shown.contains("\\n  1. $ev.text.into<Object>() is not null\\n"), "{shown}");
+    assert_eq!(shown, by_socket(&mut twin, "handler\tradio\tshow"));
+}
+
 /// Gives `bot` a web interface, on a port of its own.
 fn with_web(mut bot: Bot) -> Bot {
     let config = WebConfig {

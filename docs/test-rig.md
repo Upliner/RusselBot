@@ -4619,3 +4619,66 @@ region that does not settle within 30 seconds, which
 of `bot_tests/objects.rs` shows with `@camdrawmax:10=n`. The three `Radio
 box` were deleted on the console at the end of the first run (`delete
 object id`), and the simulator was stopped after each run.
+
+## The objects nearby, looked up
+
+Run on 2026-12-09 after one object nearby could be looked up
+(`add-object-lookups`): `by_name()` read with `quick()` and waited for,
+the further of two boxes by its UUID through `into<Object>()`, a box
+touched by its name, a child prim touched by its UUID, and a name that
+is not there, with `must()` and without. The debug build was used on a
+simulator started fresh on a pipe. Port 9000 was taken by another
+program on the host, so the simulator listened on 9100 for this run
+(`http_listener_port` and `PublicPort` in the rig's own `OpenSim.ini`,
+put back after it) and the helpers were run from copies whose `LOGIN`
+named 9100; the regions' UDP ports were left as they are.
+`rezprim.py name="Radio box" touch` rezzed two boxes in `Target`,
+`east=7` and `east=20` (3.5 and 16.1 metres from the bot, as `scan`
+printed), and `rezprim.py name=Door child=Handle childtouch east=10` a
+door of two prims, 6.3 metres away, whose child `Handle` says
+`Touched.`. `Rig Owner` was the second avatar through `listen.py 8 im=2
+text=TEXT`, one run for each message; the answers are the helper's
+`autoresponse` lines. `ctl` is `rslbot ctl` on the run's own socket. The
+config is `login_url`, `user`, `password`, `region = "Target"`,
+`position = [128.0, 128.0, 25.0]` and `socket = true`, without
+`scan_distance`, and a startup script that makes, each for `im:avatar`:
+`quick` with the tests `$ev.text == quick` and
+`${nearby.objects.by_name("radio box").quick()} is not null` and the
+action `im $ev.sender known`; `far` with the test `$ev.text == far` and
+the action `im $ev.sender ${nearby.objects.by_name("radio
+box").distance.into<string>()}`; `touch` with the test `$ev.text ==
+touch` and the action `touch ${nearby.objects.by_name("Radio box")}`;
+`who` with the parameter `box` of the type `uuid`, set to the UUID of the
+further box, the test `$ev.text == who` and the action `im $ev.sender
+$params.box.into<Object>().distance.into<string>()`; `none` with the test
+`$ev.text == none` and the action `im $ev.sender ${nearby.objects.by_name("No
+such thing").must().name}`; and `part` with the test
+`$ev.text.into<uuid>() is not null` and the action `touch
+$ev.text.into<Object>()`. Times are UTC.
+
+| # | Inject | Expected | Result (2026-12-09, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 1027 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`; `openspec validate add-object-lookups --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 3782 tests in the default build (3731 before the change, and 51 new: 20 in `bot.rs`, 3 in `events.rs`, 2 in `lookups.rs`, 19 in `scripted/tests/objects.rs`, 5 in `bot_tests/objects.rs`, and one each beside the gateway's and the console's own tests of a control line); 108 in `russel-bot` without the modules; no warning of `clippy`; the change is valid |
+| 1028 | The bot started with the startup script above | Every line carried out before the login | Pass: the 27 lines answered at 18:46:03, before `logging in as Sit Bot`; `connected, in region "Target"` in the same second, and no line of an object scan |
+| 1029 | `quick` | Nothing sent, and no scan started | Pass: at 18:46:12 the message and no other line, no `handler quick: acting` and no `scanning for objects` |
+| 1030 | `far` | The scan started, and the distance `scan` prints for one of the two boxes | Pass: `handler far: acting on im:avatar` and `scanning for objects within 32 m` at 18:46:25, the answer `3.4975429` at 18:46:26, a second later and before the surroundings had settled; `ctl scan` printed `3.5` for that box, `01106a57-...`, and `16.1` for the other, `4f8b194f-...` |
+| 1031 | `quick` again | `known` at once | Pass: `known` at 18:46:51, the second of the message, with no line of a scan |
+| 1032 | `touch` | A box touched | Pass: at 18:47:01 `control: touched 01106a57-2026-4d41-ba55-7529d96da545`, the nearer box, and its `Touched.`, which the helper printed as `chat 1 Radio box: Touched.` |
+| 1033 | `who` | The distance `scan` prints for the further box | Pass: `16.100708` at 18:47:14, the second of the message |
+| 1034 | `none` | Nothing sent, and the firing given up | Pass: at 18:47:29 ``handler none: gave up on im:avatar: `${nearby.objects.by_name("No such thing").must().name}` is absent``, in the second of the message, the list being known. As `event-handlers` says of `must()` on every lazy value, that line has neither the name looked for nor the metres; the line of row 1035 has both |
+| 1035 | `ctl handler miss` for `im:avatar` with the test `$ev.text == miss` and the action `im $ev.sender ${nearby.objects.by_name("No such thing").name}`, enabled; `miss` | Nothing sent, and the line of a failed lookup with the name and the metres | Pass: at 18:48:03 ``handler miss: lookup of `${nearby.objects.by_name("No such thing").name}` failed: no object within 32 m is named `no such thing` ``, then the firing given up as its value is absent |
+| 1036 | The UUID of `Handle`, the door's child prim | The handle touched, by its UUID | Pass: at 18:47:43 `handler part: acting on im:avatar`, `control: touched 1e35602c-1873-4f63-91c1-5d4819a4facb` and `Handle`'s `Touched.` |
+| 1037 | `ctl handler touch show`; `ctl handler who show` | The lookup in braces; the cast without | Pass: `touch ${nearby.objects.by_name("Radio box")}` and `im $ev.sender $params.box.into<Object>().distance.into<string>()` |
+
+Not covered on this rig: what another avatar wears looked up by its
+UUID, not tried in this run, which `the_object_of_a_uuid_as_the_bot_has_it`
+of `bot.rs` shows with `worn_by`; two objects of one name named in the
+wrong order, which the simulator does not do on demand and
+`before_the_list_is_complete_the_nearest_named` of `bot.rs` shows; a
+region that does not finish within 30 seconds, which
+`a_simulator_that_does_not_finish_fails_a_lookup_by_a_name` of `bot.rs`
+shows; and the vision limit of RLV, which
+`the_vision_limit_hides_an_object_from_a_lookup` of
+`bot_tests/objects.rs` shows with `@camdrawmax:10=n`. The three objects
+were deleted on the console at the end of the run (`delete object id`),
+and the simulator was stopped.

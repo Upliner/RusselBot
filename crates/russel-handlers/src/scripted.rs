@@ -137,8 +137,9 @@ enum Word {
     /// records is carried by an event yet, and a variable's elements are
     /// no records.
     Find { base: Box<Word>, search: Box<Search> },
-    /// A lookup of `$grid.avatars` or `$grid.groups`, or `into<Avatar>()`
-    /// or `into<Group>()` after a value.
+    /// A lookup of `$grid.avatars`, `$grid.groups` or `$nearby.objects`,
+    /// or `into<Avatar>()`, `into<Group>()` or `into<Object>()` after a
+    /// value.
     Grid(Box<GridRoot>),
 }
 
@@ -202,6 +203,18 @@ impl ListRoot {
         }
         if steps.iter().any(|step| is_scan(step)) {
             return Err(format!("`{shown}`: {SCAN_PLACE}"));
+        }
+        // A lookup straight after `$nearby.objects` or its `scan()` is
+        // `GridRoot::read_nearby`'s; anywhere else after a list it is
+        // refused.
+        if let Some(step) = steps.iter().find(|step| is_lookup(step)) {
+            return Err(match list {
+                Listed::Objects(_) => format!("`{shown}`: {LOOKUP_PLACE}"),
+                _ => {
+                    let name = step.split('(').next().unwrap_or(step);
+                    format!("`{shown}`: `{name}()` follows {LOOKUP_ROOTS} and no other value")
+                }
+            });
         }
         let kept = |method: Option<ListMethod>, of: Of| ListRoot {
             list: list.clone(),
@@ -442,7 +455,7 @@ impl fmt::Display for ListRoot {
 fn no_value(text: &str) -> String {
     format!(
         "`{text}` is no value: a value is `$ev`, `$ev.FIELD`, `$params.PARAM`, `$globals.NAME`, `$parent.params.PARAM`, \
-         `$me`, `$me.FIELD` or a lookup of `$grid.avatars` or `$grid.groups`, as \
+         `$me`, `$me.FIELD` or a lookup of `$grid.avatars`, `$grid.groups` or `$nearby.objects`, as \
          `${{grid.avatars.by_name(\"Jane Doe\")}}`"
     )
 }
@@ -453,22 +466,45 @@ const GRID_LOOKUPS: &str = "`$grid.avatars` and `$grid.groups` are each followed
      `by_uuid()` or `lookup()`, with one argument and in braces, as `${grid.avatars.by_name(\"Jane Doe\")}` or \
      `${grid.groups.by_name(\"Builders\")}`";
 
-/// A collection of the grid, a field of `$grid`: what its lookups look
-/// up.
+/// Where a lookup may stand, as an error says it.
+const LOOKUP_ROOTS: &str = "`$grid.avatars`, `$grid.groups` and `$nearby.objects`";
+
+/// Where a lookup of the objects nearby stands, as an error says it.
+const LOOKUP_PLACE: &str = "a lookup follows `$nearby.objects` or its `scan()`, once, as \
+     `${nearby.objects.by_name(\"Radio box\")}` or `${nearby.objects.scan(64).by_name(\"Radio box\")}`";
+
+/// A collection a value is looked up in: a field of `$grid`, or the
+/// objects nearby.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Collection {
     Avatars,
     Groups,
+    /// `$nearby.objects`, looked up within the distance of its `scan()`.
+    Objects,
 }
 
 impl Collection {
-    const ALL: [Collection; 2] = [Collection::Avatars, Collection::Groups];
+    /// The collections, as a cast names them.
+    const ALL: [Collection; 3] = [Collection::Avatars, Collection::Groups, Collection::Objects];
 
-    /// Its name as a field of `$grid`.
+    /// The fields of `$grid`.
+    const GRID: [Collection; 2] = [Collection::Avatars, Collection::Groups];
+
+    /// Its name as a field of `$grid` or of `$nearby`.
     fn field(self) -> &'static str {
         match self {
             Collection::Avatars => "avatars",
             Collection::Groups => "groups",
+            Collection::Objects => "objects",
+        }
+    }
+
+    /// The value its lookups follow.
+    fn root(self) -> &'static str {
+        match self {
+            Collection::Avatars => "$grid.avatars",
+            Collection::Groups => "$grid.groups",
+            Collection::Objects => "$nearby.objects",
         }
     }
 
@@ -477,6 +513,7 @@ impl Collection {
         match self {
             Collection::Avatars => Type::Avatar,
             Collection::Groups => Type::Group,
+            Collection::Objects => Type::Object,
         }
     }
 
@@ -485,6 +522,7 @@ impl Collection {
         match self {
             Collection::Avatars => LAZY_AVATAR,
             Collection::Groups => LAZY_GROUP,
+            Collection::Objects => LAZY_OBJECT,
         }
     }
 
@@ -493,17 +531,28 @@ impl Collection {
         match self {
             Collection::Avatars => "Jane Doe",
             Collection::Groups => "Builders",
+            Collection::Objects => "Radio box",
         }
     }
 
     /// What follows it, as an error says it.
     fn lookups(self) -> String {
-        let field = self.field();
+        let root = self.root();
+        let bare = root.strip_prefix('$').unwrap_or(root);
         format!(
-            "`$grid.{field}` is followed by one of its lookups, `by_name()`, `by_uuid()` or `lookup()`, with one \
-             argument and in braces, as `${{grid.{field}.by_name(\"{}\")}}`",
+            "`{root}` is followed by one of its lookups, `by_name()`, `by_uuid()` or `lookup()`, with one argument \
+             and in braces, as `${{{bare}.by_name(\"{}\")}}`",
             self.example()
         )
+    }
+
+    /// Why a lookup by a text that is no name fails.
+    fn no_name(self) -> &'static str {
+        match self {
+            Collection::Avatars => "the text is no avatar's name: a name is `First Last`, `first.last` or one word",
+            Collection::Groups => "the text is no group's name: a name has 1 to 35 bytes",
+            Collection::Objects => "the text is no object's name: a name has 1 to 63 bytes",
+        }
     }
 }
 
@@ -566,6 +615,9 @@ enum Whom {
     /// A group's name in lower case; the empty one for a text that is no
     /// group's name.
     GroupName(events::GroupName),
+    /// An object's name in lower case; the empty one for a text that is
+    /// no object's name.
+    ObjectName(events::ObjectName),
     Uuid(uuid::Uuid),
 }
 
@@ -575,6 +627,7 @@ impl Whom {
         match self {
             Whom::Name(name) => name.is_none(),
             Whom::GroupName(name) => name.is_none(),
+            Whom::ObjectName(name) => name.is_none(),
             Whom::Uuid(_) => false,
         }
     }
@@ -586,20 +639,26 @@ const LAZY_AVATAR: Type = Type::Lazy(&Type::Avatar);
 /// The group a lazy `Group` is.
 const LAZY_GROUP: Type = Type::Lazy(&Type::Group);
 
-/// A lookup of a collection of the grid at the root of a value: which
-/// collection, which lookup, its argument, the method it is read with and
-/// the steps after it. `into<Avatar>()` and `into<Group>()` after a value
-/// are one too, `lookup()` of that value, written as a cast.
+/// The object a lazy `Object` is.
+const LAZY_OBJECT: Type = Type::Lazy(&Type::Object);
+
+/// A lookup of a collection at the root of a value: which collection,
+/// which lookup, its argument, the method it is read with and the steps
+/// after it. `into<Avatar>()`, `into<Group>()` and `into<Object>()` after
+/// a value are one too, `lookup()` of that value, written as a cast.
 #[derive(Debug, Clone, PartialEq)]
 struct GridRoot {
     of: Collection,
+    /// The distance of the `scan()` before a lookup of the objects
+    /// nearby; `Scan::Region` for every other.
+    scan: Scan,
     lookup: GridLookup,
     arg: Arg,
     /// `quick()`, `get()`, `must()` or `ready()`; none reads as `get()`.
     method: Option<PathStep>,
     path: Vec<PathStep>,
-    /// Written as `into<Avatar>()` or `into<Group>()` after the value of
-    /// `arg`.
+    /// Written as `into<Avatar>()`, `into<Group>()` or `into<Object>()`
+    /// after the value of `arg`.
     cast: bool,
 }
 
@@ -616,6 +675,28 @@ impl GridRoot {
             rest => rest.strip_prefix('.')?,
         };
         Some(GridRoot::read_rest(shown, rest, braced))
+    }
+
+    /// Reads a value that starts with a lookup of `$nearby.objects`, with
+    /// a `scan()` before it or without, as `read` does: `None` where `text`
+    /// starts with no such lookup.
+    fn read_nearby(shown: &str, text: &str, braced: bool) -> Option<Result<Word, String>> {
+        let rest = text.strip_prefix("$nearby.objects.")?;
+        let steps = path_steps(rest);
+        let (scan, at) = match is_scan(steps[0]) {
+            true => (Some(steps[0]), 1),
+            false => (None, 0),
+        };
+        steps.get(at).filter(|step| is_lookup(step))?;
+        let scan = match scan {
+            None => Scan::Region,
+            Some(step) => match read_call(shown, step, braced) {
+                Ok(Call::Scan(scan)) => scan,
+                Ok(_) => return Some(Err(format!("`{shown}`: {SCAN_PLACE}"))),
+                Err(reason) => return Some(Err(reason)),
+            },
+        };
+        Some(GridRoot::read_lookup(shown, Collection::Objects, scan, &steps[at..], braced))
     }
 
     /// The error for `$grid`, `$grid.avatars` or `$grid.groups` where a
@@ -636,15 +717,22 @@ impl GridRoot {
 
     fn read_rest(shown: &str, rest: &str, braced: bool) -> Result<Word, String> {
         let steps = path_steps(rest);
-        let Some(of) = Collection::ALL.into_iter().find(|of| of.field() == steps[0]) else {
+        let Some(of) = Collection::GRID.into_iter().find(|of| of.field() == steps[0]) else {
             return Err(format!(
                 "`{shown}`: `$grid` has the fields `avatars` and `groups` and no other; {GRID_LOOKUPS}"
             ));
         };
-        let field = of.field();
-        let Some(call) = steps.get(1) else {
+        if steps.len() < 2 {
             return Err(GridRoot::alone(shown, Some(of)));
-        };
+        }
+        GridRoot::read_lookup(shown, of, Scan::Region, &steps[1..], braced)
+    }
+
+    /// Reads the lookup of `of` that `steps` start with, after `scan`, and
+    /// what follows it.
+    fn read_lookup(shown: &str, of: Collection, scan: Scan, steps: &[&str], braced: bool) -> Result<Word, String> {
+        let field = of.field();
+        let call = steps[0];
         let open = call.find('(');
         let name = &call[..open.unwrap_or(call.len())];
         let lookup = GridLookup::ALL.into_iter().find(|lookup| lookup.name() == name);
@@ -656,7 +744,16 @@ impl GridRoot {
             ));
         };
         let what = lookup.what();
-        let example = format!("${{grid.{field}.{name}(\"{}\")}}", of.example());
+        let root = of.root();
+        let before = match &scan {
+            Scan::Written(word, _) => format!(".scan({word})"),
+            _ => String::new(),
+        };
+        let example = format!(
+            "${{{}{before}.{name}(\"{}\")}}",
+            root.strip_prefix('$').unwrap_or(root),
+            of.example()
+        );
         if !braced {
             return Err(format!(
                 "`{shown}`: a call with arguments is written in braces, as `{example}`: `{name}()` takes one {what}"
@@ -674,7 +771,11 @@ impl GridRoot {
             ));
         }
         let arg = args.pop().expect("one argument");
-        let rest = &steps[2..];
+        let rest = &steps[1..];
+        // One lookup of the objects nearby, straight after the list.
+        if of == Collection::Objects && rest.iter().any(|step| is_lookup(step)) {
+            return Err(format!("`{shown}`: {LOOKUP_PLACE}"));
+        }
         let (method, rest) = match rest.first().and_then(|first| lazy_method(first)) {
             Some(method) => (Some(method), &rest[1..]),
             None => (None, rest),
@@ -682,6 +783,7 @@ impl GridRoot {
         let (path, search) = read_path(shown, rest, braced)?;
         let root = Word::Grid(Box::new(GridRoot {
             of,
+            scan,
             lookup,
             arg,
             method,
@@ -698,11 +800,13 @@ impl GridRoot {
     }
 
     /// The type of the value this stands for in a handler for `event`
-    /// with these variables: an `Avatar` or a `Group` read through a lazy
-    /// value, and what the steps after it give. The argument is typed
-    /// first.
+    /// with these variables: an `Avatar`, a `Group` or an `Object` read
+    /// through a lazy value, and what the steps after it give. The
+    /// distance of a `scan()` before it, an `int`, is typed first, then the
+    /// argument.
     fn ty(&self, event: &EventDef, scope: Scope) -> Result<Type, String> {
         let name = self.lookup.name();
+        Listed::Objects(self.scan.clone()).check_scan(event, scope)?;
         match &self.arg {
             Arg::Written(word) => {
                 if self.lookup == GridLookup::ByUuid {
@@ -736,6 +840,16 @@ impl GridRoot {
     /// what was found.
     fn value_in(&self, values: &Values, view: &dyn View, scope: Scope) -> Read {
         let outcome = |lookup: &Lookup| values.outcome(lookup);
+        let method = self.method.as_ref();
+        let must = method == Some(&PathStep::Must);
+        // The distance first, as the list reads it.
+        let reach = match Listed::Objects(self.scan.clone()).reached(must, values, view, scope) {
+            Ok(list) => match list.as_ref() {
+                Listed::Objects(scan) => scan.reach(),
+                _ => Reach::REGION,
+            },
+            Err(read) => return read,
+        };
         let arg = match &self.arg {
             Arg::Written(word) => Value::Text(word.clone()),
             Arg::Value(word) => match word.value_in(values, view, scope) {
@@ -746,6 +860,7 @@ impl GridRoot {
         let named = |text: &str| match self.of {
             Collection::Avatars => Whom::Name(events::AvatarName::of(text)),
             Collection::Groups => Whom::GroupName(events::GroupName::of(text)),
+            Collection::Objects => Whom::ObjectName(events::ObjectName::of(text)),
         };
         let whom = match (self.lookup, &arg) {
             (GridLookup::ByUuid | GridLookup::Either, Value::Uuid(id)) => Whom::Uuid(*id),
@@ -765,31 +880,35 @@ impl GridRoot {
             (whom, _) if whom.is_none() => None,
             (Whom::Name(name), _) => view.avatar_named(name.as_str()).map(|avatar| avatar.value()),
             (Whom::GroupName(name), _) => view.group_named(name.as_str()).map(|group| group.value()),
+            (Whom::ObjectName(name), _) => view.object_named(name, reach).map(|object| object.value()),
             (Whom::Uuid(id), Collection::Avatars) => view.avatar_of(id).map(|avatar| avatar.value()),
             (Whom::Uuid(id), Collection::Groups) => view.group_of(id).map(|group| group.value()),
+            (Whom::Uuid(id), Collection::Objects) => view.object_of(id, reach).map(|object| object.value()),
         };
-        let method = self.method.as_ref();
         if method == Some(&PathStep::Ready) {
             return Read::Value(Value::Bool(had.is_some()));
         }
-        let must = method == Some(&PathStep::Must);
+        let lookup = match (whom, self.of) {
+            (Whom::Name(name), _) => Lookup::Avatar(name),
+            (Whom::GroupName(name), _) => Lookup::GroupNamed(name),
+            (Whom::ObjectName(name), _) => Lookup::ObjectNamed(name, reach),
+            (Whom::Uuid(id), Collection::Avatars) => Lookup::Names(id),
+            (Whom::Uuid(id), Collection::Groups) => Lookup::Group(id),
+            (Whom::Uuid(id), Collection::Objects) => Lookup::ObjectOf(id, reach),
+        };
         let found = match (had, method) {
-            (Some(found), _) => found,
+            (Some(found), _) => {
+                // An object is had as it is now: the lookup may be asked
+                // again for the event, as after a teleport.
+                values.given(lookup);
+                found
+            }
             (None, Some(PathStep::Quick)) => return Read::Value(Value::Absent),
             (None, _) => {
-                let lookup = match (whom, self.of) {
-                    (Whom::Name(name), _) => Lookup::Avatar(name),
-                    (Whom::GroupName(name), _) => Lookup::GroupNamed(name),
-                    (Whom::Uuid(id), Collection::Avatars) => Lookup::Names(id),
-                    (Whom::Uuid(id), Collection::Groups) => Lookup::Group(id),
-                };
                 // A text that is no name fails here, once for the event,
                 // with its line; nothing is asked.
                 if whom.is_none() && values.outcome(&lookup).is_none() {
-                    let reason = match self.of {
-                        Collection::Avatars => "the text is no avatar's name: a name is `First Last`, `first.last` or one word",
-                        Collection::Groups => "the text is no group's name: a name has 1 to 35 bytes",
-                    };
+                    let reason = self.of.no_name();
                     let _ = values.keep(lookup, Err(reason.to_string()));
                     if !must {
                         let word = Word::Grid(Box::new(self.clone()));
@@ -799,6 +918,9 @@ impl GridRoot {
                 }
                 match (values.outcome(&lookup), whom) {
                     (None, _) => return Read::Needs { lookup, must },
+                    // The bot had the object as it answered, and has it no
+                    // more, as after a teleport: it is looked up once more.
+                    (Some(Ok(events::Found::Here)), _) if values.ask_again(lookup) => return Read::Needs { lookup, must },
                     (Some(Ok(events::Found::Avatar(avatar))), _) => avatar.value(),
                     (Some(Ok(events::Found::Group(group))), _) => group.value(),
                     (Some(Ok(events::Found::Names(names))), Whom::Uuid(id)) => Value::avatar(id, "", Some(&names)),
@@ -812,10 +934,11 @@ impl GridRoot {
     }
 
     /// The lookup written without braces: as a cast, the argument bare
-    /// with `.into<Avatar>()` or `.into<Group>()` after it; otherwise
-    /// `$grid.avatars` or `$grid.groups` with the lookup and its argument,
-    /// a word written out between double quotes and a `$` value bare. The
-    /// method and the steps after it follow.
+    /// with `.into<Avatar>()`, `.into<Group>()` or `.into<Object>()` after
+    /// it; otherwise `$grid.avatars`, `$grid.groups` or `$nearby.objects`
+    /// with its `scan()`, and the lookup and its argument, a word written
+    /// out between double quotes and a `$` value bare. The method and the
+    /// steps after it follow.
     fn write(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match (&self.arg, self.cast) {
             (Arg::Value(word), true) => {
@@ -823,7 +946,9 @@ impl GridRoot {
                 write!(f, ".into<{}>()", self.of.ty().name())?;
             }
             (arg, _) => {
-                write!(f, "$grid.{}.{}(", self.of.field(), self.lookup.name())?;
+                f.write_str(self.of.root())?;
+                self.scan.write(f)?;
+                write!(f, ".{}(", self.lookup.name())?;
                 match arg {
                     Arg::Written(word) => write!(f, "\"{}\"", word.replace('\\', "\\\\").replace('"', "\\\""))?,
                     Arg::Value(word) => word.write_bare(f)?,
@@ -946,6 +1071,14 @@ fn is_search(step: &str) -> bool {
 /// Whether a step as it is written is a `scan(...)`.
 fn is_scan(step: &str) -> bool {
     step.starts_with("scan(")
+}
+
+/// Whether a step as it is written is a lookup: `by_name(...)`,
+/// `by_uuid(...)` or `lookup(...)`.
+fn is_lookup(step: &str) -> bool {
+    GridLookup::ALL
+        .iter()
+        .any(|lookup| step.strip_prefix(lookup.name()).is_some_and(|rest| rest.starts_with('(')))
 }
 
 /// What a call of a method of the table comes to: a step of a path, a
@@ -1114,11 +1247,12 @@ impl Method {
                     )),
                 };
             }
-            // Read where `$grid` is (`GridRoot::read`).
+            // Read where `$grid` and `$nearby.objects` are (`GridRoot::read`,
+            // `GridRoot::read_nearby`).
             [Kind::Lookup] => {
                 return Err(format!(
-                    "`{shown}`: `{name}()` follows `$grid.avatars` and `$grid.groups` and no other value, as \
-                     `${{grid.avatars.{name}(\"Jane Doe\")}}` or `${{grid.groups.{name}(\"Builders\")}}`"
+                    "`{shown}`: `{name}()` follows {LOOKUP_ROOTS} and no other value, as \
+                     `${{grid.avatars.{name}(\"Jane Doe\")}}` or `${{nearby.objects.{name}(\"Radio box\")}}`"
                 ))
             }
             _ => {
@@ -1358,6 +1492,10 @@ impl Word {
         if let Some(read) = GridRoot::read(shown, text, braced) {
             return read;
         }
+        // A lookup of the objects nearby.
+        if let Some(read) = GridRoot::read_nearby(shown, text, braced) {
+            return read;
+        }
         // A list the bot keeps, with what is read of it: the list itself
         // is no value, and no command takes one.
         match ListRoot::read(shown, text, braced, false) {
@@ -1446,11 +1584,12 @@ impl Word {
         }))
     }
 
-    /// The value with each `into<Avatar>()` and `into<Group>()` in its
-    /// path made the lookup it stands for: the value before the cast
-    /// becomes the argument of `lookup()` of `$grid.avatars` or of
-    /// `$grid.groups`, written as a cast, and the method and the steps
-    /// after the cast follow that lookup.
+    /// The value with each `into<Avatar>()`, `into<Group>()` and
+    /// `into<Object>()` in its path made the lookup it stands for: the
+    /// value before the cast becomes the argument of `lookup()` of
+    /// `$grid.avatars`, `$grid.groups` or `$nearby.objects`, written as a
+    /// cast, and the method and the steps after the cast follow that
+    /// lookup.
     fn cast_lookups(self) -> Word {
         let mut word = match self {
             Word::Find { base, search } => Word::Find {
@@ -1478,6 +1617,7 @@ impl Word {
             };
             word = Word::Grid(Box::new(GridRoot {
                 of,
+                scan: Scan::Region,
                 lookup: GridLookup::Either,
                 arg: Arg::Value(word),
                 method,
@@ -1603,7 +1743,10 @@ impl Word {
             Word::Var { home: at, name: named, .. } => *at == home && named == name,
             Word::Kept(ListRoot { list, of, .. }) => list.reads(home, name) || matches!(of, Of::Find(search) if search.reads(home, name)),
             Word::Find { base, search } => base.reads(home, name) || search.reads(home, name),
-            Word::Grid(root) => matches!(&root.arg, Arg::Value(word) if word.reads(home, name)),
+            Word::Grid(root) => {
+                matches!(&root.arg, Arg::Value(word) if word.reads(home, name))
+                    || matches!(&root.scan, Scan::Value(word) if word.reads(home, name))
+            }
             _ => false,
         }
     }
@@ -2196,7 +2339,7 @@ impl Listed {
                 }
                 if text == "$grid" || text.starts_with("$grid.") {
                     let field = text.strip_prefix("$grid.").map(|rest| rest.split('.').next().unwrap_or(rest));
-                    let which = match field.and_then(|field| Collection::ALL.into_iter().find(|of| of.field() == field)) {
+                    let which = match field.and_then(|field| Collection::GRID.into_iter().find(|of| of.field() == field)) {
                         Some(of) => format!("the {} of the grid are", of.field()),
                         None => "the avatars and the groups of the grid are".to_string(),
                     };
@@ -5620,8 +5763,9 @@ impl Handlers {
                     Lookup::Names(_) | Lookup::Experience(_) | Lookup::Owner(_) => true,
                     Lookup::Group(_) | Lookup::Friends | Lookup::Groups | Lookup::Nearby => false,
                     Lookup::FriendNames | Lookup::NearbyNames | Lookup::Avatar(_) | Lookup::GroupNamed(_) => false,
-                    // Where the object is was never asked before it fired.
-                    Lookup::Objects(_) | Lookup::Object(_) => false,
+                    // Where the object is was never asked before it fired,
+                    // nor is an object nearby a field.
+                    Lookup::Objects(_) | Lookup::Object(_) | Lookup::ObjectNamed(..) | Lookup::ObjectOf(..) => false,
                 };
                 if waited {
                     let why = "the request waited for it and it did not come".to_string();

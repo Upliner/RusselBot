@@ -2,7 +2,8 @@
 //! `russel_handlers::all` on a stand-in for the simulator: the object scan
 //! a handler starts, the properties it asks for, the nearest box touched,
 //! a list within a distance, `distance` of an object that speaks, RLV's
-//! vision limit, and a teleport in the action.
+//! vision limit, and a teleport in the action; and an object nearby
+//! looked up by its name and by its UUID.
 
 use super::movement::{teleport, teleported, HERE};
 use super::{handling, jane_id, janes};
@@ -262,4 +263,142 @@ handler hop enable
     let calls = asked(&mut bot);
     assert!(calls.contains(&Call::Reach(None)), "looked up again: {calls:?}");
     assert_eq!(calls.last(), Some(&Call::Touch(bell)), "{calls:?}");
+}
+
+// An object nearby, looked up: `by_name()` and `into<Object>()`.
+
+/// A bot with RLV on and the handlers of `script` alone, on a stand-in
+/// whose simulator has described `sightings`, and whose surroundings settle
+/// 3 seconds from `now`.
+fn looking(now: Instant, script: &str, sightings: Vec<Sighting>) -> Bot {
+    let mut bot = handling(rlv_on(), script);
+    let grid = bot.grid_mut();
+    grid.sightings = sightings;
+    grid.settled_at = Some(now + session::SCAN_QUIET);
+    bot.take_handler_lines();
+    asked(&mut bot);
+    bot
+}
+
+/// `radio` touches the box named `Radio box` looked up by its name.
+const BY_NAME: &str = "\
+handler radio event im:avatar
+handler radio filter add $ev.text == radio
+handler radio action touch ${nearby.objects.by_name(\"radio box\")}
+handler radio enable
+";
+
+#[test]
+fn a_box_looked_up_by_its_name_is_touched_once_it_is_named() {
+    let now = Instant::now();
+    let mut bot = looking(now, BY_NAME, vec![seen(near_box(), 2, 4.0, None)]);
+    hear(&mut bot, janes("radio"));
+    assert_eq!(asked(&mut bot), [Call::Reach(None), Call::Properties(vec![2])]);
+    // The simulator names it; the surroundings have not settled.
+    bot.grid_mut().sightings = vec![seen(near_box(), 2, 4.0, Some("Radio box"))];
+    pass(&mut bot, now + Duration::from_secs(1));
+    assert_eq!(asked(&mut bot), [Call::Touch(near_box())], "before the surroundings have settled");
+    // A second message asks nothing, and touches at once.
+    hear(&mut bot, janes("radio"));
+    assert_eq!(asked(&mut bot), [Call::Touch(near_box())]);
+}
+
+#[test]
+fn a_child_prim_is_touched_by_its_uuid() {
+    let now = Instant::now();
+    let door = id(0xD0);
+    let handle = id(0xD1);
+    let part = Sighting {
+        child: true,
+        parent: Some(door),
+        ..seen(handle, 2, 3.0, None)
+    };
+    let script = "\
+handler part event im:avatar
+handler part action touch $ev.text.into<Object>()
+handler part enable
+";
+    let mut bot = looking(now, script, vec![seen(door, 1, 3.0, None), part.clone()]);
+    hear(&mut bot, janes(&handle.to_string()));
+    assert_eq!(asked(&mut bot), [Call::Reach(None), Call::Properties(vec![2])], "that prim's alone");
+    bot.grid_mut().sightings[1] = Sighting {
+        child: true,
+        parent: Some(door),
+        ..seen(handle, 2, 3.0, Some("Handle"))
+    };
+    pass(&mut bot, now + Duration::from_secs(1));
+    assert_eq!(asked(&mut bot), [Call::Touch(handle)]);
+}
+
+/// `sit` sits on the object of the name Jane sends, which must be there.
+const MUST: &str = "\
+handler sit event im:avatar
+handler sit action sit ${nearby.objects.by_name($ev.text).must()}
+handler sit enable
+";
+
+#[test]
+fn a_name_that_is_not_there_ends_the_firing_once_the_list_is_complete() {
+    let now = Instant::now();
+    let mut bot = looking(now, MUST, boxes(true));
+    hear(&mut bot, janes("Lamp"));
+    assert_eq!(asked(&mut bot), [Call::Reach(None)]);
+    pass(&mut bot, now + Duration::from_secs(1));
+    assert_eq!(asked(&mut bot), [], "the list is not complete yet");
+    assert_eq!(bot.take_handler_lines(), ["handler sit: acting on im:avatar"]);
+    pass(&mut bot, now + session::SCAN_QUIET);
+    let calls = asked(&mut bot);
+    assert!(!calls.iter().any(|call| matches!(call, Call::Sit(_))), "{calls:?}");
+    assert_eq!(bot.take_handler_lines(), [GAVE_UP]);
+}
+
+/// The line of a firing of `sit` given up: `must()` found nothing.
+const GAVE_UP: &str = "handler sit: gave up on im:avatar: `${nearby.objects.by_name($ev.text).must()}` is absent";
+
+#[test]
+fn the_vision_limit_hides_an_object_from_a_lookup() {
+    let now = Instant::now();
+    let mut sightings = boxes(true);
+    sightings.push(seen(id(0x1A), 4, 20.0, Some("Lamp")));
+    let mut bot = looking(now, MUST, sightings);
+    bot.grid_mut().settled_at = None;
+    says(&mut bot, &collar(), "@camdrawmax:10=n");
+    pass(&mut bot, now);
+    asked(&mut bot);
+    bot.take_handler_lines();
+    hear(&mut bot, janes("Lamp"));
+    pass(&mut bot, now + session::SCAN_QUIET);
+    let calls = asked(&mut bot);
+    assert!(!calls.iter().any(|call| matches!(call, Call::Sit(_))), "{calls:?}");
+    assert!(bot.take_handler_lines().iter().any(|line| line == GAVE_UP));
+    // The box 4 metres away is within the limit.
+    hear(&mut bot, janes("Radio box"));
+    let calls = asked(&mut bot);
+    assert!(calls.contains(&Call::Sit(near_box())), "{calls:?}");
+}
+
+#[test]
+fn an_object_is_looked_up_again_after_a_teleport_in_the_action() {
+    let now = Instant::now();
+    let hop = "\
+handler hop event im:avatar
+handler hop filter add $ev.text == hop
+handler hop filter add ${nearby.objects.by_name(Bell)} is not null
+handler hop action \"\ntp 128 128 25 Welcome\ntouch ${nearby.objects.by_name(Bell)}\n\"
+handler hop enable
+";
+    let mut sightings = boxes(true);
+    sightings.push(seen(id(0xB2), 9, 6.0, Some("Bell")));
+    let mut bot = looking(now, hop, sightings);
+    bot.grid_mut().settled_at = None;
+    hear(&mut bot, janes("hop"));
+    let calls = asked(&mut bot);
+    assert_eq!(calls.last(), Some(&teleport("Welcome", HERE)), "{calls:?}");
+    // In Welcome the simulator describes a bell of its own.
+    let bell = id(0xB1);
+    bot.grid_mut().sightings = vec![seen(bell, 1, 2.0, Some("Bell"))];
+    teleported(&mut bot, "Welcome");
+    pass(&mut bot, now + Duration::from_millis(250));
+    let calls = asked(&mut bot);
+    assert_eq!(calls.last(), Some(&Call::Touch(bell)), "looked up again: {calls:?}");
 }

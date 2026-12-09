@@ -167,7 +167,7 @@ impl Table {
 mod tests {
     use super::*;
     use crate::commands::SCAN_LIMIT;
-    use crate::events::{Described, Found, Placement, Reach};
+    use crate::events::{AvatarName, Described, Found, ObjectName, Placement, Reach};
     use std::time::Duration;
     use uuid::Uuid;
 
@@ -317,16 +317,61 @@ mod tests {
         assert_eq!(too_late(SCAN_LIMIT), "the grid did not answer within 30s");
     }
 
+    fn named_box() -> Lookup {
+        Lookup::ObjectNamed(ObjectName::of("Radio box"), Reach::REGION)
+    }
+
+    fn box_of() -> Lookup {
+        Lookup::ObjectOf(Uuid::from_bytes([0xb0; 16]), Reach::metres(64))
+    }
+
+    #[test]
+    fn a_lookup_of_an_object_nearby_is_due_after_thirty_seconds() {
+        let now = Instant::now();
+        let mut table = Table::default();
+        table.ask(named_box(), now);
+        table.ask(box_of(), now);
+        assert_eq!(table.next_deadline(), Some(now + SCAN_LIMIT));
+        // Not after 5 seconds.
+        assert!(!table.due(now + NAME_WAIT));
+        assert!(table.waits(&named_box()) && table.waits(&box_of()));
+        assert!(table.due(now + SCAN_LIMIT));
+        assert_eq!(table.outcome(&named_box()), Some(Err(too_late(SCAN_LIMIT))));
+        assert_eq!(table.outcome(&box_of()), Some(Err(too_late(SCAN_LIMIT))));
+    }
+
+    #[test]
+    fn the_lookups_of_an_object_nearby_are_failed_and_forgotten_with_the_stay() {
+        let now = Instant::now();
+        let mut table = Table::default();
+        let jane_named = Lookup::Avatar(AvatarName::of("Jane Doe"));
+        for lookup in [named_box(), box_of(), jane_named] {
+            table.ask(lookup, now);
+        }
+        table.answer(named_box(), Ok(Found::Here), now);
+        table.answer(jane_named, Ok(Found::Listed), now);
+        // The avatar leaves the region: the one under way fails, and what
+        // the other found is forgotten; the avatar's name is left alone.
+        assert!(table.fail_objects("the avatar left the region", now));
+        table.forget_objects();
+        assert_eq!(table.outcome(&box_of()), Some(Err("the avatar left the region".to_string())));
+        assert_eq!(table.outcome(&named_box()), None);
+        assert!(table.ask(named_box(), now), "asked for again");
+        assert_eq!(table.outcome(&jane_named), Some(Ok(Found::Listed)));
+        assert!(!table.ask(jane_named, now));
+    }
+
     #[test]
     fn the_lookups_of_objects_are_forgotten_and_the_names_of_avatars_are_not() {
         let now = Instant::now();
         let mut table = Table::default();
-        for lookup in [objects(), bench(), jane()] {
+        for lookup in [objects(), bench(), jane(), named_box()] {
             table.ask(lookup, now);
         }
         table.answer(objects(), Ok(Found::Listed), now);
         table.answer(bench(), described(), now);
         table.answer(jane(), named(), now);
+        table.answer(named_box(), Ok(Found::Here), now);
         let far = Lookup::Objects(Reach::metres(96));
         table.ask(far, now);
         // The avatar leaves the region: the lookup under way fails, and
@@ -337,6 +382,7 @@ mod tests {
         assert_eq!(table.outcome(&far), Some(Err("the avatar left the region".to_string())));
         assert_eq!(table.outcome(&objects()), None);
         assert_eq!(table.outcome(&bench()), None);
+        assert_eq!(table.outcome(&named_box()), None);
         assert!(table.ask(objects(), now) && table.ask(bench(), now), "asked for again");
         assert_eq!(table.outcome(&jane()), Some(named()));
         assert!(!table.ask(jane(), now));

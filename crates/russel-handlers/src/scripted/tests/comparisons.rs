@@ -344,6 +344,12 @@ impl View for Counting {
     fn near_object(&self, object: Uuid, reach: events::Reach) -> Option<bool> {
         self.sight.near_object(object, reach)
     }
+    fn object_named(&self, name: events::ObjectName, reach: events::Reach) -> Option<events::Object> {
+        self.sight.object_named(name, reach)
+    }
+    fn object_of(&self, id: Uuid, reach: events::Reach) -> Option<events::Object> {
+        self.sight.object_of(id, reach)
+    }
     fn waits(&self, request: u64) -> bool {
         self.sight.waits(request)
     }

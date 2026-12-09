@@ -106,7 +106,7 @@ fn a_name_before_parentheses_is_one_of_the_five() {
         "`$ev.sender.display_name.fetch()`: `fetch()` is no method; the methods are `quick()`, `get()`, `must()` \
          and `ready()` of a lazy field, `lower()` of a text, `count()` of a list or a set, `find()` and `find_quick()` \
          of a list the bot keeps, `scan()` of `$nearby.objects`, `by_name()`, `by_uuid()` and `lookup()` of \
-         `$grid.avatars` and `$grid.groups`, `zone(ZONE)` of a `time`, and `into<T>()` of a value"
+         `$grid.avatars`, `$grid.groups` and `$nearby.objects`, `zone(ZONE)` of a `time`, and `into<T>()` of a value"
     );
     // `lower()` is one of them, in a test, a pause key and an action.
     rig.ok("greet filter add $ev.text.lower() == hi");

@@ -572,6 +572,50 @@ fn a_lookup_of_a_group_and_a_cast_are_shown_as_written_to_the_control_contact() 
 }
 
 #[test]
+fn a_lookup_of_an_object_and_a_cast_are_shown_as_written_to_the_control_contact() {
+    let mut rig = Rig::connected(false);
+    let mut twin = bot_with(full(), russel_handlers::all(&full()));
+    rig.owner_sends(CONTROL, "handler radio event im:avatar");
+    assert_eq!(answer(&mut rig), by_ctl(&mut twin, &["handler", "radio", "event", "im:avatar"]));
+    rig.owner_sends(
+        CONTROL,
+        "handler radio action touch ${nearby.objects.scan( \"64\" ).by_name( \"Radio box\" )}",
+    );
+    let ctl = by_ctl(
+        &mut twin,
+        &[
+            "handler",
+            "radio",
+            "action",
+            "touch",
+            "${nearby.objects.scan( \"64\" ).by_name( \"Radio box\" )}",
+        ],
+    );
+    assert!(!ctl.starts_with("error"), "{ctl}");
+    assert_eq!(answer(&mut rig), ctl);
+    rig.owner_sends(CONTROL, "handler radio filter add $ev.text.into<Object>() is not null");
+    let ctl = by_ctl(
+        &mut twin,
+        &["handler", "radio", "filter", "add", "$ev.text.into<Object>()", "is", "not", "null"],
+    );
+    assert!(!ctl.starts_with("error"), "{ctl}");
+    assert_eq!(answer(&mut rig), ctl);
+    rig.owner_sends(CONTROL, "handler radio show");
+    let shown = answer(&mut rig);
+    assert!(shown.contains("touch ${nearby.objects.scan(64).by_name(\"Radio box\")}"), "{shown}");
+    assert!(shown.contains("\n  1. $ev.text.into<Object>() is not null\n"), "{shown}");
+    assert_eq!(shown, by_ctl(&mut twin, &["handler", "radio", "show"]));
+    // As it is shown, it reads again as the same action.
+    rig.owner_sends(
+        CONTROL,
+        "handler radio action touch ${nearby.objects.scan(64).by_name(\"Radio box\")}",
+    );
+    assert!(!answer(&mut rig).starts_with("error"));
+    rig.owner_sends(CONTROL, "handler radio show");
+    assert_eq!(answer(&mut rig), shown);
+}
+
+#[test]
 fn braces_that_are_not_closed_are_text_to_the_control_contact() {
     let mut rig = Rig::connected(true);
     rig.owner_sends(CONTROL, "say the price is ${5 or so");

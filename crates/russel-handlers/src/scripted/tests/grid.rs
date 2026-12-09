@@ -1058,21 +1058,21 @@ fn a_lookup_of_a_group_is_written_in_braces() {
 }
 
 #[test]
-fn a_lookup_follows_both_collections_only() {
-    // Scenario "A lookup after another value": the error names both
+fn a_lookup_follows_the_three_collections_only() {
+    // Scenario "A lookup after another value": the error names the three
     // collections.
     let mut rig = Rig::new();
     rig.ok("club event request:group");
     for word in ["${ev.group.by_name(x)}", "${grid.groups.by_name(x).lookup(y)}", "${me.by_uuid(x)}"] {
         let reason = rig.err(&format!("club filter add {word} is null"));
         assert!(
-            reason.contains("()` follows `$grid.avatars` and `$grid.groups`"),
+            reason.contains("()` follows `$grid.avatars`, `$grid.groups` and `$nearby.objects`"),
             "{word}: {reason}"
         );
     }
     let reason = rig.err("club filter add ${ev.sender.by_name(x)} is null");
     assert!(
-        reason.contains("`by_name()` follows `$grid.avatars` and `$grid.groups`"),
+        reason.contains("`by_name()` follows `$grid.avatars`, `$grid.groups` and `$nearby.objects`"),
         "{reason}"
     );
 }
@@ -1094,11 +1094,14 @@ fn a_lookup_of_a_group_takes_one_argument() {
 }
 
 #[test]
-fn a_root_that_is_none_names_both_collections() {
+fn a_root_that_is_none_names_the_three_collections() {
     let mut rig = Rig::new();
     rig.ok("relay event im:avatar");
     let reason = rig.err("relay action im $gridx hello");
-    assert!(reason.contains("a lookup of `$grid.avatars` or `$grid.groups`"), "{reason}");
+    assert!(
+        reason.contains("a lookup of `$grid.avatars`, `$grid.groups` or `$nearby.objects`"),
+        "{reason}"
+    );
 }
 
 // ------------------------------------------------------- typing a group

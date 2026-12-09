@@ -321,10 +321,10 @@ pub fn show_path(path: &[Step]) -> String {
 /// that of a text and that of a list.
 pub const METHOD_NAMES: &str = "`quick()`, `get()`, `must()` and `ready()` of a lazy field, `lower()` of a text, `count()` of a \
      list or a set, `find()` and `find_quick()` of a list the bot keeps, `scan()` of `$nearby.objects`, `by_name()`, `by_uuid()` and `lookup()` of \
-     `$grid.avatars` and `$grid.groups`, `zone(ZONE)` of a `time`, and `into<T>()` of a value";
+     `$grid.avatars`, `$grid.groups` and `$nearby.objects`, `zone(ZONE)` of a `time`, and `into<T>()` of a value";
 
 /// The casts: a value of the first type as one of the second.
-const CASTS: [(Type, Type); 16] = [
+const CASTS: [(Type, Type); 18] = [
     (Type::Int, Type::Float),
     (Type::Int, Type::Amount),
     (Type::Int, Type::String),
@@ -343,15 +343,18 @@ const CASTS: [(Type, Type); 16] = [
     (Type::Uuid, Type::Avatar),
     (Type::String, Type::Group),
     (Type::Uuid, Type::Group),
+    (Type::String, Type::Object),
+    (Type::Uuid, Type::Object),
 ];
 
 /// The casts in words, as an error lists them.
 pub const CAST_NAMES: &str = "`int` into `float`, `amount` and `string`; `float` into `int` and `string`; `amount` into \
-     `int` and `string`; `uuid` into `string`, `Avatar` and `Group`; `duration` into `string`; and `string` into `int`, \
-     `float`, `uuid`, `Avatar` and `Group`, the avatar or the group looked up by its name or its UUID";
+     `int` and `string`; `uuid` into `string`, `Avatar`, `Group` and `Object`; `duration` into `string`; and `string` into \
+     `int`, `float`, `uuid`, `Avatar`, `Group` and `Object`, the avatar, the group or the object nearby looked up by its \
+     name or its UUID";
 
 /// The types a cast goes to, as an error lists them.
-pub const CAST_TYPES: &str = "`int`, `float`, `amount`, `string`, `uuid`, `Avatar` or `Group`";
+pub const CAST_TYPES: &str = "`int`, `float`, `amount`, `string`, `uuid`, `Avatar`, `Group` or `Object`";
 
 /// The type of `into<T>()` after a value of the type `from`: T, where
 /// the table has the cast. A lazy value is cast as its `T`.
@@ -1519,6 +1522,15 @@ pub enum Lookup {
     /// What the simulator has described of an object, by its UUID: its
     /// placement and its distance (`Found::Described`).
     Object(Uuid),
+    /// The nearest object of `$nearby.objects` within a reach whose whole
+    /// name this is, whatever the case: the bot has it, described and
+    /// named, when it is found (`Found::Here`). The name is no object's
+    /// where it is empty, and the lookup fails at once then.
+    ObjectNamed(ObjectName, Reach),
+    /// The object of a UUID that the simulator has described within a
+    /// reach, whatever it is: the bot has it with its properties when it
+    /// is found (`Found::Here`).
+    ObjectOf(Uuid, Reach),
 }
 
 impl Lookup {
@@ -1530,15 +1542,17 @@ impl Lookup {
             Lookup::Objects(_) => true,
             Lookup::Names(_) | Lookup::Group(_) | Lookup::Experience(_) | Lookup::Owner(_) => false,
             Lookup::Avatar(_) | Lookup::GroupNamed(_) | Lookup::Object(_) => false,
+            Lookup::ObjectNamed(..) | Lookup::ObjectOf(..) => false,
         }
     }
 
     /// How long the bot has to answer it: `commands::SCAN_LIMIT` for the
-    /// objects nearby, which wait for the simulator to describe the
-    /// region, and `msglog::NAME_WAIT` for every other.
+    /// objects nearby and for an object looked up among them, which wait
+    /// for the simulator to describe the region, and `msglog::NAME_WAIT`
+    /// for every other.
     pub fn limit(&self) -> Duration {
         match self {
-            Lookup::Objects(_) => commands::SCAN_LIMIT,
+            Lookup::Objects(_) | Lookup::ObjectNamed(..) | Lookup::ObjectOf(..) => commands::SCAN_LIMIT,
             _ => crate::msglog::NAME_WAIT,
         }
     }
@@ -1546,7 +1560,10 @@ impl Lookup {
     /// Whether it is a lookup of what the simulator has described around
     /// the avatar, which holds for one stay in a region.
     pub fn is_of_objects(&self) -> bool {
-        matches!(self, Lookup::Objects(_) | Lookup::Object(_))
+        matches!(
+            self,
+            Lookup::Objects(_) | Lookup::Object(_) | Lookup::ObjectNamed(..) | Lookup::ObjectOf(..)
+        )
     }
 }
 
@@ -1740,6 +1757,58 @@ impl fmt::Display for GroupName {
     }
 }
 
+/// The longest name of an object, in bytes, as the simulator gives it.
+pub const MAX_OBJECT_NAME: usize = 63;
+
+/// The name of an object without the blanks around it and in lower case,
+/// held inside the value as `AvatarName` is. The empty one stands for a
+/// text that is no object's name.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ObjectName(Inline);
+
+impl ObjectName {
+    /// The name a text is, without the blanks around it and whatever the
+    /// case: the empty name, which no object has, where it is empty or
+    /// longer than `MAX_OBJECT_NAME` bytes.
+    pub fn of(text: &str) -> ObjectName {
+        let text = text.trim();
+        if text.is_empty() || text.len() > MAX_OBJECT_NAME {
+            return ObjectName::NONE;
+        }
+        Inline::new(&text.to_lowercase()).map(ObjectName).unwrap_or(ObjectName::NONE)
+    }
+
+    /// The name of no object.
+    pub const NONE: ObjectName = ObjectName(Inline::EMPTY);
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// Whether it is the name of no object.
+    pub fn is_none(&self) -> bool {
+        self.0.len == 0
+    }
+
+    /// Whether `name`, an object's name as the simulator gives it, is this
+    /// name: the same without the blanks around it, whatever the case.
+    pub fn is(&self, name: &str) -> bool {
+        !self.is_none() && name.trim().to_lowercase() == self.as_str()
+    }
+}
+
+impl fmt::Debug for ObjectName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.as_str())
+    }
+}
+
+impl fmt::Display for ObjectName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// What a lookup found.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Found {
@@ -1760,6 +1829,10 @@ pub enum Found {
     Group(Group),
     /// What the simulator has described of an object.
     Described(Described),
+    /// The bot has the object a lookup of an object nearby is for,
+    /// described and with its properties. It carries no object: the
+    /// reader takes it from the `View` when it is read, as it is then.
+    Here,
 }
 
 /// What a lookup came to: what it found, or why it failed.
@@ -1804,7 +1877,7 @@ impl Found {
             (Found::Described(described), Pick::Distance) => Value::Float(described.distance),
             // A list is no field's value, nor an avatar or a group found
             // by name.
-            (Found::Listed | Found::Avatar(_) | Found::Group(_), _) => Value::Absent,
+            (Found::Listed | Found::Avatar(_) | Found::Group(_) | Found::Here, _) => Value::Absent,
             _ => Value::Absent,
         }
     }
@@ -8978,8 +9051,11 @@ mod tests {
         let error = cast_of(Type::Set(&Type::Avatar), Type::String).unwrap_err();
         assert!(error.contains("`set<Avatar>`") && error.contains("`string`"), "{error}");
         // A cast that needs a lookup the bot does not make.
-        let error = cast_of(Type::String, Type::Object).unwrap_err();
-        assert!(error.contains("a `string` into an `Object`"), "{error}");
+        let error = cast_of(Type::String, Type::Experience).unwrap_err();
+        assert!(error.contains("a `string` into an `Experience`"), "{error}");
+        // The object nearby is one it makes.
+        assert_eq!(cast_of(Type::String, Type::Object), Ok(Type::Object));
+        assert_eq!(cast_of(Type::Uuid, Type::Object), Ok(Type::Object));
         // From what is no value to cast.
         assert!(cast_of(Type::Bool, Type::String).is_err());
     }
@@ -9407,6 +9483,11 @@ mod tests {
         assert!(!Lookup::Object(bench()).is_list());
         assert!(Lookup::Object(bench()).is_of_objects() && Lookup::Objects(Reach::REGION).is_of_objects());
         assert!(!Lookup::Nearby.is_of_objects() && !Lookup::Owner(bench()).is_of_objects());
+        let named = Lookup::ObjectNamed(ObjectName::of("Bench"), Reach::metres(10));
+        let of = Lookup::ObjectOf(bench(), Reach::REGION);
+        assert!(!named.is_list() && !of.is_list());
+        assert!(named.is_of_objects() && of.is_of_objects());
+        assert!(!Lookup::Avatar(AvatarName::of("bench")).is_of_objects());
     }
 
     #[test]
@@ -9429,9 +9510,12 @@ mod tests {
     }
 
     #[test]
-    fn the_list_has_the_time_of_a_scan_and_every_other_lookup_five_seconds() {
+    fn the_objects_nearby_have_the_time_of_a_scan_and_every_other_lookup_five_seconds() {
         assert_eq!(Lookup::Objects(Reach::REGION).limit(), commands::SCAN_LIMIT);
         assert_eq!(Lookup::Objects(Reach::metres(10)).limit(), Duration::from_secs(30));
+        let named = Lookup::ObjectNamed(ObjectName::of("Bench"), Reach::REGION);
+        assert_eq!(named.limit(), Duration::from_secs(30));
+        assert_eq!(Lookup::ObjectOf(bench(), Reach::metres(10)).limit(), Duration::from_secs(30));
         for lookup in [
             Lookup::Object(bench()),
             Lookup::Nearby,
@@ -9440,6 +9524,69 @@ mod tests {
         ] {
             assert_eq!(lookup.limit(), Duration::from_secs(5), "{lookup:?}");
         }
+    }
+
+    // ------------------------------------------ an object nearby by a name
+
+    #[test]
+    fn an_object_name_is_compared_whatever_the_case_and_the_blanks() {
+        // Scenario "Whatever the case" of "The lookup of an object nearby".
+        assert_eq!(ObjectName::of(" Radio Box "), ObjectName::of("radio box"));
+        assert_eq!(ObjectName::of(" Radio Box ").as_str(), "radio box");
+        assert!(ObjectName::of("radio box").is(" RADIO BOX "));
+        // The whole name: a part of it is another.
+        assert!(!ObjectName::of("Radio").is("Radio box"));
+        assert_ne!(ObjectName::of("Radio  box"), ObjectName::of("Radio box"));
+    }
+
+    #[test]
+    fn an_empty_text_or_one_too_long_is_no_object_name() {
+        // Scenario "A text that is no name".
+        let longest = "r".repeat(MAX_OBJECT_NAME);
+        assert_eq!(longest.len(), 63);
+        assert_eq!(ObjectName::of(&longest).as_str(), longest);
+        assert!(!ObjectName::of(&longest).is_none());
+        let longer = "r".repeat(MAX_OBJECT_NAME + 1);
+        let seventy = "r".repeat(70);
+        for text in [longer.as_str(), seventy.as_str(), "", "  \t "] {
+            assert!(ObjectName::of(text).is_none(), "{text:?}");
+            assert_eq!(ObjectName::of(text), ObjectName::NONE);
+        }
+        // The blanks around a name do not count towards its length.
+        assert!(!ObjectName::of(&format!("  {longest}  ")).is_none());
+        assert!(!ObjectName::NONE.is(""));
+    }
+
+    #[test]
+    fn two_lookups_of_one_object_and_one_reach_are_equal_and_hash_alike() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let hash = |lookup: &Lookup| {
+            let mut hasher = DefaultHasher::new();
+            lookup.hash(&mut hasher);
+            hasher.finish()
+        };
+        let one = Lookup::ObjectNamed(ObjectName::of("Radio box"), Reach::REGION);
+        let other = Lookup::ObjectNamed(ObjectName::of(" RADIO BOX "), Reach::of(0));
+        assert_eq!(one, other);
+        assert_eq!(hash(&one), hash(&other));
+        let copied = one;
+        assert_eq!(copied, one);
+        // The reach tells them apart.
+        assert_ne!(one, Lookup::ObjectNamed(ObjectName::of("Radio box"), Reach::metres(64)));
+        let by_uuid = Lookup::ObjectOf(bench(), Reach::metres(64));
+        assert_eq!(by_uuid, Lookup::ObjectOf(bench(), Reach::of(64)));
+        assert_eq!(hash(&by_uuid), hash(&Lookup::ObjectOf(bench(), Reach::of(64))));
+        assert_ne!(by_uuid, Lookup::ObjectOf(bench(), Reach::REGION));
+        // Nor is either the lookup of what is described of an object.
+        assert_ne!(Lookup::ObjectOf(bench(), Reach::REGION), Lookup::Object(bench()));
+        // Of objects, and no list; what they find is no field's value.
+        for lookup in [one, by_uuid] {
+            assert!(lookup.is_of_objects() && !lookup.is_list(), "{lookup:?}");
+            assert_eq!(lookup.limit(), commands::SCAN_LIMIT, "{lookup:?}");
+        }
+        assert_eq!(Found::Here.pick(Pick::Distance), Value::Absent);
+        assert_eq!(Found::Here.pick(Pick::Name), Value::Absent);
     }
 
     #[test]

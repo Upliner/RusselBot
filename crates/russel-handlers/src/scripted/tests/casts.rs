@@ -334,8 +334,8 @@ fn a_cast_with_no_rule_is_refused_by_enable() {
     assert!(reason.contains("`Avatar`") && reason.contains("`string`"), "{reason}");
     assert!(reason.contains("the casts are"), "{reason}");
     // Scenario "A cast that needs a lookup".
-    let reason = enabling("boxes", "im:object", &["filter add $ev.text.into<Object>() == $ev.sender"]).unwrap_err();
-    assert!(reason.contains("`string`") && reason.contains("`Object`"), "{reason}");
+    let reason = enabling("boxes", "im:object", &["filter add $ev.text.into<Experience>() is null"]).unwrap_err();
+    assert!(reason.contains("`string`") && reason.contains("`Experience`"), "{reason}");
     // Scenario "A type into itself".
     let reason = enabling("big", "money", &["filter add $ev.amount.into<amount>() > 5"]).unwrap_err();
     assert!(reason.contains("no cast of an `amount` into an `amount`"), "{reason}");
@@ -937,7 +937,7 @@ fn a_cast_into_a_group_is_typed_as_its_value() {
     assert!(reason.contains("`amount`") && reason.contains("`Group`"), "{reason}");
     assert!(reason.contains("the casts are"), "{reason}");
     assert!(
-        reason.contains("`string` into `int`, `float`, `uuid`, `Avatar` and `Group`"),
+        reason.contains("`string` into `int`, `float`, `uuid`, `Avatar`, `Group` and `Object`"),
         "{reason}"
     );
     // A text, a UUID, a text in lower case and a lazy text are cast, and
