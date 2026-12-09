@@ -400,6 +400,37 @@ fn a_lookup_and_a_cast_are_shown_as_written_by_the_console_and_the_socket() {
     assert_eq!(shown, by_socket(&mut twin, "handler\trelay\tshow"));
 }
 
+#[test]
+fn a_lookup_of_a_group_and_a_cast_are_shown_as_written_by_the_console_and_the_socket() {
+    let mut rig = Rig::new(true);
+    let mut twin = bot_with(full(), russel_handlers::all(&full()));
+    assert_eq!(
+        rig.console("handler club event request:group"),
+        by_socket(&mut twin, "handler\tclub\tevent\trequest:group")
+    );
+    // `rslbot ctl handler club filter add '$ev.group' == '${grid.groups.by_name( "Builders" )}'`
+    let ctl = by_socket(
+        &mut twin,
+        "handler\tclub\tfilter\tadd\t$ev.group\t==\t${grid.groups.by_name( \"Builders\" )}",
+    );
+    assert!(ctl.starts_with("ok\t"), "{ctl}");
+    assert_eq!(
+        rig.console("handler club filter add $ev.group == ${grid.groups.by_name( \"Builders\" )}"),
+        ctl
+    );
+    // `rslbot ctl handler club filter add '$ev.group.uuid.into<Group>()' in '$groups'`
+    let ctl = by_socket(&mut twin, "handler\tclub\tfilter\tadd\t$ev.group.uuid.into<Group>()\tin\t$groups");
+    assert!(ctl.starts_with("ok\t"), "{ctl}");
+    assert_eq!(rig.console("handler club filter add $ev.group.uuid.into<Group>() in $groups"), ctl);
+    let shown = rig.console("handler club show");
+    assert!(
+        shown.contains("\\n  1. $ev.group == ${grid.groups.by_name(\"Builders\")}\\n"),
+        "{shown}"
+    );
+    assert!(shown.contains("\\n  2. $ev.group.uuid.into<Group>() in $groups\\n"), "{shown}");
+    assert_eq!(shown, by_socket(&mut twin, "handler\tclub\tshow"));
+}
+
 /// Gives `bot` a web interface, on a port of its own.
 fn with_web(mut bot: Bot) -> Bot {
     let config = WebConfig {

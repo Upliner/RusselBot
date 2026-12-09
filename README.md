@@ -1894,7 +1894,10 @@ that comes right after a login, before the grid has told the groups,
 waits for them for up to 10 seconds.
 
 `GROUP` is one argument: the group's UUID, or the name of one of the
-avatar's groups in any letter case, as a whole. When two of the avatar's
+avatar's groups in any letter case, as a whole. A command does not search
+the grid for a group the avatar is not in; a handler does, with
+`${grid.groups.by_name(NAME)}` (see [The groups of the
+grid](#the-groups-of-the-grid)). When two of the avatar's
 groups have that name the command does nothing and lists both with their
 UUIDs:
 
@@ -3487,6 +3490,7 @@ $ev.amount` is refused, since an `amount` is no text. The casts there are:
 | `int`, `float`, `amount`, `uuid`, `duration` | `string` | What `handler NAME show` writes: `-3`, `100.5`, `25`, `250`, a UUID in its 36 characters, `1h30m` |
 | `string` | `int`, `float`, `uuid` | The text read as a word written out of that type is read: `21`, `-0.5`; no blank, no `+` before a `float`, no `1e3` |
 | `string`, `uuid` | `Avatar` | The avatar of that name or UUID, looked up: see below |
+| `string`, `uuid` | `Group` | The group of that name or UUID, looked up: see below |
 
 A value that does not convert gives null: a text that is no number, an
 `int` below 0 or past 2147483647 as an `amount`, a `float` that is no
@@ -3524,7 +3528,8 @@ message that is no UUID.
   quotes: `rslbot ctl handler thanks action say Received
   '$ev.amount.into<string>()'`.
 
-**`into<Avatar>()` is the one cast that waits.** It is the lookup
+**`into<Avatar>()` and `into<Group>()` are the two casts that wait.**
+`into<Avatar>()` is the lookup
 `${grid.avatars.lookup(...)}` of the value before it (see [The avatars of
 the grid](#the-avatars-of-the-grid)): a text that is a UUID is looked up
 by UUID, any other text by name, and a `uuid` by UUID. It gives the
@@ -3552,9 +3557,27 @@ and `quick()` after the cast asks nothing:
 `$ev.text.into<Avatar>().quick() is not null` holds for a name the bot
 already knows. A field of the avatar follows the cast, after its method
 or without one: `$ev.text.lower().into<Avatar>().must().name`. `show`
-gives the cast back as it was written. `into<Group>()` and
-`into<Object>()` are refused by `enable`, as every cast the table does
-not have.
+gives the cast back as it was written.
+
+`into<Group>()` is the lookup `${grid.groups.lookup(...)}` of the value
+before it, as `into<Avatar>()` is of the avatars (see [The groups of the
+grid](#the-groups-of-the-grid)), with the same methods after it, and the
+fields of a `Group`. A group's name kept in a parameter names the group
+of an invitation:
+
+```
+handler club event request:group
+handler club param name type string
+handler club param name set Builders
+handler club filter add $ev.group == $params.name.into<Group>()
+handler club action accept $ev
+```
+
+`$ev.text.into<Group>() in $groups` holds for a message that is the name
+of one of the avatar's groups, and `$ev.text.into<Group>().quick() is not
+null` for the name of a group the bot has, without asking the grid.
+`into<Object>()` is refused by `enable`, as every cast the table does not
+have.
 
 #### Lazy fields
 
@@ -4342,12 +4365,101 @@ and `quick()` asks nothing at all:
 `${grid.avatars.by_name($ev.text).quick()} in $friends` holds only for a
 friend the bot already knows by that name.
 
-`$grid` has the field `avatars` and no other, and `$grid.avatars` is
-followed by one of its three lookups: `$grid`, `$grid.avatars` alone, a
-call without braces and a call with another number of arguments are
-refused when they are written, and so is `$grid.avatars` on the right of
-`in`. `$grid.groups` is kept for the groups of the grid. `show` gives a
-lookup back in braces, with a name written out in double quotes.
+`$grid` has the fields `avatars` and `groups` and no other (see [The
+groups of the grid](#the-groups-of-the-grid)), and each is followed by
+one of its three lookups: `$grid`, `$grid.avatars` alone, a call without
+braces and a call with another number of arguments are refused when they
+are written, and so is `$grid.avatars` on the right of `in`. `show` gives
+a lookup back in braces, with a name written out in double quotes.
+
+#### The groups of the grid
+
+`$grid.groups` is the grid's directory of groups, as `$grid.avatars` is
+its directory of avatars: no list, and looked up one group at a time by
+the same three lookups, each with one argument and written in braces:
+
+| Lookup | Its argument | Finds |
+|---|---|---|
+| `${grid.groups.by_name(NAME)}` | A `string` | The group whose name it is |
+| `${grid.groups.by_uuid(UUID)}` | A `uuid` | The group of that UUID, with its name |
+| `${grid.groups.lookup(TEXT)}` | A `string` or a `uuid` | By UUID where the text is one, and by name otherwise |
+
+A lookup gives a `Group`, which stands wherever one does: beside
+`$ev.group`, on the left of `in $groups` and of a `set<Group>`, in a
+pause key, kept in a variable by its UUID, and as the group of `group
+chat` and `group invite` in an action. This handler accepts the
+invitations into `Builders`, a group the avatar is not in, and no other:
+
+```
+handler club event request:group
+handler club filter add $ev.group == ${grid.groups.by_name("Builders")}
+handler club action accept $ev
+handler club enable
+```
+
+The bot asks for the profile of the group of an invitation before the
+handlers have it, so an invitation into `Builders` names `Builders`
+itself; the grid is searched for the name on an invitation into another
+group, once a session.
+
+**A name is matched as a whole, whatever the case**: `builders`,
+`BUILDERS` and `Builders` find `Builders`, and the blanks around a name
+do not count; `Build` finds neither `Builders` nor `Home Builders`. A
+group's name has at most 35 bytes: a longer text, and an empty one, is
+no group's name, and its lookup fails at once without asking the grid.
+What follows the lookup is what follows a `Group`, and its four methods
+are those of `$grid.avatars`:
+
+```
+handler find event im:avatar
+handler find action im $ev.sender ${grid.groups.by_name($ev.text).uuid.into<string>()}
+handler find enable
+```
+
+answers whoever sends a group's name with the group's UUID, and
+`${grid.groups.by_uuid($params.club).name}` gives the name of the group
+whose UUID `club` holds.
+
+**The bot searches what it knows first.** By name: the avatar's own
+groups, and the groups the grid named in this session, in a profile
+(`group info`) or in an earlier lookup; by UUID, the name it has of that
+group, as for `$ev.group.name`. So
+`${grid.groups.by_name($ev.text)} in $groups` holds for the name of one
+of the avatar's groups without the grid being asked. Where the bot does
+not have it, it asks the grid: the directory's search for groups for a
+name, and the group's profile for a UUID. A group found is kept for the
+rest of the session, so the next lookup of the name asks nothing.
+
+**What the search finds.** It is the search of a viewer's directory, for
+groups of every rating:
+
+* Only a group listed in search is found by its name. A group that is
+  not is found by its UUID.
+* Only the first page of an answer is read, up to a hundred groups or
+  so: a name that is part of the names of more groups than that may not
+  be found.
+* A text that is part of some names and the whole of none, as `Build`,
+  costs a second: the grid does not mark its last answer, and the bot
+  waits for a second without one before it gives up.
+* Two groups of one name, among the avatar's own or in an answer, are no
+  answer: the lookup fails and says how many have the name, as a `group`
+  command refuses such a name.
+* The search is tested on OpenSim, whose search finds a part of a name
+  whatever its case. It is not yet tested on Second Life.
+
+**A group that is not found is a lookup that failed**, as for an avatar:
+no group of that name, a UUID that is no group's, an answer that does
+not come within 5 seconds, and a lookup without a session. The value is
+absent and the log says so, once for an event; with `must()` the firing
+is given up, or the event turned away:
+
+```
+handler club: lookup of `${grid.groups.by_name("No Such Club")}` failed: the grid knows no group named `no such club`
+```
+
+Nothing is remembered of a failure. `$grid.groups` alone, after `in`,
+with `count()` or `find()`, and a lookup without braces are refused as
+for `$grid.avatars`.
 
 #### One of a list's values
 

@@ -68,6 +68,8 @@ pub enum Call {
     Invite(Uuid, Uuid),
     /// A question about this group's profile.
     GroupProfile(Uuid),
+    /// A search of the directory for groups: the query and the text.
+    FindGroup(Uuid, String),
     /// `JoinGroupRequest` for this group.
     Join(Uuid),
     /// `LeaveGroupRequest` for this group.
@@ -470,6 +472,11 @@ impl Grid for FakeGrid {
     fn ask_group_profile(&mut self, group: Uuid, _: Instant) -> Result<(), String> {
         self.check()?;
         self.calls.push(Call::GroupProfile(group));
+        Ok(())
+    }
+    fn find_group(&mut self, query: Uuid, text: &str, _: Instant) -> Result<(), String> {
+        self.check()?;
+        self.calls.push(Call::FindGroup(query, text.to_string()));
         Ok(())
     }
     fn join_group(&mut self, group: Uuid, _: Instant) -> Result<(), String> {

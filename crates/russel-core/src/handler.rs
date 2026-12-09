@@ -160,6 +160,14 @@ pub trait View {
     /// The avatar of `id` with its names, as far as the bot has them
     /// without asking the grid.
     fn avatar_of(&self, id: Uuid) -> Option<Avatar>;
+    /// The group whose name is `name`, without the blanks around it and
+    /// in lower case as `events::GroupName` holds it, as far as the bot
+    /// has it without asking the grid: one of the avatar's groups, or one
+    /// the grid named so in this session. None where two have the name.
+    fn group_named(&self, name: &str) -> Option<Group>;
+    /// The group of `id` with its name, as far as the bot has it without
+    /// asking the grid.
+    fn group_of(&self, id: Uuid) -> Option<Group>;
     /// Whether a teleport is under way: one that a command, whoever gave
     /// it, an accepted offer or RLV began, until it has arrived or failed.
     /// The bot ends every one within 60 seconds, or with the session.
@@ -344,6 +352,10 @@ pub mod testing {
         /// about, as far as the bot has it without asking.
         pub named: Vec<Option<Avatar>>,
         pub avatars_of: Vec<Option<Avatar>>,
+        /// The group of each name, and of each UUID, the test has it ask
+        /// about, as far as the bot has it without asking.
+        pub groups_named: Vec<Option<Group>>,
+        pub groups_of: Vec<Option<Group>>,
     }
 
     #[derive(Default)]
@@ -380,6 +392,9 @@ pub mod testing {
         /// The names and the UUIDs it asks the bot for the avatars of.
         names: Vec<String>,
         ids: Vec<Uuid>,
+        /// The names and the UUIDs it asks the bot for the groups of.
+        group_names: Vec<String>,
+        group_ids: Vec<Uuid>,
         seen: Option<Seen>,
         /// How often it was asked for its next step.
         nexts: usize,
@@ -428,6 +443,8 @@ pub mod testing {
                 looked_up: self.lookups.iter().map(|lookup| view.looked_up(lookup)).collect(),
                 named: self.names.iter().map(|name| view.avatar_named(name)).collect(),
                 avatars_of: self.ids.iter().map(|id| view.avatar_of(*id)).collect(),
+                groups_named: self.group_names.iter().map(|name| view.group_named(name)).collect(),
+                groups_of: self.group_ids.iter().map(|id| view.group_of(*id)).collect(),
             });
         }
     }
@@ -488,6 +505,15 @@ pub mod testing {
             let mut tape = self.0.borrow_mut();
             tape.names = names.iter().map(|name| name.to_string()).collect();
             tape.ids = ids.to_vec();
+        }
+
+        /// Whenever the bot calls the handler from now on, it asks for
+        /// the groups of these names, in lower case, and of these UUIDs,
+        /// as far as the bot has them without asking.
+        pub fn ask_groups(&self, names: &[&str], ids: &[Uuid]) {
+            let mut tape = self.0.borrow_mut();
+            tape.group_names = names.iter().map(|name| name.to_string()).collect();
+            tape.group_ids = ids.to_vec();
         }
 
         /// The handler says it is to be asked again at this moment.
@@ -791,6 +817,20 @@ pub mod testing {
                 Some((_, names)) => Some(Avatar::new(id, "", Some(names))),
                 None => self.resolved.iter().find(|avatar| avatar.uuid == id).cloned(),
             }
+        }
+
+        fn group_named(&self, name: &str) -> Option<Group> {
+            let name = crate::events::GroupName::of(name);
+            let named: Vec<&(Uuid, String)> = self.group_names.iter().filter(|(_, named)| name.is(named)).collect();
+            match named[..] {
+                [(id, named)] => Some(Group::new(*id, named)),
+                _ => None,
+            }
+        }
+
+        fn group_of(&self, id: Uuid) -> Option<Group> {
+            let (_, name) = self.group_names.iter().find(|(named, _)| *named == id)?;
+            Some(Group::new(id, name))
         }
 
         fn teleporting(&self) -> bool {

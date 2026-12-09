@@ -4504,3 +4504,69 @@ matches than the search returns, for which the rig has too few accounts
 (OpenSim returns up to 500); and the search seen in the simulator's log,
 as said above. Nothing is saved; the simulator was stopped at the end of
 the run.
+
+## The group directory
+
+Run on 2026-12-09 after the grid's groups could be looked up
+(`add-group-directory`): the directory's search for groups, as
+`group.py find` sends it and as the bot sends it for
+`${grid.groups.by_name(...)}`, `${grid.groups.lookup(...)}` and
+`into<Group>()`'s lookup, read with `quick()` and without a method, a
+lookup that fails, and a handler that accepts the invitations into a group
+named. The debug build was used on a simulator started fresh on a pipe.
+`Rig Owner` made the groups `Builders`, `Home Builders` and `Night Owls`
+with `group.py create` (each listed in search, `Rig Owner` its one
+member), and `group.py as=bot list` showed `Sit Bot` in none of them.
+`Rig Owner` was the second avatar through `listen.py 6 im=2 text=TEXT`
+(one run for each message); the answers are the helper's `autoresponse`
+lines. `ctl` is `rslbot ctl` on the run's own socket. The config is
+`login_url`, `user`, `password`, `region = "Target"`, `position = [128.0,
+128.0, 25.0]` and `socket = true`, and a startup script that makes: `find`
+for `im:avatar` with the action `im $ev.sender
+${grid.groups.lookup($ev.text).uuid.into<string>()}`; `quick` for
+`im:avatar` with the parameter `name` of the type `string` set to
+`Builders`, the test `$ev.text == quick` and the action `im $ev.sender
+${grid.groups.by_name($params.name).quick().uuid.into<string>()}`; and
+`club` for `request:group` with the test `$ev.group ==
+${grid.groups.by_name("Night Owls")}` and the action `accept $ev`. `find`
+was disabled with `ctl handler` while `quick` was sent, so that it did not
+look up the text `quick`.
+
+The simulator does not log a search for groups, as it does not log one
+for avatars (see "The avatar directory"). Whether a message was searched
+for is read off the bot's line: a search the grid answered fails with
+`the grid knows no group named`, and a text that is no group's name with
+`the text is no group's name`, which is made before any lookup.
+
+| # | Inject | Expected | Result (2026-12-09, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 1006 | `group.py dump find build`, `find builders`, `find "home builders"`, `find nosuchclub`, as `Rig Owner` | Each request sent with the flags of groups and the three ratings; the answers name the groups whose names hold the text, and the answer for a text no name holds is one message without a group | Pass at 16:13 (UTC): `build` and `builders` found `Builders` and `Home Builders`, one member each, in one `DirGroupsReply`; `home builders` found `Home Builders` alone; `nosuchclub` was answered with one `DirGroupsReply` of no entry (`found ...: nothing`), as `design.md` says. The flags read `0x07000010`; one request and the answers of two groups and of none are in `test-rig/captures/groups.txt`, which the tests of `messages.rs` read |
+| 1007 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`; `openspec validate add-group-directory --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 3660 tests and 1 ignored in the default build (3584 before the change, and 76 new: 3 in `messages.rs`, 2 in `session.rs`, 5 in `events.rs`, 18 in `bot.rs`, 30 in `scripted/tests/grid.rs`, 10 in `scripted/tests/casts.rs`, 6 in `bot_tests/grid.rs`, and one each beside the gateway's and the console's own tests of a control line); 108 in `russel-bot` without the modules; no warning of `clippy`; the change is valid |
+| 1008 | The bot started with the startup script above | Every line carried out before the login, the lookups as one argument each | Pass: lines 1 to 13 answered at 16:34:04, among them `handler club: test 1: $ev.group == ${grid.groups.by_name("Night Owls")}`, before `logging in as Sit Bot`; `connected` and `the grid lists 0 groups of the avatar` within the second |
+| 1009 | `find` disabled; `quick` | Nothing sent: the bot does not know `Builders` | Pass: `handler quick: acting on im:avatar` and ``handler quick: gave up on im:avatar: `${grid.groups.by_name($params.name).quick().uuid.into<string>()}` is absent`` at 16:34:16, nothing sent, no lookup line |
+| 1010 | `find` enabled; to `find`: `builders`, `BUILDERS`, `Home Builders`, `c1d4f88c-3951-4d09-b2e9-7fdfaec7d996` | The UUIDs `group.py create` printed: of `Builders`, `Builders`, `Home Builders` and `Builders` | Pass: `c1d4f88c-3951-4d09-b2e9-7fdfaec7d996` at 16:34:31 and 16:34:39, `f95032cc-0d93-49f2-b2c2-5b8fb9a64300` at 16:34:48, `c1d4f88c-3951-4d09-b2e9-7fdfaec7d996` at 16:34:56, each in the second of the message |
+| 1011 | To `find`: `Build` | Nothing sent; the line of a failed lookup a second after the answer, which names no group of the name | Pass: the message at 16:35:04, ``handler find: lookup of `${grid.groups.lookup($ev.text).uuid.into<string>()}` failed: the grid knows no group named `build` `` and the `gave up` line at 16:35:05 |
+| 1012 | To `find`: `No Such Club` | Nothing sent; the line of a failed lookup on the grid's empty answer | Pass: at 16:35:13, the second of the message, ``... failed: the grid knows no group named `no such club` `` and the `gave up` line |
+| 1013 | To `find`: a text of 40 letters | Nothing sent; the line of a failed lookup, without a search | Pass: at 16:35:21 ``... failed: the text is no group's name: a name has 1 to 35 bytes``, the line made before any lookup, and the `gave up` line |
+| 1014 | `find` disabled; `quick` again | The UUID `find` gave for `Builders`, without a search | Pass: `c1d4f88c-3951-4d09-b2e9-7fdfaec7d996` at 16:35:36 |
+| 1015 | `group.py invite "Night Owls"`, then `group.py invite Builders` | The bot joins `Night Owls`; the invitation into `Builders` waits | Pass: at 16:35:43 `handler club: acting on request:group`, `groups: the avatar is in "Night Owls" <1dd46411-2719-4b92-a4b5-b72e8de0e8dc> now` and `handler club: invitation from Rig Owner <...> into "Night Owls" <...>: accepted`; at 16:35:52 `invitation from Rig Owner <...> into "Builders" <c1d4f88c-...>: waits`, and `ctl perms status` lists it as `waiting: group from Rig Owner` |
+| 1016 | `ctl handler club show`; `ctl handler quick show` | The lookups in braces, as they were written | Pass: `1. $ev.group == ${grid.groups.by_name("Night Owls")}` and `accept $ev`; `name (string) = Builders` and `im $ev.sender ${grid.groups.by_name($params.name).quick().uuid.into<string>()}` |
+
+The invitation into `Night Owls` was decided without a search: the bot
+asks for the profile of the group of an invitation before the handlers
+have it, and the profile names `Night Owls` for the lookup of `club`, as
+`the_profile_of_the_group_invited_into_names_it_without_a_search` of
+`bot_tests/grid.rs` shows. The invitation into `Builders` was decided
+from the name the search of row 1010 gave.
+
+Not covered on this rig: Second Life's search, which `design.md`,
+"Open Questions", leaves to a run with an account there; an answer of
+several messages, which OpenSim does not send: it puts every group found
+into one `DirGroupsReply` (`LLClientView.SendDirGroupsReply`); a search the grid does not answer,
+which `a_silent_grid_gives_the_lookup_up_after_5_seconds` of
+`bot_tests/grid.rs` shows with the line after 5 seconds; and two groups
+of one name, which OpenSim's Groups service refuses to make (`A group
+with that name already exists`, `GroupsService.CreateGroup`; not tried
+on this run) and which the tests of `bot.rs` show with the line that says
+how many have the name. Nothing is saved; the simulator was stopped at
+the end of the run.

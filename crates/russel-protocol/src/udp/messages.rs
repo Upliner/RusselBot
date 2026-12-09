@@ -18,6 +18,8 @@ pub const AVATAR_SIT_RESPONSE: MessageId = high(21);
 pub const USE_CIRCUIT_CODE: MessageId = low(3);
 pub const AVATAR_PICKER_REQUEST: MessageId = low(26);
 pub const AVATAR_PICKER_REPLY: MessageId = low(28);
+pub const DIR_FIND_QUERY: MessageId = low(31);
+pub const DIR_GROUPS_REPLY: MessageId = low(38);
 pub const START_LURE: MessageId = low(70);
 pub const TELEPORT_LURE_REQUEST: MessageId = low(71);
 pub const OBJECT_SELECT: MessageId = low(110);
@@ -134,6 +136,15 @@ impl Membership {
     }
 }
 
+/// A group a search of the directory found: its UUID, its name and how
+/// many members it has.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FoundGroup {
+    pub id: Uuid,
+    pub name: String,
+    pub members: i32,
+}
+
 /// A group's profile, as the grid answers for it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Profile {
@@ -206,6 +217,8 @@ pub fn name(id: MessageId) -> String {
         USE_CIRCUIT_CODE => "UseCircuitCode",
         AVATAR_PICKER_REQUEST => "AvatarPickerRequest",
         AVATAR_PICKER_REPLY => "AvatarPickerReply",
+        DIR_FIND_QUERY => "DirFindQuery",
+        DIR_GROUPS_REPLY => "DirGroupsReply",
         START_LURE => "StartLure",
         TELEPORT_LURE_REQUEST => "TeleportLureRequest",
         OBJECT_GRAB => "ObjectGrab",
@@ -793,6 +806,27 @@ pub fn avatar_picker_request(agent: &Agent, query: Uuid, name: &str) -> Outgoing
     Writer::agent(agent).uuid(query).text1(name).finish(AVATAR_PICKER_REQUEST, false)
 }
 
+/// The flag of `DirFindQuery` that searches for groups (`DFQ_GROUPS`).
+pub const DFQ_GROUPS: u32 = 1 << 4;
+/// The flags of `DirFindQuery` that take in what is rated general,
+/// moderate and adult (`DFQ_INC_PG`, `DFQ_INC_MATURE`, `DFQ_INC_ADULT`).
+pub const DFQ_INC_PG: u32 = 1 << 24;
+pub const DFQ_INC_MATURE: u32 = 1 << 25;
+pub const DFQ_INC_ADULT: u32 = 1 << 26;
+
+/// DirFindQuery, Low 31, Zerocoded: QueryID, QueryText Variable 1,
+/// QueryFlags U32, QueryStart S32. Searches the grid's directory for
+/// `text`; built here for groups, which DirGroupsReply answers with the
+/// same `query`.
+pub fn dir_find_query(agent: &Agent, query: Uuid, text: &str, flags: u32, start: i32) -> Outgoing {
+    Writer::agent(agent)
+        .uuid(query)
+        .text1(text)
+        .u32(flags)
+        .i32(start)
+        .finish(DIR_FIND_QUERY, true)
+}
+
 /// AvatarPropertiesRequest, Low 169: AvatarID. Asks for the profile of
 /// `avatar`; answered with AvatarPropertiesReply.
 pub fn avatar_properties_request(agent: &Agent, avatar: Uuid) -> Outgoing {
@@ -1364,6 +1398,13 @@ pub enum Incoming {
         query: Uuid,
         avatars: Vec<(Uuid, String)>,
     },
+    /// An answer to a search of the directory for groups: the groups of
+    /// this message, in its order, without an entry of a null UUID. An
+    /// empty list says the search found none.
+    DirGroupsReply {
+        query: Uuid,
+        groups: Vec<FoundGroup>,
+    },
     /// The avatars in the region as the simulator lists them for the
     /// minimap: id and position, `x` and `y` in whole metres, `z` in steps
     /// of 4 metres.
@@ -1765,6 +1806,26 @@ pub fn decode(id: MessageId, body: &[u8]) -> Decoded<Incoming> {
                 avatars.push((id, format!("{first} {last}").trim().to_string()));
             }
             Incoming::AvatarPickerReply { query, avatars }
+        }
+        // DirGroupsReply, Low 38: AgentID, QueryID, then QueryReplies
+        // Variable { GroupID, GroupName Variable 1, Members S32,
+        // SearchOrder F32 }. Second Life says it found none with one
+        // entry of a null GroupID, which is no group.
+        DIR_GROUPS_REPLY => {
+            r.skip(16)?;
+            let query = r.uuid()?;
+            let count = r.u8()?;
+            let mut groups = Vec::with_capacity(usize::from(count));
+            for _ in 0..count {
+                let id = r.uuid()?;
+                let name = text(r.variable1()?);
+                let members = r.u32()? as i32;
+                r.skip(4)?; // SearchOrder
+                if !id.is_nil() {
+                    groups.push(FoundGroup { id, name, members });
+                }
+            }
+            Incoming::DirGroupsReply { query, groups }
         }
         // CoarseLocationUpdate, Medium 6: Location Variable { X U8, Y U8,
         // Z U8 }, Index { You S16, Prey S16 }, AgentData Variable { AgentID }.
@@ -2556,6 +2617,20 @@ pub mod testing {
         body
     }
 
+    /// DirGroupsReply with these groups, each as UUID, name and members.
+    pub fn dir_groups_reply(agent: Uuid, query: Uuid, groups: &[(Uuid, &str, i32)]) -> Vec<u8> {
+        let mut body = agent.as_bytes().to_vec();
+        body.extend(query.as_bytes());
+        body.push(groups.len() as u8);
+        for (index, (id, name, members)) in groups.iter().enumerate() {
+            body.extend(id.as_bytes());
+            body.extend(string1(name));
+            body.extend(members.to_le_bytes());
+            body.extend((index as f32).to_le_bytes()); // SearchOrder
+        }
+        body
+    }
+
     pub fn avatar_picker_reply(query: Uuid, avatars: &[(Uuid, &str, &str)]) -> Vec<u8> {
         let mut body = vec![0; 16]; // AgentID
         body.extend(query.as_bytes());
@@ -3219,6 +3294,88 @@ mod tests {
         let msg = avatar_picker_request(&agent(), query, "jane doe");
         assert_eq!((msg.id, msg.zerocoded), (low(26), false));
         assert_eq!(msg.body, [agent_prefix(), vec![0x33; 16], vec![9], b"jane doe\0".to_vec()].concat());
+    }
+
+    #[test]
+    fn encodes_a_search_for_groups() {
+        let query = Uuid::from_bytes([0x33; 16]);
+        let flags = DFQ_GROUPS | DFQ_INC_PG | DFQ_INC_MATURE | DFQ_INC_ADULT;
+        assert_eq!(flags, 0x0700_0010);
+        let msg = dir_find_query(&agent(), query, "home builders", flags, 0);
+        assert_eq!((msg.id, msg.zerocoded), (low(31), true));
+        assert_eq!(
+            msg.body,
+            [
+                agent_prefix(),
+                vec![0x33; 16],
+                vec![14],
+                b"home builders\0".to_vec(),
+                vec![0x10, 0x00, 0x00, 0x07],
+                vec![0; 4],
+            ]
+            .concat()
+        );
+        assert_eq!(name(DIR_FIND_QUERY), "DirFindQuery");
+        assert_eq!(name(DIR_GROUPS_REPLY), "DirGroupsReply");
+    }
+
+    #[test]
+    fn decodes_the_groups_a_search_found() {
+        let agent = Uuid::from_bytes([0xA1; 16]);
+        let query = Uuid::from_bytes([0x33; 16]);
+        let (builders, home) = (Uuid::from_bytes([0xB1; 16]), Uuid::from_bytes([0xB2; 16]));
+        let found = |id, name: &str, members| FoundGroup {
+            id,
+            name: name.to_string(),
+            members,
+        };
+        // Two groups.
+        let body = dir_groups_reply(agent, query, &[(builders, "Builders", 12), (home, "Home Builders", 3)]);
+        assert_eq!(
+            decode(DIR_GROUPS_REPLY, &body),
+            Ok(Incoming::DirGroupsReply {
+                query,
+                groups: vec![found(builders, "Builders", 12), found(home, "Home Builders", 3)],
+            })
+        );
+        // None, as OpenSim says it.
+        let none = || Incoming::DirGroupsReply { query, groups: vec![] };
+        assert_eq!(decode(DIR_GROUPS_REPLY, &dir_groups_reply(agent, query, &[])), Ok(none()));
+        // None, as Second Life says it: one entry of a null UUID.
+        let nil = dir_groups_reply(agent, query, &[(Uuid::nil(), "", 0)]);
+        assert_eq!(decode(DIR_GROUPS_REPLY, &nil), Ok(none()));
+        // Cut short inside an entry.
+        assert_eq!(decode(DIR_GROUPS_REPLY, &body[..body.len() - 6]), Err(DecodeError));
+        assert_eq!(decode(DIR_GROUPS_REPLY, &body[..16 + 16 + 1 + 10]), Err(DecodeError));
+    }
+
+    #[test]
+    fn reads_the_search_for_groups_captured_on_the_rig() {
+        let alt = Uuid::parse_str("7e570000-0000-4000-8000-0000000000a1").unwrap();
+        let builders = Uuid::parse_str("c1d4f88c-3951-4d09-b2e9-7fdfaec7d996").unwrap();
+        let home = Uuid::parse_str("f95032cc-0d93-49f2-b2c2-5b8fb9a64300").unwrap();
+        // The request the helper sent is the one built here.
+        let sent = captured_bytes("DirFindQuery (Low 31)");
+        let agent = Agent {
+            agent_id: alt,
+            session_id: Uuid::from_slice(&sent[16..32]).unwrap(),
+        };
+        let query = Uuid::from_slice(&sent[32..48]).unwrap();
+        let flags = DFQ_GROUPS | DFQ_INC_PG | DFQ_INC_MATURE | DFQ_INC_ADULT;
+        assert_eq!(dir_find_query(&agent, query, "home builders", flags, 0).body, sent);
+        // Two groups in one message.
+        let Ok(Incoming::DirGroupsReply { groups, .. }) = decode(DIR_GROUPS_REPLY, &captured_bytes("DirGroupsReply (Low 38), UDP:")) else {
+            panic!("not an answer")
+        };
+        let found: Vec<_> = groups.iter().map(|group| (group.id, group.name.as_str(), group.members)).collect();
+        assert_eq!(found, [(builders, "Builders", 1), (home, "Home Builders", 1)]);
+        // None: OpenSim sends a message without an entry.
+        let nothing = captured_bytes("DirGroupsReply (Low 38), UDP, nothing");
+        assert_eq!(nothing.len(), 16 + 16 + 1);
+        assert!(matches!(
+            decode(DIR_GROUPS_REPLY, &nothing),
+            Ok(Incoming::DirGroupsReply { groups, .. }) if groups.is_empty()
+        ));
     }
 
     #[test]

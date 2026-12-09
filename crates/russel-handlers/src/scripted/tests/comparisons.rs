@@ -354,6 +354,12 @@ impl View for Counting {
     fn avatar_of(&self, id: Uuid) -> Option<events::Avatar> {
         self.sight.avatar_of(id)
     }
+    fn group_named(&self, name: &str) -> Option<events::Group> {
+        self.sight.group_named(name)
+    }
+    fn group_of(&self, id: Uuid) -> Option<events::Group> {
+        self.sight.group_of(id)
+    }
 }
 
 #[test]

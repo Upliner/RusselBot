@@ -150,6 +150,13 @@ pub enum SessionEvent {
         query: Uuid,
         avatars: Vec<(Uuid, String)>,
     },
+    /// An answer to `find_group`: the groups one message of the grid lists
+    /// for the search `query`, none where it found none. An answer may
+    /// come in several messages.
+    GroupsFound {
+        query: Uuid,
+        groups: Vec<messages::FoundGroup>,
+    },
     /// The current simulator's inventory services, as far as it has them.
     InventoryUrls(InventoryUrls),
     /// The simulator shows the object of this inventory item on the avatar,
@@ -1628,6 +1635,16 @@ impl<N: Net> Session<N> {
         Ok(())
     }
 
+    /// Searches the grid's directory for the groups whose name holds
+    /// `text`, of every rating, the first page of them. Each message that
+    /// answers it ends in `GroupsFound` with the same `query`.
+    pub fn find_group(&mut self, query: Uuid, text: &str, now: Instant) -> Result<(), String> {
+        self.present()?;
+        let flags = messages::DFQ_GROUPS | messages::DFQ_INC_PG | messages::DFQ_INC_MATURE | messages::DFQ_INC_ADULT;
+        self.send(messages::dir_find_query(&self.agent, query, text, flags, 0), true, now);
+        Ok(())
+    }
+
     // -------------------------------------------------------- attachments
 
     /// The inventory items attached to the avatar now, with their points,
@@ -2336,6 +2353,9 @@ impl<N: Net> Session<N> {
             }
             Incoming::AvatarPickerReply { query, avatars } => {
                 self.events.push(SessionEvent::AvatarsFound { query, avatars });
+            }
+            Incoming::DirGroupsReply { query, groups } => {
+                self.events.push(SessionEvent::GroupsFound { query, groups });
             }
             Incoming::ScriptDialog {
                 object,
@@ -4671,6 +4691,86 @@ mod tests {
                 avatars: vec![(jane, "Jane Doe".to_string())]
             }]
         );
+    }
+
+    #[test]
+    fn a_search_for_groups_is_sent_and_each_answer_reported() {
+        // Scenarios "A text that groups are named with", "An answer in two
+        // messages", "Nothing found" and "Nothing found, as Second Life
+        // says it" of "Searching the grid for groups".
+        let mut rig = Rig::entered();
+        let query = Uuid::from_bytes([0x33; 16]);
+        assert_eq!(rig.session.find_group(query, "build", rig.now), Ok(()));
+        let sent = rig.sent();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].is_reliable());
+        let flags = messages::DFQ_GROUPS | messages::DFQ_INC_PG | messages::DFQ_INC_MATURE | messages::DFQ_INC_ADULT;
+        let expected = messages::dir_find_query(&rig.agent(), query, "build", flags, 0);
+        assert_eq!((sent[0].id, &sent[0].body), (messages::DIR_FIND_QUERY, &expected.body));
+        assert!(sent[0].body.ends_with(b"\x06build\0\x10\0\0\x07\0\0\0\0"));
+
+        let me = rig.agent().agent_id;
+        let (builders, home) = (Uuid::from_bytes([0xB1; 16]), Uuid::from_bytes([0xB2; 16]));
+        let found = |id, name: &str, members| messages::FoundGroup {
+            id,
+            name: name.to_string(),
+            members,
+        };
+        // One message with both.
+        let both = wire::dir_groups_reply(me, query, &[(builders, "Builders", 12), (home, "Home Builders", 3)]);
+        rig.receive(messages::DIR_GROUPS_REPLY, &both);
+        assert_eq!(
+            rig.events(),
+            [SessionEvent::GroupsFound {
+                query,
+                groups: vec![found(builders, "Builders", 12), found(home, "Home Builders", 3)],
+            }]
+        );
+        // Two messages of one search, each as it comes.
+        rig.receive(
+            messages::DIR_GROUPS_REPLY,
+            &wire::dir_groups_reply(me, query, &[(builders, "Builders", 12)]),
+        );
+        rig.receive(
+            messages::DIR_GROUPS_REPLY,
+            &wire::dir_groups_reply(me, query, &[(home, "Home Builders", 3)]),
+        );
+        assert_eq!(
+            rig.events(),
+            [
+                SessionEvent::GroupsFound {
+                    query,
+                    groups: vec![found(builders, "Builders", 12)],
+                },
+                SessionEvent::GroupsFound {
+                    query,
+                    groups: vec![found(home, "Home Builders", 3)],
+                },
+            ]
+        );
+        // Nothing found, and nothing found as Second Life says it.
+        rig.receive(messages::DIR_GROUPS_REPLY, &wire::dir_groups_reply(me, query, &[]));
+        rig.receive(
+            messages::DIR_GROUPS_REPLY,
+            &wire::dir_groups_reply(me, query, &[(Uuid::nil(), "", 0)]),
+        );
+        let none = || SessionEvent::GroupsFound { query, groups: vec![] };
+        assert_eq!(rig.events(), [none(), none()]);
+    }
+
+    #[test]
+    fn a_search_for_groups_is_refused_outside_a_region() {
+        // Scenario "Not connected".
+        let refused = |rig: &mut Rig| {
+            let query = Uuid::from_bytes([0x33; 16]);
+            let now = rig.now;
+            assert_eq!(rig.session.find_group(query, "build", now), Err(NOT_CONNECTED.to_string()));
+            assert!(!rig.sent_ids().contains(&messages::DIR_FIND_QUERY));
+        };
+        refused(&mut Rig::new());
+        let mut rig = Rig::entered();
+        start_teleport(&mut rig);
+        refused(&mut rig);
     }
 
     #[test]

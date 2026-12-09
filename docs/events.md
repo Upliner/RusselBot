@@ -2120,6 +2120,78 @@ Not taken:
   no legacy name matches: a display name is not unique, and `find()`
   over those lists says which list is meant.
 
+### The groups of the grid
+
+Built (`add-group-directory`); `openspec/specs/groups`,
+`openspec/specs/event-handlers`, `openspec/specs/bot-events` and
+`openspec/specs/bot-handlers` specify it, and `docs/objects.md`,
+"`$grid`", says what each lookup finds.
+
+- **The search in the protocol is one request and an event for each
+  answer**: `messages::dir_find_query` builds `DirFindQuery` (Low 31),
+  and `DirGroupsReply` (Low 38) is read into the groups of the message,
+  an entry of a null UUID left out, `SearchOrder` read over.
+  `Session::find_group` sends it with the flags of groups and of the
+  three ratings and the start 0, and every answer is a
+  `SessionEvent::GroupsFound`, an empty list for one that found none.
+  The session keeps nothing of a search; whose query it is, is the
+  bot's to know. All three ratings are asked for, since a handler names
+  a group without knowing its rating; and the text goes as it is, not
+  without its short words as a viewer sends it, since OpenSim matches it
+  as a part of the name.
+- **One new lookup, by name, that stays `Copy`; by UUID the one there
+  is**: `Lookup::GroupNamed(GroupName)` holds the name without the
+  blanks around it and in lower case, made as `AvatarName` is from one
+  inline text of 63 bytes, which has room for a name of 35 bytes that
+  grows in lower case; a text that is empty or longer than 35 bytes is
+  the empty name and fails at once. By UUID the lookup is
+  `Lookup::Group`, the lookup of a group's name, which was there.
+- **The bot answers from what it knows, and otherwise searches**: the
+  avatar's groups, then `Told::groups`, one of the name answering and two
+  failing; otherwise the search, noted in `Bot::group_searches`.
+  `Bot::groups_found` answers with the one group of the name and keeps
+  its name in `Told::groups`, fails for two, fails at once for a first
+  answer without a group, and otherwise notes the time; a search fails
+  `GROUP_SEARCH_SETTLE`, one second, after its last answer, since the
+  grid marks no last message and an answer of many groups comes as
+  several, while the 5 seconds of every lookup would hold an event that
+  names a part of some names for that long each time.
+- **`$grid.groups` is the same root with a second collection**:
+  `GridRoot` holds which collection it is of; the reading, the typing,
+  the methods, the failure and `Display` are those of `$grid.avatars`
+  but for the type and the lookup. `View` has two questions for it, the
+  group of a name and of a UUID as far as the bot has them.
+- **`into<Group>()` is read as that root**, as `into<Avatar>()` is, and
+  the table of casts has `string` and `uuid` into `Group`.
+- **Not found, two of a name, and no memory of a failure**: a lookup
+  that failed, as for an avatar, and two groups of one name fail it too,
+  as a `group` command refuses such a name.
+
+Not taken:
+
+- A general `DirFindQuery` with the answers for people, events and
+  places: only groups have a use, and each answer is a message to read
+  and test.
+- `Lookup` holding a `String`: as for the avatars, it is copied and
+  hashed all over three crates.
+- Every group of an answer kept in `Told::groups`: up to a hundred names
+  for a search of one, which nothing asks for.
+- A second root, `Word::Groups`: everything but the type and the lookup
+  would be written twice, and a third collection is planned.
+- Failing on the first answer without the name: the group may be in the
+  second message of the answer.
+
+Open, about Second Life (tried on OpenSim only):
+
+- Whether Second Life answers `DirFindQuery` for groups with the flags
+  sent here, what it does with a rating the account may not see, and how
+  it matches a text of several words or one with a word of two letters.
+  To be tried with an account there; what is found goes into the README,
+  and a change of the request into a change of its own.
+- Whether `group info` and `group join` should take the name of any
+  group through this search, and whether the operator wants a
+  `group find`.
+
 ### Not taken
 
 - Keeping `list` as another name for `global`: two words for one thing,
@@ -2554,22 +2626,23 @@ Decided to wait for later changes:
   come (see "Other avatars");
 - patterns; `upper()` and other methods of a text; `lower()` of a list
   of values; and text compared without regard to accents or width;
-- a cast into a `Group` or an `Object` (`into<Group>()`,
-  `into<Object>()`), each a lookup of its own, a `time`, a `Location` and a
-  `Vector` as text, `string` into `bool`, `duration`, `amount` or an
+- a cast into an `Object` or an `Experience` (`into<Object>()`,
+  `into<Experience>()`), each a lookup of its own, a `time`, a `Location`
+  and a `Vector` as text, `string` into `bool`, `duration`, `amount` or an
   enum, `into()` with its type left out, a value inside the text of an
   argument (`"Hello ${ev.sender.name}"`), and arithmetic between two
   values. The casts that need none, and a value in braces, are built
-  (`add-value-expressions`), and `into<Avatar>()`, a lookup of the
-  grid's directory (`add-avatar-directory`);
+  (`add-value-expressions`), and `into<Avatar>()` and `into<Group>()`,
+  lookups of the grid's directory (`add-avatar-directory`,
+  `add-group-directory`);
 - lazy fields of later events, such as `state` of another avatar and
   `placement` and `distance` of an object, when an event carries them.
   `lazy<T>` is built (`add-lazy-fields`), and so are the lists the bot
   keeps as lazy values (`add-lazy-kept-lists`, `add-nearby-avatars`),
   with their counts and searches (`add-list-values-and-find`);
   `docs/objects.md`, "Open questions", lists what is still open, a cast
-  into a `Group` or an `Object`, `$grid.groups` and a longer or a
-  configured time limit among it,
+  into an `Object` or an `Experience`, `$nearby.objects` and a longer or
+  a configured time limit among it,
   a search of a list inside a record and of a variable, `filter()`, an
   element by its place, a search that turns the event away, a kept list
   as an argument, the friends that are online as a list and asking the
@@ -2660,8 +2733,21 @@ changed in the control protocol's forms.
 After that, `add-avatar-directory`, which is built: `$grid.avatars` and
 its lookups `by_name()`, `by_uuid()` and `lookup()`, each with one
 argument and in braces, an `Avatar` read as a lazy field is; and
-`into<Avatar>()` of a `string` or a `uuid`, the one cast that waits, read
+`into<Avatar>()` of a `string` or a `uuid`, a cast that waits, read
 as `lookup()` of the value before it. The bot answers a name from
 `Commands::known` and the message log, and otherwise starts or joins the
 search `im` makes; one that is not found is a lookup that failed. The
 `View` gives the avatar of a name and of a UUID as far as the bot has it.
+
+After that, `add-group-directory`, which is built: the protocol's search
+of the directory for groups (`DirFindQuery`, `DirGroupsReply`);
+`$grid.groups` with the same three lookups, each a `Group` read as a lazy
+field is, and `into<Group>()`, the second cast that waits. The bot
+answers a name from the avatar's groups and `Told::groups`, and otherwise
+searches, failing a search a second after its last answer where none
+names the group; two groups of one name fail the lookup. The `View`
+gives the group of a name and of a UUID as far as the bot has it. Still
+to come, in the order planned: `$nearby.objects` with `scan()`,
+`placement` and `distance`, and `into<Object>()`; then
+`into<Experience>()`. See "The groups of the grid" for the questions
+about Second Life.

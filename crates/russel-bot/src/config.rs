@@ -1821,7 +1821,7 @@ mod tests {
         // The lines commented out inside the script, without their `# # `.
         let commented = text.lines().filter_map(|line| line.strip_prefix("# # "));
         let lines: Vec<&str> = commented.filter(|line| line.starts_with("handler ")).collect();
-        assert_eq!(lines.len(), 28, "{lines:?}");
+        assert_eq!(lines.len(), 32, "{lines:?}");
         let mut config = parse(text).unwrap().config;
         config.startup = startup::parse(&lines.join("\n")).unwrap();
         assert!(config.startup.iter().all(|line| startup::is_setting(&line.request)));
@@ -1833,7 +1833,7 @@ mod tests {
         assert_eq!(
             listed,
             "greet\tim:avatar\tenabled\ngreet:pause\tsent:im\tenabled\ncount\tim:avatar\tenabled\n\
-             tally\tmoney:received\tenabled\nfetch\tim:avatar\tenabled\nrelay\tim:avatar\tenabled"
+             tally\tmoney:received\tenabled\nfetch\tim:avatar\tenabled\nrelay\tim:avatar\tenabled\nclub\trequest:group\tenabled"
         );
         // The counter has its value from the start, as `enable` asks.
         assert_eq!(

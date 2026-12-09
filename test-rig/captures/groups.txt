@@ -41,3 +41,12 @@ bb72b94c49d24ec7a3c3289e6f828c7800000000000000000000000000000000017e570000000040
 
 ## LeaveGroupReply (Low 348), UDP: Alt leaves Leavers e5fb4ab5-efcb-4c4a-9b58-656d65bbaaf1 (2026-11-27), its active group; AgentDropGroup, an AgentDataUpdate with no active group and an empty list follow
 7e5700000000400080000000000000a1e5fb4ab5efcb4c4a9b58656d65bbaaf101
+
+## DirFindQuery (Low 31), UDP: Rig Alt searches the directory for groups named with "home builders", flags DFQ_GROUPS and the three ratings, start 0 (2026-12-09, `group.py as=alt dump find home builders`, as the bot sends it); Builders c1d4f88c-3951-4d09-b2e9-7fdfaec7d996 and Home Builders f95032cc-0d93-49f2-b2c2-5b8fb9a64300 made by `group.py create`
+7e5700000000400080000000000000a129c5a8bbacd24fa38931722c765ca25c32ed70b36866403497f9141e2e0a33860e686f6d65206275696c64657273001000000700000000
+
+## DirGroupsReply (Low 38), UDP: the answer for "build", Builders and Home Builders of 1 member each, in one message
+7e5700000000400080000000000000a113b33a8c7a8a4b529c3d1e7505a7cbd102c1d4f88c39514d09b2e97fdfaec7d996094275696c64657273000100000000000000f95032cc0d9349f2b2c25b8fb9a643000e486f6d65204275696c64657273000100000000000000
+
+## DirGroupsReply (Low 38), UDP, nothing found: the answer for "nosuchclub", a message without an entry
+7e5700000000400080000000000000a182535b9e851042c4a5387d7e9e9bf28d00

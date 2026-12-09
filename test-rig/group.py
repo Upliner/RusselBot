@@ -24,6 +24,10 @@ Usage: group.py [as=owner|alt|bot] [dump] [wait=SECONDS] COMMAND ARGS...
   leave GROUP                  leave GROUP; prints the LeaveGroupReply
   profile GROUP                ask for GROUP's profile and print it
   list                         print the account's groups
+  find TEXT...                 search the grid's directory for groups whose
+                               name holds TEXT, of every rating, as the bot
+                               does (DirFindQuery); prints the groups of
+                               every DirGroupsReply that comes in the wait
   listen [SECONDS]             print the group chat, notices and every
                                instant message the account gets, with its
                                dialog (default: 60 seconds)
@@ -41,7 +45,9 @@ Output lines:
   invitation into <group> from <name>: fee L$<n> id <uuid>
   session start reply <group>: success <0|1> <error>
   JoinGroupReply <group> success <0|1>     MoneyBalanceReply ...
-  LeaveGroupReply <group> success <0|1>"""
+  LeaveGroupReply <group> success <0|1>
+  found <query>: <uuid> <name> (<n> members)   found <query>: nothing
+  udp DirFindQuery (sent): <hex>   (with `dump`)"""
 import hashlib, queue, re, socket, struct, sys, threading, time, urllib.request, uuid
 from xml.sax.saxutils import escape
 
@@ -256,7 +262,8 @@ def handle_event(name, body):
 # --------------------------------------------------------------- simulator
 
 NAMES = {387: "AgentDataUpdate", 389: "AgentGroupDataUpdate", 390: "AgentDropGroup", 352: "GroupProfileReply",
-         344: "JoinGroupReply", 348: "LeaveGroupReply", 254: "ImprovedInstantMessage", 340: "CreateGroupReply", 314: "MoneyBalanceReply"}
+         344: "JoinGroupReply", 348: "LeaveGroupReply", 254: "ImprovedInstantMessage", 340: "CreateGroupReply", 314: "MoneyBalanceReply",
+         38: "DirGroupsReply"}
 created = []
 
 
@@ -301,6 +308,16 @@ def handle(mid, payload):
         members, roles = struct.unpack("<ii", payload[at + 49:at + 57])
         print("profile %s: name %r founder %s fee L$%d open %d members %d roles %d listed %d title %r charter %r" % (
             gid, name, name_of(founder), fee, open_, members, roles, listed, title, charter), flush=True)
+    elif number == 38:
+        query, count, at = uuid.UUID(bytes=payload[16:32]), payload[32], 33
+        if count == 0:
+            print("found %s: nothing" % query, flush=True)
+        for _ in range(count):
+            gid = uuid.UUID(bytes=payload[at:at + 16])
+            name, at = var(payload, at + 16, 1)
+            members = struct.unpack("<i", payload[at:at + 4])[0]
+            at += 8
+            print("found %s: %s %s (%d members)" % (query, gid, name, members), flush=True)
     elif number in (344, 348):
         print("%s %s success %d" % (NAMES[number], uuid.UUID(bytes=payload[16:32]), payload[32]), flush=True)
     elif number == 340:
@@ -473,6 +490,15 @@ elif COMMAND == "profile" and REST:
     send(low(351), agent + session + gid.bytes)
 elif COMMAND == "list":
     pass
+elif COMMAND == "find" and REST:
+    query, text = uuid.uuid4(), " ".join(REST)
+    # DirFindQuery (Low 31): QueryID, QueryText, QueryFlags (DFQ_GROUPS and
+    # the three ratings), QueryStart.
+    data = agent + session + query.bytes + text1(text) + struct.pack("<Ii", (1 << 4) | (7 << 24), 0)
+    if DUMP:
+        print("udp DirFindQuery (sent): %s" % data.hex(), flush=True)
+    send(low(31), data)
+    print("searched %s for %r" % (query, text), flush=True)
 elif COMMAND == "listen":
     WAIT = float(REST[0]) if REST else 60.0
 else:

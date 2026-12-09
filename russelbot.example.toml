@@ -213,6 +213,14 @@ sit = "00000000-0000-0000-0000-000000000000"
 # # handler relay filter add $ev.sender in $friends
 # # handler relay action im $ev.text.into<Avatar>().must() "you were asked for"
 # # handler relay enable
+# # A group of the grid by its name (see "The groups of the grid" in the
+# # README): the invitations into `Builders`, a group the avatar is not
+# # in, are accepted; the grid is searched for the name where the bot
+# # does not have the group.
+# # handler club event request:group
+# # handler club filter add $ev.group == ${grid.groups.by_name("Builders")}
+# # handler club action accept $ev
+# # handler club enable
 # # The rest: once the avatar is in place.
 # persist cur cfg
 # '''

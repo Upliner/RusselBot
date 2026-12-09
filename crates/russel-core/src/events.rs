@@ -317,10 +317,10 @@ pub fn show_path(path: &[Step]) -> String {
 /// that of a text and that of a list.
 pub const METHOD_NAMES: &str = "`quick()`, `get()`, `must()` and `ready()` of a lazy field, `lower()` of a text, `count()` of a \
      list or a set, `find()` and `find_quick()` of a list the bot keeps, `by_name()`, `by_uuid()` and `lookup()` of \
-     `$grid.avatars`, `zone(ZONE)` of a `time`, and `into<T>()` of a value";
+     `$grid.avatars` and `$grid.groups`, `zone(ZONE)` of a `time`, and `into<T>()` of a value";
 
 /// The casts: a value of the first type as one of the second.
-const CASTS: [(Type, Type); 14] = [
+const CASTS: [(Type, Type); 16] = [
     (Type::Int, Type::Float),
     (Type::Int, Type::Amount),
     (Type::Int, Type::String),
@@ -337,15 +337,17 @@ const CASTS: [(Type, Type); 14] = [
     // step is never read here.
     (Type::String, Type::Avatar),
     (Type::Uuid, Type::Avatar),
+    (Type::String, Type::Group),
+    (Type::Uuid, Type::Group),
 ];
 
 /// The casts in words, as an error lists them.
 pub const CAST_NAMES: &str = "`int` into `float`, `amount` and `string`; `float` into `int` and `string`; `amount` into \
-     `int` and `string`; `uuid` into `string` and `Avatar`; `duration` into `string`; and `string` into `int`, `float`, \
-     `uuid` and `Avatar`, the avatar looked up by its name or its UUID";
+     `int` and `string`; `uuid` into `string`, `Avatar` and `Group`; `duration` into `string`; and `string` into `int`, \
+     `float`, `uuid`, `Avatar` and `Group`, the avatar or the group looked up by its name or its UUID";
 
 /// The types a cast goes to, as an error lists them.
-pub const CAST_TYPES: &str = "`int`, `float`, `amount`, `string`, `uuid` or `Avatar`";
+pub const CAST_TYPES: &str = "`int`, `float`, `amount`, `string`, `uuid`, `Avatar` or `Group`";
 
 /// The type of `into<T>()` after a value of the type `from`: T, where
 /// the table has the cast. A lazy value is cast as its `T`.
@@ -1494,6 +1496,11 @@ pub enum Lookup {
     /// finds is an avatar (`Found::Avatar`). The name is no name of an
     /// avatar where it is empty, and the lookup fails at once then.
     Avatar(AvatarName),
+    /// The group of a name, by the grid's search of its directory for
+    /// groups: what it finds is a group (`Found::Group`). The name is no
+    /// group's where it is empty, and the lookup fails at once then. By a
+    /// UUID a group is looked up as `Group`, the lookup of its name.
+    GroupNamed(GroupName),
 }
 
 impl Lookup {
@@ -1502,7 +1509,8 @@ impl Lookup {
     pub fn is_list(&self) -> bool {
         match self {
             Lookup::Friends | Lookup::Groups | Lookup::Nearby | Lookup::FriendNames | Lookup::NearbyNames => true,
-            Lookup::Names(_) | Lookup::Group(_) | Lookup::Experience(_) | Lookup::Owner(_) | Lookup::Avatar(_) => false,
+            Lookup::Names(_) | Lookup::Group(_) | Lookup::Experience(_) | Lookup::Owner(_) => false,
+            Lookup::Avatar(_) | Lookup::GroupNamed(_) => false,
         }
     }
 }
@@ -1511,27 +1519,49 @@ impl Lookup {
 /// of 31 bytes each, with the blank between them.
 pub const MAX_AVATAR_NAME: usize = 63;
 
+/// A text held inside the value, so that a `Lookup` that holds one stays
+/// `Copy`: at most `MAX_AVATAR_NAME` bytes, cut at a character.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Inline {
+    len: u8,
+    bytes: [u8; MAX_AVATAR_NAME],
+}
+
+impl Inline {
+    const EMPTY: Inline = Inline {
+        len: 0,
+        bytes: [0; MAX_AVATAR_NAME],
+    };
+
+    /// `text` as it is: `None` where it is longer than the room there is.
+    fn new(text: &str) -> Option<Inline> {
+        let len = text.len();
+        if len > MAX_AVATAR_NAME {
+            return None;
+        }
+        let mut bytes = [0; MAX_AVATAR_NAME];
+        bytes[..len].copy_from_slice(text.as_bytes());
+        Some(Inline { len: len as u8, bytes })
+    }
+
+    fn as_str(&self) -> &str {
+        // Made of a `&str` cut at its end, so whole characters.
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or_default()
+    }
+}
+
 /// The full name of an avatar in lower case, as `names::full_name` gives
 /// it, held inside the value so that a `Lookup` stays `Copy`: at most
 /// `MAX_AVATAR_NAME` bytes. The empty one stands for a text that is no
 /// avatar's name.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct AvatarName {
-    len: u8,
-    bytes: [u8; MAX_AVATAR_NAME],
-}
+pub struct AvatarName(Inline);
 
 impl AvatarName {
     /// The name `name` is, as it is: `None` where it is longer than any
     /// avatar's.
     pub fn new(name: &str) -> Option<AvatarName> {
-        let len = name.len();
-        if len > MAX_AVATAR_NAME {
-            return None;
-        }
-        let mut bytes = [0; MAX_AVATAR_NAME];
-        bytes[..len].copy_from_slice(name.as_bytes());
-        Some(AvatarName { len: len as u8, bytes })
+        Inline::new(name).map(AvatarName)
     }
 
     /// The name a text is, read as a command reads one (`First Last`,
@@ -1542,19 +1572,15 @@ impl AvatarName {
     }
 
     /// The name of no avatar.
-    pub const NONE: AvatarName = AvatarName {
-        len: 0,
-        bytes: [0; MAX_AVATAR_NAME],
-    };
+    pub const NONE: AvatarName = AvatarName(Inline::EMPTY);
 
     pub fn as_str(&self) -> &str {
-        // Made of a `&str` cut at its end, so whole characters.
-        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or_default()
+        self.0.as_str()
     }
 
     /// Whether it is the name of no avatar.
     pub fn is_none(&self) -> bool {
-        self.len == 0
+        self.0.len == 0
     }
 }
 
@@ -1565,6 +1591,61 @@ impl fmt::Debug for AvatarName {
 }
 
 impl fmt::Display for AvatarName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The longest name of a group, in bytes, as Second Life has it and as
+/// OpenSim cuts the names in its search.
+pub const MAX_GROUP_NAME: usize = 35;
+
+/// The name of a group without the blanks around it and in lower case,
+/// held inside the value as `AvatarName` is. The empty one stands for a
+/// text that is no group's name. The room is that of an avatar's name, so
+/// that a name of `MAX_GROUP_NAME` bytes whose lower case is longer is
+/// held.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GroupName(Inline);
+
+impl GroupName {
+    /// The name a text is, without the blanks around it and whatever the
+    /// case: the empty name, which no group has, where it is empty or,
+    /// as it is written, longer than `MAX_GROUP_NAME` bytes.
+    pub fn of(text: &str) -> GroupName {
+        let text = text.trim();
+        if text.is_empty() || text.len() > MAX_GROUP_NAME {
+            return GroupName::NONE;
+        }
+        Inline::new(&text.to_lowercase()).map(GroupName).unwrap_or(GroupName::NONE)
+    }
+
+    /// The name of no group.
+    pub const NONE: GroupName = GroupName(Inline::EMPTY);
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// Whether it is the name of no group.
+    pub fn is_none(&self) -> bool {
+        self.0.len == 0
+    }
+
+    /// Whether `name`, a group's name as the grid gives it, is this name:
+    /// the same without the blanks around it, whatever the case.
+    pub fn is(&self, name: &str) -> bool {
+        !self.is_none() && name.trim().to_lowercase() == self.as_str()
+    }
+}
+
+impl fmt::Debug for GroupName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.as_str())
+    }
+}
+
+impl fmt::Display for GroupName {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -1586,6 +1667,8 @@ pub enum Found {
     /// The avatar a name is: its UUID, its name as the grid spells it,
     /// and its display name where the bot has it.
     Avatar(Avatar),
+    /// The group a name is: its UUID and its name as the grid spells it.
+    Group(Group),
 }
 
 /// What a lookup came to: what it found, or why it failed.
@@ -1622,8 +1705,9 @@ impl Found {
             (Found::Name(name), Pick::Name) => text_or_absent(name),
             (Found::Owner(owner), Pick::Owner) => owner.value(),
             (Found::Owner(Owner::Avatar(avatar)), Pick::Person) => avatar.value(),
-            // A list is no field's value, nor an avatar found by name.
-            (Found::Listed | Found::Avatar(_), _) => Value::Absent,
+            // A list is no field's value, nor an avatar or a group found
+            // by name.
+            (Found::Listed | Found::Avatar(_) | Found::Group(_), _) => Value::Absent,
             _ => Value::Absent,
         }
     }
@@ -8714,8 +8798,8 @@ mod tests {
         let error = cast_of(Type::Set(&Type::Avatar), Type::String).unwrap_err();
         assert!(error.contains("`set<Avatar>`") && error.contains("`string`"), "{error}");
         // A cast that needs a lookup the bot does not make.
-        let error = cast_of(Type::String, Type::Group).unwrap_err();
-        assert!(error.contains("a `string` into a `Group`"), "{error}");
+        let error = cast_of(Type::String, Type::Object).unwrap_err();
+        assert!(error.contains("a `string` into an `Object`"), "{error}");
         // From what is no value to cast.
         assert!(cast_of(Type::Bool, Type::String).is_err());
     }
@@ -8932,5 +9016,84 @@ mod tests {
         // What it finds is no field's value.
         let found = Found::Avatar(Avatar::new(jane(), "Jane Doe", None));
         assert_eq!(found.pick(Pick::Legacy), Value::Absent);
+    }
+
+    // ------------------------------------------------- a group by name
+
+    #[test]
+    fn a_group_name_of_35_bytes_is_held_in_lower_case() {
+        let longest = format!("Builders {}", "X".repeat(MAX_GROUP_NAME - 9));
+        assert_eq!(longest.len(), MAX_GROUP_NAME);
+        let held = GroupName::of(&longest);
+        assert!(!held.is_none());
+        assert_eq!(held.as_str(), longest.to_lowercase());
+        assert!(held.is(&longest) && held.is(&longest.to_uppercase()));
+        assert!(!held.is("Builders"));
+        // Shown as the text.
+        let builders = GroupName::of("Builders");
+        assert_eq!(format!("{builders} {builders:?}"), "builders \"builders\"");
+    }
+
+    #[test]
+    fn a_group_name_of_36_bytes_or_none_is_the_empty_name() {
+        let longer = "B".repeat(MAX_GROUP_NAME + 1);
+        let forty = "a".repeat(40);
+        for text in [longer.as_str(), forty.as_str(), "", "   "] {
+            assert!(GroupName::of(text).is_none(), "{text:?}");
+            assert_eq!(GroupName::of(text), GroupName::NONE);
+        }
+        // The empty name is no group's.
+        assert!(!GroupName::NONE.is(""));
+    }
+
+    #[test]
+    fn the_blanks_around_a_group_name_are_left_out() {
+        assert_eq!(GroupName::of("  Night Owls \t").as_str(), "night owls");
+        assert_eq!(GroupName::of("  Night Owls  "), GroupName::of("NIGHT OWLS"));
+        // Blanks inside it are kept, and the blanks around it do not
+        // count towards its length.
+        assert_ne!(GroupName::of("Night  Owls"), GroupName::of("Night Owls"));
+        let padded = format!("  {}  ", "b".repeat(MAX_GROUP_NAME));
+        assert_eq!(GroupName::of(&padded).as_str(), "b".repeat(MAX_GROUP_NAME));
+        assert!(GroupName::of("night owls").is(" Night Owls "));
+    }
+
+    #[test]
+    fn a_group_name_whose_lower_case_is_longer_is_held() {
+        // `İ` has two bytes, and three in lower case.
+        let name = format!("{}X", "İ".repeat(17));
+        assert_eq!(name.len(), MAX_GROUP_NAME);
+        let lower = name.to_lowercase();
+        assert!(lower.len() > MAX_GROUP_NAME, "{}", lower.len());
+        let held = GroupName::of(&name);
+        assert_eq!(held.as_str(), lower);
+        assert!(held.is(&name));
+    }
+
+    #[test]
+    fn two_lookups_of_one_group_name_are_equal_and_hash_alike() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let hash = |lookup: &Lookup| {
+            let mut hasher = DefaultHasher::new();
+            lookup.hash(&mut hasher);
+            hasher.finish()
+        };
+        let one = Lookup::GroupNamed(GroupName::of("Builders"));
+        let other = Lookup::GroupNamed(GroupName::of(" BUILDERS "));
+        assert_eq!(one, other);
+        assert_eq!(hash(&one), hash(&other));
+        let copied = one;
+        assert_eq!(copied, one);
+        assert_ne!(one, Lookup::GroupNamed(GroupName::of("Builder")));
+        assert!(!one.is_list());
+        // A group's name is not an avatar's.
+        assert_ne!(one, Lookup::Avatar(AvatarName::of("builders")));
+        let mut outcomes: HashMap<Lookup, Outcome> = HashMap::new();
+        let builders = Group::new(Uuid::from_bytes([0xB1; 16]), "Builders");
+        outcomes.insert(one, Ok(Found::Group(builders.clone())));
+        assert!(outcomes.contains_key(&other));
+        // What it finds is no field's value.
+        assert_eq!(Found::Group(builders).pick(Pick::Name), Value::Absent);
     }
 }

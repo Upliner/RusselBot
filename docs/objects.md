@@ -46,8 +46,10 @@ roots, a parameter of the handler a dependent handler depends on, and
 let an action write a variable, keeping an avatar, an object, a group
 and an experience of an event by its UUID (see "Lists"). The change
 `add-avatar-directory` has built `$grid.avatars`, the grid's directory of
-avatars, with its three lookups, and `into<Avatar>()`, the one cast that
-waits (see "`$grid`").
+avatars, with its three lookups, and `into<Avatar>()`, a cast that waits;
+`add-group-directory` has built `$grid.groups`, the grid's directory of
+groups, in the same form, and `into<Group>()`, the second cast that waits
+(see "`$grid`").
 Everything else here is design, for later changes.
 
 Built:
@@ -178,15 +180,18 @@ Built:
   `into<Avatar>()` of a `string` or a `uuid`, which is the lookup
   `lookup()` of the value before it (`add-avatar-directory`; see
   "`$grid`").
+- `$grid.groups` and the same three lookups, each a `Group` read as a
+  lazy field is, and `into<Group>()` of a `string` or a `uuid`, the
+  lookup `lookup()` of the groups (`add-group-directory`; see "`$grid`").
 
 Not built: `channel`, `time` and `Location` as the type of a variable;
 a field after a variable; a `float` as an argument of a command (as text
 it is `into<string>()`); a `list<T>` or a `set<T>` as an argument of a
-command; the other enums; a cast into a `Group` or an `Object`
-(`into<Group>()`, `into<Object>()`), a `time` and a `Location` as text,
-`into()` with its type left out, and a cast after a word written out;
-`$nearby` as a root, `$nearby.objects` and `$nearby.avatars` as a
-value; `$grid.groups`; `state` and `online` of an
+command; the other enums; a cast into an `Object` or an `Experience`
+(`into<Object>()`, `into<Experience>()`), a `time` and a `Location` as
+text, `into()` with its type left out, and a cast after a word written
+out; `$nearby` as a root, `$nearby.objects` and `$nearby.avatars` as a
+value; `state` and `online` of an
 `Avatar` other than `$me`, an element of `$nearby.avatars` among them; `placement` and
 `distance` of an `Object`, with the enum `Placement`; a `Location` as an
 argument of a command but the place of a `tp`, and a `Location` written
@@ -343,7 +348,10 @@ A lookup of the grid's directory, `${grid.avatars.by_name($ev.text)}`,
 and a cast into an avatar, `$ev.text.into<Avatar>()`, are no fields
 either, and are read as a `lazy<Avatar>` is, with all four methods (built
 by `add-avatar-directory`; see "`$grid`"). Their lookup is the grid's
-search by name, or the names of an avatar by its UUID.
+search by name, or the names of an avatar by its UUID. So are
+`${grid.groups.by_name($ev.text)}` and `$ev.text.into<Group>()`, read as
+a `lazy<Group>` is (`add-group-directory`): their lookup is the search of
+the directory for groups by name, or the name of a group by its UUID.
 
 Not lazy, and to be looked at when each is built: `placement` and
 `distance` of an `Object` and `state` of another `Avatar`, which are
@@ -573,15 +581,17 @@ when the handler is checked, naming both types; a T that is no type is
 refused when it is written. A cast after a word written out is part of
 the word.
 
-Built by `add-avatar-directory`: `string` and `uuid` into `Avatar`, the
-one cast that waits. It is no step that `Value::read` meets: the reader
+Built by `add-avatar-directory`: `string` and `uuid` into `Avatar`, a
+cast that waits. It is no step that `Value::read` meets: the reader
 makes the lookup `${grid.avatars.lookup(...)}` of it, whose argument is
 the value before the cast, with the method and the steps after it (see
-"`$grid`"). `show` writes it back as a cast. What waits: a cast into a
-`Group` or an `Object` (`into<Group>()`, `into<Object>()`), which needs a
-lookup of its own, a `time`, a `Location` and a `Vector` as text,
-`string` into `bool`, `duration`, `amount` or an enum, and `into()` with
-its type left out.
+"`$grid`"). `show` writes it back as a cast. Built by
+`add-group-directory`: `string` and `uuid` into `Group`, the second cast
+that waits, read likewise as `${grid.groups.lookup(...)}`. What is still
+to come: a cast into an `Object` or an `Experience` (`into<Object>()`,
+`into<Experience>()`), each a lookup of its own, a `time`, a `Location`
+and a `Vector` as text, `string` into `bool`, `duration`, `amount` or an
+enum, and `into()` with its type left out.
 
 ### `$me`
 
@@ -866,7 +876,7 @@ Decided: `$grid` is what the grid knows beyond the avatar's region.
 | Field | Type | Holds | In the code |
 |---|---|---|---|
 | `$grid.avatars` | | The grid's directory of avatars, looked up one at a time and never listed | `Commands::search`, `Session::find_avatar` |
-| `$grid.groups` | | Reserved: the grid's directory of groups. Not designed | |
+| `$grid.groups` | | The grid's directory of groups, looked up one at a time and never listed | `Bot::look_up`, `Session::find_group` |
 
 Built by `add-avatar-directory`: `$grid.avatars` is followed by one of
 three lookups, each with one argument and written in braces, and each an
@@ -898,11 +908,33 @@ a UUID that is no avatar's, a search the grid does not answer within the
 5 seconds of every lookup, and no session. Nothing is remembered of a
 failure.
 
-`$grid` alone, `$grid.avatars` alone, another field, a call that is no
-lookup, a lookup without braces and one with another number of arguments
-are refused when they are written, and `$grid.avatars` stands nowhere a
-list does. `show` writes a lookup in braces, with a name written out in
-double quotes, and a cast into an avatar as a cast.
+Built by `add-group-directory`: `$grid.groups` is followed by the same
+three lookups, each a `Group` read as a lazy field is, with the same four
+methods. `by_name()` takes a group's name, matched as a whole, without
+the blanks around it and whatever the case; `by_uuid()` asks for the
+group's name (`Lookup::Group`); `lookup()` is either. A text that is
+empty or longer than 35 bytes is no group's name, and its lookup fails
+at once with a line, asking nothing. The name is held in
+`Lookup::GroupNamed`, in the 63 bytes of an avatar's name, so that
+`Lookup` stays `Copy`.
+
+The bot answers a name from the avatar's own groups and from the names
+the grid gave in the session (`Told::groups`), and otherwise sends the
+directory's search for groups (`DirFindQuery`, answered by one or more
+`DirGroupsReply`). The one group of the name in an answer is found, and
+its name kept in `Told::groups`; two of the name fail the lookup; an
+answer without a group, where none came before, fails it at once; and a
+search whose answers list no group of the name fails a second after the
+last of them, since the grid marks no last message. A group that is not
+found is a lookup that failed, as for an avatar, and nothing is
+remembered of a failure.
+
+`$grid` alone, `$grid.avatars` or `$grid.groups` alone, another field, a
+call that is no lookup, a lookup without braces and one with another
+number of arguments are refused when they are written, and neither
+collection stands where a list does. `show` writes a lookup in braces,
+with a name written out in double quotes, and a cast into an avatar or a
+group as a cast. Not built: `$grid.objects` and `$grid.experiences`.
 
 ## Who and what
 
@@ -1290,11 +1322,13 @@ a counter and `count()` of a variable and of a list of values
 (`add-counters-and-counts`); a field after a variable, a `Location` and
 a `time` as the type of a variable, a counter for each avatar, and
 variables that are saved wait. The casts that need no lookup are built
-(`add-value-expressions`), and so is `into<Avatar>()`, a lookup of the
-grid's directory (`add-avatar-directory`); `into<Group>()` and
-`into<Object>()`, a `time` and a `Location` as text, and `into()` with
-its type left out wait, and so do `$grid.groups`, a search of the
-directory that gives a list, and, for the lazy values, a longer or a configured
+(`add-value-expressions`), and so are `into<Avatar>()` and
+`into<Group>()`, lookups of the grid's directory (`add-avatar-directory`,
+`add-group-directory`), with `$grid.groups`; `into<Object>()`,
+`into<Experience>()`, a `time` and a `Location` as text, and `into()`
+with its type left out wait, and so do a search of the directory that
+gives a list, whether Second Life answers the search for groups as
+OpenSim does, and, for the lazy values, a longer or a configured
 time limit than the 5 seconds of every lookup, a lazy parameter, a list
 the bot keeps as a value of its own, the friends that are online as a
 list, and asking the grid for the avatar's groups again where the list

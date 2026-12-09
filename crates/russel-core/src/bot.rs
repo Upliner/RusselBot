@@ -25,7 +25,7 @@ use russel_protocol::login::{self, Outcome};
 use russel_protocol::names::{self, Lookup, Search};
 use russel_protocol::net::{NetEvent, RealNet, Sink};
 use russel_protocol::session::{self, Seat, Session, SessionEvent, Touch};
-use russel_protocol::udp::messages::Vector3;
+use russel_protocol::udp::messages::{FoundGroup, Vector3};
 use russel_protocol::{caps, escape, inventory, udp};
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -137,6 +137,10 @@ pub struct Bot {
     /// The searches for avatars the lookups of a name wait for: the query
     /// and the name.
     name_searches: Vec<(Uuid, events::AvatarName)>,
+    /// The searches for groups the lookups of a group's name wait for.
+    group_searches: Vec<GroupSearch>,
+    /// How many searches for groups the bot has made, for their queries.
+    group_queries: u128,
     /// What the grid told the bot in this session of the owners of
     /// objects and the names of groups and experiences: later events are
     /// ready with it.
@@ -213,6 +217,9 @@ impl Grid for Live<'_> {
     }
     fn ask_group_profile(&mut self, group: Uuid, now: Instant) -> Result<(), String> {
         self.session.ask_group_profile(group, now)
+    }
+    fn find_group(&mut self, query: Uuid, text: &str, now: Instant) -> Result<(), String> {
+        self.session.find_group(query, text, now)
     }
     fn join_group(&mut self, group: Uuid, now: Instant) -> Result<(), String> {
         self.session.join_group(group, now)
@@ -554,6 +561,8 @@ impl Bot {
             me: None,
             wanted: lookups::Table::default(),
             name_searches: Vec::new(),
+            group_searches: Vec::new(),
+            group_queries: 0,
             told: events::Told::default(),
             handlers: Set::new(handlers),
             #[cfg(any(test, feature = "testing"))]
@@ -806,6 +815,7 @@ impl Bot {
         self.wanted.fail_all("the session was lost", Instant::now());
         self.wanted.forget_lists();
         self.name_searches.clear();
+        self.group_searches.clear();
         self.told = events::Told::default();
         // Those left behind fire no `avatar:left`, and the first list
         // after the next login fires nothing.
@@ -907,6 +917,54 @@ impl Bot {
         self.take_moves(now);
         self.service_handlers(now);
         self.take_arrivals(now);
+    }
+
+    /// One message of the grid answered a search for groups: the lookup
+    /// of a name that waits for it is answered with the one group of that
+    /// name, its name kept with those the grid told; it fails where more
+    /// than one has it, and where the first answer lists no group at all.
+    /// Otherwise the search goes on until `GROUP_SEARCH_SETTLE` passes
+    /// without an answer. An answer to no search under way is dropped.
+    pub fn groups_found(&mut self, query: Uuid, groups: &[FoundGroup], now: Instant) {
+        let Some(at) = self.group_searches.iter().position(|search| search.query == query) else {
+            return;
+        };
+        let search = &mut self.group_searches[at];
+        let name = search.name;
+        let named: Vec<&FoundGroup> = groups.iter().filter(|group| name.is(&group.name)).collect();
+        let outcome = match named[..] {
+            [group] => {
+                self.told.groups.insert(group.id, group.name.clone());
+                Ok(events::Found::Group(events::Group::new(group.id, &group.name)))
+            }
+            [] if groups.is_empty() && search.last.is_none() => Err(no_group_named(&name)),
+            [] => {
+                search.last = Some(now);
+                return;
+            }
+            _ => Err(groups_named(named.len(), &name)),
+        };
+        self.group_searches.remove(at);
+        self.answer_lookups(vec![(events::Lookup::GroupNamed(name), outcome)], now);
+    }
+
+    /// The searches for groups whose last answer came `GROUP_SEARCH_SETTLE`
+    /// ago have found no group of their name, and those whose lookup no
+    /// longer waits are forgotten. True when a lookup failed.
+    fn settle_group_searches(&mut self, now: Instant) -> bool {
+        let wanted = &self.wanted;
+        self.group_searches
+            .retain(|search| wanted.waits(&events::Lookup::GroupNamed(search.name)));
+        let (settled, going): (Vec<GroupSearch>, Vec<GroupSearch>) = std::mem::take(&mut self.group_searches)
+            .into_iter()
+            .partition(|search| search.last.is_some_and(|last| now >= last + GROUP_SEARCH_SETTLE));
+        self.group_searches = going;
+        let mut waited = false;
+        for search in settled {
+            let lookup = events::Lookup::GroupNamed(search.name);
+            waited |= self.wanted.answer(lookup, Err(no_group_named(&search.name)), now);
+        }
+        waited
     }
 
     /// The grid could not search for avatars: the lookups of a name and
@@ -1700,9 +1758,11 @@ impl Bot {
     /// next, a command, an event or a look for an object, until none has
     /// more to ask for. Returns whether anything was done.
     fn service_handlers(&mut self, now: Instant) -> bool {
-        // A lookup that ran out of time has failed, for whoever waits,
-        // and one of the avatars nearby may be answered by now.
+        // A lookup that ran out of time has failed, for whoever waits, a
+        // search for groups that has gone quiet has found nothing, and one
+        // of the avatars nearby may be answered by now.
         self.wanted.due(now);
+        self.settle_group_searches(now);
         self.settle_nearby(now);
         let mut acted = false;
         loop {
@@ -1802,6 +1862,13 @@ impl Bot {
                 return;
             }
         }
+        // Nor is it any group's.
+        if let Lookup::GroupNamed(name) = lookup {
+            if name.is_none() {
+                self.wanted.answer(lookup, Err(NO_GROUP_NAME.to_string()), now);
+                return;
+            }
+        }
         if !self.in_session() {
             self.wanted.answer(lookup, Err("there is no session".to_string()), now);
             return;
@@ -1852,6 +1919,15 @@ impl Bot {
             // A name a command resolved, or that of an avatar the grid
             // gave the names of.
             Lookup::Avatar(name) => self.named_avatar(name.as_str(), now).map(Found::Avatar),
+            // One of the avatar's groups, or a group the grid named in
+            // this session; two of the name are no answer.
+            Lookup::GroupNamed(name) => match self.named_group(name) {
+                Ok(group) => group.map(Found::Group),
+                Err(why) => {
+                    self.wanted.answer(lookup, Err(why), now);
+                    return;
+                }
+            },
         };
         if let Some(found) = known {
             self.wanted.answer(lookup, Ok(found), now);
@@ -1896,6 +1972,21 @@ impl Bot {
                 self.name_searches.retain(|(_, searched)| wanted.waits(&Lookup::Avatar(*searched)));
                 searched.map(|query| self.name_searches.push((query, name)))
             }
+            // The search of the directory; `groups_found` answers the
+            // lookup, or `settle_group_searches` fails it.
+            Lookup::GroupNamed(name) => {
+                self.group_queries += 1;
+                let query = Uuid::from_u128(GROUP_QUERY_BASE | self.group_queries);
+                let searched = on_simulator!(self, |commands, grid| {
+                    let _ = commands;
+                    grid.map_or(Err(session::NOT_CONNECTED.to_string()), |grid| {
+                        grid.find_group(query, name.as_str(), now)
+                    })
+                });
+                let wanted = &self.wanted;
+                self.group_searches.retain(|search| wanted.waits(&Lookup::GroupNamed(search.name)));
+                searched.map(|()| self.group_searches.push(GroupSearch { query, name, last: None }))
+            }
         };
         if let Err(why) = asked {
             self.wanted.answer(lookup, Err(why), now);
@@ -1917,6 +2008,42 @@ impl Bot {
         }
         let (id, names) = self.recorder.named(name, now)?;
         Some(events::Avatar::new(id, "", Some(&names)))
+    }
+
+    /// The group whose name is `name`, as far as the bot has it without
+    /// asking: one of the avatar's groups, or one whose name the grid
+    /// gave in this session. Where two have the name, why there is none.
+    fn named_group(&self, name: events::GroupName) -> Result<Option<events::Group>, String> {
+        let own: Vec<(Uuid, String)> = self
+            .commands
+            .group_names()
+            .into_iter()
+            .filter(|(_, named)| name.is(named))
+            .collect();
+        let told: Vec<(Uuid, String)> = self
+            .told
+            .groups
+            .iter()
+            .filter(|(_, named)| name.is(named))
+            .map(|(id, named)| (*id, named.clone()))
+            .collect();
+        for (found, whose) in [(own, "of the avatar's groups "), (told, "")] {
+            match &found[..] {
+                [] => continue,
+                [(id, named)] => return Ok(Some(events::Group::new(*id, named))),
+                more => return Err(format!("{} {whose}are named `{name}`", more.len())),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The group of `id` with its name, as far as the bot has it without
+    /// asking.
+    fn group_with_name(&self, id: Uuid) -> Option<events::Group> {
+        let own = self.commands.group_names().into_iter().find(|(group, _)| *group == id);
+        let name = own.map(|(_, name)| name).or_else(|| self.told.groups.get(&id).cloned())?;
+        let group = events::Group::new(id, &name);
+        group.name.is_some().then_some(group)
     }
 
     /// The avatar of `id` with its names, as far as the bot has them
@@ -2662,6 +2789,7 @@ impl Bot {
                 self.lookups.search_url = url;
             }
             SessionEvent::AvatarsFound { query, avatars } => self.avatars_found(query, &avatars, now),
+            SessionEvent::GroupsFound { query, groups } => self.groups_found(query, &groups, now),
             SessionEvent::ProfilesUrl(url) => {
                 if url.is_none() {
                     debug!("the simulator has no profile service");
@@ -2965,6 +3093,11 @@ impl Bot {
             self.recorder.next_deadline(),
             self.commands.next_deadline(),
             self.wanted.next_deadline(),
+            self.group_searches
+                .iter()
+                .filter_map(|search| search.last)
+                .min()
+                .map(|last| last + GROUP_SEARCH_SETTLE),
             self.handlers.deadline(),
             self.script_mail.earliest(),
         ];
@@ -3197,6 +3330,37 @@ fn nearby_hidden(rule: &str) -> String {
 /// Why the lookup of an avatar by a text that is no name failed.
 const NO_AVATAR_NAME: &str = "the text is no avatar's name: a name is `First Last`, `first.last` or one word";
 
+/// Why the lookup of a group by a text that is no group's name failed.
+const NO_GROUP_NAME: &str = "the text is no group's name: a name has 1 to 35 bytes";
+
+/// How long a search for groups whose answers list no group of its name
+/// goes on after the last of them: the grid marks no last message.
+pub const GROUP_SEARCH_SETTLE: Duration = Duration::from_secs(1);
+
+/// The high bits of the queries of the bot's searches for groups.
+const GROUP_QUERY_BASE: u128 = 0x6772_6f75_7073 << 80;
+
+/// A search for groups that a lookup of a group's name waits for: its
+/// query, the name, and when its last answer came, if one has.
+#[derive(Debug, Clone, Copy)]
+struct GroupSearch {
+    query: Uuid,
+    name: events::GroupName,
+    last: Option<Instant>,
+}
+
+/// Why the lookup of a group by a name the grid's search did not find
+/// failed.
+fn no_group_named(name: &events::GroupName) -> String {
+    format!("the grid knows no group named `{name}`")
+}
+
+/// Why the lookup of a group by a name that more than one group has
+/// failed.
+fn groups_named(count: usize, name: &events::GroupName) -> String {
+    format!("{count} groups are named `{name}`")
+}
+
 /// Why the lookup of an avatar by a name the grid's search did not find
 /// failed.
 fn nobody_named(name: &events::AvatarName) -> String {
@@ -3365,6 +3529,14 @@ impl handler::View for Bot {
 
     fn avatar_of(&self, id: Uuid) -> Option<events::Avatar> {
         self.avatar_with_names(id, Instant::now())
+    }
+
+    fn group_named(&self, name: &str) -> Option<events::Group> {
+        self.named_group(events::GroupName::of(name)).ok().flatten()
+    }
+
+    fn group_of(&self, id: Uuid) -> Option<events::Group> {
+        self.group_with_name(id)
     }
 
     fn teleporting(&self) -> bool {
@@ -10838,6 +11010,398 @@ mod tests {
         got.look_up(by_name("nobody here"));
         pass(&mut bot, later);
         assert_eq!(searches(&mut bot).len(), 1, "the grid's search is asked again");
+    }
+
+    // ------------------------------------------------- a group by name
+
+    mod group_by_name {
+        use super::*;
+        use crate::groups::testing::{member, profile};
+        use commands::testing::Call;
+        use russel_protocol::udp::messages::FoundGroup;
+
+        fn named(name: &str) -> Lookup {
+            Lookup::GroupNamed(events::GroupName::of(name))
+        }
+
+        fn builders() -> Uuid {
+            Uuid::from_bytes([0xB1; 16])
+        }
+
+        fn home() -> Uuid {
+            Uuid::from_bytes([0xB2; 16])
+        }
+
+        fn dancers() -> Uuid {
+            Uuid::from_bytes([0xD1; 16])
+        }
+
+        fn group(id: Uuid, name: &str) -> FoundGroup {
+            FoundGroup {
+                id,
+                name: name.to_string(),
+                members: 3,
+            }
+        }
+
+        /// What the grid's search for `build` gives.
+        fn both() -> Vec<FoundGroup> {
+            vec![group(builders(), "Builders"), group(home(), "Home Builders")]
+        }
+
+        fn found(id: Uuid, name: &str) -> Option<events::Outcome> {
+            Some(Ok(Found::Group(events::Group::new(id, name))))
+        }
+
+        /// The searches for groups the stand-in grid was asked for since
+        /// the last look: the query and the text.
+        fn group_searches(bot: &mut Bot) -> Vec<(Uuid, String)> {
+            let find = |call: Call| match call {
+                Call::FindGroup(query, text) => Some((query, text)),
+                _ => None,
+            };
+            asked(bot).into_iter().filter_map(find).collect()
+        }
+
+        /// The one search for groups the stand-in grid was asked for.
+        fn one_search(bot: &mut Bot) -> Uuid {
+            let searched = group_searches(bot);
+            let [(query, _)] = searched[..] else {
+                panic!("one search: {searched:?}")
+            };
+            query
+        }
+
+        /// The reason the one lookup the handler asks about failed for.
+        fn failed(got: &Recording) -> String {
+            let [Some(Err(reason))] = &got.seen().looked_up[..] else {
+                panic!("failed: {:?}", got.seen().looked_up)
+            };
+            reason.clone()
+        }
+
+        /// A bot whose avatar is in these groups.
+        fn in_groups(groups: &[(Uuid, &str)]) -> (Bot, Recording) {
+            let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+            let list = groups.iter().map(|(id, name)| member(*id, name, 0, true)).collect();
+            hear(&mut bot, SessionEvent::Groups(list));
+            asked(&mut bot);
+            (bot, got)
+        }
+
+        #[test]
+        fn a_name_the_grid_finds() {
+            // Scenarios "A name the grid finds" of "The lookup of a group"
+            // and "A group looked up by name for a handler" of "Looking a
+            // value up".
+            let now = Instant::now();
+            let (mut bot, got) = looking_up(named("builders"), now);
+            let searched = group_searches(&mut bot);
+            assert_eq!(searched.len(), 1, "{searched:?}");
+            assert_eq!(searched[0].1, "builders");
+            assert_eq!(got.seen().looked_up, [None], "still asking");
+            assert_eq!(bot.next_deadline(), Some(now + msglog::NAME_WAIT));
+            got.nexts();
+            bot.groups_found(searched[0].0, &both(), now + Duration::from_secs(1));
+            assert!(got.nexts() > 0, "the handler is asked for its next step");
+            assert_eq!(got.seen().looked_up, [found(builders(), "Builders")]);
+            assert_eq!(bot.next_deadline(), None);
+            // Its name is kept with what the grid told, and the other group
+            // of the answer is not.
+            assert_eq!(bot.told.groups.get(&builders()).map(String::as_str), Some("Builders"));
+            assert!(!bot.told.groups.contains_key(&home()));
+        }
+
+        #[test]
+        fn a_group_of_the_avatars_is_found_at_once() {
+            // Scenarios "A group of the avatar's" and "A UUID the bot has the
+            // name of".
+            let now = Instant::now();
+            let (mut bot, got) = in_groups(&[(dancers(), "Dancers")]);
+            got.look_up(named("dancers"));
+            got.look_up(Lookup::Group(dancers()));
+            got.ask_lookups(&[named("dancers"), Lookup::Group(dancers())]);
+            got.ask_groups(&["dancers", "builders"], &[dancers(), builders()]);
+            pass(&mut bot, now);
+            assert_eq!(asked(&mut bot), [], "the grid is asked nothing");
+            let seen = got.seen();
+            assert_eq!(
+                seen.looked_up,
+                [found(dancers(), "Dancers"), Some(Ok(Found::Name("Dancers".to_string())))]
+            );
+            // The view has it by name and by UUID, and nothing else.
+            let dancing = events::Group::new(dancers(), "Dancers");
+            assert_eq!(seen.groups_named, [Some(dancing.clone()), None]);
+            assert_eq!(seen.groups_of, [Some(dancing), None]);
+        }
+
+        #[test]
+        fn a_group_named_in_a_profile_is_found_at_once() {
+            // Scenario "A group named in a profile".
+            let now = Instant::now();
+            let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+            hear_at(&mut bot, SessionEvent::GroupProfile(profile(builders(), "Builders", 0, false)), now);
+            asked(&mut bot);
+            got.look_up(named("Builders"));
+            got.ask_lookups(&[named("builders")]);
+            got.ask_groups(&["builders"], &[builders()]);
+            pass(&mut bot, now);
+            assert_eq!(asked(&mut bot), [], "the grid is asked nothing");
+            assert_eq!(got.seen().looked_up, [found(builders(), "Builders")]);
+            let built = events::Group::new(builders(), "Builders");
+            assert_eq!(got.seen().groups_named, [Some(built.clone())]);
+            assert_eq!(got.seen().groups_of, [Some(built)]);
+        }
+
+        #[test]
+        fn a_group_found_before_is_found_at_once() {
+            // Scenario "Found before".
+            let now = Instant::now();
+            let (mut bot, got) = looking_up(named("builders"), now);
+            let query = one_search(&mut bot);
+            bot.groups_found(query, &both(), now);
+            assert_eq!(got.seen().looked_up, [found(builders(), "Builders")]);
+            let later = now + Duration::from_secs(60);
+            pass(&mut bot, later);
+            got.look_up(named("BUILDERS"));
+            got.ask_groups(&["builders"], &[]);
+            pass(&mut bot, later);
+            assert_eq!(group_searches(&mut bot), [], "the grid is asked nothing");
+            assert_eq!(got.seen().looked_up, [found(builders(), "Builders")]);
+            assert_eq!(got.seen().groups_named, [Some(events::Group::new(builders(), "Builders"))]);
+        }
+
+        #[test]
+        fn a_group_found_in_the_second_message() {
+            // Scenarios "Found in the second message" of "The lookup of a
+            // group" and "An answer in two messages" of "Searching the grid
+            // for groups".
+            let now = Instant::now();
+            let (mut bot, got) = looking_up(named("builders"), now);
+            let query = one_search(&mut bot);
+            let first = now + Duration::from_millis(100);
+            bot.groups_found(query, &[group(home(), "Home Builders")], first);
+            assert_eq!(got.seen().looked_up, [None], "the search goes on");
+            assert_eq!(bot.next_deadline(), Some(first + GROUP_SEARCH_SETTLE));
+            bot.groups_found(query, &[group(builders(), "Builders")], first + Duration::from_millis(50));
+            assert_eq!(got.seen().looked_up, [found(builders(), "Builders")]);
+            assert_eq!(bot.next_deadline(), None);
+        }
+
+        #[test]
+        fn a_uuid_the_bot_asks_for() {
+            // Scenario "A UUID the bot asks for": by UUID the lookup is that
+            // of the group's name.
+            let now = Instant::now();
+            let (mut bot, got) = looking_up(Lookup::Group(builders()), now);
+            got.ask_groups(&[], &[builders()]);
+            assert_eq!(asked(&mut bot), [Call::GroupProfile(builders())]);
+            hear_at(&mut bot, SessionEvent::GroupProfile(profile(builders(), "Builders", 0, false)), now);
+            assert_eq!(got.seen().looked_up, [Some(Ok(Found::Name("Builders".to_string())))]);
+            assert_eq!(got.seen().groups_of, [Some(events::Group::new(builders(), "Builders"))]);
+        }
+
+        #[test]
+        fn one_search_for_two_handlers() {
+            // Scenario "One search for two".
+            let now = Instant::now();
+            let (first, first_got) = recording("first", &["im:avatar"]);
+            let (second, second_got) = recording("second", &["im:avatar"]);
+            let mut bot = bot_with(full(), vec![first, second]);
+            bot.grid = Some(commands::testing::FakeGrid::default());
+            for got in [&first_got, &second_got] {
+                got.look_up(named("builders"));
+                got.ask_lookups(&[named("Builders")]);
+            }
+            pass(&mut bot, now);
+            let query = one_search(&mut bot);
+            bot.groups_found(query, &both(), now);
+            for got in [&first_got, &second_got] {
+                assert_eq!(got.seen().looked_up, [found(builders(), "Builders")]);
+            }
+        }
+
+        #[test]
+        fn nothing_found() {
+            // Scenarios "Nothing found" of "A group lookup that fails" and
+            // "No group of that name" of "Looking a value up".
+            let now = Instant::now();
+            let (mut bot, got) = looking_up(named("no such club"), now);
+            let query = one_search(&mut bot);
+            got.nexts();
+            bot.groups_found(query, &[], now);
+            assert!(got.nexts() > 0, "the handler is asked for its next step");
+            assert!(failed(&got).contains("no group named `no such club`"), "{}", failed(&got));
+            assert_eq!(bot.next_deadline(), None);
+        }
+
+        #[test]
+        fn part_of_a_name() {
+            // Scenario "Part of a name".
+            let now = Instant::now();
+            let (mut bot, got) = looking_up(named("build"), now);
+            let query = one_search(&mut bot);
+            let answered = now + Duration::from_millis(200);
+            bot.groups_found(query, &both(), answered);
+            assert_eq!(got.seen().looked_up, [None]);
+            assert_eq!(bot.next_deadline(), Some(answered + GROUP_SEARCH_SETTLE));
+            pass(&mut bot, answered + GROUP_SEARCH_SETTLE - Duration::from_millis(1));
+            assert_eq!(got.seen().looked_up, [None]);
+            got.nexts();
+            pass(&mut bot, answered + GROUP_SEARCH_SETTLE);
+            assert!(got.nexts() > 0);
+            assert!(failed(&got).contains("no group named `build`"), "{}", failed(&got));
+            // An empty answer after one with groups is no answer of its own.
+            let (mut bot, got) = looking_up(named("build"), now);
+            let query = one_search(&mut bot);
+            bot.groups_found(query, &both(), now);
+            bot.groups_found(query, &[], now);
+            assert_eq!(got.seen().looked_up, [None]);
+        }
+
+        #[test]
+        fn two_of_the_avatars_groups_with_one_name() {
+            // Scenario "Two of the avatar's groups with one name".
+            let now = Instant::now();
+            let friends = [(Uuid::from_bytes([0xF1; 16]), "Friends"), (Uuid::from_bytes([0xF2; 16]), "friends")];
+            let (mut bot, got) = in_groups(&friends);
+            got.look_up(named("FRIENDS"));
+            got.ask_lookups(&[named("friends")]);
+            got.ask_groups(&["friends"], &[]);
+            pass(&mut bot, now);
+            assert_eq!(asked(&mut bot), [], "the grid is asked nothing");
+            assert_eq!(failed(&got), "2 of the avatar's groups are named `friends`");
+            assert_eq!(got.seen().groups_named, [None]);
+        }
+
+        #[test]
+        fn two_of_one_name_in_the_answer() {
+            // Scenario "Two of one name in the answer".
+            let now = Instant::now();
+            let (mut bot, got) = looking_up(named("friends"), now);
+            let query = one_search(&mut bot);
+            let two = [
+                group(Uuid::from_bytes([0xF1; 16]), "Friends"),
+                group(Uuid::from_bytes([0xF2; 16]), "FRIENDS "),
+            ];
+            bot.groups_found(query, &two, now);
+            assert_eq!(failed(&got), "2 groups are named `friends`");
+            assert!(bot.told.groups.is_empty());
+        }
+
+        #[test]
+        fn a_uuid_that_is_no_groups() {
+            // Scenario "A UUID that is no group's".
+            let now = Instant::now();
+            let (mut bot, got) = looking_up(Lookup::Group(jane_id()), now);
+            assert_eq!(asked(&mut bot), [Call::GroupProfile(jane_id())]);
+            pass(&mut bot, now + msglog::NAME_WAIT - Duration::from_millis(1));
+            assert_eq!(got.seen().looked_up, [None]);
+            pass(&mut bot, now + msglog::NAME_WAIT);
+            assert_eq!(failed(&got), lookups::too_late());
+        }
+
+        #[test]
+        fn no_answer() {
+            // Scenario "No answer", and a search that no longer waits is
+            // forgotten.
+            let now = Instant::now();
+            let (mut bot, got) = looking_up(named("builders"), now);
+            let query = one_search(&mut bot);
+            pass(&mut bot, now + msglog::NAME_WAIT);
+            assert_eq!(failed(&got), lookups::too_late());
+            assert!(bot.group_searches.is_empty());
+            bot.groups_found(query, &both(), now + msglog::NAME_WAIT);
+            assert_eq!(failed(&got), lookups::too_late());
+            assert!(bot.told.groups.is_empty(), "an answer nobody waits for is dropped");
+        }
+
+        #[test]
+        fn no_session() {
+            // Scenario "No session".
+            let now = Instant::now();
+            let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+            bot.grid_mut().offline = true;
+            got.look_up(named("builders"));
+            got.ask_lookups(&[named("builders")]);
+            pass(&mut bot, now);
+            assert_eq!(failed(&got), "there is no session");
+            assert_eq!(bot.next_deadline(), None, "nothing is waited for");
+        }
+
+        #[test]
+        fn a_text_that_is_no_name() {
+            // Scenario "A text that is no name".
+            let now = Instant::now();
+            for text in ["a".repeat(40), String::new()] {
+                let (mut bot, got) = looking_up(named(&text), now);
+                assert_eq!(named(&text), Lookup::GroupNamed(events::GroupName::NONE));
+                assert_eq!(asked(&mut bot), [], "the grid is asked nothing");
+                assert!(failed(&got).contains("no group's name"), "{}", failed(&got));
+                assert_eq!(bot.next_deadline(), None);
+            }
+            // Before the session is looked for.
+            let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+            bot.grid_mut().offline = true;
+            got.look_up(named(""));
+            got.ask_lookups(&[named("")]);
+            pass(&mut bot, now);
+            assert!(failed(&got).contains("no group's name"), "{}", failed(&got));
+        }
+
+        #[test]
+        fn asked_again_for_a_later_event() {
+            // Scenario "Asked again for a later event".
+            let now = Instant::now();
+            let (mut bot, got) = looking_up(named("no such club"), now);
+            let query = one_search(&mut bot);
+            bot.groups_found(query, &[], now);
+            assert!(matches!(&got.seen().looked_up[..], [Some(Err(_))]));
+            let later = now + Duration::from_secs(60);
+            got.look_up(named("no such club"));
+            pass(&mut bot, later);
+            assert_eq!(group_searches(&mut bot).len(), 1, "the grid's search is asked again");
+        }
+
+        #[test]
+        fn an_answer_nobody_asked_for() {
+            // Scenario "An answer nobody asked for" of "Searching the grid
+            // for groups".
+            let now = Instant::now();
+            let (mut bot, got) = looking_up(named("builders"), now);
+            let query = one_search(&mut bot);
+            let other = Uuid::from_bytes([0x99; 16]);
+            bot.groups_found(other, &both(), now);
+            assert_eq!(got.seen().looked_up, [None], "no search of the bot's is answered by it");
+            assert!(bot.told.groups.is_empty());
+            assert_eq!(bot.group_searches.len(), 1);
+            // Nor through the session's event.
+            hear_at(
+                &mut bot,
+                SessionEvent::GroupsFound {
+                    query: other,
+                    groups: both(),
+                },
+                now,
+            );
+            assert_eq!(got.seen().looked_up, [None]);
+            // Its own answer still is.
+            hear_at(&mut bot, SessionEvent::GroupsFound { query, groups: both() }, now);
+            assert_eq!(got.seen().looked_up, [found(builders(), "Builders")]);
+        }
+
+        #[test]
+        fn the_searches_are_forgotten_when_the_session_ends() {
+            let now = Instant::now();
+            let (mut bot, got) = looking_up(named("builders"), now);
+            let query = one_search(&mut bot);
+            bot.groups_found(query, &[group(home(), "Home Builders")], now);
+            bot.drop_session();
+            pass(&mut bot, now);
+            assert_eq!(failed(&got), "the session was lost");
+            assert!(bot.group_searches.is_empty());
+            assert_eq!(bot.next_deadline().filter(|at| *at <= now + GROUP_SEARCH_SETTLE), None);
+        }
     }
 
     // ------------------------------------------------- the avatars nearby

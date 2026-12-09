@@ -334,8 +334,8 @@ fn a_cast_with_no_rule_is_refused_by_enable() {
     assert!(reason.contains("`Avatar`") && reason.contains("`string`"), "{reason}");
     assert!(reason.contains("the casts are"), "{reason}");
     // Scenario "A cast that needs a lookup".
-    let reason = enabling("clubs", "request:group", &["filter add $ev.text.into<Group>() in $groups"]).unwrap_err();
-    assert!(reason.contains("`string`") && reason.contains("`Group`"), "{reason}");
+    let reason = enabling("boxes", "im:object", &["filter add $ev.text.into<Object>() == $ev.sender"]).unwrap_err();
+    assert!(reason.contains("`string`") && reason.contains("`Object`"), "{reason}");
     // Scenario "A type into itself".
     let reason = enabling("big", "money", &["filter add $ev.amount.into<amount>() > 5"]).unwrap_err();
     assert!(reason.contains("no cast of an `amount` into an `amount`"), "{reason}");
@@ -784,4 +784,253 @@ fn a_cast_into_an_avatar_is_the_lookup_of_its_value() {
     let sight = Sight::default();
     assert_eq!(by_hand.value_in(&values, &sight, Scope::bare()), Read::Value(Value::Absent));
     assert_eq!(Value::Text("Jane Doe".to_string()).cast(Type::Avatar), Value::Absent);
+}
+
+// -------------------------------------------------- casting into a group
+
+fn group_named(name: &str) -> Lookup {
+    Lookup::GroupNamed(russel_core::events::GroupName::of(name))
+}
+
+fn builders_found() -> russel_core::events::Outcome {
+    Ok(Found::Group(events::Group::new(super::requests::builders(), "Builders")))
+}
+
+#[test]
+fn a_group_name_someone_wrote() {
+    // Scenario "A name someone wrote" of "Casting into a group".
+    let builders = super::requests::builders();
+    for action in [
+        "action im $ev.sender $ev.text.into<Group>().uuid.into<string>()",
+        "action im $ev.sender ${grid.groups.lookup($ev.text).uuid.into<string>()}",
+    ] {
+        let mut rig = handling("find", "im:avatar", &[action]);
+        rig.fire(&johns("Builders"));
+        assert_eq!(rig.lookups(), [group_named("builders")], "{action}");
+        rig.looked_up(group_named("builders"), builders_found());
+        assert_eq!(sent_to(&mut rig), [(john().to_string(), builders.to_string())], "{action}");
+    }
+}
+
+#[test]
+fn a_text_as_a_group() {
+    // Scenario "A text as a group" of "The casts": the name of a group the
+    // avatar is in, without the grid, and no other.
+    let dancers = super::requests::dancers();
+    let mut rig = handling("mine", "im:avatar", &["filter add $ev.text.into<Group>() in $groups"]);
+    rig.sight.groups = Some(vec![dancers]);
+    rig.sight.group_names = vec![(dancers, "Dancers".to_string())];
+    rig.fire(&janes("dancers"));
+    assert_eq!(rig.count(), 1);
+    assert_eq!(rig.lookups(), []);
+    rig.fire(&janes("Builders"));
+    rig.looked_up(group_named("builders"), builders_found());
+    assert_eq!(rig.count(), 0);
+}
+
+#[test]
+fn a_group_name_kept_in_a_variable() {
+    // Scenario "A name kept in a variable".
+    let (builders, dancers) = (super::requests::builders(), super::requests::dancers());
+    let mut rig = handling(
+        "club",
+        "request:group",
+        &[
+            "param name type string",
+            "param name set Builders",
+            "filter add $ev.group == $params.name.into<Group>()",
+            "action accept $ev",
+        ],
+    );
+    rig.invited(builders, true, 0);
+    assert_eq!(rig.lookups(), [group_named("builders")]);
+    rig.looked_up(group_named("builders"), builders_found());
+    assert!(rig.acted());
+    rig.invited(dancers, true, 0);
+    assert!(!rig.acted());
+}
+
+#[test]
+fn a_group_uuid_kept_in_a_variable() {
+    // Scenario "A UUID kept in a variable": the avatar is in the group, so
+    // its name is had without the grid.
+    let builders = super::requests::builders();
+    let mut rig = handling(
+        "tell",
+        "im:avatar",
+        &[
+            "param club type uuid",
+            &format!("param club set {builders}"),
+            "action group chat $params.club.into<Group>() $ev.text",
+        ],
+    );
+    rig.sight.groups = Some(vec![builders]);
+    rig.sight.group_names = vec![(builders, "Builders".to_string())];
+    rig.fire(&johns("the meeting is at eight"));
+    assert_eq!(rig.lookups(), []);
+    let said = rig.in_groups();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert_eq!(said[0].2, "the meeting is at eight");
+    // A UUID it has no name for is looked up by its profile.
+    let mut rig = handling(
+        "tell",
+        "im:avatar",
+        &[
+            "param club type uuid",
+            &format!("param club set {builders}"),
+            "action group chat $params.club.into<Group>() $ev.text",
+        ],
+    );
+    rig.fire(&johns("hello"));
+    assert_eq!(rig.lookups(), [Lookup::Group(builders)]);
+    rig.looked_up(Lookup::Group(builders), Ok(Found::Name("Builders".to_string())));
+    assert_eq!(rig.in_groups().len(), 1);
+}
+
+#[test]
+fn must_after_a_cast_into_a_group() {
+    // Scenario "Must after a cast".
+    let mut rig = handling("mine", "im:avatar", &["filter add $ev.text.into<Group>().must() in $groups"]);
+    rig.sight.groups = Some(vec![super::requests::dancers()]);
+    rig.log();
+    rig.fire(&johns("No Such Club"));
+    rig.looked_up(
+        group_named("no such club"),
+        Err("the grid knows no group named `no such club`".to_string()),
+    );
+    assert_eq!(rig.count(), 0);
+    let log = rig.log();
+    assert!(log.iter().any(|line| line.contains("turned away")), "{log:?}");
+    assert_eq!(rig.state("mine"), "enabled");
+}
+
+#[test]
+fn quick_after_a_cast_into_a_group() {
+    // Scenario "Quick after a cast".
+    let dancers = super::requests::dancers();
+    let mut rig = handling("known", "im:avatar", &["filter add $ev.text.into<Group>().quick() is not null"]);
+    rig.sight.group_names = vec![(dancers, "Dancers".to_string())];
+    rig.fire(&johns("DANCERS"));
+    rig.fire(&johns("Builders"));
+    assert_eq!(rig.count(), 1, "the name of a group the bot has");
+    assert_eq!(rig.lookups(), [], "the grid is asked nothing");
+}
+
+#[test]
+fn a_field_after_a_cast_into_a_group() {
+    // Scenario "A field after a cast into a group".
+    let mut rig = handling("who", "im:avatar", &["action im $ev.sender $ev.text.into<Group>().name"]);
+    rig.fire(&johns("builders"));
+    assert_eq!(rig.lookups(), [group_named("builders")]);
+    rig.looked_up(group_named("builders"), builders_found());
+    assert_eq!(sent_to(&mut rig), [(john().to_string(), "Builders".to_string())]);
+}
+
+#[test]
+fn a_cast_into_a_group_is_typed_as_its_value() {
+    // Scenarios "A group into a group" and "A number into a group".
+    let reason = enabling("club", "request:group", &["filter add $ev.group.into<Group>() in $groups"]).unwrap_err();
+    assert!(reason.contains("no cast of a `Group` into a `Group`"), "{reason}");
+    let reason = enabling("thanks", "money:received", &["filter add $ev.amount.into<Group>() in $groups"]).unwrap_err();
+    assert!(reason.contains("`amount`") && reason.contains("`Group`"), "{reason}");
+    assert!(reason.contains("the casts are"), "{reason}");
+    assert!(
+        reason.contains("`string` into `int`, `float`, `uuid`, `Avatar` and `Group`"),
+        "{reason}"
+    );
+    // A text, a UUID, a text in lower case and a lazy text are cast, and
+    // the methods of a lazy value and the fields of a group follow.
+    for (event, line) in [
+        ("im:avatar", "filter add $ev.text.into<Group>() in $groups"),
+        ("request:group", "filter add $ev.group.uuid.into<Group>() in $groups"),
+        ("im:avatar", "filter add $ev.text.lower().into<Group>().must() in $groups"),
+        ("im:avatar", "filter add $ev.sender.display_name.into<Group>().get() in $groups"),
+        ("im:avatar", "action im $ev.sender $ev.text.into<Group>().quick().name"),
+        ("im:avatar", "action im $ev.sender $ev.text.into<Group>().uuid.into<string>()"),
+        ("im:avatar", "filter add $ev.text.into<Group>().ready() == true"),
+        ("request:group", "filter add $ev.group == $ev.text.into<Group>()"),
+        ("im:avatar", "pause key $ev.text.into<Group>()"),
+        ("im:avatar", "action group chat $ev.text.into<Group>() hello"),
+    ] {
+        assert!(
+            enabling("greet", event, &[line]).is_ok(),
+            "{line}: {:?}",
+            enabling("greet", event, &[line])
+        );
+    }
+    // What does not follow a group does not follow the cast.
+    let reason = enabling("greet", "im:avatar", &["action im $ev.sender $ev.text.into<Group>().lower()"]).unwrap_err();
+    assert!(reason.contains("`lower()`"), "{reason}");
+    let reason = enabling("greet", "im:avatar", &["filter add $ev.text.into<Group>().ready().name == x"]).unwrap_err();
+    assert!(reason.contains("`ready()` gives a `bool`"), "{reason}");
+    let reason = enabling("greet", "im:avatar", &["action im $ev.text.into<Group>() hello"]).unwrap_err();
+    assert!(reason.contains("`Group`") && reason.contains("`Avatar`"), "{reason}");
+}
+
+#[test]
+fn a_cast_into_a_group_as_show_gives_it() {
+    // Scenario "A cast into a group" of "A braced value as show gives it".
+    let mut rig = Rig::new();
+    rig.set(&[
+        "club event request:group",
+        "club param name type string",
+        "club filter add $ev.group == ${params.name.into<Group>().must()}",
+    ]);
+    let shown = rig.ok("club show");
+    assert!(shown.contains("$ev.group == $params.name.into<Group>().must()"), "{shown}");
+    for (word, shown) in [
+        ("${params.name.into<Group>().must()}", "$params.name.into<Group>().must()"),
+        ("$ev.text.into<Group>()", "$ev.text.into<Group>()"),
+        ("$params.club.into<Group>()", "$params.club.into<Group>()"),
+        ("$ev.text.into<Group>().quick()", "$ev.text.into<Group>().quick()"),
+        ("$ev.text.into<Group>().name", "$ev.text.into<Group>().name"),
+        (
+            "$ev.text.into<Group>().uuid.into<string>()",
+            "$ev.text.into<Group>().uuid.into<string>()",
+        ),
+        (
+            "$ev.text.lower().into<Group>().must().name",
+            "$ev.text.lower().into<Group>().must().name",
+        ),
+        (
+            "$ev.text.into<Group>().name.into<Avatar>().uuid",
+            "$ev.text.into<Group>().name.into<Avatar>().uuid",
+        ),
+    ] {
+        let read = Word::read(word).unwrap();
+        assert_eq!(read.to_string(), shown, "{word}");
+        assert_eq!(Word::read(&read.to_string()), Ok(read), "{word}");
+    }
+}
+
+#[test]
+fn a_cast_into_a_group_is_the_lookup_of_its_value() {
+    let read = Word::read("$ev.text.lower().into<Group>().must().name").unwrap();
+    let Word::Grid(root) = &read else { panic!("a lookup: {read:?}") };
+    assert_eq!(root.of, Collection::Groups);
+    assert_eq!(root.lookup, GridLookup::Either);
+    assert_eq!(root.arg, Arg::Value(Word::Ev(vec![PathStep::field("text"), PathStep::Lower])));
+    assert_eq!(root.method, Some(PathStep::Must));
+    assert_eq!(root.path, [PathStep::field("name")]);
+    assert!(root.cast);
+    // A cast into a group after one into an avatar is a lookup of a group
+    // whose argument is the lookup of the avatar.
+    let read = Word::read("$ev.text.into<Avatar>().name.into<Group>()").unwrap();
+    let Word::Grid(root) = &read else { panic!("a lookup: {read:?}") };
+    assert_eq!(root.of, Collection::Groups);
+    assert!(matches!(&root.arg, Arg::Value(Word::Grid(inner)) if inner.of == Collection::Avatars));
+    // A path built by hand with the cast as a step reads as absent.
+    let by_hand = Word::Ev(vec![PathStep::field("text"), PathStep::Into(Type::Group)]);
+    let values = Values {
+        record: johns("Builders").record(),
+        me: Value::Absent,
+        state: Value::Absent,
+        online: true,
+        groups_ready: true,
+        nearby_ready: true,
+        outcomes: Rc::new(RefCell::new(HashMap::new())),
+    };
+    let sight = Sight::default();
+    assert_eq!(by_hand.value_in(&values, &sight, Scope::bare()), Read::Value(Value::Absent));
+    assert_eq!(Value::Text("Builders".to_string()).cast(Type::Group), Value::Absent);
 }

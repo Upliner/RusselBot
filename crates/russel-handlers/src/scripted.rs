@@ -126,7 +126,8 @@ enum Word {
     /// records is carried by an event yet, and a variable's elements are
     /// no records.
     Find { base: Box<Word>, search: Box<Search> },
-    /// A lookup of `$grid.avatars`, or `into<Avatar>()` after a value.
+    /// A lookup of `$grid.avatars` or `$grid.groups`, or `into<Avatar>()`
+    /// or `into<Group>()` after a value.
     Grid(Box<GridRoot>),
 }
 
@@ -385,15 +386,72 @@ impl fmt::Display for ListRoot {
 fn no_value(text: &str) -> String {
     format!(
         "`{text}` is no value: a value is `$ev`, `$ev.FIELD`, `$params.PARAM`, `$globals.NAME`, `$parent.params.PARAM`, \
-         `$me`, `$me.FIELD` or a lookup of `$grid.avatars`, as `${{grid.avatars.by_name(\"Jane Doe\")}}`"
+         `$me`, `$me.FIELD` or a lookup of `$grid.avatars` or `$grid.groups`, as \
+         `${{grid.avatars.by_name(\"Jane Doe\")}}`"
     )
 }
 
-/// What follows `$grid.avatars`, as an error says it.
-const GRID_LOOKUPS: &str = "`$grid.avatars` is followed by one of its lookups, `by_name()`, `by_uuid()` or `lookup()`, \
-     with one argument and in braces, as `${grid.avatars.by_name(\"Jane Doe\")}`";
+/// What follows `$grid.avatars` and `$grid.groups`, as an error says it
+/// where neither was written.
+const GRID_LOOKUPS: &str = "`$grid.avatars` and `$grid.groups` are each followed by one of their lookups, `by_name()`, \
+     `by_uuid()` or `lookup()`, with one argument and in braces, as `${grid.avatars.by_name(\"Jane Doe\")}` or \
+     `${grid.groups.by_name(\"Builders\")}`";
 
-/// A lookup of the avatars of the grid: `by_name()`, `by_uuid()` or
+/// A collection of the grid, a field of `$grid`: what its lookups look
+/// up.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Collection {
+    Avatars,
+    Groups,
+}
+
+impl Collection {
+    const ALL: [Collection; 2] = [Collection::Avatars, Collection::Groups];
+
+    /// Its name as a field of `$grid`.
+    fn field(self) -> &'static str {
+        match self {
+            Collection::Avatars => "avatars",
+            Collection::Groups => "groups",
+        }
+    }
+
+    /// The type of what it holds.
+    fn ty(self) -> Type {
+        match self {
+            Collection::Avatars => Type::Avatar,
+            Collection::Groups => Type::Group,
+        }
+    }
+
+    /// The lazy value of that type its lookups give.
+    fn lazy(self) -> Type {
+        match self {
+            Collection::Avatars => LAZY_AVATAR,
+            Collection::Groups => LAZY_GROUP,
+        }
+    }
+
+    /// A name to look up, for an example.
+    fn example(self) -> &'static str {
+        match self {
+            Collection::Avatars => "Jane Doe",
+            Collection::Groups => "Builders",
+        }
+    }
+
+    /// What follows it, as an error says it.
+    fn lookups(self) -> String {
+        let field = self.field();
+        format!(
+            "`$grid.{field}` is followed by one of its lookups, `by_name()`, `by_uuid()` or `lookup()`, with one \
+             argument and in braces, as `${{grid.{field}.by_name(\"{}\")}}`",
+            self.example()
+        )
+    }
+}
+
+/// A lookup of a collection of the grid: `by_name()`, `by_uuid()` or
 /// `lookup()`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum GridLookup {
@@ -443,30 +501,49 @@ impl GridLookup {
     }
 }
 
-/// What a lookup of the grid looks an avatar up by.
+/// What a lookup of the grid looks an avatar or a group up by.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Whom {
     /// A full name in lower case; the empty one for a text that is no
     /// name.
     Name(events::AvatarName),
+    /// A group's name in lower case; the empty one for a text that is no
+    /// group's name.
+    GroupName(events::GroupName),
     Uuid(uuid::Uuid),
+}
+
+impl Whom {
+    /// Whether it is a name that no avatar or group has.
+    fn is_none(&self) -> bool {
+        match self {
+            Whom::Name(name) => name.is_none(),
+            Whom::GroupName(name) => name.is_none(),
+            Whom::Uuid(_) => false,
+        }
+    }
 }
 
 /// The avatar a lazy `Avatar` is.
 const LAZY_AVATAR: Type = Type::Lazy(&Type::Avatar);
 
-/// A lookup of the avatars of the grid at the root of a value: which
-/// lookup, its argument, the method it is read with and the steps after
-/// it. `into<Avatar>()` after a value is one too, `lookup()` of that
-/// value, written as a cast.
+/// The group a lazy `Group` is.
+const LAZY_GROUP: Type = Type::Lazy(&Type::Group);
+
+/// A lookup of a collection of the grid at the root of a value: which
+/// collection, which lookup, its argument, the method it is read with and
+/// the steps after it. `into<Avatar>()` and `into<Group>()` after a value
+/// are one too, `lookup()` of that value, written as a cast.
 #[derive(Debug, Clone, PartialEq)]
 struct GridRoot {
+    of: Collection,
     lookup: GridLookup,
     arg: Arg,
     /// `quick()`, `get()`, `must()` or `ready()`; none reads as `get()`.
     method: Option<PathStep>,
     path: Vec<PathStep>,
-    /// Written as `into<Avatar>()` after the value of `arg`.
+    /// Written as `into<Avatar>()` or `into<Group>()` after the value of
+    /// `arg`.
     cast: bool,
 }
 
@@ -474,40 +551,56 @@ impl GridRoot {
     /// Reads a value that starts with `$grid`, written without braces or
     /// taken out of them as `shown` is written: `None` where `text` does
     /// not start with it. Anything but one of the three lookups after
-    /// `$grid.avatars`, in braces with one argument, is refused.
+    /// `$grid.avatars` or `$grid.groups`, in braces with one argument, is
+    /// refused.
     fn read(shown: &str, text: &str, braced: bool) -> Option<Result<Word, String>> {
         let rest = text.strip_prefix("$grid")?;
         let rest = match rest {
-            "" => return Some(Err(GridRoot::alone(shown))),
+            "" => return Some(Err(GridRoot::alone(shown, None))),
             rest => rest.strip_prefix('.')?,
         };
         Some(GridRoot::read_rest(shown, rest, braced))
     }
 
-    /// The error for `$grid` or `$grid.avatars` where a value stands.
-    fn alone(shown: &str) -> String {
-        format!("`{shown}` is no value: the avatars of the grid are looked up and not listed; {GRID_LOOKUPS}")
+    /// The error for `$grid`, `$grid.avatars` or `$grid.groups` where a
+    /// value stands.
+    fn alone(shown: &str, of: Option<Collection>) -> String {
+        match of {
+            Some(of) => format!(
+                "`{shown}` is no value: the {} of the grid are looked up and not listed; {}",
+                of.field(),
+                of.lookups()
+            ),
+            None => format!(
+                "`{shown}` is no value: the avatars and the groups of the grid are looked up and not listed; \
+                 {GRID_LOOKUPS}"
+            ),
+        }
     }
 
     fn read_rest(shown: &str, rest: &str, braced: bool) -> Result<Word, String> {
         let steps = path_steps(rest);
-        if steps[0] != "avatars" {
-            return Err(format!("`{shown}`: `$grid` has the field `avatars` and no other; {GRID_LOOKUPS}"));
-        }
+        let Some(of) = Collection::ALL.into_iter().find(|of| of.field() == steps[0]) else {
+            return Err(format!(
+                "`{shown}`: `$grid` has the fields `avatars` and `groups` and no other; {GRID_LOOKUPS}"
+            ));
+        };
+        let field = of.field();
         let Some(call) = steps.get(1) else {
-            return Err(GridRoot::alone(shown));
+            return Err(GridRoot::alone(shown, Some(of)));
         };
         let open = call.find('(');
         let name = &call[..open.unwrap_or(call.len())];
         let lookup = GridLookup::ALL.into_iter().find(|lookup| lookup.name() == name);
         let (Some(lookup), Some(open)) = (lookup, open) else {
             return Err(format!(
-                "`{shown}`: the avatars of the grid are looked up and not listed, so `{call}` does not follow \
-                 `$grid.avatars`; {GRID_LOOKUPS}"
+                "`{shown}`: the {field} of the grid are looked up and not listed, so `{call}` does not follow \
+                 `$grid.{field}`; {}",
+                of.lookups()
             ));
         };
         let what = lookup.what();
-        let example = format!("${{grid.avatars.{name}(\"Jane Doe\")}}");
+        let example = format!("${{grid.{field}.{name}(\"{}\")}}", of.example());
         if !braced {
             return Err(format!(
                 "`{shown}`: a call with arguments is written in braces, as `{example}`: `{name}()` takes one {what}"
@@ -532,6 +625,7 @@ impl GridRoot {
         };
         let (path, search) = read_path(shown, rest, braced)?;
         let root = Word::Grid(Box::new(GridRoot {
+            of,
             lookup,
             arg,
             method,
@@ -548,8 +642,9 @@ impl GridRoot {
     }
 
     /// The type of the value this stands for in a handler for `event`
-    /// with these variables: an `Avatar` read through a lazy value, and
-    /// what the steps after it give. The argument is typed first.
+    /// with these variables: an `Avatar` or a `Group` read through a lazy
+    /// value, and what the steps after it give. The argument is typed
+    /// first.
     fn ty(&self, event: &EventDef, scope: Scope) -> Result<Type, String> {
         let name = self.lookup.name();
         match &self.arg {
@@ -561,7 +656,7 @@ impl GridRoot {
             Arg::Value(word) => {
                 let ty = word.ty(event, scope)?;
                 if self.cast {
-                    events::cast_of(ty, Type::Avatar).map_err(|reason| format!("`{word}`: {reason}"))?;
+                    events::cast_of(ty, self.of.ty()).map_err(|reason| format!("`{word}`: {reason}"))?;
                 } else if !self.lookup.fits(ty) {
                     return Err(format!("`{word}` is {}, and `{name}()` takes {}", a_type(ty), self.lookup.takes()));
                 }
@@ -569,20 +664,20 @@ impl GridRoot {
         }
         let path: Vec<PathStep> = self.method.iter().chain(&self.path).cloned().collect();
         let field = match self.cast {
-            true => "into<Avatar>()".to_string(),
+            true => format!("into<{}>()", self.of.ty().name()),
             false => format!("{name}()"),
         };
-        events::resolve_after(&field, LAZY_AVATAR, &path).map(Type::read_as)
+        events::resolve_after(&field, self.of.lazy(), &path).map(Type::read_as)
     }
 
-    /// Reads the avatar in an event, in this order, stopping at the first
-    /// thing it needs: the argument, a lazy one as `get()` reads it, and
-    /// null where it is null; which avatar it names, a text that is no
-    /// name being a lookup that fails at once; the avatar the bot has
-    /// without asking, whatever the method; after `quick()` null, and
+    /// Reads the avatar or the group in an event, in this order, stopping
+    /// at the first thing it needs: the argument, a lazy one as `get()`
+    /// reads it, and null where it is null; which one it names, a text
+    /// that is no name being a lookup that fails at once; the one the bot
+    /// has without asking, whatever the method; after `quick()` null, and
     /// otherwise what the lookup kept with the event came to, the lookup
     /// being needed where none is kept. The steps after it are read off
-    /// the avatar.
+    /// what was found.
     fn value_in(&self, values: &Values, view: &dyn View, scope: Scope) -> Read {
         let outcome = |lookup: &Lookup| values.outcome(lookup);
         let arg = match &self.arg {
@@ -592,6 +687,10 @@ impl GridRoot {
                 other => return other,
             },
         };
+        let named = |text: &str| match self.of {
+            Collection::Avatars => Whom::Name(events::AvatarName::of(text)),
+            Collection::Groups => Whom::GroupName(events::GroupName::of(text)),
+        };
         let whom = match (self.lookup, &arg) {
             (GridLookup::ByUuid | GridLookup::Either, Value::Uuid(id)) => Whom::Uuid(*id),
             (GridLookup::ByUuid, Value::Text(text)) => match uuid::Uuid::parse_str(text) {
@@ -600,34 +699,41 @@ impl GridRoot {
             },
             (GridLookup::Either, Value::Text(text)) => match uuid::Uuid::parse_str(text) {
                 Ok(id) => Whom::Uuid(id),
-                Err(_) => Whom::Name(events::AvatarName::of(text)),
+                Err(_) => named(text),
             },
-            (GridLookup::ByName, Value::Text(text)) => Whom::Name(events::AvatarName::of(text)),
+            (GridLookup::ByName, Value::Text(text)) => named(text),
             // Null, or what `enable` keeps out.
             _ => return Read::Value(Value::Absent),
         };
-        let had = match whom {
-            Whom::Name(name) if name.is_none() => None,
-            Whom::Name(name) => view.avatar_named(name.as_str()),
-            Whom::Uuid(id) => view.avatar_of(id),
+        let had = match (whom, self.of) {
+            (whom, _) if whom.is_none() => None,
+            (Whom::Name(name), _) => view.avatar_named(name.as_str()).map(|avatar| avatar.value()),
+            (Whom::GroupName(name), _) => view.group_named(name.as_str()).map(|group| group.value()),
+            (Whom::Uuid(id), Collection::Avatars) => view.avatar_of(id).map(|avatar| avatar.value()),
+            (Whom::Uuid(id), Collection::Groups) => view.group_of(id).map(|group| group.value()),
         };
         let method = self.method.as_ref();
         if method == Some(&PathStep::Ready) {
             return Read::Value(Value::Bool(had.is_some()));
         }
         let must = method == Some(&PathStep::Must);
-        let avatar = match (had, method) {
-            (Some(avatar), _) => avatar.value(),
+        let found = match (had, method) {
+            (Some(found), _) => found,
             (None, Some(PathStep::Quick)) => return Read::Value(Value::Absent),
             (None, _) => {
-                let lookup = match whom {
-                    Whom::Name(name) => Lookup::Avatar(name),
-                    Whom::Uuid(id) => Lookup::Names(id),
+                let lookup = match (whom, self.of) {
+                    (Whom::Name(name), _) => Lookup::Avatar(name),
+                    (Whom::GroupName(name), _) => Lookup::GroupNamed(name),
+                    (Whom::Uuid(id), Collection::Avatars) => Lookup::Names(id),
+                    (Whom::Uuid(id), Collection::Groups) => Lookup::Group(id),
                 };
                 // A text that is no name fails here, once for the event,
                 // with its line; nothing is asked.
-                if matches!(whom, Whom::Name(name) if name.is_none()) && values.outcome(&lookup).is_none() {
-                    let reason = "the text is no avatar's name: a name is `First Last`, `first.last` or one word";
+                if whom.is_none() && values.outcome(&lookup).is_none() {
+                    let reason = match self.of {
+                        Collection::Avatars => "the text is no avatar's name: a name is `First Last`, `first.last` or one word",
+                        Collection::Groups => "the text is no group's name: a name has 1 to 35 bytes",
+                    };
                     let _ = values.keep(lookup, Err(reason.to_string()));
                     if !must {
                         let word = Word::Grid(Box::new(self.clone()));
@@ -638,27 +744,30 @@ impl GridRoot {
                 match (values.outcome(&lookup), whom) {
                     (None, _) => return Read::Needs { lookup, must },
                     (Some(Ok(events::Found::Avatar(avatar))), _) => avatar.value(),
+                    (Some(Ok(events::Found::Group(group))), _) => group.value(),
                     (Some(Ok(events::Found::Names(names))), Whom::Uuid(id)) => Value::avatar(id, "", Some(&names)),
+                    (Some(Ok(events::Found::Name(name))), Whom::Uuid(id)) if self.of == Collection::Groups => Value::group(id, &name),
                     (Some(_), _) if must => return Read::Must,
                     (Some(_), _) => Value::Absent,
                 }
             }
         };
-        avatar.read(&self.path, &outcome)
+        found.read(&self.path, &outcome)
     }
 
     /// The lookup written without braces: as a cast, the argument bare
-    /// with `.into<Avatar>()` after it; otherwise `$grid.avatars` with the
-    /// lookup and its argument, a word written out between double quotes
-    /// and a `$` value bare. The method and the steps after it follow.
+    /// with `.into<Avatar>()` or `.into<Group>()` after it; otherwise
+    /// `$grid.avatars` or `$grid.groups` with the lookup and its argument,
+    /// a word written out between double quotes and a `$` value bare. The
+    /// method and the steps after it follow.
     fn write(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match (&self.arg, self.cast) {
             (Arg::Value(word), true) => {
                 word.write_bare(f)?;
-                f.write_str(".into<Avatar>()")?;
+                write!(f, ".into<{}>()", self.of.ty().name())?;
             }
             (arg, _) => {
-                write!(f, "$grid.avatars.{}(", self.lookup.name())?;
+                write!(f, "$grid.{}.{}(", self.of.field(), self.lookup.name())?;
                 match arg {
                     Arg::Written(word) => write!(f, "\"{}\"", word.replace('\\', "\\\\").replace('"', "\\\""))?,
                     Arg::Value(word) => word.write_bare(f)?,
@@ -710,9 +819,9 @@ enum Kind {
     Field,
     /// A word written out, or a `$` value.
     Value,
-    /// A word written out, or a `$` value, that an avatar of the grid is
-    /// looked up by: the argument of a lookup of `$grid.avatars`, which
-    /// follows nothing else.
+    /// A word written out, or a `$` value, that an avatar or a group of
+    /// the grid is looked up by: the argument of a lookup of
+    /// `$grid.avatars` or `$grid.groups`, which follows nothing else.
     Lookup,
 }
 
@@ -864,11 +973,11 @@ impl Method {
                 }
             }
             [Kind::Written(written)] => written,
-            // Read where `$grid.avatars` is (`GridRoot::read`).
+            // Read where `$grid` is (`GridRoot::read`).
             [Kind::Lookup] => {
                 return Err(format!(
-                    "`{shown}`: `{name}()` follows `$grid.avatars` and no other value, as \
-                     `${{grid.avatars.{name}(\"Jane Doe\")}}`"
+                    "`{shown}`: `{name}()` follows `$grid.avatars` and `$grid.groups` and no other value, as \
+                     `${{grid.avatars.{name}(\"Jane Doe\")}}` or `${{grid.groups.{name}(\"Builders\")}}`"
                 ))
             }
             _ => {
@@ -1190,10 +1299,11 @@ impl Word {
         }))
     }
 
-    /// The value with each `into<Avatar>()` in its path made the lookup
-    /// it stands for: the value before the cast becomes the argument of
-    /// `lookup()` of `$grid.avatars`, written as a cast, and the method
-    /// and the steps after the cast follow that lookup.
+    /// The value with each `into<Avatar>()` and `into<Group>()` in its
+    /// path made the lookup it stands for: the value before the cast
+    /// becomes the argument of `lookup()` of `$grid.avatars` or of
+    /// `$grid.groups`, written as a cast, and the method and the steps
+    /// after the cast follow that lookup.
     fn cast_lookups(self) -> Word {
         let mut word = match self {
             Word::Find { base, search } => Word::Find {
@@ -1206,7 +1316,11 @@ impl Word {
             let Some(path) = word.tail_mut() else {
                 return word;
             };
-            let Some(at) = path.iter().position(|step| *step == PathStep::Into(Type::Avatar)) else {
+            let cast = |step: &PathStep| {
+                let into = |of: Collection| *step == PathStep::Into(of.ty());
+                Collection::ALL.into_iter().find(|of| into(*of))
+            };
+            let Some((at, of)) = path.iter().enumerate().find_map(|(at, step)| Some((at, cast(step)?))) else {
                 return word;
             };
             let mut after = path.split_off(at);
@@ -1216,6 +1330,7 @@ impl Word {
                 _ => None,
             };
             word = Word::Grid(Box::new(GridRoot {
+                of,
                 lookup: GridLookup::Either,
                 arg: Arg::Value(word),
                 method,
@@ -1825,8 +1940,13 @@ impl Listed {
                     };
                 }
                 if text == "$grid" || text.starts_with("$grid.") {
+                    let field = text.strip_prefix("$grid.").map(|rest| rest.split('.').next().unwrap_or(rest));
+                    let which = match field.and_then(|field| Collection::ALL.into_iter().find(|of| of.field() == field)) {
+                        Some(of) => format!("the {} of the grid are", of.field()),
+                        None => "the avatars and the groups of the grid are".to_string(),
+                    };
                     return Err(format!(
-                        "`{text}` is no list: the avatars of the grid are looked up one at a time and not listed; {}",
+                        "`{text}` is no list: {which} looked up one at a time and not listed; {}",
                         list_side()
                     ));
                 }
@@ -5243,7 +5363,7 @@ impl Handlers {
                 let waited = match lookup {
                     Lookup::Names(_) | Lookup::Experience(_) | Lookup::Owner(_) => true,
                     Lookup::Group(_) | Lookup::Friends | Lookup::Groups | Lookup::Nearby => false,
-                    Lookup::FriendNames | Lookup::NearbyNames | Lookup::Avatar(_) => false,
+                    Lookup::FriendNames | Lookup::NearbyNames | Lookup::Avatar(_) | Lookup::GroupNamed(_) => false,
                 };
                 if waited {
                     let why = "the request waited for it and it did not come".to_string();

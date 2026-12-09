@@ -488,6 +488,10 @@ pub trait Grid {
     /// Asks for `group`'s profile; the answer comes as
     /// `Commands::group_profile`.
     fn ask_group_profile(&mut self, group: Uuid, now: Instant) -> Result<(), String>;
+    /// Searches the grid's directory for the groups whose name holds
+    /// `text`; each message of the answer comes as `Bot::groups_found`
+    /// with the same `query`.
+    fn find_group(&mut self, query: Uuid, text: &str, now: Instant) -> Result<(), String>;
     /// Asks to join `group`; the answer comes as `Commands::joined`.
     fn join_group(&mut self, group: Uuid, now: Instant) -> Result<(), String>;
     /// Asks to leave `group`; the answer comes as `Commands::left`.

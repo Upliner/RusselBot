@@ -482,6 +482,56 @@ fn a_lookup_and_a_cast_are_shown_as_written_to_the_control_contact() {
 }
 
 #[test]
+fn a_lookup_of_a_group_and_a_cast_are_shown_as_written_to_the_control_contact() {
+    let mut rig = Rig::connected(false);
+    let mut twin = bot_with(full(), russel_handlers::all(&full()));
+    rig.owner_sends(CONTROL, "handler club event request:group");
+    assert_eq!(answer(&mut rig), by_ctl(&mut twin, &["handler", "club", "event", "request:group"]));
+    rig.owner_sends(
+        CONTROL,
+        "handler club filter add $ev.group == ${grid.groups.by_name( \"Builders\" )}",
+    );
+    let ctl = by_ctl(
+        &mut twin,
+        &[
+            "handler",
+            "club",
+            "filter",
+            "add",
+            "$ev.group",
+            "==",
+            "${grid.groups.by_name( \"Builders\" )}",
+        ],
+    );
+    assert!(!ctl.starts_with("error"), "{ctl}");
+    assert_eq!(answer(&mut rig), ctl);
+    rig.owner_sends(CONTROL, "handler club filter add $ev.group.uuid.into<Group>() in $groups");
+    let ctl = by_ctl(
+        &mut twin,
+        &["handler", "club", "filter", "add", "$ev.group.uuid.into<Group>()", "in", "$groups"],
+    );
+    assert!(!ctl.starts_with("error"), "{ctl}");
+    assert_eq!(answer(&mut rig), ctl);
+    rig.owner_sends(CONTROL, "handler club show");
+    let shown = answer(&mut rig);
+    assert!(
+        shown.contains("\n  1. $ev.group == ${grid.groups.by_name(\"Builders\")}\n"),
+        "{shown}"
+    );
+    assert!(shown.contains("\n  2. $ev.group.uuid.into<Group>() in $groups\n"), "{shown}");
+    assert_eq!(shown, by_ctl(&mut twin, &["handler", "club", "show"]));
+    // As it is shown, it reads again as the same test.
+    rig.owner_sends(CONTROL, "handler club filter add $ev.group == ${grid.groups.by_name(\"Builders\")}");
+    assert!(!answer(&mut rig).starts_with("error"));
+    rig.owner_sends(CONTROL, "handler club show");
+    let again = answer(&mut rig);
+    assert!(
+        again.contains("\n  3. $ev.group == ${grid.groups.by_name(\"Builders\")}\n"),
+        "{again}"
+    );
+}
+
+#[test]
 fn braces_that_are_not_closed_are_text_to_the_control_contact() {
     let mut rig = Rig::connected(true);
     rig.owner_sends(CONTROL, "say the price is ${5 or so");

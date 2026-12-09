@@ -979,6 +979,12 @@ impl View for Asking {
     fn avatar_of(&self, id: Uuid) -> Option<events::Avatar> {
         self.sight.avatar_of(id)
     }
+    fn group_named(&self, name: &str) -> Option<events::Group> {
+        self.sight.group_named(name)
+    }
+    fn group_of(&self, id: Uuid) -> Option<events::Group> {
+        self.sight.group_of(id)
+    }
     fn teleporting(&self) -> bool {
         self.sight.teleporting()
     }
