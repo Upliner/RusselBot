@@ -9,7 +9,7 @@ name = "rslbot"
 path = "src/main.rs"
 
 [features]
-default = ["web", "xmpp", "timezones"]
+default = ["web", "xmpp", "timezones", "local-sound"]
 # The web interface: the `[web]` table of the config.
 web = ["dep:russel-web"]
 # The XMPP gateway: the `[xmpp]` table of the config.
@@ -17,6 +17,9 @@ xmpp = ["dep:russel-xmpp"]
 # The time zones of the world and summer time: `SLT`, `local` and a zone
 # by name in `zone()`. Without it a zone is `UTC` or an offset.
 timezones = ["russel-core/timezones", "russel-handlers/timezones"]
+# Dings played on this machine's default audio device: the sink `local`
+# of `ding`. Without it `ding ... local` is refused.
+local-sound = ["dep:rodio"]
 
 [dependencies]
 russel-core.workspace = true
@@ -25,6 +28,7 @@ russel-protocol.workspace = true
 russel-web = { workspace = true, optional = true }
 russel-xmpp = { workspace = true, optional = true }
 ctrlc.workspace = true
+rodio = { workspace = true, optional = true }
 rpassword.workspace = true
 serde.workspace = true
 toml.workspace = true

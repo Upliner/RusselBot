@@ -15,6 +15,8 @@ pub enum Event {
     Control { request: Request, reply: Sender<Response> },
     /// What a module sent through its `Port`, for that module.
     Module { from: Interface, event: Box<dyn Any + Send> },
+    /// A player's word on a ding: it plays, or why it does not.
+    Ding { id: u64, result: Result<(), String> },
     /// The operator asked the bot to stop.
     Signal,
 }

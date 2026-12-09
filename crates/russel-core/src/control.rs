@@ -73,6 +73,7 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl detach | unwear ITEM | BODY PART... | KIND
        rslbot ctl anim play | stop ITEM
        rslbot ctl sound ITEM
+       rslbot ctl ding FILE SINK [SINK...]
        rslbot ctl persist [LOCATION] [SIT]
        rslbot ctl home
        rslbot ctl status
@@ -260,6 +261,11 @@ takes off an item, everything on a body part, or all clothing of a KIND
 (`shirt`, `pants`, ...). `anim play` and `anim stop` start and stop an
 animation from the inventory, and `sound` plays a sound from it once. None
 of these moves the avatar.
+
+`ding` plays FILE, a file of the config's `sounds_dir` ending in `.wav`,
+`.ogg` or `.oga`, once on each SINK: `local` on the default audio device of
+the bot's machine, `web` in the open pages of the web interface. It needs
+no grid.
 
 `rlv mode` switches RLV on and off: while it is on, the bot reads the `@`
 commands that objects the avatar owns say to their owner, answers their
@@ -492,6 +498,12 @@ pub enum Request {
     },
     /// An inventory item, still to be read.
     Sound(String),
+    /// A file of the sounds directory, still to be checked, and where to
+    /// play it: each sink once, in the order first given.
+    Ding {
+        file: String,
+        sinks: Vec<crate::ding::Sink>,
+    },
     /// A location and a sit state, still to be read; what is left out
     /// stands for `cur`.
     Persist {
@@ -575,6 +587,7 @@ impl Request {
             Request::Anim { stop: false, .. } => "anim play",
             Request::Anim { stop: true, .. } => "anim stop",
             Request::Sound(_) => "sound",
+            Request::Ding { .. } => "ding",
         }
     }
 }
@@ -1718,6 +1731,16 @@ impl Request {
                 arguments(1)?;
                 Ok(Request::Sound(fields.remove(0)))
             }
+            "ding" => {
+                if given < 2 {
+                    return Err(crate::ding::FORM.to_string());
+                }
+                let sinks = crate::ding::sinks(&fields[1..])?;
+                Ok(Request::Ding {
+                    file: fields.remove(0),
+                    sinks,
+                })
+            }
             "persist" => {
                 if given > 2 {
                     return Err(format!(
@@ -2723,6 +2746,39 @@ mod tests {
     }
 
     #[test]
+    fn a_ding_is_a_file_and_its_sinks() {
+        use crate::ding::Sink;
+        assert_eq!(
+            Request::decode(b"ding\tbell.ogg\tlocal\tweb"),
+            Ok(Request::Ding {
+                file: text("bell.ogg"),
+                sinks: vec![Sink::Local, Sink::Web]
+            })
+        );
+        // A sink given twice counts once, where it first stands.
+        assert_eq!(
+            Request::decode(b"ding\tbell.ogg\tweb\tlocal\tweb"),
+            Ok(Request::Ding {
+                file: text("bell.ogg"),
+                sinks: vec![Sink::Web, Sink::Local]
+            })
+        );
+        // The file is checked when the ding is carried out.
+        assert!(Request::decode(b"ding\t../x\tlocal").is_ok());
+        assert_eq!(Request::decode(b"ding\tbell.ogg\tweb").unwrap().name(), "ding");
+    }
+
+    #[test]
+    fn a_ding_without_a_sink_or_with_an_unknown_one_is_refused() {
+        for bad in [&b"ding"[..], b"ding\tbell.ogg"] {
+            let msg = Request::decode(bad).unwrap_err();
+            assert!(msg.contains("`ding FILE SINK [SINK...]`"), "{msg}");
+        }
+        let msg = Request::decode(b"ding\tbell.ogg\tlocal\tphone").unwrap_err();
+        assert!(msg.contains("`phone`") && msg.contains("`local`") && msg.contains("`web`"), "{msg}");
+    }
+
+    #[test]
     fn inventory_requests_with_the_wrong_arguments_are_refused() {
         assert!(Request::decode(b"attach")
             .unwrap_err()
@@ -3469,6 +3525,8 @@ mod tests {
         assert!(text.contains("\nsay MESSAGE...\n"), "{text}");
         assert!(text.contains("\nquit"), "{text}");
         assert!(text.contains("\nrlv cmd COMMAND...\n"), "{text}");
+        assert!(text.contains("\nding FILE SINK [SINK...]\n"), "{text}");
+        assert!(text.contains("`ding` plays FILE"), "{text}");
         assert!(!text.contains("rslbot ctl"), "{text}");
         assert!(!text.contains("RUSSELBOT_SOCK"), "{text}");
         assert!(!text.contains("socket = true"), "{text}");

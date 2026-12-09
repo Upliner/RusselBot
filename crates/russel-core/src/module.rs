@@ -83,6 +83,10 @@ pub trait Module {
 
     fn changed(&mut self, _change: &Change) {}
 
+    /// A ding for the open pages: the name of a file of the sounds
+    /// directory, checked already.
+    fn ding(&mut self, _file: &str) {}
+
     /// Once every turn of the main loop, after the changes were passed
     /// on.
     fn turn(&mut self, _view: &dyn View) {}

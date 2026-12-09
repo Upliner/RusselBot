@@ -217,6 +217,14 @@ impl Hub {
         self.publish(&event);
     }
 
+    /// A ding: every page is told the file to play. It has no id and is
+    /// not kept, so that a page that opens later, or takes up its stream
+    /// again, never plays it.
+    pub fn ding(&mut self, file: &str) {
+        let event: Arc<str> = format!("event: ding\ndata: {}\n\n", data(&[file])).into();
+        self.publish(&event);
+    }
+
     /// The number a page goes on after, when `last` is the id of an event
     /// of this run and nothing after it was dropped.
     fn after(&self, last: Option<&str>) -> Option<u64> {
@@ -515,6 +523,39 @@ mod tests {
         let (sender, later) = self::page();
         hub.subscribe(None, sender, "s");
         assert!(!got(&later).contains("event: requests"));
+    }
+
+    #[test]
+    fn a_ding_goes_to_every_open_page_and_is_not_kept() {
+        let mut hub = Hub::new(START);
+        let (sender, one) = page();
+        hub.subscribe(None, sender, "s");
+        let (sender, two) = self::page();
+        hub.subscribe(None, sender, "s");
+        got(&one);
+        got(&two);
+        hub.record(&chat("before"));
+        let last = last_id(&got(&one));
+        got(&two);
+        hub.ding("bell.ogg");
+        assert_eq!(got(&one), "event: ding\ndata: bell.ogg\n\n");
+        assert_eq!(got(&two), "event: ding\ndata: bell.ogg\n\n");
+        // A name is escaped as any field is.
+        hub.ding("a\nb.ogg");
+        assert_eq!(got(&one), "event: ding\ndata: a\\nb.ogg\n\n");
+        // A page opened later gets none.
+        let (sender, later) = self::page();
+        hub.subscribe(None, sender, "s");
+        assert!(!got(&later).contains("ding"));
+        // Nor does one that takes up its stream after a ding it missed.
+        drop(two);
+        hub.ding("bell.ogg");
+        hub.record(&chat("after"));
+        let (sender, back) = self::page();
+        hub.subscribe(Some(&last), sender, "s");
+        let sent = got(&back);
+        assert!(!sent.contains("ding"), "{sent}");
+        assert_eq!(texts(&sent), ["after"]);
     }
 
     #[test]

@@ -176,7 +176,8 @@ impl Rig {
                 | Request::Touch(..)
                 | Request::Group(GroupRequest::Invite { .. })
                 | Request::Anim { .. }
-                | Request::Sound(_)) => {
+                | Request::Sound(_)
+                | Request::Ding { .. }) => {
                     let answer = match self.given_refusal {
                         Some(reason) => Response::Error(reason.to_string()),
                         None => Response::Ok(None),
@@ -341,6 +342,7 @@ mod commands;
 mod comparisons;
 mod counts;
 mod dialogs;
+mod ding;
 mod expressions;
 mod family;
 mod find;

@@ -75,6 +75,8 @@ impl Rig {
         let table = WebConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             password: None,
+            // As the bot is put together: the pages get `sounds_dir`.
+            sounds: config.sounds_dir.clone(),
         };
         let (events, incoming) = mpsc::channel();
         // As the bot is put together: with `web` among the
@@ -548,6 +550,7 @@ fn with_web(mut bot: Bot) -> Bot {
     let config = WebConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         password: None,
+        sounds: None,
     };
     bot.add_module(Box::new(Web::quick(&config, bot.events(), false)));
     bot
@@ -985,4 +988,65 @@ fn a_spawned_command_is_not_among_the_waiting() {
         [Call::Teleport("Home".into(), [128.0, 128.0, 25.0]), Call::Say(0, 1, "hi".into())]
     );
     assert!(waiting.iter().all(|answer| answer.try_recv().is_err()));
+}
+
+#[test]
+fn a_ding_reaches_the_open_pages_from_the_socket_and_the_console() {
+    let dir = std::env::temp_dir().join(format!("rslbot-web-bot-ding-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("bell.wav"), b"RIFF bell").unwrap();
+    let config = Config {
+        sounds_dir: Some(dir.clone()),
+        ..full()
+    };
+    let mut rig = Rig::with(config, false);
+    let (mut page, _) = rig.open("/api/events");
+    // From the control socket.
+    assert_eq!(ok(&mut rig.bot, "ding\tbell.wav\tweb"), "dinged bell.wav: web");
+    assert_eq!(page.event(), "event: ding\ndata: bell.wav\n");
+    // From the console, as typed.
+    assert_eq!(rig.console("ding bell.wav web"), "ok\tdinged bell.wav: web\n");
+    assert_eq!(page.event(), "event: ding\ndata: bell.wav\n");
+    // The page plays it from the bot.
+    let sound = rig.server().get("/sounds/bell.wav", &[]);
+    assert!(sound.starts_with("HTTP/1.1 200 OK\r\n") && body(&sound) == "RIFF bell", "{sound}");
+    // A page opened afterwards gets neither.
+    let (_later, kept) = rig.open("/api/events");
+    assert!(!kept.iter().any(|text| text.contains("bell.wav")), "{kept:?}");
+    // A refused ding reaches no page: the next event is the chat.
+    assert!(refused(&mut rig.bot, "ding\tnope.wav\tweb").contains("`nope.wav`"));
+    rig.heard(Channel::Chat, from_jane("say", "after"));
+    assert_eq!(page.chat(), "after");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_handlers_ding_reaches_the_open_pages() {
+    let dir = std::env::temp_dir().join(format!("rslbot-web-handler-ding-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("message-new-instant.ogg"), b"OggS im").unwrap();
+    let config = Config {
+        sounds_dir: Some(dir.clone()),
+        ..full()
+    };
+    let mut rig = Rig::with(config, true);
+    for line in [
+        "handler imding event im:avatar",
+        "handler imding action ding message-new-instant.ogg web",
+        "handler imding enable",
+    ] {
+        assert!(rig.console(line).starts_with("ok\t"), "{line}");
+    }
+    let (mut page, _) = rig.open("/api/events");
+    hear(&mut rig.bot, SessionEvent::InstantMessage(from_jane("im", "hi")));
+    rig.status();
+    assert_eq!(page.event(), "event: ding\ndata: message-new-instant.ogg\n");
+    let log = commands::take_log();
+    assert!(
+        log.contains(&"handler imding: dinged message-new-instant.ogg: web".to_string()),
+        "{log:?}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

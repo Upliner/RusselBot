@@ -62,6 +62,14 @@ sit = "00000000-0000-0000-0000-000000000000"
 # Life); elsewhere this does nothing. On by default; `false` switches it off.
 # restore_attachments = false
 
+# Optional: the directory of the sound files `ding` plays, as in
+# `rslbot ctl ding bell.ogg local web`: `local` plays the file on this
+# machine's default audio device, `web` in every open page of the web
+# interface. A file is named by its name in the directory, and must end in
+# `.wav`, `.ogg` or `.oga`. A relative path is taken from the directory the
+# bot is started in. Without it `ding` is refused.
+# sounds_dir = "/usr/share/sounds/oxygen/stereo"
+
 # Optional: the startup script: commands the bot carries out by itself when
 # it starts, one per line, written as `rslbot ctl` takes them but without
 # `rslbot ctl` in front. An argument with spaces goes in double quotes, and a

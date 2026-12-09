@@ -15,6 +15,7 @@ pub mod commands;
 pub mod config;
 pub mod control;
 pub mod dialogs;
+pub mod ding;
 pub mod event;
 pub mod events;
 pub mod friends;

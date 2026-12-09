@@ -131,6 +131,9 @@ pub struct Config {
     /// Loading the config file reads it; parsing its text leaves
     /// `startup` empty.
     pub startup_file: Option<PathBuf>,
+    /// The directory `ding` looks its files up in, when the config names
+    /// one. Loading the config file checks that it is a directory.
+    pub sounds_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -234,6 +237,7 @@ pub mod testing {
             payments: None,
             startup: Vec::new(),
             startup_file: None,
+            sounds_dir: None,
         }
     }
 

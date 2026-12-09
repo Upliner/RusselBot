@@ -2,6 +2,8 @@
 //! to a target region, sits it on a target object and keeps it there.
 
 mod config;
+#[cfg(feature = "local-sound")]
+mod player;
 
 use russel_core::bot::{self, open_logs, wall_clock, Bot, EXIT_FATAL, EXIT_OK};
 use russel_core::event::Event;
@@ -134,6 +136,15 @@ fn open_web_warning(payments: Option<&PaymentsConfig>, web: Option<&WebConfig>) 
     )
 }
 
+/// Dings on this machine, in a build that has them: the device is
+/// opened at the first one. Without them the sink `local` is refused.
+fn give_player(bot: &mut Bot) {
+    #[cfg(feature = "local-sound")]
+    bot.set_player(Box::new(player::LocalPlayer::start()));
+    #[cfg(not(feature = "local-sound"))]
+    let _ = bot;
+}
+
 fn run_bot(config_path: &Path) -> i32 {
     let config::Loaded {
         config,
@@ -182,6 +193,12 @@ fn run_bot(config_path: &Path) -> i32 {
         let port = Port::new(events.clone(), Interface::Xmpp);
         modules.push(Box::new(Gateway::new(xmpp, port)));
     }
+    // The pages are served the files `ding` plays.
+    #[cfg(feature = "web")]
+    let web = web.map(|web| WebConfig {
+        sounds: config.sounds_dir.clone(),
+        ..web
+    });
     #[cfg(feature = "web")]
     if let Some(web) = &web {
         let port = Port::new(events.clone(), Interface::Web);
@@ -206,6 +223,7 @@ fn run_bot(config_path: &Path) -> i32 {
     // no module's.
     let handlers = russel_handlers::all(&config);
     let mut bot = Bot::new(config, logs, events, modules, handlers);
+    give_player(&mut bot);
     bot.start_payments(&back, wall_clock());
     #[cfg(feature = "web")]
     if let Some(warning) = warning {
@@ -262,6 +280,59 @@ mod tests {
         assert_eq!(ctl_arguments(&strings(&["-v", "ctl", "say", "x"])), None);
         assert_eq!(ctl_arguments(&strings(&["bot.toml"])), None);
         assert_eq!(ctl_arguments(&[]), None);
+    }
+
+    /// The answer to `ding` with these arguments, through a bot that has
+    /// the player of this build and a sounds directory whose `bell.ogg`
+    /// is text, and no web interface.
+    fn ding_answer(name: &str, args: &str) -> russel_core::control::Response {
+        use russel_core::control::{Request, Response};
+        let dir = temp_dir(name);
+        std::fs::write(dir.join("bell.ogg"), "not a sound").unwrap();
+        let config = russel_core::config::Config {
+            sounds_dir: Some(dir.clone()),
+            ..russel_core::config::testing::bare()
+        };
+        let (events, incoming) = mpsc::channel();
+        let mut bot = Bot::new(config, russel_core::msglog::Logs::none(), events, Vec::new(), Vec::new());
+        give_player(&mut bot);
+        let (reply, answer) = mpsc::channel();
+        let request = Request::decode(format!("ding\t{args}").replace(' ', "\t").as_bytes()).unwrap();
+        bot.control(request, reply, Instant::now());
+        // A ding for this machine waits for the player's word.
+        let response = answer.try_recv().unwrap_or_else(|_| {
+            let word = incoming.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            bot.handle(word);
+            answer.try_recv().unwrap()
+        });
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(matches!(response, Response::Ok(_) | Response::Error(_)));
+        response
+    }
+
+    fn ding_error(name: &str, args: &str) -> String {
+        match ding_answer(name, args) {
+            russel_core::control::Response::Error(reason) => reason,
+            other => panic!("{args}: expected an error, got {other:?}"),
+        }
+    }
+
+    #[cfg(not(feature = "local-sound"))]
+    #[test]
+    fn a_build_without_local_sounds_refuses_the_local_sink_only() {
+        let reason = ding_error("no-local", "bell.ogg local");
+        assert!(reason.contains("built without") && reason.contains("`local-sound`"), "{reason}");
+        // `web` is refused for the missing `[web]` table, not for this.
+        let reason = ding_error("no-local-web", "bell.ogg web");
+        assert!(reason.contains("`[web]`") && !reason.contains("local-sound"), "{reason}");
+    }
+
+    #[cfg(feature = "local-sound")]
+    #[test]
+    fn a_build_with_local_sounds_hands_the_file_to_its_player() {
+        // The player decodes the file before it opens any device.
+        let reason = ding_error("local", "bell.ogg local");
+        assert!(reason.starts_with("`bell.ogg`: cannot decode the file"), "{reason}");
     }
 
     #[test]

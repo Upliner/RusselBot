@@ -36,6 +36,9 @@ pub struct WebConfig {
     pub listen: SocketAddr,
     /// The password the page asks for, if any.
     pub password: Option<Secret>,
+    /// The directory of the sound files `ding` plays, which the pages are
+    /// served at `/sounds/`: the config's `sounds_dir`.
+    pub sounds: Option<std::path::PathBuf>,
 }
 
 /// What the web interface asks of the main loop.
@@ -83,6 +86,8 @@ struct Shared {
     stopping: AtomicBool,
     /// The tags the page's three files are cached by.
     tags: [String; 3],
+    /// The sounds directory, when there is one.
+    sounds: Option<std::path::PathBuf>,
     limits: Limits,
     #[cfg(test)]
     logged: std::sync::Mutex<Vec<String>>,
@@ -164,6 +169,7 @@ fn listen_with(config: &WebConfig, events: Port, limits: Limits) -> Result<Serve
         waiting: AtomicUsize::new(0),
         stopping: AtomicBool::new(false),
         tags: [tag(PAGE), tag(SCRIPT), tag(STYLE)],
+        sounds: config.sounds.clone(),
         limits,
         #[cfg(test)]
         logged: std::sync::Mutex::new(Vec::new()),
@@ -245,6 +251,11 @@ impl Module for Web {
             Change::Requests => self.hub.requests_changed(),
             Change::DialogBegan(_) | Change::DialogClosed(..) => {}
         }
+    }
+
+    /// The open pages are told to play the file.
+    fn ding(&mut self, file: &str) {
+        self.hub.ding(file);
     }
 
     /// Sends the open pages the status when it has changed. Nothing is
@@ -429,10 +440,45 @@ fn handle(request: &http::Request, peer: &str, shared: &Arc<Shared>) -> Outcome 
         }
         _ if !allowed => answer(http::Response::text(401, "log in first\n")),
         Route::Command | Route::Console => answer(command(route, request, shared)),
+        Route::Sound => answer(sound(request, shared)),
         Route::Events => Outcome::Stream {
             last: request.header("last-event-id").or(request.parameter("last")).map(str::to_string),
             token: token.map(str::to_string),
         },
+    }
+}
+
+/// A sound file `ding` would play, for a page to play: by the same rule,
+/// read on this connection's thread. Everything else, and every file
+/// without a sounds directory, is not found. A request another site's
+/// page made is refused, as the page of no other site plays it.
+fn sound(request: &http::Request, shared: &Arc<Shared>) -> http::Response {
+    if matches!(request.header("sec-fetch-site"), Some("cross-site" | "same-site")) {
+        return http::Response::status(403);
+    }
+    let (Some(dir), Some(name)) = (
+        &shared.sounds,
+        request.path.strip_prefix("/sounds/").and_then(http::percent_decoded),
+    ) else {
+        return http::Response::status(404);
+    };
+    // The name is judged once decoded: `%2f` is a `/` like any other.
+    let Ok((path, format)) = russel_core::ding::sound_file(dir, &name) else {
+        return http::Response::status(404);
+    };
+    let read = std::fs::metadata(&path).and_then(|found| Ok((found.clone(), std::fs::read(&path)?)));
+    match read {
+        // Read up to its end, the file may have grown past the limit.
+        Ok((found, body)) if body.len() as u64 <= russel_core::ding::MAX_SOUND_FILE => {
+            let changed = found
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |since| since.as_nanos());
+            let etag = format!("\"{}-{changed:x}\"", body.len());
+            http::Response::sound(format.content_type(), body, &etag, request.header("if-none-match"))
+        }
+        _ => http::Response::status(404),
     }
 }
 

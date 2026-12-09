@@ -995,7 +995,7 @@ fn refuse(tag: &str, what: &str, reply: &Sender<Response>, reason: String) {
 
 /// `refuse` for a command of `origin`: one that is quiet is answered and
 /// not logged.
-fn refuse_from(origin: Origin, what: &str, reply: &Sender<Response>, reason: String) {
+pub(crate) fn refuse_from(origin: Origin, what: &str, reply: &Sender<Response>, reason: String) {
     match origin.quiet() {
         true => {
             let _ = reply.send(Response::Error(reason));
@@ -1210,7 +1210,8 @@ impl Commands {
                 | Request::Quit
                 | Request::Pay { .. }
                 | Request::Prices(_)
-                | Request::Payees => Err("not a command for the grid".to_string()),
+                | Request::Payees
+                | Request::Ding { .. } => Err("not a command for the grid".to_string()),
                 Request::Sleep(_) => Err(SLEEP_WHERE.to_string()),
                 Request::Spawn(_) => Err("a spawned command is carried out as the command itself".to_string()),
                 Request::Inventory(args) => Ok(self.begin_task(inventory(self.mailbox.cx(), origin, args, reply.clone()))),

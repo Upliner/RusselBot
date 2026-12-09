@@ -19,7 +19,7 @@ use crate::persist::{self, Location, Placement, SitState};
 use crate::reconciler::{self, Decision, Reconciler};
 use crate::rlv::{self, Check, Command, Issuer, Limits, OwnStep, Restrictions, Rlv, Sitting, Step, Verdict};
 use crate::rt::{self, Task};
-use crate::{avatars, dialogs, events, friends, grouplog, lookups, profile, scan, startup, txlog};
+use crate::{avatars, dialogs, ding, events, friends, grouplog, lookups, profile, scan, startup, txlog};
 use crate::{debug, info};
 use russel_protocol::login::{self, Outcome};
 use russel_protocol::names::{self, Lookup, Search};
@@ -27,7 +27,7 @@ use russel_protocol::net::{NetEvent, RealNet, Sink};
 use russel_protocol::session::{self, Seat, Session, SessionEvent, Touch};
 use russel_protocol::udp::messages::{FoundGroup, Vector3};
 use russel_protocol::{caps, escape, inventory, udp};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -46,6 +46,16 @@ const IDLE_WAIT: Duration = Duration::from_secs(60);
 
 fn seconds(delay: Duration) -> String {
     format!("{} s", delay.as_secs())
+}
+
+/// A ding that waits for the player's word.
+struct WaitingDing {
+    origin: commands::Origin,
+    /// The handler whose ding it is.
+    handler: Option<String>,
+    file: String,
+    sinks: Vec<ding::Sink>,
+    reply: Sender<Response>,
 }
 
 pub struct Bot {
@@ -92,6 +102,13 @@ pub struct Bot {
     /// The modules the bot was started with, such as the XMPP gateway
     /// and the web interface, in the order they are told things.
     modules: Vec<Box<dyn Module>>,
+    /// What plays a ding on this machine, when the program has one.
+    player: Option<Box<dyn ding::Player>>,
+    /// The dings that wait for the player's word, by number.
+    dings: HashMap<u64, WaitingDing>,
+    ding_ids: u64,
+    /// How long a ding waits for the player's word.
+    player_deadline: Duration,
     /// The handlers the bot was made with: what it does by itself when
     /// an event fires, in the order they are handed events and asked for
     /// commands.
@@ -553,6 +570,10 @@ impl Bot {
             #[cfg(any(test, feature = "testing"))]
             grid: None,
             modules,
+            player: None,
+            dings: HashMap::new(),
+            ding_ids: 0,
+            player_deadline: ding::PLAYER_DEADLINE,
             state: None,
             around: None,
             landed: false,
@@ -1135,9 +1156,14 @@ impl Bot {
                 | Request::Payees
                 | Request::Group(GroupRequest::List | GroupRequest::Info(_) | GroupRequest::Invitations)
                 | Request::Dialog(DialogRequest::List { .. })
+                | Request::Ding { .. }
         );
         let exempt = !never && !own && self.rlv.take_override(request.name());
         match request {
+            Request::Ding { file, sinks } => {
+                let origin = if own { commands::Origin::Page } else { commands::Origin::Operator };
+                self.ding(origin, None, file, sinks, reply);
+            }
             Request::Status => {
                 // The client may have gone away; nothing depends on it.
                 let _ = reply.send(Response::Ok(Some(self.status(via))));
@@ -2565,7 +2591,10 @@ impl Bot {
 
     fn carry_out_job(&mut self, job: Job, now: Instant) {
         let Job {
-            request, reply, standing, ..
+            handler,
+            request,
+            reply,
+            standing,
         } = job;
         // A handler pays, and pays a group's fee, only as `handler` in
         // `payments.perms` allows.
@@ -2584,6 +2613,9 @@ impl Bot {
         if handlers_answer(&request) {
             let _ = reply.send(Response::Error(no_handler_answers(&request)));
             return;
+        }
+        if let Request::Ding { file, sinks } = request {
+            return self.ding(origin, Some(handler), file, sinks, reply);
         }
         if matches!(request, Request::Pay { .. } | Request::Prices(_) | Request::Payees) {
             return self.money_command_as(origin, request, reply, via, now);
@@ -2918,6 +2950,108 @@ impl Bot {
             self.pass_changes();
         }
         flow
+    }
+
+    /// Hands the bot what plays a ding on this machine: without one, the
+    /// sink `local` is refused.
+    pub fn set_player(&mut self, player: Box<dyn ding::Player>) {
+        self.player = Some(player);
+    }
+
+    /// `ding`: the file and every sink are checked before anything plays.
+    /// With `local` the player is given the file first, and the rest
+    /// waits for its word, or for its deadline; otherwise the ding is
+    /// played and answered at once.
+    fn ding(&mut self, origin: commands::Origin, handler: Option<String>, file: String, sinks: Vec<ding::Sink>, reply: Sender<Response>) {
+        let path = match self.ding_checked(&file, &sinks) {
+            Ok(path) => path,
+            Err(reason) => return commands::refuse_from(origin, "ding", &reply, reason),
+        };
+        let Some(player) = self.player.as_mut().filter(|_| sinks.contains(&ding::Sink::Local)) else {
+            return self.dinged(origin, handler.as_deref(), &file, &sinks, &reply);
+        };
+        self.ding_ids += 1;
+        let id = self.ding_ids;
+        self.dings.insert(
+            id,
+            WaitingDing {
+                origin,
+                handler,
+                file,
+                sinks,
+                reply,
+            },
+        );
+        player.play(path, ding::Done::new(self.events.clone(), id));
+        // A device that hangs holds nobody up for long: the first word
+        // on a ding is the one that counts.
+        let (events, deadline) = (self.events.clone(), self.player_deadline);
+        std::thread::spawn(move || {
+            std::thread::sleep(deadline);
+            let reason = format!("the audio device did not answer within {} seconds", deadline.as_secs());
+            let _ = events.send(Event::Ding { id, result: Err(reason) });
+        });
+    }
+
+    /// The file `ding` plays, where every sink named can be played on.
+    fn ding_checked(&self, file: &str, sinks: &[ding::Sink]) -> Result<std::path::PathBuf, String> {
+        let dir = self
+            .config
+            .sounds_dir
+            .as_ref()
+            .ok_or_else(|| "`ding` needs `sounds_dir` in the config: the directory of the sound files it plays".to_string())?;
+        for sink in sinks {
+            match sink {
+                ding::Sink::Web if !self.modules.iter().any(|module| module.interface() == Interface::Web) => {
+                    return Err("the sink `web` needs the web interface, and the config has no `[web]` table".to_string());
+                }
+                ding::Sink::Local if self.player.is_none() => {
+                    return Err("the sink `local` needs local sounds, and this rslbot is built without them \
+                         (the feature `local-sound`)"
+                        .to_string());
+                }
+                _ => {}
+            }
+        }
+        ding::sound_file(dir, file).map(|(path, _)| path)
+    }
+
+    /// The player's word on a ding, or its deadline: the first is the one
+    /// that counts.
+    fn ding_played(&mut self, id: u64, result: Result<(), String>) {
+        let Some(WaitingDing {
+            origin,
+            handler,
+            file,
+            sinks,
+            reply,
+        }) = self.dings.remove(&id)
+        else {
+            return;
+        };
+        match result {
+            Ok(()) => self.dinged(origin, handler.as_deref(), &file, &sinks, &reply),
+            Err(reason) => commands::refuse_from(origin, "ding", &reply, format!("`{file}`: {reason}")),
+        }
+    }
+
+    /// The ding plays on this machine if it is to: the pages are told,
+    /// and whoever asked.
+    fn dinged(&mut self, origin: commands::Origin, handler: Option<&str>, file: &str, sinks: &[ding::Sink], reply: &Sender<Response>) {
+        if sinks.contains(&ding::Sink::Web) {
+            for module in &mut self.modules {
+                module.ding(file);
+            }
+        }
+        let text = format!("dinged {file}: {}", ding::listed(sinks));
+        // Every ding is written down: a handler's under its own name,
+        // as its other lines are, though its other commands are not.
+        match handler {
+            Some(name) => operator_line(&format!("handler {name}: {text}")),
+            None if !origin.quiet() => operator_line(&format!("control: {text}")),
+            None => {}
+        }
+        let _ = reply.send(Response::Ok(Some(text)));
     }
 
     /// The bot is done: the gateway's addresses go offline, the pages'
@@ -3547,6 +3681,7 @@ impl Bot {
             (Event::Signal, _) => return self.stop(),
             (Event::Control { request, reply }, _) => return self.control(request, reply, now),
             (Event::Module { from, event }, _) => return self.module_event(from, event, now),
+            (Event::Ding { id, result }, _) => self.ding_played(id, result),
             (Event::Net(NetEvent::AvatarsFound { query, avatars }), _) => self.avatars_found(query, &avatars, now),
             (Event::Net(NetEvent::AvatarSearchFailed { query, reason }), _) => self.avatar_search_failed(query, &reason, now),
             (Event::Net(NetEvent::Datagram { generation, data }), Some(session)) => session.handle_datagram(generation, &data, now),
@@ -13992,5 +14127,291 @@ mod tests {
                 assert_eq!(object.described, Some(in_world(5.0)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ding_tests {
+    use super::testing::{ok, refused};
+    use super::*;
+    use crate::config::testing::{bare, rlv_on};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    /// The files the stand-in player was given, with the word it owes.
+    type Given = Arc<Mutex<Vec<(PathBuf, ding::Done)>>>;
+
+    struct Player(Given);
+
+    impl ding::Player for Player {
+        fn play(&mut self, path: PathBuf, done: ding::Done) {
+            self.0.lock().unwrap().push((path, done));
+        }
+    }
+
+    /// The web interface as far as dings go: the files it was told of.
+    struct Pages(Arc<Mutex<Vec<String>>>);
+
+    impl Module for Pages {
+        fn interface(&self) -> Interface {
+            Interface::Web
+        }
+
+        fn ding(&mut self, file: &str) {
+            self.0.lock().unwrap().push(file.to_string());
+        }
+
+        fn event(&mut self, _event: Box<dyn std::any::Any + Send>, _view: &dyn View) -> Option<Asked> {
+            None
+        }
+
+        fn as_any(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+    }
+
+    /// A bot with a sounds directory holding `bell.ogg` and `camera-shutter.wav`,
+    /// and with a player and pages as asked.
+    struct Rig {
+        bot: Bot,
+        incoming: Receiver<Event>,
+        given: Given,
+        pages: Arc<Mutex<Vec<String>>>,
+        dir: PathBuf,
+    }
+
+    impl Rig {
+        fn new(name: &str, player: bool, web: bool) -> Rig {
+            Rig::with(name, player, web, bare())
+        }
+
+        fn with(name: &str, player: bool, web: bool, config: Config) -> Rig {
+            let dir = std::env::temp_dir().join(format!("rslbot-bot-ding-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("bell.ogg"), b"OggS").unwrap();
+            std::fs::write(dir.join("camera-shutter.wav"), b"RIFF").unwrap();
+            let pages = Arc::new(Mutex::new(Vec::new()));
+            let modules: Vec<Box<dyn Module>> = match web {
+                true => vec![Box::new(Pages(pages.clone()))],
+                false => Vec::new(),
+            };
+            let (events, incoming) = mpsc::channel();
+            let config = Config {
+                sounds_dir: Some(dir.clone()),
+                ..config
+            };
+            let mut bot = Bot::new(config, Logs::none(), events, modules, Vec::new());
+            let given: Given = Arc::new(Mutex::new(Vec::new()));
+            if player {
+                bot.set_player(Box::new(Player(given.clone())));
+            }
+            commands::take_log();
+            commands::take_refusals();
+            Rig {
+                bot,
+                incoming,
+                given,
+                pages,
+                dir,
+            }
+        }
+
+        /// Gives the command, and its answer if it has one by now.
+        fn ding(&mut self, line: &str) -> (Receiver<Response>, Option<Response>) {
+            let (reply, answer) = mpsc::channel();
+            let request = Request::decode(line.as_bytes()).unwrap();
+            assert!(matches!(self.bot.control(request, reply, Instant::now()), Flow::Continue));
+            let now = answer.try_recv().ok();
+            (answer, now)
+        }
+
+        fn pages(&self) -> Vec<String> {
+            self.pages.lock().unwrap().clone()
+        }
+
+        fn played(&self) -> Vec<PathBuf> {
+            self.given.lock().unwrap().iter().map(|(path, _)| path.clone()).collect()
+        }
+
+        /// The player says its word on the ding it was given `n`th.
+        fn answer(&mut self, n: usize, result: Result<(), String>) {
+            let id = self.given.lock().unwrap()[n].1.id();
+            assert!(matches!(self.bot.handle(Event::Ding { id, result }), Flow::Continue));
+        }
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn error(response: Option<Response>) -> String {
+        match response {
+            Some(Response::Error(reason)) => reason,
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_web_ding_is_answered_at_once_and_reaches_the_pages() {
+        let mut rig = Rig::new("web", false, true);
+        assert_eq!(ok(&mut rig.bot, "ding\tbell.ogg\tweb\tweb"), "dinged bell.ogg: web");
+        assert_eq!(rig.pages(), ["bell.ogg"]);
+        assert_eq!(commands::take_log(), ["control: dinged bell.ogg: web"]);
+    }
+
+    #[test]
+    fn a_local_ding_is_answered_once_the_player_says_it_plays() {
+        let mut rig = Rig::new("local", true, true);
+        let (answer, now) = rig.ding("ding\tbell.ogg\tlocal\tweb");
+        assert!(now.is_none(), "{now:?}");
+        assert_eq!(rig.played(), [rig.dir.join("bell.ogg")]);
+        // Nothing went to the pages before the sound plays here.
+        assert!(rig.pages().is_empty());
+        rig.answer(0, Ok(()));
+        assert_eq!(answer.try_recv(), Ok(Response::Ok(Some("dinged bell.ogg: local, web".to_string()))));
+        assert_eq!(rig.pages(), ["bell.ogg"]);
+        assert_eq!(commands::take_log(), ["control: dinged bell.ogg: local, web"]);
+        // A second word on the same ding, such as its deadline, is dropped.
+        rig.answer(0, Err("late".to_string()));
+        assert_eq!(rig.pages(), ["bell.ogg"]);
+        assert!(commands::take_refusals().is_empty());
+    }
+
+    #[test]
+    fn two_dings_overlap_and_are_answered_each_on_its_own() {
+        let mut rig = Rig::new("two", true, false);
+        let (first, _) = rig.ding("ding\tbell.ogg\tlocal");
+        let (second, _) = rig.ding("ding\tcamera-shutter.wav\tlocal");
+        assert_eq!(rig.played(), [rig.dir.join("bell.ogg"), rig.dir.join("camera-shutter.wav")]);
+        rig.answer(1, Ok(()));
+        assert!(first.try_recv().is_err());
+        assert_eq!(
+            second.try_recv(),
+            Ok(Response::Ok(Some("dinged camera-shutter.wav: local".to_string())))
+        );
+        rig.answer(0, Ok(()));
+        assert_eq!(first.try_recv(), Ok(Response::Ok(Some("dinged bell.ogg: local".to_string()))));
+    }
+
+    #[test]
+    fn a_ding_the_player_cannot_play_plays_nowhere() {
+        let mut rig = Rig::new("fails", true, true);
+        let (answer, _) = rig.ding("ding\tbell.ogg\tweb\tlocal");
+        rig.answer(0, Err("cannot decode the file: not an Ogg stream".to_string()));
+        let reason = match answer.try_recv() {
+            Ok(Response::Error(reason)) => reason,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(reason, "`bell.ogg`: cannot decode the file: not an Ogg stream");
+        assert!(rig.pages().is_empty());
+        assert_eq!(commands::take_refusals(), [format!("control: ding refused: {reason}")]);
+    }
+
+    #[test]
+    fn a_player_that_says_nothing_is_given_up_at_its_deadline() {
+        let mut rig = Rig::new("deadline", true, true);
+        rig.bot.player_deadline = Duration::from_millis(20);
+        let (answer, _) = rig.ding("ding\tbell.ogg\tlocal\tweb");
+        let event = rig.incoming.recv_timeout(Duration::from_secs(5)).expect("the deadline's word");
+        assert!(matches!(&event, Event::Ding { id: 1, result: Err(_) }));
+        rig.bot.handle(event);
+        let reason = match answer.try_recv() {
+            Ok(Response::Error(reason)) => reason,
+            other => panic!("{other:?}"),
+        };
+        assert!(reason.contains("did not answer"), "{reason}");
+        assert!(rig.pages().is_empty());
+        // The player's word after the deadline changes nothing.
+        rig.answer(0, Ok(()));
+        assert!(rig.pages().is_empty());
+    }
+
+    #[test]
+    fn a_sink_that_cannot_be_played_on_refuses_the_ding() {
+        // No web interface: not even the machine plays.
+        let mut rig = Rig::new("no-web", true, false);
+        let reason = error(rig.ding("ding\tbell.ogg\tlocal\tweb").1);
+        assert!(reason.contains("`web`") && reason.contains("`[web]`"), "{reason}");
+        assert!(rig.played().is_empty());
+        assert_eq!(commands::take_refusals(), [format!("control: ding refused: {reason}")]);
+        // No player, as in a build without local sounds: not even the pages.
+        let mut rig = Rig::new("no-local", false, true);
+        let reason = error(rig.ding("ding\tbell.ogg\tweb\tlocal").1);
+        assert!(reason.contains("built without") && reason.contains("`local-sound`"), "{reason}");
+        assert!(rig.pages().is_empty());
+        // The pages alone are played on all the same.
+        assert_eq!(ok(&mut rig.bot, "ding\tbell.ogg\tweb"), "dinged bell.ogg: web");
+    }
+
+    #[test]
+    fn a_file_ding_refuses_is_read_from_nowhere() {
+        let mut rig = Rig::new("files", true, true);
+        for (file, says) in [
+            ("../bell.ogg", "not a path"),
+            ("/etc/passwd", "not a path"),
+            (".hidden.ogg", "cannot start with `.`"),
+            ("tune.mp3", "`.wav`, `.ogg` or `.oga`"),
+            ("nope.ogg", "`nope.ogg` is not in the sounds directory"),
+        ] {
+            let reason = refused(&mut rig.bot, &format!("ding\t{file}\tlocal\tweb"));
+            assert!(reason.contains(says), "{file}: {reason}");
+        }
+        assert!(rig.played().is_empty() && rig.pages().is_empty());
+        assert_eq!(commands::take_refusals().len(), 5);
+        // A file put there while the bot runs is found.
+        std::fs::write(rig.dir.join("nope.ogg"), b"OggS").unwrap();
+        assert_eq!(ok(&mut rig.bot, "ding\tnope.ogg\tweb"), "dinged nope.ogg: web");
+    }
+
+    #[test]
+    fn without_a_sounds_directory_every_ding_is_refused() {
+        let mut rig = Rig::new("no-dir", true, true);
+        rig.bot.config.sounds_dir = None;
+        let reason = refused(&mut rig.bot, "ding\tbell.ogg\tweb");
+        assert!(reason.contains("`sounds_dir`"), "{reason}");
+        assert!(rig.pages().is_empty());
+    }
+
+    #[test]
+    fn a_ding_needs_no_grid_and_leaves_an_override_in_place() {
+        // Not logged in, RLV on and in override.
+        let mut rig = Rig::with("rlv", false, true, rlv_on());
+        assert_eq!(ok(&mut rig.bot, "rlv\tmode\toverride"), "rlv: override");
+        assert_eq!(ok(&mut rig.bot, "ding\tbell.ogg\tweb"), "dinged bell.ogg: web");
+        assert!(ok(&mut rig.bot, "rlv\tstatus").starts_with("rlv: override"));
+    }
+
+    #[test]
+    fn a_handlers_ding_is_logged_under_its_name_and_its_refusal_is_not() {
+        let mut rig = Rig::new("handler", true, true);
+        let job = |file: &str| {
+            let (reply, answer) = mpsc::channel();
+            let request = Request::Ding {
+                file: file.to_string(),
+                sinks: vec![ding::Sink::Local, ding::Sink::Web],
+            };
+            let job = Job {
+                handler: "imding".to_string(),
+                request,
+                reply,
+                standing: Standing::Held,
+            };
+            (job, answer)
+        };
+        let (ding, answer) = job("bell.ogg");
+        rig.bot.carry_out_job(ding, Instant::now());
+        assert!(commands::take_log().is_empty());
+        rig.answer(0, Ok(()));
+        assert_eq!(answer.try_recv(), Ok(Response::Ok(Some("dinged bell.ogg: local, web".to_string()))));
+        assert_eq!(commands::take_log(), ["handler imding: dinged bell.ogg: local, web"]);
+        // A refusal goes back to the handler, which writes it down.
+        let (ding, answer) = job("nope.ogg");
+        rig.bot.carry_out_job(ding, Instant::now());
+        assert!(matches!(answer.try_recv(), Ok(Response::Error(reason)) if reason.contains("`nope.ogg`")));
+        assert!(commands::take_log().is_empty());
+        assert!(commands::take_refusals().is_empty());
     }
 }

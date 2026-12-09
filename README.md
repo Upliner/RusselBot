@@ -327,6 +327,12 @@ cargo build --release      # binary: target/release/rslbot
 cargo test
 ```
 
+On Linux the default build needs the ALSA development library for
+[dings](#dings) on the bot's machine (`alsa-lib` on Arch and Manjaro,
+`libasound2-dev` on Debian and Ubuntu, `alsa-lib-devel` on Fedora); see
+[Building without local sounds](#building-without-local-sounds) for a build
+that does not.
+
 The repository is one Cargo workspace; both commands, run at its root, build
 and test all of it. Its crates are in `crates/`:
 
@@ -391,6 +397,25 @@ the bot contacts any server, with exit status 2:
 ```
 rslbot: russelbot.toml: the config has an `[xmpp]` table, but this rslbot is built without the `xmpp` module: remove the table, or use an rslbot built with `xmpp`
 ```
+
+### Building without local sounds
+
+Playing a [ding](#dings) on the bot's own machine is the Cargo feature
+`local-sound` of `russel-bot`, on by default. It brings in `rodio`, with
+`cpal` for the audio device and `symphonia` for WAV and Ogg Vorbis, and on
+Linux it needs the ALSA development library to build. A build without it
+leaves those crates out and needs no audio library; it refuses the sink
+`local` and plays `web` dings as any build does:
+
+```sh
+cargo build --release -p russel-bot --no-default-features --features web,xmpp,timezones  # all but local sounds
+```
+
+```
+the sink `local` needs local sounds, and this rslbot is built without them (the feature `local-sound`)
+```
+
+`sounds_dir` is read in every build, and `rslbot ctl --help` does not change.
 
 ## Run
 
@@ -486,6 +511,7 @@ One TOML file; see `russelbot.example.toml`.
 | `requesttp_timeout` | no | Minutes after `requesttp` during which the asked avatar's teleport offer is accepted. Default: `10` |
 | `scan_distance` | no | Metres (1 to 1024) within which objects are learned from the start, for `touch` and `scan`; see [Touching objects](#touching-objects). Default: learn within 32 m when `touch` or `scan` is first used, or when an RLV restriction such as `sittp` needs an object the bot does not know |
 | `restore_attachments` | no | `false` to keep the bot from attaching again, after each login, what the Current Outfit folder lists and the simulator did not bring; see [Attachments](#attachments). Default: `true` |
+| `sounds_dir` | no | The directory of the sound files `ding` plays, see [Dings](#dings); a relative path is relative to the working directory. The bot refuses to start when it is not a directory. Default: `ding` is refused |
 | `startup` | no, and not with `startup_file` | The [startup script](#startup-script): commands the bot carries out by itself when it starts, one per line. Default: none |
 | `startup_file` | no, and not with `startup` | A file that holds the startup script; a relative path is relative to the working directory |
 | `xmpp` | no | A table, `[xmpp]`, that makes the bot an XMPP component, see [XMPP gateway](#xmpp-gateway). Default: no XMPP connection |
@@ -1206,6 +1232,7 @@ target/release/rslbot ctl rlv cmd @versionnum=5     # an RLV command, by hand
 | `detach WHAT...`, `unwear WHAT...` | Take off an item, everything on a body part, or all clothing of one kind (two names for the same command) |
 | `anim play ITEM`, `anim stop ITEM` | Start or stop an animation from the inventory. See [Animations and sounds](#animations-and-sounds) |
 | `sound ITEM` | Play a sound from the inventory once, where the avatar is |
+| `ding FILE SINK [SINK...]` | Play a sound file of `sounds_dir` once on the bot's machine (`local`) and in the open pages (`web`). Needs no grid. See [Dings](#dings) |
 | `persist [LOCATION] [SIT]` | Hold a place from now on: return to `LOCATION` whenever the avatar is in another region, and sit as `SIT` says. Without arguments: where the avatar is and how it sits now. See [Holding a place](#holding-a-place) |
 | `home` | The same as `persist last last`: hold the place last persisted again, or the configured one when nothing was persisted |
 | `perms autoaccept KIND WHO...`, `perms revoke KIND WHO...` | Add to, or take away from, the requests of a kind the bot accepts by itself; `WHO` is `all`, or avatars and objects. See [Permission requests](#permission-requests) |
@@ -2185,6 +2212,61 @@ have no names here.
 An animation plays until it is stopped, ends by itself, or the session
 ends. The bot does not remember it: after a kick or an outage it logs in
 again without starting the animation again.
+
+### Dings
+
+`sound` is heard in the world. A ding is heard by the operator: a sound
+file played on the machine the bot runs on, in the open pages of the [web
+interface](#web-interface), or both. It needs `sounds_dir` in the config:
+
+```toml
+sounds_dir = "/usr/share/sounds/oxygen/stereo"
+```
+
+```sh
+target/release/rslbot ctl ding bell.ogg local web
+target/release/rslbot ctl ding camera-shutter.wav local
+```
+
+`FILE` is the name of a file in that directory, read when the ding is
+given, so a file copied there while the bot runs is found. It is a name,
+not a path, does not start with `.`, ends in `.wav`, `.ogg` or `.oga` in any
+letter case, and is at most 8 MiB. WAV and Ogg Vorbis are played.
+
+A `SINK` is `local`, the default audio output device of the bot's machine,
+or `web`, every page of the web interface open at that moment; a sink
+named twice counts once. The ding is checked whole before anything plays:
+an unknown sink, `web` without a `[web]` table, `local` in a [build
+without local sounds](#building-without-local-sounds), a file that is not
+there, and a `local` file that cannot be decoded or a missing audio device
+all refuse it, and no sink plays. The answer comes as soon as the sound
+plays and names the file and the sinks, such as `dinged bell.ogg: local,
+web`; it does not wait for the sound to end. A ding needs no grid: it
+works between logins and during a teleport, and RLV restrictions do not
+hold it.
+
+`local` opens the audio device at the first ding, and again after the
+device failed, so a bot that never dings never touches audio. A ding that
+starts while another plays plays over it. A bot run as a system service
+often cannot reach the desktop's sound server (PulseAudio or PipeWire):
+`local` is then refused with the device's error. Run the bot as the
+desktop user, or use `web`.
+
+`web` sends the pages the file's name; each plays the file, which the bot
+serves at `/sounds/FILE` behind the same password as the rest of the
+page. A page that is opened later does not play it. Browsers play no sound
+in a page nobody has clicked yet: the page then says that dings are
+blocked until it is clicked. The Settings tab has a switch that turns dings
+off in that browser. Safari on iOS plays no Ogg Vorbis; use `.wav` files
+there.
+
+A handler dings like any other command:
+
+```
+handler imding event im:avatar
+handler imding action ding message-new-instant.ogg local web
+handler imding enable
+```
 
 ### RLV
 

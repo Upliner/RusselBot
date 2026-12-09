@@ -342,6 +342,10 @@
       // A request began or stopped waiting: not kept, not replayed.
       refreshRequests();
     });
+    source.addEventListener('ding', function (event) {
+      // Not kept, not replayed: a ding is for the pages open now.
+      ding(unescapeField(event.data));
+    });
     source.addEventListener('money', function (event) {
       if (event.lastEventId) { lastId = event.lastEventId; }
       addTransaction(transaction(fields(event)));
@@ -3653,6 +3657,62 @@
     });
   }
 
+  // ----------------------------------------------------------------- dings
+
+  // Dings are on in this browser unless it was told otherwise, kept as the
+  // theme is.
+  var DINGS_OFF = 'dings-off';
+  // The choice of this page; read from the browser, or set on the Settings tab.
+  var dingsChoice = null;
+
+  function dingsOn() {
+    if (dingsChoice === null) {
+      try { dingsChoice = window.localStorage.getItem(DINGS_OFF) !== '1'; } catch (e) { dingsChoice = true; }
+    }
+    return dingsChoice;
+  }
+
+  // The browser refused a ding as the page has not been clicked yet: the
+  // note says so until a click or a key.
+  var dingsBlocked = false;
+
+  function unblockDings() {
+    if (!dingsBlocked) { return; }
+    dingsBlocked = false;
+    dismiss('dings');
+  }
+
+  // A fresh element each time, so that a ding plays over one still playing.
+  function ding(file) {
+    if (!dingsOn()) { return; }
+    var played;
+    try {
+      played = new window.Audio('/sounds/' + encodeURIComponent(file)).play();
+    } catch (e) { return; }
+    if (!played || !played.catch) { return; }
+    played.catch(function (error) {
+      // A file the browser cannot play is no business of the note's.
+      if (!error || error.name !== 'NotAllowedError' || !dingsOn() || dingsBlocked) { return; }
+      dingsBlocked = true;
+      notify('dings', 'Dings', 'The browser blocks sounds until you click this page.', true);
+    });
+  }
+
+  function wireDings() {
+    document.addEventListener('pointerdown', unblockDings, true);
+    document.addEventListener('keydown', unblockDings, true);
+    var on = $('dings-on');
+    on.checked = dingsOn();
+    on.addEventListener('change', function () {
+      dingsChoice = on.checked;
+      try {
+        if (on.checked) { window.localStorage.removeItem(DINGS_OFF); }
+        else { window.localStorage.setItem(DINGS_OFF, '1'); }
+      } catch (e) { /* the choice lasts as long as the page */ }
+      if (!on.checked) { unblockDings(); }
+    });
+  }
+
   // -------------------------------------------------------------- settings
 
   function wireSettings() {
@@ -3717,6 +3777,7 @@
     wireMoney();
     wireConsole();
     wireSettings();
+    wireDings();
     renderEverything();
     window.addEventListener('hashchange', route);
     // The lists the page keeps up to date, while their tab is looked at.

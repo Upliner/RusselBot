@@ -89,6 +89,7 @@ struct Raw {
     payments: Option<toml::Value>,
     startup: Option<toml::Value>,
     startup_file: Option<toml::Value>,
+    sounds_dir: Option<toml::Value>,
 }
 
 fn is_password_hash(s: &str) -> bool {
@@ -637,9 +638,11 @@ fn web(value: Option<toml::Value>) -> Result<Option<WebConfig>, ConfigError> {
         Some(_) => return err("`web.password` must be a non-empty string"),
     };
 
+    // The sounds it serves are `sounds_dir`'s, which the program hands it.
     Ok(Some(WebConfig {
         listen: std::net::SocketAddr::new(ip, port),
         password,
+        sounds: None,
     }))
 }
 
@@ -840,7 +843,19 @@ pub fn load(path: &Path) -> Result<Loaded, ConfigError> {
             .and_then(|text| script("startup_file", &text))
             .map_err(|e| ConfigError(format!("{}: {e}", path.display())))?;
     }
+    if let Some(dir) = &loaded.config.sounds_dir {
+        sounds_dir_is_a_directory(dir).map_err(|e| ConfigError(format!("{}: {e}", path.display())))?;
+    }
     Ok(loaded)
+}
+
+/// Whether `sounds_dir` names a directory: its files are not looked at.
+fn sounds_dir_is_a_directory(dir: &Path) -> Result<(), ConfigError> {
+    match std::fs::metadata(dir) {
+        Ok(found) if found.is_dir() => Ok(()),
+        Ok(_) => err(format!("`sounds_dir`: {} is not a directory", dir.display())),
+        Err(e) => err(format!("`sounds_dir`: cannot open {}: {e}", dir.display())),
+    }
 }
 
 /// Reads the text of a config file. A `startup_file` is not read.
@@ -991,6 +1006,11 @@ pub fn parse(text: &str) -> Result<Loaded, ConfigError> {
         (None, Some(toml::Value::String(path))) if !path.is_empty() => (Vec::new(), Some(PathBuf::from(path))),
         (None, Some(_)) => return err("`startup_file` must be a non-empty file path"),
     };
+    let sounds_dir = match raw.sounds_dir {
+        None => None,
+        Some(toml::Value::String(path)) if !path.is_empty() => Some(PathBuf::from(path)),
+        Some(_) => return err("`sounds_dir` must be the path of a directory of sound files, a non-empty string"),
+    };
 
     let config = Config {
         login_url,
@@ -1014,6 +1034,7 @@ pub fn parse(text: &str) -> Result<Loaded, ConfigError> {
         payments,
         startup,
         startup_file,
+        sounds_dir,
     };
     Ok(Loaded {
         config,
@@ -2611,6 +2632,64 @@ mod tests {
             },
             inline.config
         );
+    }
+
+    #[test]
+    fn a_ding_in_the_startup_script_is_judged_by_its_form() {
+        let with = |line: &str| parse(&format!("{}startup = \"{line}\"\n", base()));
+        let msg = with("ding bell.ogg phone").unwrap_err().0;
+        assert!(msg.contains("line 1") && msg.contains("`phone`"), "{msg}");
+        assert!(with("ding bell.ogg").unwrap_err().0.contains("`ding FILE SINK [SINK...]`"));
+        // Whether the file is there, and the sinks can be played on, is
+        // for the bot to judge when it is carried out.
+        assert!(with("ding nope.ogg local web").is_ok());
+    }
+
+    #[test]
+    fn sounds_dir_is_optional_and_a_path() {
+        assert_eq!(parse(&base()).unwrap().sounds_dir, None);
+        let given = |value: &str| parse(&format!("{}sounds_dir = {value}\n", base()));
+        let cfg = given("\"/usr/share/sounds/oxygen/stereo\"").unwrap();
+        assert_eq!(cfg.sounds_dir, Some(PathBuf::from("/usr/share/sounds/oxygen/stereo")));
+        // A relative path stays relative: it is taken from where the bot
+        // was started.
+        assert_eq!(given("\"sounds\"").unwrap().sounds_dir, Some(PathBuf::from("sounds")));
+        for bad in ["5", "\"\"", "true", "[\"sounds\"]", "{ dir = \"sounds\" }"] {
+            let msg = given(bad).unwrap_err().0;
+            assert!(msg.contains("`sounds_dir`"), "{bad}: {msg}");
+        }
+    }
+
+    #[test]
+    fn example_file_is_valid_with_its_sounds_dir_enabled() {
+        let text = include_str!("../../../russelbot.example.toml");
+        let line = "# sounds_dir = \"/usr/share/sounds/oxygen/stereo\"";
+        assert_eq!(text.matches(&format!("\n{line}\n")).count(), 1, "{line} is not once in the example");
+        let enabled = text.replace(line, &line[2..]);
+        let cfg = parse(&enabled).unwrap();
+        assert_eq!(cfg.sounds_dir, Some(PathBuf::from("/usr/share/sounds/oxygen/stereo")));
+        assert_eq!(parse(text).unwrap().sounds_dir, None);
+    }
+
+    #[test]
+    fn sounds_dir_must_be_a_directory_when_the_config_is_loaded() {
+        let files = Files::new("sounds");
+        let config = files.dir.join("russelbot.toml");
+        let load_with = |dir: &Path| {
+            std::fs::write(&config, format!("{}sounds_dir = '{}'\n", base(), dir.display())).unwrap();
+            load(&config)
+        };
+        // An empty directory is one: its files are looked at by `ding`.
+        let sounds = files.dir.join("sounds");
+        std::fs::create_dir(&sounds).unwrap();
+        assert_eq!(load_with(&sounds).unwrap().sounds_dir.as_deref(), Some(sounds.as_path()));
+        let missing = files.dir.join("nope");
+        let msg = load_with(&missing).unwrap_err().0;
+        assert!(msg.contains("`sounds_dir`") && msg.contains("nope"), "{msg}");
+        let bell = sounds.join("bell.ogg");
+        std::fs::write(&bell, b"OggS").unwrap();
+        let msg = load_with(&bell).unwrap_err().0;
+        assert!(msg.contains("`sounds_dir`") && msg.contains("is not a directory"), "{msg}");
     }
 
     #[test]

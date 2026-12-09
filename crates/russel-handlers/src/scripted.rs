@@ -21,6 +21,7 @@ use russel_core::control::{
     self, AutoreplyRequest, DialogRequest, FilterOp, GlobalRequest, GroupRequest, HandlerForm, HandlerRequest, ImType, OpKind, PayTo,
     Request, Response, VarForm,
 };
+use russel_core::ding;
 use russel_core::events::{
     self, AvatarState, Event, EventDef, Key, Lookup, Outcome, Place, Reach, Read, Record, StateChange, Step as PathStep, Type, Value,
 };
@@ -64,7 +65,7 @@ const MAX_NAME: usize = 32;
 /// The commands an action may use, as an error lists them.
 const ACTION_COMMANDS: &str = "an action may use `im`, `say`, `shout` and `whisper`, `group chat` and `group invite`, \
      `pay`, `tp`, `tplm`, `sit`, `stand` and `home`, `requesttp`, `sendtp` and `addfriend`, `touch`, `attach`, `wear`, \
-     `detach`, `anim play`, `anim stop` and `sound`, `sleep`, `accept $ev` and `decline $ev` in a handler for a request, \
+     `detach`, `anim play`, `anim stop` and `sound`, `ding`, `sleep`, `accept $ev` and `decline $ev` in a handler for a request, \
      `dialog answer $ev LABEL [INDEX]` and `dialog ignore $ev` in a handler for a dialog, `handler NAME pause start`, \
      `handler NAME pause reset` and `handler NAME param PARAM` with `set`, `add`, `remove` or `clear` on its own family, \
      NAME a handler's name, `this` or `parent`, and `global NAME` with the same four forms";
@@ -2939,6 +2940,10 @@ enum Command {
     Anim { stop: bool, item: Word },
     /// `sound ITEM`
     Sound(Word),
+    /// `ding FILE SINK [SINK...]`: the file written out or a value that is
+    /// a `string`, and the sinks written out, read when the action was
+    /// set.
+    Ding { file: Word, sinks: Vec<ding::Sink> },
     /// `sleep DURATION`: a duration written out, read when the action was
     /// set, or a value that is a `duration`.
     Sleep(Word),
@@ -2978,6 +2983,7 @@ impl Command {
             | Command::Tplm(word)
             | Command::Wear(word)
             | Command::Sound(word)
+            | Command::Ding { file: word, .. }
             | Command::Sleep(word)
             | Command::Sit(Seat::Object(word))
             | Command::Touch { object: word, .. }
@@ -3247,6 +3253,10 @@ impl fmt::Display for Step {
             Command::Anim { stop: false, item } => write!(f, "anim play {item}"),
             Command::Anim { stop: true, item } => write!(f, "anim stop {item}"),
             Command::Sound(item) => write!(f, "sound {item}"),
+            Command::Ding { file, sinks } => {
+                write!(f, "ding {file}")?;
+                sinks.iter().try_for_each(|sink| write!(f, " {}", sink.name()))
+            }
             Command::Sleep(length) => write!(f, "sleep {length}"),
         }
     }
@@ -4370,6 +4380,19 @@ impl Handlers {
                 [item] => Command::Sound(Word::read(item)?),
                 _ => return Err(format!("`sound` takes one item: `sound ITEM`; {ITEM_FORM}")),
             },
+            ["ding", ref rest @ ..] => match rest {
+                [file, sinks @ ..] if !sinks.is_empty() => {
+                    // A sink is the action's to say: never a value.
+                    if let Some(value) = sinks.iter().find(|sink| sink.starts_with('$')) {
+                        return Err(format!("`{value}`: a sink of `ding` is written out in an action, `local` or `web`"));
+                    }
+                    Command::Ding {
+                        file: Word::read(file)?,
+                        sinks: ding::sinks(sinks)?,
+                    }
+                }
+                _ => return Err(format!("{}; FILE is written out or a value that is a `string`", ding::FORM)),
+            },
             ["sleep", ref rest @ ..] => match rest {
                 [length] => {
                     let length = Word::read(length)?;
@@ -5208,6 +5231,11 @@ impl Handlers {
                 | Command::Sound(item) => {
                     if !matches!(item, Word::Literal(_)) {
                         Handlers::fits_item(item, ty(item).map_err(fail)?).map_err(fail)?;
+                    }
+                }
+                Command::Ding { file, .. } => {
+                    if !matches!(file, Word::Literal(_)) {
+                        Handlers::fits(file, ty(file).map_err(fail)?, Type::String).map_err(fail)?;
                     }
                 }
                 Command::Detach(what) => {
@@ -7436,6 +7464,16 @@ impl Handlers {
             Command::Sound(item) => {
                 let (item, shown) = named(item, "item")?;
                 (Request::Sound(item), format!("sound {shown}"), &[], false)
+            }
+            Command::Ding { file, sinks } => {
+                // The file is checked when the ding is carried out.
+                let file = joined(std::slice::from_ref(file))?;
+                let described = format!("ding {} {}", quote(&file), ding::listed(sinks).replace(", ", " "));
+                let request = Request::Ding {
+                    file,
+                    sinks: sinks.clone(),
+                };
+                (request, described, &[], false)
             }
             other => unreachable!(
                 "`{}` is carried out by itself",

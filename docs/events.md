@@ -256,6 +256,19 @@ Built:
   held to RLV as what the bot does by itself; a firing dropped when its
   dialog no longer waits; refused by `enable` in a handler for a
   `dialog_closed` event.
+- `ding FILE SINK [SINK...]` in an action: carried out and answered as
+  the operator's `ding`, which plays a sound file of the config's
+  `sounds_dir` once on each sink, `local` (the default audio device of
+  the bot's machine) or `web` (the open pages of the web interface).
+  FILE is written out or a `string` value, a template among them, and is
+  checked against the directory when the ding is carried out: a name with
+  no `/` or `\`, not starting with `.`, ending `.wav`, `.ogg` or `.oga`
+  in any case, of a file of at most 8 MiB. The sinks are written out and
+  read when the action is set; a sink that is a `$` value, an unknown
+  one or none at all is refused there. It needs no grid and is not held
+  to RLV. Unlike the other commands of an action, a ding that plays is
+  written to the operator log, as `handler NAME: dinged FILE: SINKS`,
+  so that a sound heard can be traced to the handler that made it.
 - The `--type` option of `im`, with its three values.
 - Of "Filters": every operator of the table of "Operators". Tests with
   `==` and `!=`, a union on the left among them when the right side is a
@@ -2970,3 +2983,23 @@ keeps an argument that starts with `$"` whole, as it keeps one that
 starts with `${`. An argument written `$"..."` was the text with a `$`
 before it, and is a template now; `"..."` without the `$` reads as
 before.
+
+After that, `add-ding-notifications`, which is built: `ding FILE SINK
+[SINK...]`, a command of the control socket, the web console, the
+startup script and an action (see the list of what an action may use).
+The decisions: `ding` lives in `russel-core` (`ding.rs`), with the player
+behind the trait `ding::Player` that `rslbot` fills when built with the
+feature `local-sound` (on by default, `rodio` with WAV and Vorbis only);
+the player answers through `Event::Ding` on the main loop, within a
+deadline of 5 seconds, so a local ding is a command the bot waits on
+without blocking. A ding is carried out by the bot itself, not through
+the grid, RLV or the placement, so it works between logins. The web sink
+is an SSE event `ding` that is never kept, so a page opened later or one
+that reconnects does not play it, and the page fetches the file from
+`GET /sounds/NAME` behind the session check. In an action, a sink is
+written out because which device makes a noise is the action's to say,
+while the file may come from a parameter or a template. Not taken: the
+player as a `Module` (it takes no requests and gives no events), a
+crate of its own for the player (one small file with one user), `cpal`
+with decoders of our own (rodio mixes overlapping sounds for free), and
+a sink as a value in an action.

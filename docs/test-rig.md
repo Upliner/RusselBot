@@ -4738,3 +4738,47 @@ gateway's and the console's own tests show. In row 1047 a first try put
 as written, so `plain` answered `"Hello, ${ev.sender.name}!"` with the
 quotes at 19:44:01 until it was set again. The bot and the simulator
 were stopped at the end of the run.
+
+## Dings
+
+Run on 2026-12-09 after `ding` could play a sound file on the bot's
+machine and in the open pages (`add-ding-notifications`). The debug
+build was used on a simulator started fresh on a pipe. Port 9000 was
+still taken by another program on the host, so the simulator listened on
+9100 as in "Templates" (its `OpenSim.ini` put back after the run) and
+`listen.py` was run from a copy whose `LOGIN` named 9100. The config is
+`login_url`, `user`, `password`, `region = "Target"`, `position =
+[128.0, 128.0, 25.0]`, `socket = true`, `sounds_dir =
+"/usr/share/sounds/oxygen/stereo"` and `[web]` with `listen =
+"127.0.0.1:8091"`. The host plays sound through PipeWire, with its
+PulseAudio server. The page was opened in the desktop app's browser
+pane, where a hook on `HTMLMediaElement.prototype.play`, installed from
+the developer tools for this run only, recorded what each ding asked the
+browser to play and how it ended. `ctl` is `rslbot ctl` on the run's own
+socket. Times are UTC.
+
+| # | Inject | Expected | Result (2026-12-09, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 1048 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features` and with `--no-default-features --features local-sound`; `openspec validate add-ding-notifications --strict` | All pass | Pass: 3868 tests in the default build (3827 before the change, and 41 new); 113 in `russel-bot` without its default features, 116 with `local-sound` alone; no warning of `clippy` in any of the three builds; the change is valid |
+| 1049 | `ctl ding bell.ogg local` | The bell heard; `dinged bell.ogg: local`, and the same line in the log | Fail: answered at 21:04:23 and logged, but nothing reached the speakers; see row 1059 |
+| 1050 | `ctl ding desktop-login-long.ogg local`, then `ctl ding camera-shutter.wav local` half a second later; `pactl list sink-inputs` while they play | Each answered at once, the shutter heard over the long sound; the bot's own stream listed | Fail: both answered at 21:04:25 and the stream `PipeWire ALSA [rslbot]`, `ALSA Playback`, listed uncorked, but the long Ogg sound played as silence; only the WAV could have been heard (row 1059) |
+| 1051 | `kick user Sit Bot bye` on the simulator's console; `ctl ding bell.ogg local` three seconds later | The bell heard while the bot waits to log in again | Pass for the answer: `session lost` at 21:04:33, `dinged bell.ogg: local` at 21:04:36, `connected: no` in `status` at that time; the login at 21:04:43. The bell itself was silent (row 1059) |
+| 1052 | `ctl ding ../stereo/bell.ogg local`; `ctl ding nope.ogg local web` | Each refused with its reason, exit 1, and a log line; nothing heard, nothing sent to the pages | Pass, at 21:04:28: ``control: ding refused: `../stereo/bell.ogg`: FILE is a file name in the sounds directory, not a path`` and ``control: ding refused: `nope.ogg` is not in the sounds directory`` |
+| 1053 | The page opened, not clicked; `ctl ding message-new-instant.ogg web` | The page fetches `/sounds/message-new-instant.ogg` and plays it, or shows the note if the browser blocks it | Pass: played at 21:05:02 without a click. The browser pane lets a page play sound before any click (`navigator.userActivation.hasBeenActive` was `false`), so it never blocks a ding, and the note was tried as in row 1054 |
+| 1054 | The hook made to refuse every `play()` with a `NotAllowedError`, as a browser that blocks sounds does; `ctl ding message-new-instant.ogg web` and `ctl ding bell.ogg web`; then the refusal taken off and the page clicked; `ctl ding message-new-instant.ogg web` | One note ``Dings: The browser blocks sounds until you click this page.`` for both dings; the note gone at the click; the next ding played | Pass: both refused at 21:05:18 and one note shown, at the top of the page; it went at the click; the ding of 21:05:28 played |
+| 1055 | On the Settings tab, `Play dings in this browser` unticked; `ctl ding message-new-instant.ogg web`; the page loaded again | Nothing played; the choice kept | Pass: the ding of 21:05:36 asked the browser for nothing; `localStorage` has `dings-off` = `1`, and the box was unticked after the reload. It was ticked again afterwards |
+| 1056 | A second tab opened after all the dings above | Nothing of them played there | Pass: no request for `/sounds/` in the new tab's network log |
+| 1057 | `ctl handler imding event im:avatar`, `action ding message-new-instant.ogg local web`, `enable`; `listen.py 8 im=2 text=ding-me` | The sound heard on the machine and played in both tabs | Pass for the pages: `handler imding: acting on im:avatar` at 21:06:07, and both tabs played `/sounds/message-new-instant.ogg`. No `dinged` line was written for it: a handler's ding was then quiet, as its other commands are. Row 1058 tells of the build that writes it |
+| 1058 | The bot built again with a handler's ding written to the log, on the simulator started anew; `imding` as in row 1057, and `gone` for `im:avatar` with the action `ding gone.ogg local`; `listen.py 8 im=2 text=ding-me` | A line `handler imding: dinged ...`; the refusal of `gone` written by the handler | Pass, at 21:12:50: `handler imding: dinged message-new-instant.ogg: local, web` (its local half silent, row 1059), and ``handler gone: ding gone.ogg local refused: `gone.ogg` is not in the sounds directory`` |
+
+| 1059 | The operator found that local dings make no sound while web ones do. The bot started without a simulator; the sink's monitor recorded with `pw-record -P '{ stream.capture.sink=true }' --target <the HDMI sink>` for 3 s around each sound, and its loudest sample read; then the same with temporary tests of the player, and with the bot built again after the fix | The cause found; after the fix, every file loud on the monitor | `paplay bell.ogg`: peak 4584. The bot's `ding bell.ogg local`: peak 0, with its stream at 100%. Through the player's own `open()`: a 440 Hz sine, peak 19661; `camera-shutter.wav`, 16517; `bell.ogg` as decoded, 0; `bell.ogg` collected and handed over as a `SamplesBuffer`, 4584. The decoded samples were all there (75136, peak 0.140), but before its first packet rodio 0.23's Ogg Vorbis decoder gives `current_span_len` as `Some(0)`, and the mixer reads that as the end of the sound. Fixed with a wrapper that tells an empty span as none (`Spanned` in `player.rs`), and the test `an_ogg_file_is_heard_through_the_mixer`, which failed with 0 samples before. Pass after the fix: `bell.ogg` 4584, `message-new-instant.ogg` 5539, `camera-shutter.wav` 16517. The operator then ran `ctl ding bell.ogg local` and `ctl ding camera-shutter.wav local` on that build and heard both. A sound heard was never checked in rows 1049 to 1058: a stream listed by `pactl` and an answer of `dinged` do not show one |
+
+Not covered on this rig: a machine with no audio device, a device
+unplugged between two dings, and a ding that the device answers after
+the deadline, which `a_player_that_says_nothing_is_given_up_at_its_deadline`
+and the player's tests show only with a stand-in; and Safari, which
+plays no Ogg Vorbis. The bot keeps its output stream open from the first
+local ding until it stops (`pactl` listed it while nothing played; it
+was gone once the bot stopped at 21:06:46). The bot and the simulator
+were stopped at the end of the run.
+

@@ -102,6 +102,7 @@ fn serving_with(password: Option<&str>, limits: Limits) -> Server {
     let config = WebConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         password: password.map(Secret::new),
+        sounds: None,
     };
     let (events, incoming) = mpsc::channel();
     let server = listen_with(&config, Port::new(events, Interface::Web), limits).unwrap();
@@ -301,6 +302,7 @@ fn an_address_in_use_is_an_error_that_names_it() {
     let config = WebConfig {
         listen: server.address,
         password: None,
+        sounds: None,
     };
     let (events, _incoming) = mpsc::channel();
     let error = listen(&config, Port::new(events, Interface::Web))
@@ -950,6 +952,7 @@ fn module(pays: bool) -> (Web, Receiver<Event>) {
     let config = WebConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         password: None,
+        sounds: None,
     };
     let (events, incoming) = mpsc::channel();
     (Web::quick(&config, events, pays), incoming)
@@ -1031,4 +1034,145 @@ fn a_module_passes_records_and_changes_to_the_pages() {
     web.stop();
     assert_eq!(page.event(), "");
     assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+}
+
+// --------------------------------------------------------------- sounds
+
+/// A sounds directory with `bell.ogg`, `chime.WAV`, `notes.txt` and a
+/// hidden `.hidden.ogg`, and beside it a file that is not to be served.
+struct Sounds(std::path::PathBuf);
+
+impl Sounds {
+    fn new(name: &str) -> Sounds {
+        let root = std::env::temp_dir().join(format!("rslbot-web-sounds-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("sounds");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("bell.ogg"), b"OggS bell").unwrap();
+        std::fs::write(dir.join("chime.WAV"), b"RIFF chime").unwrap();
+        std::fs::write(dir.join("with space.ogg"), b"OggS spaced").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"notes").unwrap();
+        std::fs::write(dir.join(".hidden.ogg"), b"OggS hidden").unwrap();
+        std::fs::write(root.join("russelbot.toml"), b"password = \"secret\"").unwrap();
+        Sounds(root)
+    }
+
+    fn dir(&self) -> std::path::PathBuf {
+        self.0.join("sounds")
+    }
+
+    fn serving(&self, password: Option<&str>) -> Server {
+        serving_sounds(password, Some(self.dir()))
+    }
+}
+
+impl Drop for Sounds {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn serving_sounds(password: Option<&str>, sounds: Option<std::path::PathBuf>) -> Server {
+    let config = WebConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        password: password.map(Secret::new),
+        sounds,
+    };
+    let (events, incoming) = mpsc::channel();
+    let server = listen_with(&config, Port::new(events, Interface::Web), QUICK).unwrap();
+    thread::spawn(move || main_loop(&incoming));
+    server
+}
+
+#[test]
+fn a_logged_in_browser_gets_a_sound_file_with_its_type() {
+    let sounds = Sounds::new("served");
+    let server = sounds.serving(Some(PASSWORD));
+    let cookie = server.login();
+    let answer = server.get("/sounds/bell.ogg", &[&cookie]);
+    assert_eq!(status(&answer), 200, "{answer}");
+    assert_eq!(header(&answer, "Content-Type"), Some("audio/ogg"));
+    assert_eq!(body(&answer), "OggS bell");
+    // For this browser alone, and for the bot's own page alone.
+    assert_eq!(header(&answer, "Cache-Control"), Some("private, no-cache"));
+    assert_eq!(header(&answer, "Cross-Origin-Resource-Policy"), Some("same-origin"));
+    // Asked again with its tag, it is not sent again.
+    let tag = header(&answer, "ETag").expect("a tag").to_string();
+    let again = server.get("/sounds/bell.ogg", &[&cookie, &format!("If-None-Match: {tag}")]);
+    assert_eq!((status(&again), body(&again)), (304, ""));
+    // A changed file has another tag.
+    std::fs::write(sounds.dir().join("bell.ogg"), b"OggS a longer bell").unwrap();
+    let changed = server.get("/sounds/bell.ogg", &[&cookie, &format!("If-None-Match: {tag}")]);
+    assert_eq!((status(&changed), body(&changed)), (200, "OggS a longer bell"));
+    // A name as the page writes it in the address.
+    let spaced = server.get("/sounds/with%20space.ogg", &[&cookie]);
+    assert_eq!((status(&spaced), body(&spaced)), (200, "OggS spaced"));
+    let wav = server.get("/sounds/chime.WAV", &[&cookie]);
+    assert_eq!((status(&wav), header(&wav, "Content-Type")), (200, Some("audio/wav")));
+}
+
+#[test]
+fn a_sound_file_is_not_served_without_a_session() {
+    let sounds = Sounds::new("no-session");
+    let server = sounds.serving(Some(PASSWORD));
+    let answer = server.get("/sounds/bell.ogg", &[]);
+    assert_eq!(status(&answer), 401, "{answer}");
+    assert!(!answer.contains("OggS"));
+    // Without a password every browser has a session.
+    let sounds = Sounds::new("open");
+    let server = sounds.serving(None);
+    assert_eq!(status(&server.get("/sounds/bell.ogg", &[])), 200);
+}
+
+#[test]
+fn without_a_sounds_directory_no_sound_is_found() {
+    let server = serving_sounds(None, None);
+    assert_eq!(status(&server.get("/sounds/bell.ogg", &[])), 404);
+}
+
+#[test]
+fn nothing_but_a_sound_file_of_the_directory_is_served() {
+    let sounds = Sounds::new("outside");
+    let server = sounds.serving(None);
+    for path in [
+        "/sounds/../russelbot.toml",
+        "/sounds/%2e%2e%2frusselbot.toml",
+        "/sounds/..%2frusselbot.toml",
+        "/sounds/%2e%2e%2fsounds%2fbell.ogg",
+        "/sounds/%2ehidden.ogg",
+        "/sounds/bell%zz.ogg",
+        "/sounds/.hidden.ogg",
+        "/sounds/notes.txt",
+        "/sounds/nope.ogg",
+        "/sounds/",
+        "/sounds",
+        "/sounds/sub/bell.ogg",
+    ] {
+        let answer = server.get(path, &[]);
+        assert_eq!(status(&answer), 404, "{path}: {answer}");
+        assert!(
+            !answer.contains("secret") && !answer.contains("hidden") && !answer.contains("bell.ogg"),
+            "{path}"
+        );
+    }
+    // Only by `GET`.
+    assert_eq!(status(&server.post("/sounds/bell.ogg", &[], "")), 405);
+}
+
+#[test]
+fn another_site_is_not_served_a_sound_file() {
+    let sounds = Sounds::new("other-site");
+    let server = sounds.serving(None);
+    for site in ["cross-site", "same-site"] {
+        let answer = server.get("/sounds/bell.ogg", &[&format!("Sec-Fetch-Site: {site}")]);
+        assert_eq!(status(&answer), 403, "{site}");
+        assert!(!answer.contains("OggS"));
+    }
+    for own in ["same-origin", "none"] {
+        assert_eq!(
+            status(&server.get("/sounds/bell.ogg", &[&format!("Sec-Fetch-Site: {own}")])),
+            200,
+            "{own}"
+        );
+    }
 }

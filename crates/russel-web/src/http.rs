@@ -209,6 +209,8 @@ pub enum Route {
     /// A command line as it was typed.
     Console,
     Events,
+    /// A file of the sounds directory: the rest of the path names it.
+    Sound,
 }
 
 /// The route of a request, or the status it is refused with: 404 for a
@@ -226,6 +228,8 @@ pub fn route(method: Method, path: &str, has_query: bool) -> Result<Route, u16> 
         "/api/command" => (Method::Post, Route::Command),
         "/api/console" => (Method::Post, Route::Console),
         "/api/events" => (Method::Get, Route::Events),
+        // The name is judged where the file is looked for.
+        sound if sound.starts_with("/sounds/") => (Method::Get, Route::Sound),
         _ => return Err(404),
     };
     // Only the event stream takes a query, the event it goes on from.
@@ -236,6 +240,29 @@ pub fn route(method: Method, path: &str, has_query: bool) -> Result<Route, u16> 
         true => Ok(route),
         false => Err(405),
     }
+}
+
+/// A piece of a path with its `%XX` escapes decoded, as a browser writes
+/// a file name with spaces or other letters: `None` where an escape is
+/// broken or the result is no UTF-8.
+pub fn percent_decoded(piece: &str) -> Option<String> {
+    let bytes = piece.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'%' => {
+                let hex = std::str::from_utf8(bytes.get(at + 1..at + 3)?).ok()?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                at += 3;
+            }
+            byte => {
+                out.push(byte);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Whether a `Host` header names the bot by an IP address or as
@@ -312,6 +339,9 @@ pub struct Response {
     content_type: &'static str,
     /// `no-store`, or for the page's files the tag they are cached by.
     etag: Option<String>,
+    /// A file to be kept by the browser alone, and by no other site:
+    /// a sound file.
+    private: bool,
     headers: Vec<(&'static str, String)>,
     body: Vec<u8>,
 }
@@ -323,6 +353,7 @@ impl Response {
             status,
             content_type: "text/plain; charset=utf-8",
             etag: None,
+            private: false,
             headers: Vec::new(),
             body: body.into().into_bytes(),
         }
@@ -346,8 +377,23 @@ impl Response {
             status: if fresh { 304 } else { 200 },
             content_type,
             etag: Some(etag.to_string()),
+            private: false,
             headers: Vec::new(),
             body: if fresh { Vec::new() } else { body.as_bytes().to_vec() },
+        }
+    }
+
+    /// A sound file: kept by this browser alone and asked for again each
+    /// time with its tag, and not to be loaded by a page of another site.
+    pub fn sound(content_type: &'static str, body: Vec<u8>, etag: &str, if_none_match: Option<&str>) -> Response {
+        let fresh = if_none_match.is_some_and(|given| given.split(',').any(|tag| tag.trim() == etag));
+        Response {
+            status: if fresh { 304 } else { 200 },
+            content_type,
+            etag: Some(etag.to_string()),
+            private: true,
+            headers: vec![("Cross-Origin-Resource-Policy", "same-origin".to_string())],
+            body: if fresh { Vec::new() } else { body },
         }
     }
 
@@ -366,6 +412,7 @@ impl Response {
         let mut head = format!("HTTP/1.1 {} {}\r\n", self.status, reason(self.status));
         head.push_str(&common_headers());
         match &self.etag {
+            Some(etag) if self.private => head.push_str(&format!("Cache-Control: private, no-cache\r\nETag: {etag}\r\n")),
             Some(etag) => head.push_str(&format!("Cache-Control: no-cache\r\nETag: {etag}\r\n")),
             None => head.push_str("Cache-Control: no-store\r\n"),
         }
@@ -554,6 +601,17 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_of_a_path_is_decoded() {
+        assert_eq!(percent_decoded("bell.ogg").as_deref(), Some("bell.ogg"));
+        assert_eq!(percent_decoded("with%20space.ogg").as_deref(), Some("with space.ogg"));
+        assert_eq!(percent_decoded("%2e%2e%2Frusselbot.toml").as_deref(), Some("../russelbot.toml"));
+        assert_eq!(percent_decoded("gl%C3%B6ckchen.ogg").as_deref(), Some("glöckchen.ogg"));
+        for broken in ["%", "%2", "%zz.ogg", "%ff.ogg"] {
+            assert_eq!(percent_decoded(broken), None, "{broken}");
+        }
+    }
+
+    #[test]
     fn requests_find_their_routes() {
         let routes = [
             (Method::Get, "/", Route::Page),
@@ -565,6 +623,10 @@ mod tests {
             (Method::Post, "/api/command", Route::Command),
             (Method::Post, "/api/console", Route::Console),
             (Method::Get, "/api/events", Route::Events),
+            (Method::Get, "/sounds/bell.ogg", Route::Sound),
+            // What the name is, is judged where the file is looked for.
+            (Method::Get, "/sounds/", Route::Sound),
+            (Method::Get, "/sounds/../russelbot.toml", Route::Sound),
         ];
         for (method, path, wanted) in routes {
             assert_eq!(route(method, path, false), Ok(wanted), "{path}");
