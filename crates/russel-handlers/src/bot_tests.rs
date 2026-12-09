@@ -15,6 +15,7 @@ use std::time::Instant;
 use uuid::Uuid;
 
 pub(crate) mod autoaccept;
+mod casts;
 mod chat;
 mod commands;
 mod comparisons;

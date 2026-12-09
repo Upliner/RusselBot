@@ -1915,8 +1915,10 @@ Built (`add-counters-and-counts`); `openspec/specs/variables` and
   the write and `enable` ask one place.
 - **The step has the variable's type.** An `int` is counted by an `int`,
   an `amount` by an `amount`, a `float` by a `float`, read as `set` reads
-  it or, in an action, a `$` value that fits by `Type::fits`. There is no
-  cast: `global paid add $ev.amount` on an `int` is refused by `enable`.
+  it or, in an action, a `$` value that fits by `Type::fits`: `global paid
+  add $ev.amount` on an `int` is refused by `enable`, and `global paid add
+  $ev.amount.into<int>()` counts, with the cast `add-value-expressions`
+  built.
   An `int` takes a minus; an `amount` has none, so only `remove` lowers
   it. One value and no more.
 - **A result the type cannot hold is refused**, with the variable and its
@@ -1933,7 +1935,8 @@ Built (`add-counters-and-counts`); `openspec/specs/variables` and
   a variable (`$params.NAME.count()`, `$globals.NAME.count()`,
   `$parent.params.NAME.count()`) and after a list of values of an event
   (`$ev.permissions.count()`, `$ev.buttons.count()`). It stands wherever
-  an `int` may, and nothing follows it. A list that holds nothing counts
+  an `int` may, and nothing follows it but `into<T>()`
+  (`add-value-expressions`). A list that holds nothing counts
   `0`; the count of an absent list is absent. After a text, a number or a
   record `enable` refuses it, saying it is for a list and a set. A
   counted variable is read by the handler, and held against `delete` and
@@ -1954,6 +1957,59 @@ Not taken:
   wants to.
 - `count()` of a text, as its length: a different question from how many
   values a list holds, and one the methods of a text can answer later.
+
+### Values in braces and casts
+
+Built (`add-value-expressions`); `openspec/specs/event-handlers` and
+`openspec/specs/startup-script` specify it.
+
+- **A value may be written in braces**, `${ev.sender.name}` for
+  `$ev.sender.name`, wherever a `$` value and a list the bot keeps may
+  stand. The braces hold the whole argument.
+- **The braces are found by the splitter, at the start of an argument.**
+  `control::split`, which a line of the startup script, of an action, of
+  the XMPP control contact and of the web console goes through, keeps an
+  argument that starts with `${` as it is written up to the first `}`
+  that is not between double quotes. One that is not closed is text, so
+  `say the price is ${5 or so` says what it said; a handler's command
+  refuses it, as it refuses a `$name` that is none.
+- **A call with arguments is written in braces**, its arguments separated
+  by commas: one that starts with `$` is a value, any other a word written
+  out. A table of methods says what each takes; `zone(ZONE)` takes one
+  zone written out and may be written without braces, and every other
+  method takes nothing.
+- **`into<T>()` turns a value into one of the type T**, for the casts
+  that need no lookup: `int` and `float` into each other, `amount` and
+  `int` into each other, the numbers, a `uuid` and a `duration` into
+  `string`, and `string` into `int`, `float` and `uuid`. It follows a `$`
+  value only and needs no braces, and what follows it is what follows a
+  T. A value that does not convert gives null, as an absent value is. A
+  cast the table does not have is refused by `enable`, naming both types.
+- **A `float` gives the whole number towards zero.** A height, a distance
+  and a coordinate nearly always have a fraction, so the number is what a
+  message and a counter want; LSL's cast to an `integer` does the same.
+  An `int` gives the nearest `float`, exact up to 16777216.
+- **As text, a value is what `show` writes**, and from text it is read as
+  a word written out of that type is, by `events::read`.
+
+Not taken:
+
+- Null for a `float` with a fraction: the cast would be useless for the
+  one thing it is for. A `floor()` or a `round()` can come as methods of
+  a `float`.
+- A looser reading of a text, with blanks around a number or an exponent:
+  `$ev.text.into<int>()` and `global n set WORD` would then disagree.
+- A cast of a type into itself: it costs nothing to let through, but it
+  is always a mistake while the type cannot be left out.
+- Following the brackets of any word that starts with `$`, with no
+  braces: `say $ev.text (really)` sits too close to it, and it gives no
+  place for a value inside text later.
+- A splitter of its own for the commands of a handler, which would have
+  to agree with the other on everything but the braces; and nested
+  braces, which no value needs.
+- `into<T>()` as one more string step, as `zone(ZONE)` was: a path is a
+  list of typed steps now, so that the methods that take values as
+  arguments can come as rows of the table.
 
 ### Not taken
 
@@ -2320,7 +2376,9 @@ Decided to wait for later changes:
   types (`add-moved-placement-events`);
 - a zone as a `$` value or a parameter's value, and a zone in the config;
   a `time` and a `localtime` written out, and so "before 08:30" as one
-  comparison; a moment as text, which waits with the casts; a week of the
+  comparison; a moment as text, which waits for a written form of a
+  moment (the hour of a moment as text is built, `into<string>()` of a
+  part, `add-value-expressions`); a week of the
   year and a day of the year; arithmetic on a moment; a timer that fires
   at a time of day by itself; a timer with a name, or one handlers share;
   a timer an action starts or stops, and one that fires once; a first
@@ -2331,12 +2389,12 @@ Decided to wait for later changes:
   it;
 - `removefriend`, which the bot does not have, in an action;
 - variables that are saved over a restart; a counter for each avatar,
-  which needs a map; `add` and `remove` on a `duration`; a number in the
-  text of a message, which waits with the casts; an event that fires
+  which needs a map; `add` and `remove` on a `duration`; an event that fires
   when a variable changes; and `type` and `delete` in an action. An
   action that writes a variable is built
-  (`add-variable-writes-and-parent`), and a counter and a count of a list
-  (`add-counters-and-counts`);
+  (`add-variable-writes-and-parent`), a counter and a count of a list
+  (`add-counters-and-counts`), and a number in the text of a message,
+  `into<string>()` (`add-value-expressions`);
 - a field after a variable (`$params.spot.x`, `$params.boss.name`),
   which would have to say what the fields of an avatar kept by name are;
   and a `Location` and a `time` as the type of a variable;
@@ -2348,10 +2406,10 @@ Decided to wait for later changes:
 - a path or a body part as a value: a `string` is never read as one;
 - a `Location` written out, as a parameter's value or the type of a
   list; an `AvatarState` as the place of a `tp`, since a state is more
-  than where the avatar is; an `int` as a coordinate, which waits with
-  the casts; and a teleport to where an avatar or an object is, which
+  than where the avatar is; and a teleport to where an avatar or an object is, which
   needs the state of others. A coordinate of `tp` as a value and a
-  `Location` or a `Vector` as its place are built (`add-tp-to-values`);
+  `Location` or a `Vector` as its place are built (`add-tp-to-values`),
+  and an `int` as a coordinate is `into<float>()` (`add-value-expressions`);
   `persist` in an action; the object of a sit, the held seat and
   the sender of a forced command as an `Object`; and an event for the
   bot finding the avatar out of its place;
@@ -2388,12 +2446,18 @@ Decided to wait for later changes:
   come (see "Other avatars");
 - patterns; `upper()` and other methods of a text; `lower()` of a list
   of values; and text compared without regard to accents or width;
-- explicit casts;
+- a cast that needs a lookup (`into<Avatar>()` of a name,
+  `into<Group>()`, `into<Object>()`), a `time`, a `Location` and a
+  `Vector` as text, `string` into `bool`, `duration`, `amount` or an
+  enum, `into()` with its type left out, a value inside the text of an
+  argument (`"Hello ${ev.sender.name}"`), and arithmetic between two
+  values. The casts that need none, and a value in braces, are built
+  (`add-value-expressions`);
 - lazy fields of later events, such as `state` of another avatar and
   `placement` and `distance` of an object, when an event carries them.
   `lazy<T>` is built (`add-lazy-fields`), and so are the lists the bot
   keeps as lazy values (`add-lazy-kept-lists`, `add-nearby-avatars`); `docs/objects.md`, "Open
-  questions", lists what is still open, casts and a longer or a
+  questions", lists what is still open, a cast that needs a lookup and a longer or a
   configured time limit among it, and a list the bot keeps as a value,
   the friends that are online as a list and asking the grid for the
   groups again.

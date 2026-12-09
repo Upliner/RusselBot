@@ -162,10 +162,21 @@ Built:
   (`events::Avatar` with `name: Option<String>`), and has the bot look
   a value up with `Act::Lookup` and `View::looked_up`. `lazy<T>` is no
   type of a variable, and has no written form.
+- `into<T>()` and the casts that need no lookup (`add-value-expressions`),
+  as "Order and text" and "Literals and `$` values" say: `int` and
+  `float` into each other, `amount` and `int` into each other, the five
+  numbers, UUIDs and spans into `string`, and `string` into `int`,
+  `float` and `uuid`; and a value in braces, `${ev.sender}`, in which a
+  method may be given what it takes with blanks and quotes. A path is a
+  list of typed steps (`events::Step`), read by one reader for every
+  root.
 
 Not built: `channel`, `time` and `Location` as the type of a variable;
-a field after a variable; a `float` as an argument of a command or as
-text; a `list<T>` or a `set<T>` as an argument of a command; the other enums; casts;
+a field after a variable; a `float` as an argument of a command (as text
+it is `into<string>()`); a `list<T>` or a `set<T>` as an argument of a
+command; the other enums; a cast that needs a lookup (`into<Avatar>()`,
+`into<Group>()`, `into<Object>()`), a `time` and a `Location` as text,
+`into()` with its type left out, and a cast after a word written out;
 `$nearby` as a root, `$nearby.objects` and `$nearby.avatars` as a
 value; `state` and `online` of an
 `Avatar` other than `$me`, an element of `$nearby.avatars` among them; `placement` and
@@ -420,7 +431,9 @@ Decided for the types that have an order:
 The two sides have one type. A literal reads as the left side's type, so
 `$ev.sender.distance < 10` compares two `float`s. Two `$` values of
 different types are refused when the handler is checked, an `int` against
-a `float` included, until there are casts.
+a `float` included: a cast turns one of them into the other's type,
+`$me.state.position.z > $params.floor.into<float>()` (see "Literals and
+`$` values").
 
 No other type has an order: not a `string`, a `uuid`, a `bool` or an
 enum, nor a `Vector` or an `AvatarState`.
@@ -448,7 +461,8 @@ Built by `add-counters-and-counts`: a list or a set of values has the
 method `count()`, which gives how many values it holds as an `int`, a
 value held twice by a list counted twice, and null for null. It follows
 a list of values of an event, lazy or not, and a variable that is a list
-or a set, and stands wherever an `int` may; nothing follows it. Like
+or a set, and stands wherever an `int` may; nothing follows it but
+`into<T>()` (`add-value-expressions`). Like
 `lower()` it maps the value at hand and is no method of a lazy field.
 After any other type, a text among them, and before any other step, it
 is refused when the handler is checked. The lists the bot keeps take no
@@ -456,10 +470,20 @@ is refused when the handler is checked. The lists the bot keeps take no
 
 Built by `add-local-time`: a `time` has the step `zone(ZONE)`, which gives
 the moment as a `localtime` in the zone ZONE (see "Local time"). Like
-`lower()` it is no method of a lazy field: `events::is_method` does not
-take it, since it has its zone between the brackets, and it follows a
-`time` only. One field of the `localtime` follows it, and nothing after
-that. A `Weekday` has no order.
+`lower()` it is no method of a lazy field: it is a step of its own,
+`events::Step::Zone` with its zone, and it follows a `time` only. One
+field of the `localtime` follows it, and nothing after that but
+`into<T>()`. A `Weekday` has no order.
+
+Built by `add-value-expressions`: a value has the step `into<T>()`, which
+gives it as a value of the type T where the table of casts has the pair
+(`events::cast_of`, `Value::cast`). Like `lower()` it maps the value at
+hand, a lazy one read first as `get()` reads it, and null stays null; it
+continues the path with a T, so what follows it is what follows a T. It
+follows a field, a method of a lazy field, `lower()`, `count()` and a part
+of a `localtime`; after `lower()` and `count()` it is the only step that
+may. `ready()` gives a `bool`, which has no cast, so nothing follows it
+still.
 
 Built, in `events::order` and `events::within`, beside `events::equal`.
 Each of the three says yes, no, or that it is not decided, and a test
@@ -499,9 +523,43 @@ Built so: in an action, the first word of `say` is read as the chat bar
 reads it only when it is written out, `//` is refused there, and no word
 of `shout` and `whisper` is read at all.
 
-Decided: explicit casts (`avatar($x)`, `$x as Avatar`) wait for a later
-change. Until then a handler passes on only what an event already has in
-the right type, which covers the autoreply of the first change.
+Built by `add-value-expressions`: a value may be written in braces,
+`${ev.sender}` for `$ev.sender`, wherever a `$` value and a list the bot
+keeps may stand. The splitter of a command line (`control::split`) keeps
+an argument that starts with `${` as it is written up to the first `}`
+that is not between double quotes, so a value in braces may hold blanks,
+quotes and commas; a `${` that is not closed is text there, and a
+handler's command refuses it. A call with arguments is written in braces,
+with its arguments separated by commas: one that starts with `$` is a
+value, any other a word written out. `zone(ZONE)` is the one method with
+an argument, and keeps its form without braces; a table of methods says
+what each takes. `show` writes a value without braces.
+
+Alternatives not taken: the brackets of any word that starts with `$`
+followed with no braces, which sits too close to `say $ev.text (really)`
+and gives no place for a value inside text later; a splitter of its own
+for the commands of a handler, which would have to agree with the other
+on everything but the braces; and nested braces, which no value needs.
+
+Built by the same change: explicit casts, `into<T>()` after a `$` value,
+with T a type by its name. The casts are those that need no lookup:
+
+| From | Into | Gives |
+|---|---|---|
+| `int` | `float` | The nearest `f32` |
+| `float` | `int` | The whole number towards zero; null for a number that is none and one beyond an `i64` |
+| `amount` | `int` | Always |
+| `int` | `amount` | Null below 0 and above `MAX_AMOUNT` |
+| `int`, `float`, `amount`, `uuid`, `duration` | `string` | What `Value::show` writes |
+| `string` | `int`, `float`, `uuid` | What `events::read` reads; null where it refuses |
+
+A cast the table does not have, a type into itself among them, is refused
+when the handler is checked, naming both types; a T that is no type is
+refused when it is written. A cast after a word written out is part of
+the word. What waits: a cast that needs a lookup (`into<Avatar>()` of a
+name, `into<Group>()`, `into<Object>()`), a `time`, a `Location` and a
+`Vector` as text, `string` into `bool`, `duration`, `amount` or an enum,
+and `into()` with its type left out.
 
 ### `$me`
 
@@ -1113,8 +1171,10 @@ own. An action that writes a variable, with `this`, `parent` and
 a counter and `count()` of a variable and of a list of values
 (`add-counters-and-counts`); a field after a variable, a `Location` and
 a `time` as the type of a variable, a counter for each avatar, and
-variables that are saved wait. Casts wait for a
-later change, and so do, for the lazy values, a longer or a configured
+variables that are saved wait. The casts that need no lookup are built
+(`add-value-expressions`); a cast that needs a lookup, a `time` and a
+`Location` as text, and `into()` with its type left out wait, and so do,
+for the lazy values, a longer or a configured
 time limit than the 5 seconds of every lookup, a lazy parameter, a list
 the bot keeps anywhere but on the right of `in` and `not in` and on the
 left of `is empty` and `is not empty`, the friends that are online as a
@@ -1165,14 +1225,15 @@ Decided for `float` (`add-me-state`):
 - **A `float` is a coordinate of a `tp`, and fits no other argument of a
   command** (`add-tp-to-values`): X, Y and Z of `tp X Y [Z]
   [REGION...]`, where the third argument is Z when it is a `float` and
-  starts the region when it is a `string`. It is no text in a message
-  until there are casts. An `int` is no coordinate, as it is not
-  compared with a `float`.
+  starts the region when it is a `string`. It is text in a message as
+  `into<string>()` gives it (`add-value-expressions`). An `int` is no
+  coordinate, as it is not compared with a `float`; `into<float>()` makes
+  it one.
 - **A `float` may be the type of the elements of a list or a set**
   (`replace-lists-with-variables`), though `in` over numbers compared
   exactly is of little use.
 - **An `int` is not compared with a `float`**, as an `amount` is not with
-  an `int`. A `float` is an `f32`, as the numbers of the simulator are,
+  an `int`; `into<T>()` turns one into the other (`add-value-expressions`). A `float` is an `f32`, as the numbers of the simulator are,
   so that a written `0.1` and the simulator's `0.1` are equal.
 
 Decided for `lazy<T>` (see "Lazy fields"):

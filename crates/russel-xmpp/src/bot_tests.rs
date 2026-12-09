@@ -351,6 +351,54 @@ fn commands_are_answered_as_the_control_socket_answers_them() {
     assert!(answer(&mut rig).starts_with("error: `handler` takes `list`"));
 }
 
+/// What `rslbot ctl` prints for these arguments, as the control
+/// contact writes it, from a bot of its own put together as the rig's.
+fn by_ctl(twin: &mut Bot, args: &[&str]) -> String {
+    match command(twin, &args.join("\t")) {
+        Response::Ok(None) => "ok".into(),
+        Response::Ok(Some(text)) => text,
+        Response::Error(reason) => format!("error: {reason}"),
+    }
+}
+
+#[test]
+fn a_value_in_braces_is_one_argument_of_the_control_contact() {
+    let mut rig = Rig::connected(false);
+    let mut twin = bot_with(full(), russel_handlers::all(&full()));
+    rig.owner_sends(CONTROL, "handler morning event timer");
+    assert_eq!(answer(&mut rig), by_ctl(&mut twin, &["handler", "morning", "event", "timer"]));
+    // `rslbot ctl handler morning filter add '${ev.time.zone( "UTC" ).hour}' == 8`
+    rig.owner_sends(CONTROL, "handler morning filter add ${ev.time.zone( \"UTC\" ).hour} == 8");
+    let ctl = by_ctl(
+        &mut twin,
+        &["handler", "morning", "filter", "add", "${ev.time.zone( \"UTC\" ).hour}", "==", "8"],
+    );
+    assert!(!ctl.starts_with("error"), "{ctl}");
+    assert_eq!(answer(&mut rig), ctl);
+    rig.owner_sends(CONTROL, "handler morning show");
+    let shown = answer(&mut rig);
+    assert!(shown.contains("\n  1. $ev.time.zone(UTC).hour == 8\n"), "{shown}");
+    assert_eq!(shown, by_ctl(&mut twin, &["handler", "morning", "show"]));
+}
+
+#[test]
+fn braces_that_are_not_closed_are_text_to_the_control_contact() {
+    let mut rig = Rig::connected(true);
+    rig.owner_sends(CONTROL, "say the price is ${5 or so");
+    let answered = answer(&mut rig);
+    assert_eq!(rig.calls(), [Call::Say(0, 1, "the price is ${5 or so".into())]);
+    // `rslbot ctl say the price is '${5' or so`
+    let got = send(&mut rig.bot, "say\tthe price is ${5 or so");
+    rig.bot.pass_changes();
+    rig.bot.turn_modules();
+    let ctl = match got.try_recv() {
+        Ok(Response::Ok(None)) => "ok".to_string(),
+        other => panic!("expected the say carried out, got {other:?}"),
+    };
+    assert_eq!(answered, ctl);
+    assert_eq!(rig.calls(), [Call::Say(0, 1, "the price is ${5 or so".into())]);
+}
+
 #[test]
 fn the_global_command_is_answered_through_the_control_contact() {
     // Scenario "Through XMPP" of "Where the global command works": the

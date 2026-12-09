@@ -527,6 +527,14 @@ before the tables (`[xmpp]`) at the end of the file. `startup_file =
   An argument with spaces goes in double quotes; inside them `\"` is a
   double quote and `\\` a backslash. A line end inside double quotes
   belongs to the argument, so an autoreply text can have several lines.
+  An argument that starts with `${` is a [value in braces](#values): it
+  goes on to the first `}` that is not between double quotes, and is kept
+  as it is written, with its spaces, its quotes and its backslashes, so
+  `handler morning filter add ${ev.time.zone( "UTC" ).hour} == 8` has the
+  one argument `${ev.time.zone( "UTC" ).hour}` before `==`. A `${` with no
+  `}` after it in the command, one in the middle of a word and one between
+  double quotes are text as any other: `say the price is ${5 or so` says
+  `the price is ${5 or so`.
   Blank lines and lines that start with `#` are skipped.
 * The **setting commands** at the head of the script are carried out
   before the first login: `perms`, `autoreply`, `handler`, `global`,
@@ -3343,11 +3351,11 @@ of the handler itself, `$globals.NAME` a global variable (see
 [Variables](#variables)), and `$parent.params.PARAM` a parameter of the
 handler a handler named `A:B` depends on, `A` (see [Dependent
 handlers](#dependent-handlers)); a global is always written out so, and a
-parameter and a global of one name are two variables. Nothing follows either but `lower()` and
-`count()`, and one that is a list or a set stands on the right of `in`
+parameter and a global of one name are two variables. Nothing follows either but `lower()`,
+`count()` and `into<T>()`, and one that is a list or a set stands on the right of `in`
 and `not in` and on the left of `in`, `contains` and `is empty`, and is
-no value for a command or a pause key; its `count()` is one. Any other word that starts with `$` and a letter
-is refused. `$friends`,
+no value for a command or a pause key; its `count()` is one. Any other word that starts with `$` and a letter,
+or with `${`, is refused. `$friends`,
 `$groups` and `$nearby.avatars` are no values but lists the bot keeps:
 they stand on the right of `in` and `not in` and nowhere else, so
 `im $friends hello` is refused. `$friends.ready()`, `$groups.ready()` and
@@ -3358,13 +3366,14 @@ A value that is a `string` takes `lower()`, which gives the text with
 every letter in lower case: `$ev.text.lower()`,
 `$ev.sender.display_name.lower()`, `$params.word.lower()`,
 `$globals.word.lower()`. It stands
-wherever a value does, and nothing follows it.
+wherever a value does, and nothing follows it but `into<T>()` (see
+[Casts](#casts)).
 
 A list of values takes `count()`, which gives how many values it holds,
 as an `int`: `$ev.permissions.count()`, `$ev.buttons.count()`,
 `$params.seen.count()`, `$globals.guests.count()`,
 `$parent.params.seen.count()`. It stands wherever an `int` does, and
-nothing follows it. See [Counters and counts](#counters-and-counts).
+nothing follows it but `into<T>()`. See [Counters and counts](#counters-and-counts).
 
 A value that is a `time` takes `zone(ZONE)`, which gives that moment as
 the calendar and the clock of the time zone ZONE show it: a `localtime`,
@@ -3377,6 +3386,37 @@ any other type, an `Avatar`, a number, a list of values or a parameter
 of such a type among them: `` `$ev.sender.lower()`: `lower()` gives a text
 in lower case, and `sender` is an `Avatar`, not a `string` ``. See [Tests on
 text](#tests-on-text).
+
+A value may also be written in braces: `${ev.sender}` is `$ev.sender`,
+and `im ${ev.sender} ${params.message}` does what `im $ev.sender
+$params.message` does, in a test, a pause key and an action, and for a
+list the bot keeps (`$ev.sender in ${friends}`). The braces hold the
+whole argument: `${ev.text}.lower()` is refused, and is written
+`${ev.text.lower()}`. In braces a value may hold blanks and double quotes,
+which a command line otherwise splits at and takes away (see [Startup
+script](#startup-script)), so a method that takes something between its
+brackets can be given it with blanks around it or in quotes:
+`${ev.time.zone( "UTC" ).hour}` is `$ev.time.zone(UTC).hour`, and `show`
+gives it so. Between the brackets of a method in braces the arguments are
+separated by commas; one that starts with `$` is a value, and any other a
+word written out, in double quotes or without. `zone()` takes one zone,
+written out, and every other method nothing: `${ev.time.zone(UTC, SLT)}`,
+`${ev.text.lower(x)}` and `${ev.time.zone($params.tz)}` are each refused
+with what the method takes. Blanks between the brackets need the braces:
+without them `$ev.time.zone( UTC ).hour` is three words. `rslbot ctl`
+passes its arguments on as the shell gives them, so there a value in
+braces goes in single quotes, as a `$` value does:
+
+```
+rslbot ctl handler morning filter add '${ev.time.zone( "UTC" ).hour}' == 8
+```
+
+In a test, a pause key and an action an argument that starts with `${`
+is a value, in double quotes or not, and one that is none is refused,
+`say ${hello}` among them; a `${` in the middle of a word is a word, and
+`say a${b c}` says `a${b c}`. There is no way to write a word that starts
+with `${` in a handler's command, as there is none for one that starts
+with `$` and a letter.
 
 A value goes into a command as one argument whatever it holds, and is
 never read again as text: not split at its spaces, and not read for an
@@ -3414,6 +3454,58 @@ else (see [Tests with is](#tests-with-is)), and nothing is logged. An
 action or a pause key that reads one gives that firing up, with a line
 in the log that names the value; nothing is sent in its place and the
 handler stays enabled.
+
+#### Casts
+
+`into<T>()` after a value gives it as a value of the type T, which then
+stands wherever a value of that type does: `say Received
+$ev.amount.into<string>()` says how much was paid, where `say Received
+$ev.amount` is refused, since an `amount` is no text. The casts there are:
+
+| From | Into | Gives |
+|---|---|---|
+| `int` | `float` | The nearest `float`: exact up to 16777216 |
+| `float` | `int` | The whole number towards zero: `25.9` is `25`, `-0.5` is `0` and `-25.9` is `-25` |
+| `amount` | `int` | The sum |
+| `int` | `amount` | The sum, for 0 to 2147483647 |
+| `int`, `float`, `amount`, `uuid`, `duration` | `string` | What `handler NAME show` writes: `-3`, `100.5`, `25`, `250`, a UUID in its 36 characters, `1h30m` |
+| `string` | `int`, `float`, `uuid` | The text read as a word written out of that type is read: `21`, `-0.5`; no blank, no `+` before a `float`, no `1e3` |
+
+A value that does not convert gives null: a text that is no number, an
+`int` below 0 or past 2147483647 as an `amount`, a `float` that is no
+number or past what an `int` holds. A test on it does not hold, and
+nothing is logged; `is null` asks whether it converted. An action or a
+pause key that reads it gives that firing up, as for any absent value.
+This handler answers a number of 18 or more, and says it back:
+
+```
+handler age event im:avatar
+handler age filter add ${ev.text.into<int>()} >= 18
+handler age action im $ev.sender You said $ev.text.into<int>().into<string>()
+handler age enable
+```
+
+`21` is answered `You said 21`; `7` and `hello` are not, and `hello`
+leaves no line in the log. `$ev.text.into<uuid>() is null` holds for a
+message that is no UUID.
+
+* A lazy value is read as `get()` reads it before it is cast:
+  `$ev.sender.display_name.into<int>()` has the bot look the names up
+  first.
+* What follows a cast is what follows its type:
+  `$ev.sender.uuid.into<string>().lower()`, and another cast,
+  `$ev.amount.into<int>().into<float>()`. A cast follows a field, a
+  method, `lower()`, `count()` and a part of a `localtime`:
+  `$params.seen.count().into<string>()`.
+* A cast follows a `$` value only. After a word written out it is part of
+  the word: `say 5.into<string>()` says `5.into<string>()`.
+* `enable` refuses a cast the table does not have, naming both types: a
+  record (`$ev.sender.into<string>()`), a list or a set, and a type into
+  itself, `$ev.amount.into<amount>()`. A T that is no type is refused when
+  it is written, and so are `into()` and `into<int>` without its brackets.
+* The shell reads `<`, `>` and `(`, so `rslbot ctl` wants a cast in single
+  quotes: `rslbot ctl handler thanks action say Received
+  '$ev.amount.into<string>()'`.
 
 #### Lazy fields
 
@@ -4568,7 +4660,8 @@ handler greet enable
 `handler greet param n show` says how many it answered, and `handler
 greet param n set 0` starts it again. `global tips add $ev.amount` in a
 handler for `money:received` adds up what was paid, where `tips` is an
-`amount`.
+`amount`; where it is an `int`, `global total add $ev.amount.into<int>()`
+does (see [Casts](#casts)).
 
 `count()` gives how many values a list or a set holds, a value held
 twice by a list counted twice, as an `int`. This one greets every avatar
@@ -5910,6 +6003,9 @@ handler greet pause period 1d
 
 # A message stored while the avatar was offline, sent before 06:00.
 handler early filter add $ev.sent_at.zone(UTC).hour < 6
+
+# The hour in a message.
+handler clock action say It is $ev.time.zone(SLT).hour.into<string>() o'clock
 ```
 
 A zone is written in one of five forms:
@@ -5923,7 +6019,8 @@ A zone is written in one of five forms:
 | A name | A name of the time zone database: `Europe/Warsaw`, `Asia/Tokyo` |
 
 * **Written out, quotes or not.** `zone(SLT)` and `zone("SLT")` are the
-  same, and `show` gives the zone without quotes. A zone is no `$` value,
+  same, and `show` gives the zone without quotes. In [braces](#values) it
+  may have blanks around it, `${ev.time.zone( "UTC" ).hour}`. A zone is no `$` value,
   so `zone($params.tz)` is refused, and neither is `zone()`, empty.
 * **Checked where it is written.** A zone that is none is refused by the
   command that writes it, in a test, a pause key and an action alike, and
@@ -7015,7 +7112,9 @@ come back as the simulator delivers them.
 **Commands.** A message to `$control@...` is one command line, read as
 `rslbot ctl` reads its arguments: `status`, `tp 128 128 25 Home`,
 `im "Jane Doe" see you later`. An argument with spaces goes in double
-quotes; inside them `\"` is a double quote and `\\` a backslash. Every
+quotes; inside them `\"` is a double quote and `\\` a backslash. An
+argument that starts with `${` goes on to its closing `}` and is kept as
+it is written, as in the [startup script](#startup-script). Every
 command is answered with one message: its text, `ok`, or `error: ` and the
 reason. `help` lists the commands. A command that takes time, such as a
 teleport, is answered when it ends and does not hold up the other
@@ -7408,7 +7507,9 @@ the limit; the bot warns about that when it starts.
 **Console.** A command line that takes what `rslbot ctl` takes, without
 `rslbot ctl` in front and with double quotes around an argument that holds
 spaces, as the XMPP control contact does: `status`, `scan 20 -n bench`,
-`im "Jane Doe" see you later`, `help`. The page and its console are the
+`im "Jane Doe" see you later`, `help`. An argument that starts with `${`
+goes on to its closing `}` and is kept as it is written, as in the
+[startup script](#startup-script). The page and its console are the
 interface `web`: their `status` has the `balance` and `limit` lines, and
 `pay`, `prices` and `payees` are carried out, only when `perms` in
 `[payments]` lists `web`. The arrow keys bring back earlier

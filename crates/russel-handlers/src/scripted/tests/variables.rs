@@ -251,12 +251,12 @@ fn nothing_follows_a_variable_but_lower() {
     rig.ok("club event im:avatar");
     let reason = rig.err("club filter add $params.spot.x > 100");
     assert!(
-        reason.contains("nothing follows a parameter or a global but `lower()` and `count()`"),
+        reason.contains("nothing follows a parameter or a global but `lower()`, `count()` and `into<T>()`"),
         "{reason}"
     );
     let reason = rig.err("club filter add $globals.spot.x > 100");
     assert!(
-        reason.contains("nothing follows a parameter or a global but `lower()` and `count()`"),
+        reason.contains("nothing follows a parameter or a global but `lower()`, `count()` and `into<T>()`"),
         "{reason}"
     );
     // `lower()` after a global, in a test and in an action.

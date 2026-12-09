@@ -1976,6 +1976,11 @@ pub const MAX_COMMAND: usize = 8192;
 /// script take it, into arguments at spaces, tabs and line feeds. A
 /// part between double quotes keeps its spaces; inside it `\"` is a double
 /// quote and `\\` a backslash, and every other backslash stays as it is.
+/// An argument that starts with `${` outside double quotes is a value in
+/// braces: it is kept as it is written, quotes and backslashes included,
+/// up to the first `}` that is not between double quotes, and goes on
+/// after it as any other. Where no such `}` follows, `${` is two
+/// characters as any other.
 pub fn split(body: &str) -> Result<Vec<String>, String> {
     if body.len() > MAX_COMMAND {
         return Err(format!("the command is {} bytes long; the limit is {MAX_COMMAND}", body.len()));
@@ -1983,15 +1988,22 @@ pub fn split(body: &str) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
     let mut current: Option<String> = None;
     let mut quoted = false;
-    let mut chars = body.chars().peekable();
-    while let Some(ch) = chars.next() {
+    let mut chars = body.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
         match ch {
+            '$' if !quoted && current.is_none() && body[at..].starts_with("${") => match braced_end(&body[at..]) {
+                Some(close) => {
+                    current = Some(body[at..=at + close].to_string());
+                    while chars.next_if(|(next, _)| *next <= at + close).is_some() {}
+                }
+                None => current = Some(ch.to_string()),
+            },
             '"' => {
                 quoted = !quoted;
                 current.get_or_insert_with(String::new);
             }
-            '\\' if quoted && matches!(chars.peek(), Some('"' | '\\')) => {
-                current.get_or_insert_with(String::new).push(chars.next().expect("peeked"));
+            '\\' if quoted && matches!(chars.peek(), Some((_, '"' | '\\'))) => {
+                current.get_or_insert_with(String::new).push(chars.next().expect("peeked").1);
             }
             ' ' | '\t' | '\n' | '\r' if !quoted => {
                 if let Some(arg) = current.take() {
@@ -2006,6 +2018,25 @@ pub fn split(body: &str) -> Result<Vec<String>, String> {
     }
     args.extend(current);
     Ok(args)
+}
+
+/// Where the value in braces at the start of `text`, which starts with
+/// `${`, ends: the place of the first `}` that is not between double
+/// quotes, with `\"` and `\\` inside them. `None` where none comes.
+pub fn braced_end(text: &str) -> Option<usize> {
+    let mut quoted = false;
+    let mut chars = text.char_indices().skip(2);
+    while let Some((at, ch)) = chars.next() {
+        match ch {
+            '"' => quoted = !quoted,
+            '\\' if quoted && matches!(text[at + 1..].chars().next(), Some('"' | '\\')) => {
+                chars.next();
+            }
+            '}' if !quoted => return Some(at),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The socket address from the environment: the override if there is one,
@@ -4149,6 +4180,58 @@ mod tests {
             assert!(split(&"x".repeat(MAX_COMMAND)).is_ok());
             let error = split(&"x".repeat(MAX_COMMAND + 1)).unwrap_err();
             assert!(error.contains("8192"), "{error}");
+        }
+
+        #[test]
+        fn a_value_in_braces_is_one_argument_as_written() {
+            // Scenario "A value in braces" of "Arguments of a command".
+            assert_eq!(
+                split(r#"handler morning filter add ${ev.time.zone( "UTC" ).hour} == 8"#).unwrap(),
+                words(&["handler", "morning", "filter", "add", r#"${ev.time.zone( "UTC" ).hour}"#, "==", "8"])
+            );
+            // The argument goes on after the `}` as any other.
+            assert_eq!(split(r#"x ${a}b"c d" e"#).unwrap(), words(&["x", "${a}bc d", "e"]));
+            assert_eq!(split("x ${}").unwrap(), words(&["x", "${}"]));
+        }
+
+        #[test]
+        fn a_brace_between_quotes_in_braces() {
+            // Scenario "A brace between quotes in braces".
+            assert_eq!(split(r#"say ${a "}" b} c"#).unwrap(), words(&["say", r#"${a "}" b}"#, "c"]));
+            // `\"` and `\\` between quotes inside braces are kept as they are written.
+            assert_eq!(split(r#"x ${a "b\"}\\" c} d"#).unwrap(), words(&["x", r#"${a "b\"}\\" c}"#, "d"]));
+        }
+
+        #[test]
+        fn braces_that_are_not_closed_are_text() {
+            // Scenario "Braces that are not closed".
+            assert_eq!(
+                split("say the price is ${5 or so").unwrap(),
+                words(&["say", "the", "price", "is", "${5", "or", "so"])
+            );
+            // A quote left open inside braces is the error of an open quote.
+            let error = split(r#"say ${a "b c}"#).unwrap_err();
+            assert!(error.contains("quote"), "{error}");
+            let error = split(r#"say ${a "}"#).unwrap_err();
+            assert!(error.contains("quote"), "{error}");
+        }
+
+        #[test]
+        fn braces_in_the_middle_of_a_word_and_between_quotes() {
+            // Scenario "Braces in the middle of a word and between quotes".
+            assert_eq!(split("say a${b  c}").unwrap(), words(&["say", "a${b", "c}"]));
+            assert_eq!(split(r#"say "${b  c}""#).unwrap(), words(&["say", "${b  c}"]));
+            assert_eq!(request_line(&split("say a${b  c}").unwrap()), "say\ta${b c}\n");
+        }
+
+        #[test]
+        fn braces_in_a_line_of_the_longest_length() {
+            let line = format!("say ${{{}}}", "x".repeat(MAX_COMMAND - 7));
+            assert_eq!(line.len(), MAX_COMMAND);
+            let args = split(&line).unwrap();
+            assert_eq!(args.len(), 2);
+            assert_eq!(args[1].len(), MAX_COMMAND - 4);
+            assert!(args[1].starts_with("${") && args[1].ends_with('}'));
         }
 
         #[test]

@@ -212,10 +212,174 @@ pub const LOWER: &str = "lower()";
 /// The method of a list and a set: how many values it holds, an `int`.
 pub const COUNT: &str = "count()";
 
+/// A step of a path after its root: a field, or a method.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Step {
+    /// A field, by its name.
+    Field(String),
+    /// `quick()`: a lazy value as it is ready, without a lookup.
+    Quick,
+    /// `get()`: a lazy value, looked up where it is not ready.
+    Get,
+    /// `must()`: as `get()`, and the event turned away where it does not
+    /// come.
+    Must,
+    /// `ready()`: whether a lazy value is ready, a `bool`.
+    Ready,
+    /// `lower()`: a text in lower case.
+    Lower,
+    /// `count()`: how many values a list holds.
+    Count,
+    /// `zone(ZONE)`: a `time` in a time zone, with the zone as written.
+    Zone(String),
+    /// `into<T>()`: the value as one of the type T.
+    Into(Type),
+}
+
+impl Step {
+    /// A step of a field.
+    pub fn field(name: &str) -> Step {
+        Step::Field(name.to_string())
+    }
+
+    /// The method of this name, written without its brackets, that takes
+    /// nothing between them.
+    pub fn method(name: &str) -> Option<Step> {
+        match name {
+            "quick" => Some(Step::Quick),
+            "get" => Some(Step::Get),
+            "must" => Some(Step::Must),
+            "ready" => Some(Step::Ready),
+            "lower" => Some(Step::Lower),
+            "count" => Some(Step::Count),
+            _ => None,
+        }
+    }
+
+    /// Whether this is a method of a lazy value.
+    pub fn is_lazy_method(&self) -> bool {
+        matches!(self, Step::Quick | Step::Get | Step::Must | Step::Ready)
+    }
+
+    /// Whether this is a method that has nothing between its brackets:
+    /// one of a lazy value, `lower()` or `count()`. `zone(ZONE)` is
+    /// none.
+    pub fn is_method(&self) -> bool {
+        self.is_lazy_method() || matches!(self, Step::Lower | Step::Count)
+    }
+}
+
+impl fmt::Display for Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Step::Field(name) => f.write_str(name),
+            Step::Quick => f.write_str("quick()"),
+            Step::Get => f.write_str("get()"),
+            Step::Must => f.write_str("must()"),
+            Step::Ready => f.write_str("ready()"),
+            Step::Lower => f.write_str(LOWER),
+            Step::Count => f.write_str(COUNT),
+            Step::Zone(zone) => write!(f, "zone({zone})"),
+            Step::Into(ty) => write!(f, "into<{}>()", ty.name()),
+        }
+    }
+}
+
+/// What a path is given as: steps, or the names of fields.
+pub trait AsStep {
+    fn as_step(&self) -> Step;
+}
+
+impl AsStep for Step {
+    fn as_step(&self) -> Step {
+        self.clone()
+    }
+}
+
+impl AsStep for String {
+    fn as_step(&self) -> Step {
+        Step::Field(self.clone())
+    }
+}
+
+impl AsStep for &str {
+    fn as_step(&self) -> Step {
+        Step::field(self)
+    }
+}
+
+/// A path as it is written, its steps joined by `.`.
+pub fn show_path(path: &[Step]) -> String {
+    path.iter().map(Step::to_string).collect::<Vec<_>>().join(".")
+}
+
 /// The methods in words, as an error lists them: those of a lazy value,
 /// that of a text and that of a list.
-pub const METHOD_NAMES: &str =
-    "`quick()`, `get()`, `must()` and `ready()` of a lazy field, `lower()` of a text, and `count()` of a list or a set";
+pub const METHOD_NAMES: &str = "`quick()`, `get()`, `must()` and `ready()` of a lazy field, `lower()` of a text, `count()` of a \
+     list or a set, `zone(ZONE)` of a `time`, and `into<T>()` of a value";
+
+/// The casts: a value of the first type as one of the second.
+const CASTS: [(Type, Type); 12] = [
+    (Type::Int, Type::Float),
+    (Type::Int, Type::Amount),
+    (Type::Int, Type::String),
+    (Type::Float, Type::Int),
+    (Type::Float, Type::String),
+    (Type::Amount, Type::Int),
+    (Type::Amount, Type::String),
+    (Type::Uuid, Type::String),
+    (Type::Duration, Type::String),
+    (Type::String, Type::Int),
+    (Type::String, Type::Float),
+    (Type::String, Type::Uuid),
+];
+
+/// The casts in words, as an error lists them.
+pub const CAST_NAMES: &str = "`int` into `float`, `amount` and `string`; `float` into `int` and `string`; `amount` into \
+     `int` and `string`; `uuid` and `duration` into `string`; and `string` into `int`, `float` and `uuid`";
+
+/// The types a cast goes to, as an error lists them.
+pub const CAST_TYPES: &str = "`int`, `float`, `amount`, `string` or `uuid`";
+
+/// The type of `into<T>()` after a value of the type `from`: T, where
+/// the table has the cast. A lazy value is cast as its `T`.
+pub fn cast_of(from: Type, to: Type) -> Result<Type, String> {
+    let from = from.read_as();
+    if CASTS.contains(&(from, to)) {
+        return Ok(to);
+    }
+    let same = match from == to {
+        true => format!(": it is {} already", a_type(to)),
+        false => String::new(),
+    };
+    Err(format!(
+        "there is no cast of {} into {}{same}; the casts are {CAST_NAMES}",
+        a_type(from),
+        a_type(to)
+    ))
+}
+
+/// The type `into<T>()` names, by its name as `Type::name` gives it. A
+/// type no cast goes to is still one: `enable` says there is no cast to
+/// it, naming both types.
+pub fn cast_type(name: &str) -> Option<Type> {
+    const MORE: [Type; 12] = [
+        Type::Time,
+        Type::Vector,
+        Type::Location,
+        Type::LocalTime,
+        Type::Channel,
+        Type::System,
+        Type::Sender,
+        Type::Item,
+        Type::Request,
+        Type::Dialog,
+        Type::AvatarState,
+        Type::Owner,
+    ];
+    let named = ELEMENTS.iter().map(|(ty, ..)| *ty).chain(MORE).find(|ty| ty.name() == name);
+    named.or_else(|| Type::variable(name).ok().filter(|ty| ty.element().is_some()))
+}
 
 const ENTITY_KINDS: [&str; 4] = ["avatar", "object", "group", "system"];
 const DIALOG_KINDS: [&str; 2] = ["buttons", "text"];
@@ -967,100 +1131,91 @@ impl EventDef {
     /// path is the event itself. A lazy field is read as the `T` of its
     /// `lazy<T>`, with a method after it or without. The error names the
     /// step that no value there has.
-    pub fn resolve(&self, path: &[String]) -> Result<Type, String> {
+    pub fn resolve(&self, path: &[Step]) -> Result<Type, String> {
         self.declared(path).map(Type::read_as)
     }
 
     /// The type of the value at `path` as the table declares it: a path
     /// that ends on a lazy field, with no method after it, gives
     /// `lazy<T>`.
-    pub fn declared(&self, path: &[String]) -> Result<Type, String> {
+    pub fn declared(&self, path: &[Step]) -> Result<Type, String> {
         let Some((first, rest)) = path.split_first() else {
             return Ok(self.ty);
         };
-        if is_method(first) {
+        if first.is_method() {
             return Err(no_lazy_field(None, first));
         }
-        match self.fields.iter().find(|field| field.name == first) {
-            Some(field) => walk_to(field.ty, field.of, first, rest).map(|(ty, _)| ty),
+        if let Step::Into(_) = first {
+            return walk_to(self.ty, None, "ev", path).map(|(ty, _)| ty);
+        }
+        match self.field(first) {
+            Some(field) => walk_to(field.ty, field.of, &first.to_string(), rest).map(|(ty, _)| ty),
             None => Err(format!("{} `{}` event has no field `{first}`", an(self.name), self.name)),
         }
+    }
+
+    /// The field of the event a path starts with.
+    fn field(&self, first: &Step) -> Option<&Field> {
+        let Step::Field(name) = first else {
+            return None;
+        };
+        self.fields.iter().find(|field| field.name == name)
     }
 
     /// The union the event narrowed the value at `path` from, if it did:
     /// the `Sender` of `sender` in an `im:avatar` event. None too for a
     /// path that resolves to nothing.
-    pub fn narrowed_from(&self, path: &[String]) -> Option<Type> {
+    pub fn narrowed_from(&self, path: &[Step]) -> Option<Type> {
         let (first, rest) = path.split_first()?;
-        let field = self.fields.iter().find(|field| field.name == first)?;
-        walk_to(field.ty, field.of, first, rest).ok()?.1
+        let field = self.field(first)?;
+        walk_to(field.ty, field.of, &first.to_string(), rest).ok()?.1
     }
 }
 
 /// The type of the value at `path` from a value of the type `from`; an
 /// empty path is that value itself. A lazy field is read as its `T`. The
 /// error names the step that no value there has.
-pub fn resolve(from: Type, path: &[String]) -> Result<Type, String> {
-    let mut at = (from, None);
-    let mut steps = path.iter();
-    let mut last = None;
-    if let Some(first) = steps.next() {
-        if is_method(first) {
-            return Err(no_lazy_field(None, first));
-        }
-        at = step_type(from, None, first)?;
-        last = Some(first.as_str());
-    }
-    let rest: Vec<String> = steps.cloned().collect();
-    match last {
-        Some(name) => walk_to(at.0, at.1, name, &rest).map(|(ty, _)| ty.read_as()),
-        None => Ok(from),
+pub fn resolve(from: Type, path: &[Step]) -> Result<Type, String> {
+    let Some((first, rest)) = path.split_first() else {
+        return Ok(from);
+    };
+    let at = match first {
+        Step::Field(name) => step_type(from, None, name)?,
+        method if method.is_method() => return Err(no_lazy_field(None, method)),
+        Step::Into(_) => return walk_to(from, None, "", path).map(|(ty, _)| ty.read_as()),
+        other => step_type(from, None, &other.to_string())?,
+    };
+    walk_to(at.0, at.1, &first.to_string(), rest).map(|(ty, _)| ty.read_as())
+}
+
+/// The type of the value at `path` after `field`, a value of the type
+/// `ty`, as `$params.NAME` and the like are: the type itself for an
+/// empty path.
+pub fn resolve_after(field: &str, ty: Type, path: &[Step]) -> Result<Type, String> {
+    match path {
+        [] => Ok(ty),
+        path => walk_to(ty, None, field, path).map(|(ty, _)| ty.read_as()),
     }
 }
 
 /// The type of the value at `path` from `$me`, the bot's own avatar:
 /// `state` and `online` are read of it, and of no other avatar; any
 /// other path is a path from an `Avatar`.
-pub fn own(path: &[String]) -> Result<Type, String> {
-    let read = |ty: Type, first: &str, rest: &[String]| walk_to(ty, None, first, rest).map(|(ty, _)| ty.read_as());
+pub fn own(path: &[Step]) -> Result<Type, String> {
+    let read = |ty: Type, first: &str, rest: &[Step]| walk_to(ty, None, first, rest).map(|(ty, _)| ty.read_as());
     match path.split_first() {
-        Some((first, rest)) if first == "state" => read(Type::AvatarState, first, rest),
-        Some((first, rest)) if first == "online" => read(Type::Bool, first, rest),
+        Some((Step::Field(first), rest)) if first == "state" => read(Type::AvatarState, first, rest),
+        Some((Step::Field(first), rest)) if first == "online" => read(Type::Bool, first, rest),
         _ => resolve(Type::Avatar, path),
     }
 }
 
-/// Whether a step of a path is a method: one of a lazy value,
-/// `quick()`, `get()`, `must()` or `ready()`, or `lower()` of a text.
-/// `zone(ZONE)` is none: it has its zone between the brackets.
-pub fn is_method(step: &str) -> bool {
-    step.ends_with("()")
-}
-
-/// The zone of a step `zone(ZONE)`, as it is written between the
-/// brackets; `None` for any other step, and for `zone()`, which is a
-/// method by its brackets and none by the list.
-pub fn zone_of(step: &str) -> Option<&str> {
-    let zone = step.strip_prefix("zone(")?.strip_suffix(')')?;
-    (!zone.is_empty()).then_some(zone)
-}
-
-/// A step `zone(ZONE)` as a path keeps it.
-pub fn zone_step(zone: &str) -> String {
-    format!("zone({zone})")
-}
-
-/// Whether a step of a path is a method of a lazy value.
-fn is_lazy_method(step: &str) -> bool {
-    is_method(step) && step != LOWER && step != COUNT
-}
-
 /// The error for a method after a field that is not lazy, or at the
 /// start of a path.
-fn no_lazy_field(field: Option<&str>, method: &str) -> String {
+fn no_lazy_field(field: Option<&str>, method: &Step) -> String {
     match (field, method) {
-        (None, LOWER) => format!("`{LOWER}` follows no field: it is a method of a text, written after a `string`"),
-        (None, COUNT) => format!("`{COUNT}` follows no field: it is a method of a list and a set, written after one"),
+        (None, Step::Lower) => format!("`{LOWER}` follows no field: it is a method of a text, written after a `string`"),
+        (None, Step::Count) => format!("`{COUNT}` follows no field: it is a method of a list and a set, written after one"),
         (Some(field), _) => format!("`{field}` is no lazy field, and `{method}` is a method of a lazy field only"),
         (None, _) => format!("`{method}` follows no field: it is a method of a lazy field only"),
     }
@@ -1135,59 +1290,78 @@ fn step_type(ty: Type, of: Option<Type>, step: &str) -> Result<(Type, Option<Typ
 /// and nothing follows it either, nor `count()`, which follows a list of
 /// values, lazy or not, and gives an `int`. `zone(ZONE)` follows a `time` and
 /// gives a `localtime`, whose fields follow it.
-fn walk_to(from: Type, of: Option<Type>, field: &str, path: &[String]) -> Result<(Type, Option<Type>), String> {
+fn walk_to(from: Type, of: Option<Type>, field: &str, path: &[Step]) -> Result<(Type, Option<Type>), String> {
     let mut at = (from, of);
     let mut field = field.to_string();
-    let mut steps = path.iter().peekable();
+    // Whether the value at hand is a part of a `localtime`.
+    let mut part = false;
+    let mut steps = path.iter();
     while let Some(step) = steps.next() {
         let (ty, of) = at;
-        if step == LOWER {
-            let lowered = lower_of(&field, ty)?;
-            if let Some(next) = steps.next() {
-                return Err(format!(
-                    "`{LOWER}` gives a `string`, which has no `{next}`: nothing follows `{LOWER}`"
-                ));
-            }
-            return Ok((lowered, None));
-        }
-        if step == COUNT {
-            let counted = count_of(&field, ty)?;
-            if let Some(next) = steps.next() {
-                return Err(format!(
-                    "`{COUNT}` gives an `int`, which has no `{next}`: nothing follows `{COUNT}`"
-                ));
-            }
-            return Ok((counted, None));
-        }
-        if zone_of(step).is_some() {
-            if ty.read_as() != Type::Time {
-                return Err(format!(
-                    "`zone()` reads a `time` in a time zone, and `{field}` is {}, not a `time`",
-                    a_type(ty.read_as())
-                ));
-            }
-            at = (Type::LocalTime, None);
-            field = step.clone();
-            continue;
-        }
-        if is_method(step) {
-            let Type::Lazy(value) = ty else {
-                return Err(no_lazy_field(Some(&field), step));
-            };
-            if step == "ready()" {
-                if let Some(next) = steps.next() {
+        part = std::mem::take(&mut part) && matches!(step, Step::Field(_));
+        match step {
+            Step::Lower => {
+                at = (lower_of(&field, ty)?, None);
+                if let Some(next) = steps.clone().next().filter(|next| !matches!(next, Step::Into(_))) {
                     return Err(format!(
-                        "`ready()` gives a `bool`, which has no `{next}`: nothing follows `ready()`"
+                        "`{LOWER}` gives a `string`, which has no `{next}`: nothing follows `{LOWER}` but `into<T>()`"
                     ));
                 }
-                return Ok((Type::Bool, None));
+                field = step.to_string();
             }
-            at = (*value, None);
-            field = format!("{field}.{step}");
-            continue;
+            Step::Count => {
+                at = (count_of(&field, ty)?, None);
+                if let Some(next) = steps.clone().next().filter(|next| !matches!(next, Step::Into(_))) {
+                    return Err(format!(
+                        "`{COUNT}` gives an `int`, which has no `{next}`: nothing follows `{COUNT}` but `into<T>()`"
+                    ));
+                }
+                field = step.to_string();
+            }
+            Step::Into(to) => {
+                at = (cast_of(ty, *to)?, None);
+                field = step.to_string();
+            }
+            Step::Zone(_) => {
+                if ty.read_as() != Type::Time {
+                    return Err(format!(
+                        "`zone()` reads a `time` in a time zone, and `{field}` is {}, not a `time`",
+                        a_type(ty.read_as())
+                    ));
+                }
+                at = (Type::LocalTime, None);
+                field = step.to_string();
+            }
+            method @ (Step::Quick | Step::Get | Step::Must | Step::Ready) => {
+                let Type::Lazy(value) = ty else {
+                    return Err(no_lazy_field(Some(&field), method));
+                };
+                if *method == Step::Ready {
+                    if let Some(next) = steps.next() {
+                        return Err(format!(
+                            "`ready()` gives a `bool`, which has no `{next}`: nothing follows `ready()`"
+                        ));
+                    }
+                    return Ok((Type::Bool, None));
+                }
+                at = (*value, None);
+                field = format!("{field}.{method}");
+            }
+            Step::Field(name) => {
+                // A part of a `localtime` is a number or a weekday.
+                if part {
+                    return Err(format!(
+                        "`{field}` is a part of a `localtime`, {}, which has no `{name}`: nothing follows a part but \
+                         `into<T>()`",
+                        a_type(ty)
+                    ));
+                }
+                part = ty == Type::LocalTime;
+                at = step_type(ty.read_as(), of, name)?;
+                field = name.clone();
+                continue;
+            }
         }
-        at = step_type(ty.read_as(), of, step)?;
-        field = step.clone();
     }
     Ok(at)
 }
@@ -1209,7 +1383,7 @@ pub struct Record {
 
 impl Record {
     /// The value at `path`; the record itself for an empty one.
-    pub fn at(&self, path: &[String]) -> Value {
+    pub fn at<S: AsStep>(&self, path: &[S]) -> Value {
         Value::Record(self.clone()).at(path)
     }
 
@@ -1403,11 +1577,11 @@ pub enum Read {
 impl Lazy {
     /// Reads the value with `method`, or as `get()` reads it where no
     /// method is written, after the lookups `outcomes` tells of.
-    fn read(&self, method: Option<&str>, outcomes: &dyn Fn(&Lookup) -> Option<Outcome>) -> Read {
-        let must = method == Some("must()");
+    fn read(&self, method: Option<&Step>, outcomes: &dyn Fn(&Lookup) -> Option<Outcome>) -> Read {
+        let must = method == Some(&Step::Must);
         match method {
-            Some("quick()") => return Read::Value(self.ready.clone()),
-            Some("ready()") => return Read::Value(Value::Bool(self.is_ready())),
+            Some(Step::Quick) => return Read::Value(self.ready.clone()),
+            Some(Step::Ready) => return Read::Value(Value::Bool(self.is_ready())),
             _ => {}
         }
         if self.null {
@@ -1563,15 +1737,44 @@ impl Value {
         }
     }
 
-    /// The value one step further along a path. A field of an absent
-    /// value is absent too.
-    fn step(&self, name: &str) -> Value {
-        match (self, zone_of(name)) {
-            (Value::Time(seconds), Some(zone)) => match zones::local_time(zone, *seconds) {
+    /// The value of `into<T>()`: this value as one of the type `to`, as
+    /// the table of casts says; absent where it does not convert, and for
+    /// an absent value. A `float` gives the whole number towards zero, an
+    /// `int` the nearest `float`, a text what `read` reads of it, and a
+    /// value as text what `show` writes.
+    pub fn cast(&self, to: Type) -> Value {
+        match (self, to) {
+            (Value::Int(number), Type::Float) => Value::Float(*number as f32),
+            (Value::Float(number), Type::Int) => {
+                // `i64::MAX` as an `f32` is 2^63, one past it.
+                let whole = number.trunc();
+                match number.is_finite() && whole >= i64::MIN as f32 && whole < i64::MAX as f32 {
+                    true => Value::Int(whole as i64),
+                    false => Value::Absent,
+                }
+            }
+            (Value::Amount(sum), Type::Int) => Value::Int(i64::from(*sum)),
+            (Value::Int(number), Type::Amount) => match u32::try_from(*number) {
+                Ok(sum) if sum <= MAX_AMOUNT => Value::Amount(sum),
+                _ => Value::Absent,
+            },
+            (Value::Int(_) | Value::Float(_) | Value::Amount(_) | Value::Uuid(_) | Value::Duration(_), Type::String) => {
+                Value::Text(self.show())
+            }
+            (Value::Text(text), Type::Int | Type::Float | Type::Uuid) => read(to, text).unwrap_or(Value::Absent),
+            _ => Value::Absent,
+        }
+    }
+
+    /// The value one step further along a path: a field, or a time in a
+    /// zone. A field of an absent value is absent too.
+    fn step(&self, step: &Step) -> Value {
+        match (self, step) {
+            (Value::Time(seconds), Step::Zone(zone)) => match zones::local_time(zone, *seconds) {
                 Some(shown) => Value::local_time(shown),
                 None => Value::Absent,
             },
-            (Value::Record(record), None) => record.step(name),
+            (Value::Record(record), Step::Field(name)) => record.step(name),
             _ => Value::Absent,
         }
     }
@@ -1596,8 +1799,10 @@ impl Value {
 
     /// The value at `path` from here, with a lazy field read as what it
     /// is ready with: as `quick()` reads it, and `ready()` as it reads.
-    pub fn at(&self, path: &[String]) -> Value {
-        match self.read(path, &|_| Some(Err(String::new()))) {
+    /// A handler written in Rust gives the names of the fields.
+    pub fn at<S: AsStep>(&self, path: &[S]) -> Value {
+        let path: Vec<Step> = path.iter().map(AsStep::as_step).collect();
+        match self.read(&path, &|_| Some(Err(String::new()))) {
             Read::Value(value) => value,
             Read::Needs { .. } | Read::Must => Value::Absent,
         }
@@ -1609,7 +1814,7 @@ impl Value {
     /// absent where it failed; where `outcomes` has no outcome for its
     /// lookup yet, that lookup is needed. A field of an absent value is
     /// absent.
-    pub fn read(&self, path: &[String], outcomes: &dyn Fn(&Lookup) -> Option<Outcome>) -> Read {
+    pub fn read(&self, path: &[Step], outcomes: &dyn Fn(&Lookup) -> Option<Outcome>) -> Read {
         let mut value = match self {
             Value::Lazy(lazy) => match lazy.read(None, outcomes) {
                 Read::Value(value) => value,
@@ -1621,19 +1826,24 @@ impl Value {
         while let Some(step) = steps.next() {
             // `lower()` maps the value at hand: a lazy field before it
             // was read already, with its method or as `get()`.
-            if step == LOWER {
+            if *step == Step::Lower {
                 value = value.lower();
                 continue;
             }
             // So does `count()`.
-            if step == COUNT {
+            if *step == Step::Count {
                 value = value.count();
+                continue;
+            }
+            // And `into<T>()`.
+            if let Step::Into(to) = step {
+                value = value.cast(*to);
                 continue;
             }
             value = value.step(step);
             if let Value::Lazy(lazy) = &value {
-                let method = steps.next_if(|step| is_lazy_method(step));
-                value = match lazy.read(method.map(String::as_str), outcomes) {
+                let method = steps.next_if(|step| step.is_lazy_method());
+                value = match lazy.read(method, outcomes) {
                     Read::Value(value) => value,
                     other => return other,
                 };
@@ -3826,8 +4036,24 @@ pub mod testing {
         money(transaction, Some(by), &nobody, &[])
     }
 
-    pub fn path(text: &str) -> Vec<String> {
-        text.split('.').filter(|step| !step.is_empty()).map(str::to_string).collect()
+    /// The steps of a path written as a handler writes it, without its
+    /// root: `sender.name.lower()`, `time.zone(UTC).hour`.
+    pub fn path(text: &str) -> Vec<Step> {
+        text.split('.').filter(|step| !step.is_empty()).map(step).collect()
+    }
+
+    /// A step written as a handler writes it.
+    pub fn step(text: &str) -> Step {
+        if let Some(zone) = text.strip_prefix("zone(").and_then(|zone| zone.strip_suffix(')')) {
+            return Step::Zone(zone.to_string());
+        }
+        if let Some(ty) = text.strip_prefix("into<").and_then(|ty| ty.strip_suffix(">()")) {
+            return Step::Into(cast_type(ty).unwrap_or_else(|| panic!("{ty} is no type")));
+        }
+        match text.strip_suffix("()").and_then(Step::method) {
+            Some(method) => method,
+            None => Step::field(text),
+        }
     }
 
     /// Dialog `number` of `Vendor`, owned by Jane Doe and carrying her
@@ -7834,17 +8060,17 @@ mod tests {
         refused(
             "im",
             "text.lower().lower()",
-            "`lower()` gives a `string`, which has no `lower()`: nothing follows `lower()`",
+            "`lower()` gives a `string`, which has no `lower()`: nothing follows `lower()` but `into<T>()`",
         );
         refused(
             "im",
             "text.lower().get()",
-            "`lower()` gives a `string`, which has no `get()`: nothing follows `lower()`",
+            "`lower()` gives a `string`, which has no `get()`: nothing follows `lower()` but `into<T>()`",
         );
         refused(
             "im",
             "text.lower().length",
-            "`lower()` gives a `string`, which has no `length`: nothing follows `lower()`",
+            "`lower()` gives a `string`, which has no `length`: nothing follows `lower()` but `into<T>()`",
         );
         refused(
             "im:avatar",
@@ -7887,7 +8113,7 @@ mod tests {
         assert_eq!(ty("dialog_closed", "dialog.buttons.count()"), Ok(Type::Int));
         assert_eq!(declared("dialog", "buttons.count()"), Ok(Type::Int));
         // `count()` is no method of a lazy value.
-        assert!(!is_lazy_method(COUNT) && !METHODS.contains(&COUNT));
+        assert!(!Step::Count.is_lazy_method() && !METHODS.contains(&COUNT));
         assert!(METHOD_NAMES.contains("`count()`"));
     }
 
@@ -7912,17 +8138,17 @@ mod tests {
         refused(
             "im",
             "text.lower().count()",
-            "`lower()` gives a `string`, which has no `count()`: nothing follows `lower()`",
+            "`lower()` gives a `string`, which has no `count()`: nothing follows `lower()` but `into<T>()`",
         );
         refused(
             "request:script",
             "permissions.count().lower()",
-            "`count()` gives an `int`, which has no `lower()`: nothing follows `count()`",
+            "`count()` gives an `int`, which has no `lower()`: nothing follows `count()` but `into<T>()`",
         );
         refused(
             "dialog",
             "buttons.count().x",
-            "`count()` gives an `int`, which has no `x`: nothing follows `count()`",
+            "`count()` gives an `int`, which has no `x`: nothing follows `count()` but `into<T>()`",
         );
         refused(
             "request:script",
@@ -8350,10 +8576,216 @@ mod tests {
 
     #[test]
     fn a_zone_step_is_no_method() {
-        assert!(!is_method("zone(UTC)"));
-        assert!(!is_method("zone(+01:00)"));
-        assert_eq!(zone_of("zone(UTC)"), Some("UTC"));
-        assert_eq!(zone_of("zone()"), None);
-        assert_eq!(zone_of("hour"), None);
+        assert!(!step("zone(UTC)").is_method());
+        assert!(!step("zone(+01:00)").is_method());
+        assert_eq!(step("zone(UTC)"), Step::Zone("UTC".to_string()));
+        assert_eq!(step("zone(UTC)").to_string(), "zone(UTC)");
+        assert_eq!(step("hour"), Step::field("hour"));
+    }
+
+    // -------------------------------------------------- into<T>()
+
+    #[test]
+    fn the_casts_are_typed_by_the_table() {
+        let casts = [
+            (Type::Int, Type::Float),
+            (Type::Float, Type::Int),
+            (Type::Amount, Type::Int),
+            (Type::Int, Type::Amount),
+            (Type::Int, Type::String),
+            (Type::Float, Type::String),
+            (Type::Amount, Type::String),
+            (Type::Uuid, Type::String),
+            (Type::Duration, Type::String),
+            (Type::String, Type::Int),
+            (Type::String, Type::Float),
+            (Type::String, Type::Uuid),
+        ];
+        for (from, to) in casts {
+            assert_eq!(cast_of(from, to), Ok(to), "{from} into {to}");
+        }
+        // A lazy value is cast as its `T`.
+        assert_eq!(cast_of(LAZY_STRING, Type::Int), Ok(Type::Int));
+        // The directions the table does not have.
+        for (from, to) in [(Type::Float, Type::Amount), (Type::Uuid, Type::Int), (Type::Duration, Type::Int)] {
+            assert!(cast_of(from, to).is_err(), "{from} into {to}");
+        }
+    }
+
+    #[test]
+    fn a_cast_the_table_does_not_have_is_refused() {
+        // A type into itself.
+        let error = cast_of(Type::Amount, Type::Amount).unwrap_err();
+        assert!(error.starts_with("there is no cast of an `amount` into an `amount`"), "{error}");
+        assert!(error.contains("it is an `amount` already") && error.contains(CAST_NAMES), "{error}");
+        // A record.
+        let error = cast_of(Type::Avatar, Type::String).unwrap_err();
+        assert!(
+            error.contains("an `Avatar` into a `string`") && error.contains(CAST_NAMES),
+            "{error}"
+        );
+        // A list and a set.
+        let error = cast_of(Type::List(&Type::String), Type::String).unwrap_err();
+        assert!(error.contains("`list<string>`"), "{error}");
+        let error = cast_of(Type::Set(&Type::Avatar), Type::String).unwrap_err();
+        assert!(error.contains("`set<Avatar>`") && error.contains("`string`"), "{error}");
+        // A cast that needs a lookup.
+        let error = cast_of(Type::String, Type::Avatar).unwrap_err();
+        assert!(error.contains("a `string` into an `Avatar`"), "{error}");
+        // From what is no value to cast.
+        assert!(cast_of(Type::Bool, Type::String).is_err());
+    }
+
+    #[test]
+    fn a_cast_type_is_named_as_a_type_is() {
+        for name in [
+            "int",
+            "float",
+            "amount",
+            "string",
+            "uuid",
+            "duration",
+            "Avatar",
+            "bool",
+            "localtime",
+            "set<Avatar>",
+        ] {
+            assert_eq!(cast_type(name).map(Type::name), Some(name), "{name}");
+        }
+        for name in ["number", "integer", "", "list<Vector>"] {
+            assert_eq!(cast_type(name), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn numbers_cast_into_each_other() {
+        assert_eq!(Value::Int(25).cast(Type::Float), Value::Float(25.0));
+        assert_eq!(Value::Int(-3).cast(Type::Float), Value::Float(-3.0));
+        // Past what an `f32` holds exactly, the nearest.
+        assert_eq!(Value::Int(16_777_217).cast(Type::Float), Value::Float(16_777_216.0));
+        // A `float` towards zero.
+        assert_eq!(Value::Float(25.9).cast(Type::Int), Value::Int(25));
+        assert_eq!(Value::Float(-0.5).cast(Type::Int), Value::Int(0));
+        assert_eq!(Value::Float(-25.9).cast(Type::Int), Value::Int(-25));
+        assert_eq!(Value::Float(100.0).cast(Type::Int), Value::Int(100));
+        // No number, and one beyond an `i64`.
+        for number in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e19, -1e19, 9.223_372e18] {
+            assert_eq!(Value::Float(number).cast(Type::Int), Value::Absent, "{number}");
+        }
+        assert_eq!(Value::Float(-9.223_372e18).cast(Type::Int), Value::Int(i64::MIN));
+        // A sum and an `int`.
+        assert_eq!(Value::Amount(250).cast(Type::Int), Value::Int(250));
+        assert_eq!(Value::Amount(MAX_AMOUNT).cast(Type::Int), Value::Int(2_147_483_647));
+        assert_eq!(Value::Int(-1).cast(Type::Amount), Value::Absent);
+        assert_eq!(Value::Int(0).cast(Type::Amount), Value::Amount(0));
+        assert_eq!(Value::Int(2_147_483_647).cast(Type::Amount), Value::Amount(2_147_483_647));
+        assert_eq!(Value::Int(2_147_483_648).cast(Type::Amount), Value::Absent);
+    }
+
+    #[test]
+    fn a_value_as_text_is_what_show_writes() {
+        let values = [
+            Value::Int(-3),
+            Value::Float(100.5),
+            Value::Float(25.0),
+            Value::Amount(250),
+            Value::Uuid(jane()),
+            Value::Duration(Duration::from_secs(90 * 60)),
+        ];
+        for value in values {
+            assert_eq!(value.cast(Type::String), Value::Text(value.show()), "{value:?}");
+        }
+        assert_eq!(Value::Int(-3).cast(Type::String), text("-3"));
+        assert_eq!(Value::Float(100.5).cast(Type::String), text("100.5"));
+        assert_eq!(Value::Float(25.0).cast(Type::String), text("25"));
+        assert_eq!(Value::Uuid(jane()).cast(Type::String), text(&jane().to_string()));
+        assert_eq!(jane().to_string().len(), 36);
+    }
+
+    #[test]
+    fn a_text_is_read_as_a_word_written_out() {
+        assert_eq!(text("21").cast(Type::Int), Value::Int(21));
+        assert_eq!(text("-7").cast(Type::Int), Value::Int(-7));
+        assert_eq!(text("-0.5").cast(Type::Float), Value::Float(-0.5));
+        assert_eq!(text(&jane().to_string()).cast(Type::Uuid), Value::Uuid(jane()));
+        for word in ["hello", "1e3", " 5", "5 apples", "", "2.5"] {
+            assert_eq!(text(word).cast(Type::Int), Value::Absent, "{word}");
+        }
+        for word in ["hello", "1e3", " 5", "5 apples", "NaN", "inf"] {
+            assert_eq!(text(word).cast(Type::Float), Value::Absent, "{word}");
+        }
+        assert_eq!(text("hello").cast(Type::Uuid), Value::Absent);
+        // As `read` reads it, and null where that refuses.
+        for (ty, word) in [(Type::Int, "42"), (Type::Float, "25"), (Type::Int, "x")] {
+            assert_eq!(text(word).cast(ty), read(ty, word).unwrap_or(Value::Absent), "{word}");
+        }
+    }
+
+    #[test]
+    fn the_cast_of_an_absent_value_is_absent() {
+        for ty in [Type::Int, Type::Float, Type::Amount, Type::String, Type::Uuid] {
+            assert_eq!(Value::Absent.cast(ty), Value::Absent, "{ty}");
+        }
+    }
+
+    #[test]
+    fn a_cast_follows_a_value_and_gives_its_type() {
+        assert_eq!(ty("im", "text.into<int>()"), Ok(Type::Int));
+        assert_eq!(ty("im", "text.lower().into<float>()"), Ok(Type::Float));
+        assert_eq!(ty("im:avatar", "sender.uuid.into<string>().lower()"), Ok(Type::String));
+        assert_eq!(ty("im:avatar", "sender.display_name.into<int>()"), Ok(Type::Int));
+        assert_eq!(ty("im:avatar", "sender.display_name.get().into<int>()"), Ok(Type::Int));
+        assert_eq!(ty("request:script", "permissions.count().into<string>()"), Ok(Type::String));
+        assert_eq!(ty("timer", "time.zone(UTC).hour.into<float>()"), Ok(Type::Float));
+        assert_eq!(
+            ty("money:received", "amount.into<int>().into<float>().into<string>()"),
+            Ok(Type::String)
+        );
+        assert_eq!(own(&path("state.position.z.into<int>()")), Ok(Type::Int));
+        // What follows a cast is what follows its type.
+        let error = ty("money", "amount.into<int>().x").unwrap_err();
+        assert!(error.contains("an `int` has no fields"), "{error}");
+        let error = ty("timer", "time.zone(UTC).hour.minute").unwrap_err();
+        assert!(
+            error.contains("`minute`") && error.contains("nothing follows a part but `into<T>()`"),
+            "{error}"
+        );
+        let error = ty("money", "amount.into<amount>()").unwrap_err();
+        assert!(error.contains("it is an `amount` already"), "{error}");
+        let error = ty("im:avatar", "sender.into<string>()").unwrap_err();
+        assert!(error.contains("an `Avatar` into a `string`"), "{error}");
+        // Nothing follows `ready()`.
+        let error = ty("im:avatar", "sender.display_name.ready().into<string>()").unwrap_err();
+        assert!(error.contains("nothing follows `ready()`"), "{error}");
+        // `into<T>()` is a step of its own, shown as written.
+        assert_eq!(step("into<int>()"), Step::Into(Type::Int));
+        assert_eq!(
+            show_path(&path("amount.into<int>().into<string>()")),
+            "amount.into<int>().into<string>()"
+        );
+        assert!(METHOD_NAMES.contains("`into<T>()`"));
+    }
+
+    #[test]
+    fn a_cast_maps_the_value_at_hand() {
+        let event = janes("21");
+        assert_eq!(read_at(&event, "text.into<int>()", &[]), Read::Value(Value::Int(21)));
+        assert_eq!(read_at(&janes("hello"), "text.into<int>()", &[]), Read::Value(Value::Absent));
+        assert_eq!(read_at(&event, "text.into<int>().into<string>()", &[]), Read::Value(text("21")));
+        // A lazy value is read first as `get()` reads it.
+        assert_eq!(
+            read_at(&event, "sender.display_name.into<int>()", &[]),
+            Read::Needs {
+                lookup: Lookup::Names(jane()),
+                must: false
+            }
+        );
+        let failed = [(Lookup::Names(jane()), Err("no answer".to_string()))];
+        assert_eq!(
+            read_at(&event, "sender.display_name.into<int>()", &failed),
+            Read::Value(Value::Absent)
+        );
+        let timer = Event::Timer { time: TUESDAY_NIGHT };
+        assert_eq!(at(&timer, "time.zone(UTC).hour.into<string>()"), text("23"));
     }
 }

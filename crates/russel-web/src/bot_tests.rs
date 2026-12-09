@@ -311,6 +311,24 @@ fn console_lines_are_split_as_the_control_contact_splits_them() {
     );
 }
 
+#[test]
+fn a_value_in_braces_is_one_argument_of_a_console_line() {
+    let mut rig = Rig::new(true);
+    // `rslbot ctl` against a bot of its own put together as the rig's.
+    let mut twin = bot_with(full(), russel_handlers::all(&full()));
+    assert_eq!(
+        rig.console("handler morning event timer"),
+        by_socket(&mut twin, "handler\tmorning\tevent\ttimer")
+    );
+    // `rslbot ctl handler morning filter add '${ev.time.zone( "UTC" ).hour}' == 8`
+    let ctl = by_socket(&mut twin, "handler\tmorning\tfilter\tadd\t${ev.time.zone( \"UTC\" ).hour}\t==\t8");
+    assert!(ctl.starts_with("ok\t"), "{ctl}");
+    assert_eq!(rig.console("handler morning filter add ${ev.time.zone( \"UTC\" ).hour} == 8"), ctl);
+    let shown = rig.console("handler morning show");
+    assert!(shown.contains("\\n  1. $ev.time.zone(UTC).hour == 8\\n"), "{shown}");
+    assert_eq!(shown, by_socket(&mut twin, "handler\tmorning\tshow"));
+}
+
 /// Gives `bot` a web interface, on a port of its own.
 fn with_web(mut bot: Bot) -> Bot {
     let config = WebConfig {

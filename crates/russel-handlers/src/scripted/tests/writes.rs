@@ -1140,6 +1140,31 @@ fn what_was_paid_is_added_up() {
 }
 
 #[test]
+fn a_sum_counted_as_a_number() {
+    // Scenario "A sum counted as a number" of "Casting a value": the cast
+    // is checked as the `int` it gives.
+    let mut rig = Rig::new();
+    rig.global_ok("total type int");
+    rig.global_ok("total set 100");
+    rig.set(&["tally event money:received", "tally action global total add $ev.amount.into<int>()"]);
+    assert!(rig.ok("tally show").contains("  global total add $ev.amount.into<int>()"));
+    rig.ok("tally enable");
+    rig.fire(&money_of(&paid_by_jane(250)));
+    assert_eq!(global_value(&mut rig, "total"), "350");
+    // A cast into another type than the variable's is refused as any value.
+    let reason = refused(
+        &[
+            "global total type int",
+            "global total set 0",
+            "tips event money:received",
+            "tips action global total add $ev.amount.into<string>()",
+        ],
+        "tips",
+    );
+    assert!(reason.contains("`string`") && reason.contains("`int`"), "{reason}");
+}
+
+#[test]
 fn counted_down_to_nothing() {
     // Scenario "Counted down to nothing".
     let mut rig = Rig::new();

@@ -316,7 +316,7 @@ fn count_follows_a_variable_that_is_a_list_only() {
     for word in ["$params.spot.x", "$globals.spot.x", "$parent.params.boss.name"] {
         let reason = rig.err(&format!("greet filter add {word} > 100"));
         assert!(
-            reason.contains("nothing follows a parameter or a global but `lower()` and `count()`"),
+            reason.contains("nothing follows a parameter or a global but `lower()`, `count()` and `into<T>()`"),
             "{word}: {reason}"
         );
     }

@@ -20,7 +20,9 @@ use russel_core::control::{
     self, AutoreplyRequest, DialogRequest, FilterOp, GlobalRequest, GroupRequest, HandlerForm, HandlerRequest, ImType, OpKind, PayTo,
     Request, Response, VarForm,
 };
-use russel_core::events::{self, AvatarState, Event, EventDef, Key, Lookup, Outcome, Place, Read, Record, StateChange, Type, Value};
+use russel_core::events::{
+    self, AvatarState, Event, EventDef, Key, Lookup, Outcome, Place, Read, Record, StateChange, Step as PathStep, Type, Value,
+};
 use russel_core::handler::{Act, Job, Standing, View};
 use russel_core::perms;
 use russel_core::rt::{self, Task};
@@ -108,44 +110,279 @@ const NEARBY_FIELDS: &str = "`$nearby` has the field `avatars` and no other: `$n
 enum Word {
     /// A word written out.
     Literal(String),
-    /// `$ev` and the path of fields after it.
-    Ev(Vec<String>),
-    /// `$params.NAME`, `$globals.NAME` or `$parent.params.NAME`, with
-    /// the method written after it, if one is.
-    Var {
-        home: Home,
-        name: String,
-        method: Option<VarMethod>,
-    },
-    /// `$me`, the bot's own avatar, and the path of fields after it.
-    Me(Vec<String>),
+    /// `$ev` and the path after it.
+    Ev(Vec<PathStep>),
+    /// `$params.NAME`, `$globals.NAME` or `$parent.params.NAME`, and the
+    /// path after it.
+    Var { home: Home, name: String, path: Vec<PathStep> },
+    /// `$me`, the bot's own avatar, and the path after it.
+    Me(Vec<PathStep>),
     /// `$friends.ready()`, `$groups.ready()` or `$nearby.avatars.ready()`:
     /// whether the list the bot keeps was ready as the event arrived.
     Ready(Listed),
 }
 
-/// The method after a variable: `lower()` of a text, or `count()` of a
-/// list or a set. One excludes the other: nothing follows either.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VarMethod {
-    Lower,
-    Count,
+/// The error for an argument that starts with `$` and is no value.
+fn no_value(text: &str) -> String {
+    format!(
+        "`{text}` is no value: a value is `$ev`, `$ev.FIELD`, `$params.PARAM`, `$globals.NAME`, `$parent.params.PARAM`, \
+         `$me` or `$me.FIELD`"
+    )
 }
 
-impl VarMethod {
-    /// The method as a path writes it.
-    fn step(self) -> &'static str {
-        match self {
-            VarMethod::Lower => events::LOWER,
-            VarMethod::Count => events::COUNT,
+/// Whether a step is a name: a field's, or a method's before its
+/// brackets.
+fn named(step: &str) -> bool {
+    !step.is_empty() && step.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// A word a method takes between its brackets, written out: what it is
+/// called, an example of the call, what such words are, and how the step
+/// is made of one.
+struct Written {
+    what: &'static str,
+    example: &'static str,
+    forms: &'static str,
+    make: fn(&str) -> Result<PathStep, String>,
+}
+
+/// A row of the table of methods: a method's name, as written before its
+/// brackets, and what it takes between them, nothing or one word written
+/// out. Every method may be written without braces; a call with blanks
+/// between its brackets needs them.
+struct Method {
+    name: &'static str,
+    takes: Option<Written>,
+}
+
+/// The methods a value's path may name.
+const METHOD_TABLE: [Method; 7] = [
+    Method {
+        name: "quick",
+        takes: None,
+    },
+    Method { name: "get", takes: None },
+    Method { name: "must", takes: None },
+    Method {
+        name: "ready",
+        takes: None,
+    },
+    Method {
+        name: "lower",
+        takes: None,
+    },
+    Method {
+        name: "count",
+        takes: None,
+    },
+    Method {
+        name: "zone",
+        takes: Some(Written {
+            what: "zone",
+            example: "zone(UTC)",
+            forms: zones::ZONE_FORMS,
+            make: |zone| Zone::read(zone).map(|_| PathStep::Zone(zone.to_string())),
+        }),
+    },
+];
+
+/// An argument between the brackets of a method, as it is written.
+#[derive(Debug, PartialEq)]
+enum Arg {
+    /// A value: it starts with `$`.
+    Value(Word),
+    /// A word written out, without the double quotes around it.
+    Written(String),
+}
+
+impl Method {
+    /// The step of a call of this method with `args`, in the value
+    /// `shown`; the error where the method takes other arguments.
+    fn call(&self, shown: &str, args: Vec<Arg>) -> Result<PathStep, String> {
+        let name = self.name;
+        let Some(written) = &self.takes else {
+            return match args.is_empty() {
+                true => Ok(PathStep::method(name).expect("a method of the table")),
+                false => Err(format!("`{shown}`: `{name}()` takes no argument")),
+            };
+        };
+        let Written { what, example, forms, .. } = written;
+        match args.as_slice() {
+            [] => Err(format!(
+                "`{shown}`: `{name}()` takes a {what} between its brackets, as `{example}`; {forms}"
+            )),
+            [Arg::Written(word)] => (written.make)(word).map_err(|reason| format!("`{shown}`: {reason}")),
+            [Arg::Value(value)] => Err(format!(
+                "`{shown}`: a {what} is written out between the brackets of `{name}()`, and `{value}` is a value; {forms}"
+            )),
+            _ => Err(format!(
+                "`{shown}`: `{name}()` takes one {what} between its brackets, as `{example}`, and is given {}",
+                args.len()
+            )),
         }
     }
 }
 
+/// The arguments between the brackets of a method in the value `shown`:
+/// split at the commas that are not between double quotes, with the
+/// blanks around each left out. One that starts with `$` is a value; any
+/// other is a word written out, without the double quotes around it.
+/// Blanks there need braces.
+fn read_args(shown: &str, inner: &str, braced: bool) -> Result<Vec<Arg>, String> {
+    const BLANKS: [char; 4] = [' ', '\t', '\n', '\r'];
+    if !braced && inner.contains(BLANKS) {
+        return Err(format!(
+            "`{shown}`: blanks between the brackets of a method are written in braces, as `${{...}}`"
+        ));
+    }
+    if inner.trim_matches(BLANKS).is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut parts = Vec::new();
+    let (mut start, mut quoted, mut escaped) = (0, false, false);
+    for (at, c) in inner.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                parts.push(&inner[start..at]);
+                start = at + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&inner[start..]);
+    parts
+        .into_iter()
+        .map(|part| {
+            let part = part.trim_matches(BLANKS);
+            if part.starts_with('$') {
+                return match Word::read(part)? {
+                    Word::Literal(_) => Err(no_value(part)),
+                    word => Ok(Arg::Value(word)),
+                };
+            }
+            match part.strip_prefix('"').and_then(|part| part.strip_suffix('"')) {
+                Some(quoted) if part.len() >= 2 => Ok(Arg::Written(unescape(quoted))),
+                _ => Ok(Arg::Written(part.to_string())),
+            }
+        })
+        .collect()
+}
+
+/// A word between double quotes without them: `\"` is a double quote
+/// and `\\` a backslash, and every other backslash stays as it is.
+fn unescape(quoted: &str) -> String {
+    let mut word = String::new();
+    let mut chars = quoted.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if matches!(chars.peek(), Some('"' | '\\')) => word.push(chars.next().expect("peeked")),
+            c => word.push(c),
+        }
+    }
+    word
+}
+
+/// The form of a cast, as an error gives it.
+const CAST_FORM: &str = "a cast is written `into<T>()`, with the type T between `<` and `>` and nothing between the brackets, \
+     as `into<int>()`";
+
+/// Reads `into<T>()`, a step of the value `shown` that starts with
+/// `into<` or `into(`.
+fn read_cast(shown: &str, step: &str) -> Result<PathStep, String> {
+    let Some(name) = step.strip_prefix("into<").and_then(|rest| rest.strip_suffix(">()")) else {
+        return Err(format!("`{shown}`: `{step}`: {CAST_FORM}"));
+    };
+    match events::cast_type(name) {
+        Some(ty) => Ok(PathStep::Into(ty)),
+        None => Err(format!(
+            "`{shown}`: `{name}` is no type: a cast goes to {}; {CAST_FORM}",
+            events::CAST_TYPES
+        )),
+    }
+}
+
+/// Whether a step as it is written is a cast, `into<T>()` or a call of
+/// `into` written another way.
+fn is_cast(step: &str) -> bool {
+    step.starts_with("into<") || step.starts_with("into(")
+}
+
+/// Reads a step of the value `shown`: a field, a method of the table
+/// with what it takes between its brackets, or `into<T>()`.
+fn read_step(shown: &str, step: &str, braced: bool) -> Result<PathStep, String> {
+    if is_cast(step) {
+        return read_cast(shown, step);
+    }
+    let Some(open) = step.find('(') else {
+        return match named(step) {
+            true => Ok(PathStep::field(step)),
+            false => Err(no_value(shown)),
+        };
+    };
+    let name = &step[..open];
+    if !named(name) {
+        return Err(no_value(shown));
+    }
+    let Some(inner) = step[open + 1..].strip_suffix(')') else {
+        return match step[open..].contains(')') {
+            true => Err(no_value(shown)),
+            false => Err(format!("`{shown}`: the bracket after `{name}` is not closed")),
+        };
+    };
+    let Some(method) = METHOD_TABLE.iter().find(|method| method.name == name) else {
+        return Err(format!(
+            "`{shown}`: `{name}()` is no method; the methods are {}",
+            events::METHOD_NAMES
+        ));
+    };
+    method.call(shown, read_args(shown, inner, braced)?)
+}
+
+/// The value in braces an argument is, as it would be written without
+/// them: `None` for one that does not start with `${`. The braces have
+/// to hold the whole argument.
+fn unbraced(text: &str) -> Option<Result<String, String>> {
+    if !text.starts_with("${") {
+        return None;
+    }
+    let Some(close) = control::braced_end(text) else {
+        return Some(Err(format!(
+            "`{text}` is no value: the braces of a value are closed with `}}`, as `${{ev.sender}}`"
+        )));
+    };
+    if close + 1 != text.len() {
+        return Some(Err(format!(
+            "`{text}`: the braces hold the whole value, and nothing follows the `}}`: write `${{ev.text.lower()}}`, not \
+             `${{ev.text}}.lower()`"
+        )));
+    }
+    Some(Ok(format!("${}", &text[2..close])))
+}
+
+/// The roots of a variable.
+const VAR_HOMES: [Home; 3] = [Home::Params, Home::Globals, Home::Parent];
+
 impl Word {
     /// Reads an argument. One that starts with `$` and a letter is a
-    /// value, and has to be one of the forms.
+    /// value, and has to be one of the forms; so does one in braces, which
+    /// reads as it would without them.
     fn read(text: &str) -> Result<Word, String> {
+        match unbraced(text) {
+            None => Word::read_as(text, text, false),
+            Some(Ok(bare)) => match Word::read_as(text, &bare, true)? {
+                Word::Literal(_) => Err(no_value(text)),
+                word => Ok(word),
+            },
+            Some(Err(reason)) => Err(reason),
+        }
+    }
+
+    /// Reads `text`, a value written without braces or one taken out of
+    /// them, as `shown` is written.
+    fn read_as(shown: &str, text: &str, braced: bool) -> Result<Word, String> {
         // A list the bot keeps, alone or with a method or a field after
         // it, but for `ready()`: a list is no value, and no command takes
         // one.
@@ -160,101 +397,74 @@ impl Word {
             Some(Err(reason)) => return Err(reason),
             None => {}
         }
-        let no_value = || {
-            format!("`{text}` is no value: a value is `$ev`, `$ev.FIELD`, `$params.PARAM`, `$globals.NAME`, `$parent.params.PARAM`, `$me` or `$me.FIELD`")
-        };
-        let named = |step: &str| !step.is_empty() && step.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-        // A step of a path: a field, `zone(ZONE)` with a zone that is one,
-        // or a method, which has to be one of the four of a lazy field,
-        // `lower()` or `count()`. A step is kept as it is written, but for the quotes
-        // around a zone.
-        let step = |step: &str| -> Result<String, String> {
-            if step == "zone()" {
-                return Err(format!(
-                    "`{text}`: `zone()` takes a zone between its brackets, as `zone(UTC)`; {}",
-                    zones::ZONE_FORMS
-                ));
-            }
-            if let Some(zone) = step.strip_prefix("zone(").and_then(|zone| zone.strip_suffix(')')) {
-                let zone = zone.strip_prefix('"').and_then(|zone| zone.strip_suffix('"')).unwrap_or(zone);
-                if zone.starts_with('$') {
-                    return Err(format!(
-                        "`{text}`: a zone is written out between the brackets of `zone()`, and `{zone}` is a value; {}",
-                        zones::ZONE_FORMS
-                    ));
-                }
-                Zone::read(zone).map_err(|reason| format!("`{text}`: {reason}"))?;
-                return Ok(events::zone_step(zone));
-            }
-            match step.strip_suffix("()") {
-                Some(method) if named(method) => match events::METHODS.contains(&step) || step == events::LOWER || step == events::COUNT {
-                    true => Ok(step.to_string()),
-                    false => Err(format!("`{text}`: `{step}` is no method; the methods are {}", events::METHOD_NAMES)),
-                },
-                _ if named(step) => Ok(step.to_string()),
-                _ => Err(no_value()),
-            }
-        };
-        // A root alone, or a root and a path of fields.
-        let rooted = |root: &str| match text.strip_prefix(root)? {
-            "" => Some(Ok(Vec::new())),
-            rest => Some(path_steps(rest.strip_prefix('.')?).into_iter().map(step).collect()),
-        };
-        if let Some(path) = rooted("$ev") {
-            return path.map(Word::Ev);
-        }
-        if let Some(path) = rooted("$me") {
-            return path.map(Word::Me);
-        }
-        if let Some(read) = Word::variable(text) {
-            return read.map_err(|reason| reason.unwrap_or_else(no_value));
+        if let Some(read) = Word::rooted(shown, text, braced) {
+            return read;
         }
         let mut chars = text.chars();
         match (chars.next(), chars.next()) {
-            (Some('$'), Some(letter)) if letter.is_alphabetic() => Err(no_value()),
+            (Some('$'), Some(letter)) if letter.is_alphabetic() => Err(no_value(shown)),
             _ => Ok(Word::Literal(text.to_string())),
         }
     }
 
-    /// Reads `$params.NAME`, `$globals.NAME` and `$parent.params.NAME`,
-    /// with nothing after the name but `lower()` or `count()`, and
-    /// nothing after either: `None` for a text with
-    /// none of the roots, and an error that is `None` where the text is no
-    /// value at all.
-    fn variable(text: &str) -> Option<Result<Word, Option<String>>> {
-        let (home, rest) = [Home::Params, Home::Globals, Home::Parent]
+    /// Reads a value of one of the roots, `$ev`, `$me` and those of a
+    /// variable, and the path after it: `None` for a text that starts
+    /// with none of them.
+    fn rooted(shown: &str, text: &str, braced: bool) -> Option<Result<Word, String>> {
+        let path = |rest: &str| -> Option<Result<Vec<PathStep>, String>> {
+            match rest {
+                "" => Some(Ok(Vec::new())),
+                rest => Some(
+                    path_steps(rest.strip_prefix('.')?)
+                        .into_iter()
+                        .map(|step| read_step(shown, step, braced))
+                        .collect(),
+                ),
+            }
+        };
+        if let Some(rest) = text.strip_prefix("$ev") {
+            return path(rest).map(|path| path.map(Word::Ev));
+        }
+        if let Some(rest) = text.strip_prefix("$me") {
+            return path(rest).map(|path| path.map(Word::Me));
+        }
+        let (home, rest) = VAR_HOMES
             .into_iter()
             .find_map(|home| Some((home, text.strip_prefix(home.root())?.strip_prefix('.')?)))?;
-        let (name, after) = match rest.split_once('.') {
-            Some((name, after)) => (name, Some(after)),
-            None => (rest, None),
-        };
+        let steps = path_steps(rest);
+        let (name, after) = steps.split_first().expect("one step at least");
         if !vars::is_name(name) {
-            return Some(Err(None));
+            return Some(Err(no_value(shown)));
         }
-        let method = match after {
-            None => None,
-            Some(after) if after == events::LOWER => Some(VarMethod::Lower),
-            Some(after) if after == events::COUNT => Some(VarMethod::Count),
-            Some(after) if after.starts_with(&format!("{}.", events::COUNT)) => {
-                return Some(Err(Some(format!(
-                    "`{text}`: `{count}` gives an `int`, which has no `{}`: nothing follows `{count}`",
-                    &after[events::COUNT.len() + 1..],
-                    count = events::COUNT
-                ))))
+        // Nothing but `lower()`, `count()` and `into<T>()` follows the
+        // name, and nothing follows the first two but `into<T>()`; what
+        // follows a cast is said by its type.
+        let method = |step: &str| step == events::LOWER || step == events::COUNT || is_cast(step);
+        if after.first().is_some_and(|first| !method(first)) {
+            return Some(Err(format!(
+                "`{shown}`: nothing follows a parameter or a global but `{}`, `{}` and `into<T>()`",
+                events::LOWER,
+                events::COUNT
+            )));
+        }
+        for pair in after.windows(2) {
+            let gives = match pair[0] {
+                events::LOWER => "a `string`",
+                events::COUNT => "an `int`",
+                _ => break,
+            };
+            if !is_cast(pair[1]) {
+                return Some(Err(format!(
+                    "`{shown}`: `{}` gives {gives}, which has no `{}`: nothing follows `{}` but `into<T>()`",
+                    pair[0], pair[1], pair[0]
+                )));
             }
-            Some(_) => {
-                return Some(Err(Some(format!(
-                    "`{text}`: nothing follows a parameter or a global but `{}` and `{}`",
-                    events::LOWER,
-                    events::COUNT
-                ))))
-            }
-        };
-        Some(Ok(Word::Var {
+        }
+        let path: Result<Vec<PathStep>, String> = after.iter().map(|step| read_step(shown, step, braced)).collect();
+        Some(path.map(|path| Word::Var {
             home,
             name: name.to_string(),
-            method,
+            path,
         }))
     }
 
@@ -262,8 +472,7 @@ impl Word {
     /// lower case.
     fn lowered(&self) -> bool {
         match self {
-            Word::Ev(path) | Word::Me(path) => path.last().is_some_and(|step| step == events::LOWER),
-            Word::Var { method, .. } => *method == Some(VarMethod::Lower),
+            Word::Ev(path) | Word::Me(path) | Word::Var { path, .. } => path.last() == Some(&PathStep::Lower),
             Word::Literal(_) | Word::Ready(_) => false,
         }
     }
@@ -283,12 +492,10 @@ impl Word {
     fn ty(&self, event: &EventDef, scope: Scope) -> Result<Type, String> {
         match self {
             Word::Ev(path) => event.resolve(path).map_err(|reason| format!("`{self}`: {reason}")),
-            Word::Var { home, name, method } => match (scope.var(*home, name), method) {
-                (Ok(var), Some(VarMethod::Lower)) => events::lower_of(name, var.ty()).map_err(|reason| format!("`{self}`: {reason}")),
-                (Ok(var), Some(VarMethod::Count)) => events::count_of(name, var.ty()).map_err(|reason| format!("`{self}`: {reason}")),
-                (Ok(var), None) => Ok(var.ty()),
-                (Err(reason), _) => Err(format!("`{self}`: {reason}")),
-            },
+            Word::Var { home, name, path } => scope
+                .var(*home, name)
+                .and_then(|var| events::resolve_after(name, var.ty(), path))
+                .map_err(|reason| format!("`{self}`: {reason}")),
             Word::Me(path) => events::own(path).map_err(|reason| format!("`{self}`: {reason}")),
             Word::Ready(_) => Ok(Type::Bool),
             Word::Literal(_) => Err(format!("`{self}` is a word and has no type")),
@@ -314,18 +521,14 @@ impl Word {
             // `state` and `online` are kept beside the avatar, which is
             // absent before the first login.
             Word::Me(path) => match path.split_first() {
-                Some((first, rest)) if first == "state" => values.state.read(rest, &outcome),
-                Some((first, rest)) if first == "online" => Value::Bool(values.online).read(rest, &outcome),
+                Some((PathStep::Field(first), rest)) if first == "state" => values.state.read(rest, &outcome),
+                Some((PathStep::Field(first), rest)) if first == "online" => Value::Bool(values.online).read(rest, &outcome),
                 _ => values.me.read(path, &outcome),
             },
-            Word::Var { home, name, method } => {
+            Word::Var { home, name, path } => {
                 let var = scope.var(*home, name).ok();
                 let value = var.and_then(|var| var.value().cloned()).unwrap_or(Value::Absent);
-                Read::Value(match method {
-                    Some(VarMethod::Lower) => value.lower(),
-                    Some(VarMethod::Count) => value.count(),
-                    None => value,
-                })
+                value.read(path, &outcome)
             }
             Word::Literal(text) => Read::Value(Value::Text(text.clone())),
             Word::Ready(list) => Read::Value(Value::Bool(values.ready(list))),
@@ -426,30 +629,32 @@ impl<T> Got<T> {
 
 impl fmt::Display for Word {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let rooted = |f: &mut fmt::Formatter<'_>, root: &str, path: &[PathStep]| {
+            f.write_str(root)?;
+            path.iter().try_for_each(|step| write!(f, ".{step}"))
+        };
         match self {
             Word::Literal(text) => f.write_str(&quote(text)),
-            Word::Ev(path) if path.is_empty() => f.write_str("$ev"),
-            Word::Ev(path) => write!(f, "$ev.{}", path.join(".")),
-            Word::Var { home, name, method: None } => write!(f, "{}.{name}", home.root()),
-            Word::Var {
-                home,
-                name,
-                method: Some(method),
-            } => write!(f, "{}.{name}.{}", home.root(), method.step()),
-            Word::Me(path) if path.is_empty() => f.write_str("$me"),
-            Word::Me(path) => write!(f, "$me.{}", path.join(".")),
+            Word::Ev(path) => rooted(f, "$ev", path),
+            Word::Var { home, name, path } => rooted(f, &format!("{}.{name}", home.root()), path),
+            Word::Me(path) => rooted(f, "$me", path),
             Word::Ready(list) => write!(f, "{list}.ready()"),
         }
     }
 }
 
-/// The steps of a path, split at each `.` that is not between brackets:
-/// `time.zone(UTC).hour` is three.
+/// The steps of a path, split at each `.` that is not between brackets
+/// or double quotes: `time.zone(UTC).hour` is three.
 fn path_steps(path: &str) -> Vec<&str> {
     let mut steps = Vec::new();
     let (mut depth, mut start) = (0usize, 0);
+    let (mut quoted, mut escaped) = (false, false);
     for (at, c) in path.char_indices() {
         match c {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            _ if quoted => {}
             '(' => depth += 1,
             ')' => depth = depth.saturating_sub(1),
             '.' if depth == 0 => {
@@ -660,14 +865,25 @@ impl Listed {
     }
 
     /// Reads the right side of a membership test: a list, and after one
-    /// the bot keeps, `quick()`, `get()` or `must()`.
+    /// the bot keeps, `quick()`, `get()` or `must()`. In braces it reads
+    /// as it would without them.
     fn read(text: &str) -> Result<ListSide, String> {
+        match unbraced(text) {
+            None => Listed::read_bare(text),
+            Some(bare) => Listed::read_bare(&bare?),
+        }
+    }
+
+    fn read_bare(text: &str) -> Result<ListSide, String> {
         let (list, rest) = match Listed::split(text) {
             Some(split) => split?,
             None => {
-                if let Some(read) = Word::variable(text) {
-                    return match read {
-                        Ok(Word::Var { home, name, method: None }) => Ok(ListSide {
+                if VAR_HOMES
+                    .iter()
+                    .any(|home| text.strip_prefix(home.root()).is_some_and(|rest| rest.starts_with('.')))
+                {
+                    return match Word::read(text) {
+                        Ok(Word::Var { home, name, path }) if path.is_empty() => Ok(ListSide {
                             list: Listed::Var { home, name },
                             method: None,
                         }),
@@ -712,7 +928,7 @@ impl Listed {
             (step, Some(_)) if ListMethod::read(step).is_some() || step == "ready()" => {
                 format!("`{text}`: nothing follows the method of a list")
             }
-            (step, _) if events::is_method(step) => format!(
+            (step, _) if step.ends_with("()") => format!(
                 "`{text}`: `{}` is no method of a list; the methods of a list the bot keeps are {LIST_METHODS}",
                 step.trim_end_matches("()")
             ),
@@ -852,7 +1068,11 @@ impl Test {
         // empty`, read as on the right of `in`; with `ready()` it is the
         // `bool` it is, a value. On the left of any other test it is no
         // value, and `Word::value` says where it stands.
-        let kept = match Listed::split(left) {
+        let bare = match unbraced(left) {
+            Some(Ok(bare)) => bare,
+            _ => left.to_string(),
+        };
+        let kept = match Listed::split(&bare) {
             Some(Ok((_, rest))) => rest != Some("ready()"),
             _ => false,
         };

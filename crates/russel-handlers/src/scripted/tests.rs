@@ -334,6 +334,8 @@ impl Rig {
 
 mod arrivals;
 mod autoaccept;
+mod braces;
+mod casts;
 mod chat;
 mod commands;
 mod comparisons;
@@ -681,7 +683,7 @@ fn a_dollar_word_is_one_of_the_forms() {
         Ok(Word::Var {
             home: Home::Params,
             name: "message".to_string(),
-            method: None
+            path: vec![]
         })
     );
     for word in ["hello", "$5", "$", "$$ev", "ev.sender", "5$ev", "$ 1"] {

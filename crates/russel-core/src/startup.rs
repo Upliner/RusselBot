@@ -280,6 +280,49 @@ mod tests {
     }
 
     #[test]
+    fn a_value_in_braces_is_one_argument_of_one_command() {
+        // Scenario "A value in braces" of "Arguments of a command".
+        let script = read("handler morning filter add ${ev.time.zone( \"UTC\" ).hour} == 8\nsay hi\n").unwrap();
+        assert_eq!(script.len(), 2);
+        assert_eq!(
+            script[0].2[..],
+            ["handler", "morning", "filter", "add", "${ev.time.zone( \"UTC\" ).hour}", "==", "8"]
+        );
+        let parsed = parse("handler morning filter add ${ev.time.zone( \"UTC\" ).hour} == 8").unwrap();
+        assert!(
+            matches!(
+                parsed[..],
+                [Line {
+                    request: Request::Handler(_),
+                    ..
+                }]
+            ),
+            "{parsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_line_end_between_quotes_inside_braces_joins_the_next_line() {
+        let script = read("say ${a \"b\nc\"} d\nsay e\n").unwrap();
+        assert_eq!(script.len(), 2);
+        assert_eq!(script[0].2[..], ["say", "${a \"b\nc\"}", "d"]);
+        assert_eq!(script[1].0, 3);
+        // As one outside braces does.
+        assert_eq!(read("say a \"b\nc\" d\nsay e\n").unwrap()[0].2[..], ["say", "a", "b\nc", "d"]);
+    }
+
+    #[test]
+    fn a_line_that_ends_inside_braces_is_one_command() {
+        // `ends_quoted` and `split` agree: the braces are not closed, so
+        // `${` is text and the line is a command of its own.
+        let script = read("say ${a b\nsay c}\n").unwrap();
+        assert_eq!(script.len(), 2);
+        assert_eq!(script[0].2[..], ["say", "${a", "b"]);
+        assert_eq!(script[1].2[..], ["say", "c}"]);
+        assert!(!ends_quoted("say ${a b", false));
+    }
+
+    #[test]
     fn a_script_without_commands_is_valid() {
         assert_eq!(parse("").unwrap(), []);
         assert_eq!(parse("\n\n").unwrap(), []);

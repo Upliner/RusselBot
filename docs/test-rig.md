@@ -4348,3 +4348,47 @@ rig's helpers cannot send close enough together and which the test
 `two_messages_before_the_first_is_counted` shows, with the pause that
 keeps the count exact. No variable is saved; the simulator was stopped
 at the end of the run.
+
+## Value expressions and casts
+
+Run on 2026-12-09 after values could be written in braces and cast
+(`add-value-expressions`): `${...}` as one argument of a line, with blanks
+and quotes inside, on the control socket, the web console, the XMPP
+control contact and the startup script; and `into<T>()` after a value of
+an event, of the avatar's state and of a part of a moment. The debug build
+was used on a simulator started fresh on a pipe, with `Rig Owner` as the
+second avatar through `listen.py 8 im=2 text=TEXT`, one run for each
+message, and Prosody 13.0.7 with the rig's accounts. `ctl` is `rslbot ctl`
+on the run's own socket. The config is `login_url`, `user`, `password`,
+`region = "Target"`, `position = [128.0, 128.0, 25.0]`, `socket = true`, a
+`[web]` table on `127.0.0.1:8091` without a password, the `[xmpp]` table of
+[XMPP server (Prosody)](#xmpp-server-prosody), and a startup script that
+makes, each for `im:avatar`: `age` with the test `${ev.text.into<int>()} >=
+18` and the action `im $ev.sender You said
+$ev.text.into<int>().into<string>()`; `clock` with the test `$ev.text ==
+time` and the action `im $ev.sender It is ${ev.time.zone( "UTC"
+).hour.into<string>()} UTC`; and `high` with the test `$ev.text == height`
+and the action `im $ev.sender $me.state.position.z.into<int>().into<string>()`.
+The answers are the helper's `autoresponse` lines; the web console is
+`test-rig/web.py --at 127.0.0.1:8091 line:...`, the control contact
+`test-rig/xmpp.py owner 'msg:$control@bot.rig.test:...'`.
+
+| # | Inject | Expected | Result (2026-12-09, OpenSim feccd9cc53, Prosody 13.0.7) |
+|---|---|---|---|
+| 978 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`; `openspec validate add-value-expressions --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 3451 tests and 1 ignored in the default build (3388 before the change, and 63 new, among them `scripted/tests/braces.rs`, `scripted/tests/casts.rs`, `bot_tests/casts.rs`, the casts of `events.rs`, the braces of `control.rs` and `startup.rs`, and one each beside the gateway's and the console's own tests of a control line); 108 in `russel-bot` without the modules; no warning of `clippy` but one of `russel-bot` without the modules, `unwrap_or_else` on `None` in `russel-core/src/bot.rs`, which this change does not touch; the change is valid |
+| 979 | The bot started with the startup script above | Every line carried out before the login, the braced ones as one argument each | Pass: lines 1 to 12 answered at 09:45:13, among them `handler age: test 1: $ev.text.into<int>() >= 18` and `handler clock: action: im $ev.sender It is $ev.time.zone(UTC).hour.into<string>() UTC`, before `logging in as Sit Bot`; the component connected in the same second |
+| 980 | The messages `21`, `7` and `hello` | `21` answered, `7` and `hello` not, and no log line for `hello` | Pass: `You said 21` at 09:45:23 with `handler age: acting on im:avatar`; for `7` (09:45:36) and `hello` (09:45:50) only the `im [im]` line of the message, no handler acting and no error |
+| 981 | The message `time` | The hour of the clock in UTC | Pass: `It is 9 UTC` at 09:46:03 UTC |
+| 982 | The message `height`; `ctl status` | The height towards zero, against the status | Pass: `27` at 09:46:16; `position: 128, 128, 27.35` |
+| 983 | `ctl handler age show`; `handler clock show` as a line of the web console and to the control contact | The tests and actions written without braces | Pass: `1. $ev.text.into<int>() >= 18` and `im $ev.sender You said $ev.text.into<int>().into<string>()`; from both, `im $ev.sender It is $ev.time.zone(UTC).hour.into<string>() UTC` (to the contact with `<` and `>` escaped in the XML) |
+| 984 | The console line `handler morning filter add ${ev.time.zone( "UTC" ).hour} == 8` after `handler morning event timer`; to the control contact the same for `noon` with `12`, and `say the price is ${5 or so` | The braces one argument in both; the unclosed ones text, as before | Pass: `ok: handler morning: test 1: $ev.time.zone(UTC).hour == 8`; `handler noon: test 1: $ev.time.zone(UTC).hour == 12`; `ok`, then `Sit Bot: the price is ${5 or so` from `$local@` and in the log |
+| 985 | `ctl handler x filter add '$ev.text.into<bool>()' == true`, an action and `enable`; the test removed, `filter add '$ev.text.into<string>()' == a` and `enable`; `filter add '${ev.text.lower()}.lower()' == a` | The two casts taken and `enable` refused for each; the last refused when run | Pass: status 1 at `enable`, ``test 1 of `x`: `$ev.text.into<bool>()`: there is no cast of a `string` into a `bool`; the casts are ...`` and ``... there is no cast of a `string` into a `string`: it is a `string` already; the casts are ...``, each with the table; status 1, ``the braces hold the whole value, and nothing follows the `}` ...`` |
+
+Not covered on this rig: a payment cast into an `int`, which the rig's
+accounts have no money for, and which `a_sum_paid_is_counted_as_a_number`
+of `bot_tests/casts.rs` and `a_sum_counted_as_a_number` of
+`scripted/tests/writes.rs` show with a total of 100 and a payment of
+L$250, which make 350; and a `float` beyond
+an `int`, which no value of the rig gives and which
+`numbers_cast_into_each_other` of `events.rs` shows to be absent. Nothing
+is saved; the simulator and Prosody were stopped at the end of the run.

@@ -191,6 +191,13 @@ sit = "00000000-0000-0000-0000-000000000000"
 # # handler count param n set 0
 # # handler count action handler this param n add 1
 # # handler count enable
+# # A cast, `into<T>()` (see "Casts" in the README): what was paid,
+# # added up as an `int`.
+# # handler tally event money:received
+# # handler tally param total type int
+# # handler tally param total set 0
+# # handler tally action handler this param total add $ev.amount.into<int>()
+# # handler tally enable
 # # The rest: once the avatar is in place.
 # persist cur cfg
 # '''

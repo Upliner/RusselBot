@@ -83,12 +83,17 @@ fn a_parameter_takes_lower_itself() {
     assert_eq!(rig.count(), 0);
     // Any other step after a parameter is refused.
     rig.ok("help disable");
-    for word in ["$params.word.get()", "$params.word.x", "$params.word.lower().x"] {
+    for word in ["$params.word.get()", "$params.word.x"] {
         assert_eq!(
             rig.err(&format!("help action im jane.doe {word}")),
-            format!("`{word}`: nothing follows a parameter or a global but `lower()` and `count()`")
+            format!("`{word}`: nothing follows a parameter or a global but `lower()`, `count()` and `into<T>()`")
         );
     }
+    assert_eq!(
+        rig.err("help action im jane.doe $params.word.lower().x"),
+        "`$params.word.lower().x`: `lower()` gives a `string`, which has no `x`: nothing follows `lower()` but \
+         `into<T>()`"
+    );
 }
 
 #[test]
@@ -98,7 +103,8 @@ fn a_name_before_parentheses_is_one_of_the_five() {
     assert_eq!(
         rig.err("greet filter add $ev.sender.display_name.fetch() == JD"),
         "`$ev.sender.display_name.fetch()`: `fetch()` is no method; the methods are `quick()`, `get()`, `must()` \
-         and `ready()` of a lazy field, `lower()` of a text, and `count()` of a list or a set"
+         and `ready()` of a lazy field, `lower()` of a text, `count()` of a list or a set, `zone(ZONE)` of a `time`, \
+         and `into<T>()` of a value"
     );
     // `lower()` is one of them, in a test, a pause key and an action.
     rig.ok("greet filter add $ev.text.lower() == hi");
@@ -172,7 +178,7 @@ fn lower_follows_a_text_and_nothing_follows_it() {
         enabling("im", "$ev.text.lower().lower() == hello"),
         Err(
             "test 1 of `greet`: `$ev.text.lower().lower()`: `lower()` gives a `string`, which has no `lower()`: \
-             nothing follows `lower()`"
+             nothing follows `lower()` but `into<T>()`"
                 .to_string()
         )
     );
@@ -180,7 +186,7 @@ fn lower_follows_a_text_and_nothing_follows_it() {
         enabling("im", "$ev.text.lower().get() == hello"),
         Err(
             "test 1 of `greet`: `$ev.text.lower().get()`: `lower()` gives a `string`, which has no `get()`: \
-             nothing follows `lower()`"
+             nothing follows `lower()` but `into<T>()`"
                 .to_string()
         )
     );

@@ -61,7 +61,7 @@ fn reported(bot: &mut Bot, source: Uuid, source_group: bool, dest: Uuid, amount:
 }
 
 /// `from`, an avatar, pays the avatar `amount`.
-fn paid_by(bot: &mut Bot, from: Uuid, amount: i32) {
+pub(super) fn paid_by(bot: &mut Bot, from: Uuid, amount: i32) {
     let own = bot.agent();
     reported(bot, from, false, own, amount, "");
 }
