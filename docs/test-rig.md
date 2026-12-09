@@ -4308,3 +4308,43 @@ UUIDs; and two events arriving before the first action, which the rig's
 helpers cannot send close enough together and which the test
 `two_events_before_the_first_is_acted_on` shows. No variable is saved;
 the simulator was stopped at the end of each run.
+
+## Counters and counts
+
+Run on 2026-12-09 after numbers could be counted and lists counted
+(`add-counters-and-counts`): `add` and `remove` on an `int`, a `float` and
+an `amount`, for the operator and in an action, and `count()` after a
+variable that is a list or a set and after a list of values of an event.
+The debug build was used on a simulator started fresh on a pipe, with
+`Rig Owner` as the second avatar through `listen.py`. `ctl` is `rslbot
+ctl` on the run's own socket. The config is `login_url`, `user`,
+`password`, `region = "Target"`, `position = [128.0, 128.0, 25.0]` and
+`socket = true`, and a startup script that makes the global `guests`, a
+`set<Avatar>`; `greet` (`im:avatar`, the parameter `n`, an `int` set to
+`0`, `$params.n < 2`, and the commands `im $ev.sender Hello from the rig`
+and `handler this param n add 1`); `full` (`im:avatar`,
+`$globals.guests.count() >= 1`, `im $ev.sender full`); and `door`
+(`im:avatar`, `$ev.sender not in $globals.guests`, `global guests add
+$ev.sender`). The messages are `Rig Owner`'s, sent by `listen.py 16
+im=2,6,10`, `listen.py 8 im=2` or `listen.py 12 im=2,7`, and the answers
+are the helper's `autoresponse` lines.
+
+| # | Inject | Expected | Result (2026-12-09, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 970 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo test -p russel-core -p russel-handlers`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`; `openspec validate add-counters-and-counts --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 3388 tests and 1 ignored in the default build (3347 before the change, and 41 new: 17 in `scripted/tests/counts.rs`, 12 in `scripted/tests/writes.rs`, 5 in `scripted/vars.rs`, 4 in `bot_tests/counts.rs` and 3 in `events.rs`); 108 in `russel-bot` without the modules; no warning of `clippy`; the change is valid |
+| 971 | The bot started with the startup script above | Every line carried out before the login | Pass: lines 1 to 18 answered at 00:39:36, among them `handler greet param n = 0`, `handler full: test 1: $globals.guests.count() >= 1` and `handler door: action: global guests add $ev.sender`, before `logging in as Sit Bot`; `connected` in the same second |
+| 972 | Three messages, 4 s apart | The first two greeted and the third not; `full` from the second on | Pass: `Hello from the rig` at 00:39:46 with `greet` and `door` acting; `Hello from the rig` and `full` at 00:39:50 with `greet` and `full`; `full` alone at 00:39:54 |
+| 973 | `ctl handler greet param n show`; `ctl global guests show` | `2`; `Rig Owner`'s UUID once | Pass: `n	int	2`; `guests	set<Avatar>	1` and `7e570000-0000-4000-8000-0000000000aa` |
+| 974 | `ctl handler greet param n remove 1`; a message; `ctl handler greet param n show` | `= 1`; the message greeted; `2` | Pass: `handler greet param n = 1`; `Hello from the rig` and `full` at 00:40:10; `n	int	2` |
+| 975 | `ctl global guests clear`; two messages, 5 s apart; `ctl global guests show` | No `full` for the first, which `door` counts again, and `full` for the second; the UUID once | Pass: `global guests: cleared of 1 value; its type is still set<Avatar>`; at 00:40:24 `door` alone acted and nothing was answered; at 00:40:29 `full`; `guests	set<Avatar>	1` and the UUID |
+| 976 | `ctl handler greet param n add 1 2`, `ctl handler greet param n add x` and `ctl handler greet param n clear`; `ctl handler greet param n show` | Each refused with its words, and `n` unchanged | Pass: status 1 each: `` the parameter `n` of `greet` is an `int`, which is counted on by one value, not 2 ``; `` `x` is not an `int`: a whole number ``; `` the parameter `n` of `greet` is an `int`, and `clear` is for a list and a set: `handler greet param n set VALUE...` gives it a value, and `handler greet param n delete` removes it ``; then `n	int	2` |
+| 977 | `ctl handler greet disable`; `ctl handler greet filter add '$ev.text.count()' '>' 3`; `ctl handler greet enable` | The test is taken, and `enable` refused naming `string` | Pass: `handler greet: test 2: $ev.text.count() > 3`; status 1, `` test 2 of `greet`: `$ev.text.count()`: `count()` gives how many values a list holds, and is for a list and a set: `text` is a `string` ``, and `greet` stayed disabled |
+
+Not covered on this rig: a payment counted into an `amount`, which the
+rig's accounts have no money for, and which the tests of
+`scripted/tests/writes.rs` and `bot_tests/counts.rs` show with L$100 and
+L$250; and two events arriving before the first is counted, which the
+rig's helpers cannot send close enough together and which the test
+`two_messages_before_the_first_is_counted` shows, with the pause that
+keeps the count exact. No variable is saved; the simulator was stopped
+at the end of the run.

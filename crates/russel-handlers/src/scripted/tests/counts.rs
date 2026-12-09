@@ -1,0 +1,441 @@
+//! `count()`, the method of a list and a set: how many values a list of
+//! an event or a variable holds, as an `int`, where it may stand and
+//! what it may follow.
+
+use super::requests::{jane_doe, script, tp, ANIM, ATTACH, CONTROLS};
+use super::*;
+
+/// Camera tracking, a fourth kind of permission beside these three.
+const CAMERA: i32 = 0x400;
+
+/// A rig with the disabled handler `greet` for `event` with these lines
+/// and an action.
+fn made(event: &str, lines: &[&str]) -> Rig {
+    let mut rig = Rig::new();
+    rig.set(&[&format!("greet event {event}"), "greet action im jane.doe seen"]);
+    rig.set(lines);
+    rig
+}
+
+/// What `enable` answers a handler for `event` with the test `test`.
+fn enabling(event: &str, test: &str) -> Result<String, String> {
+    let mut rig = made(event, &[&format!("greet filter add {test}")]);
+    rig.run("greet enable")
+}
+
+// ------------------------------------------------------- in a path
+
+#[test]
+fn many_permissions_at_once() {
+    // Scenario "Many permissions at once" of "The count of a list".
+    let mut rig = Rig::new();
+    rig.set(&[
+        "greedy event request:script",
+        "greedy filter add $ev.permissions.count() > 2",
+        "greedy action decline $ev",
+        "greedy enable",
+    ]);
+    rig.asked(jane_doe(), script(ANIM | ATTACH | CONTROLS | CAMERA));
+    assert!(rig.acted(), "four permissions are declined");
+    rig.asked(jane_doe(), script(ANIM | CONTROLS));
+    assert!(!rig.acted(), "two are left waiting");
+}
+
+#[test]
+fn a_list_an_event_may_lack() {
+    // Scenario "A list an event may lack".
+    let mut rig = Rig::new();
+    rig.accepting("any", "request", &["$ev.permissions.count() >= 0"]);
+    rig.asked(jane_doe(), tp());
+    assert!(!rig.acted(), "a teleport offer has no permissions");
+    rig.asked(jane_doe(), script(ANIM));
+    assert!(rig.acted(), "a script's request has them");
+}
+
+#[test]
+fn count_follows_a_list_only() {
+    // Scenario "The length of a text".
+    let reason = enabling("im", "$ev.text.count() > 100").unwrap_err();
+    assert!(reason.contains("`string`"), "{reason}");
+    assert!(
+        reason.contains("`count()` gives how many values a list holds, and is for a list and a set"),
+        "{reason}"
+    );
+    // Scenario "A record".
+    let reason = enabling("im:avatar", "$ev.sender.count() == 1").unwrap_err();
+    assert!(reason.contains("`Avatar`"), "{reason}");
+    // An `amount`.
+    let reason = enabling("request:group", "$ev.fee.count() == 1").unwrap_err();
+    assert!(reason.contains("`amount`"), "{reason}");
+    // Scenario "After count in a path".
+    let reason = enabling("request:script", "$ev.permissions.count().lower() == 2").unwrap_err();
+    assert!(reason.contains("nothing follows `count()`"), "{reason}");
+    // Scenario "After lower".
+    let reason = enabling("im", "$ev.text.lower().count() > 3").unwrap_err();
+    assert!(reason.contains("nothing follows `lower()`"), "{reason}");
+    // Following no field.
+    let reason = enabling("request:script", "$ev.count() > 3").unwrap_err();
+    assert!(reason.contains("`count()` follows no field"), "{reason}");
+    // A list of an event, on either side of a test and as a pause key.
+    assert_eq!(
+        enabling("request:script", "$ev.permissions.count() > 2"),
+        Ok("handler greet: enabled".to_string())
+    );
+    assert_eq!(
+        enabling("request:script", "$ev.granted.count() < $ev.permissions.count()"),
+        Ok("handler greet: enabled".to_string())
+    );
+    assert_eq!(
+        enabling("dialog", "$ev.buttons.count() == 3"),
+        Ok("handler greet: enabled".to_string())
+    );
+    let mut rig = made("request:script", &["greet pause key $ev.permissions.count()"]);
+    assert_eq!(rig.run("greet enable"), Ok("handler greet: enabled".to_string()));
+}
+
+#[test]
+fn a_method_that_is_none_lists_count() {
+    // Scenario "A method that is none".
+    let mut rig = made("request:script", &[]);
+    let reason = rig.err("greet filter add $ev.permissions.size() > 2");
+    assert!(reason.contains("`size()` is no method; the methods are"), "{reason}");
+    assert!(reason.contains("`count()`"), "{reason}");
+    // `count()` is read where a value is.
+    rig.ok("greet filter add $ev.permissions.count() > 2");
+    assert!(rig.ok("greet show").contains("$ev.permissions.count() > 2"));
+}
+
+// ------------------------------------------------- after a variable
+
+/// The avatar `n` of those who write, with a UUID and a name of its own.
+fn avatar(n: u32) -> (Uuid, String) {
+    (Uuid::from_u128(0xA000 + u128::from(n)), format!("Avatar{n} Resident"))
+}
+
+/// The avatar `n` sends the bot `text`.
+fn written_by(n: u32, text: &str) -> Event {
+    let (id, name) = avatar(n);
+    im_of(id, &name, text)
+}
+
+/// The handler `greet` of "Until twenty have written", with the limit
+/// `limit`; enabled.
+fn until(limit: u32) -> Rig {
+    let mut rig = Rig::new();
+    rig.set(&[
+        "greet event im:avatar",
+        "greet param seen type set<Avatar>",
+        "greet filter add $ev.sender not in $params.seen",
+        &format!("greet filter add $params.seen.count() < {limit}"),
+        "greet action \"\nim $ev.sender hello\nhandler this param seen add $ev.sender\n\"",
+        "greet enable",
+    ]);
+    rig
+}
+
+#[test]
+fn until_twenty_have_written() {
+    // Scenario "Until twenty have written".
+    let mut rig = until(20);
+    for n in 1..=21 {
+        rig.fire(&written_by(n, "hi"));
+        let greeted = rig.count();
+        assert_eq!(greeted, usize::from(n <= 20), "avatar {n}");
+        rig.later(MINUTE);
+    }
+    assert_eq!(rig.ok("greet param seen show").lines().count(), 21);
+    // One written before is not greeted again, nor counted again.
+    rig.ok("greet param seen remove 00000000-0000-0000-0000-00000000a001");
+    rig.fire(&written_by(2, "hi"));
+    assert_eq!(rig.count(), 0);
+    rig.fire(&written_by(1, "hi"));
+    assert_eq!(rig.count(), 1);
+}
+
+#[test]
+fn a_list_is_counted_as_often_as_it_holds_a_value() {
+    // Scenario "Held twice by a list".
+    let mut rig = Rig::new();
+    rig.global_ok("words type list<string>");
+    rig.global_ok("words add yes no yes");
+    rig.set(&[
+        "greet event im:avatar",
+        "greet filter add $globals.words.count() == 3",
+        "greet action im $ev.sender hello",
+        "greet enable",
+    ]);
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 1);
+    rig.global_ok("words remove yes");
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 0);
+}
+
+#[test]
+fn a_set_that_holds_nothing_counts_nothing() {
+    // Scenario "A set that holds nothing".
+    let mut rig = Rig::new();
+    rig.set(&[
+        "greet event im:avatar",
+        "greet param seen type set<Avatar>",
+        "greet filter add $params.seen.count() == 0",
+        "greet filter add $params.seen is empty",
+        "greet action im $ev.sender hello",
+    ]);
+    assert_eq!(rig.run("greet enable"), Ok("handler greet: enabled".to_string()));
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 1);
+}
+
+/// The global `guests` of the type `set<Avatar>`, holding the avatars 1
+/// to `many`.
+fn guests(rig: &mut Rig, many: u32) {
+    rig.global_ok("guests type set<Avatar>");
+    for n in 1..=many {
+        rig.global_ok(&format!("guests add {}", avatar(n).0));
+    }
+}
+
+#[test]
+fn a_count_on_the_right() {
+    // Scenario "A count on the right".
+    let mut rig = Rig::new();
+    guests(&mut rig, 5);
+    rig.set(&[
+        "door event im:avatar",
+        "door param room type int",
+        "door param room set 5",
+        "door filter add $params.room > $globals.guests.count()",
+        "door action im $ev.sender welcome",
+    ]);
+    assert_eq!(rig.run("door enable"), Ok("handler door: enabled".to_string()));
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 0);
+    rig.global_ok(&format!("guests remove {}", avatar(3).0));
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 1);
+}
+
+#[test]
+fn of_the_handler_depended_on() {
+    // Scenario "Of the handler depended on".
+    let mut rig = until(20);
+    for n in 1..=20 {
+        rig.ok(&format!("greet param seen add {}", avatar(n).0));
+    }
+    rig.set(&[
+        "greet:full event im:avatar",
+        "greet:full filter add $parent.params.seen.count() >= 20",
+        "greet:full action im $ev.sender \"come back tomorrow\"",
+        "greet:full enable",
+    ]);
+    rig.fire(&written_by(21, "hi"));
+    assert_eq!(rig.sent(), [pair("greet:full", "come back tomorrow")]);
+    // On the right too, and as a pause key.
+    rig.set(&[
+        "greet:full disable",
+        "greet:full filter clear",
+        "greet:full param least type int",
+        "greet:full param least set 20",
+        "greet:full filter add $params.least <= $parent.params.seen.count()",
+        "greet:full pause key $parent.params.seen.count()",
+        "greet:full enable",
+    ]);
+    rig.fire(&written_by(22, "hi"));
+    assert_eq!(rig.sent(), [pair("greet:full", "come back tomorrow")]);
+}
+
+#[test]
+fn a_count_kept_in_a_number() {
+    // Scenarios "Kept in a number" of "The count of a list" and "A number
+    // that is only set" of "Enabling a handler".
+    let mut rig = Rig::new();
+    guests(&mut rig, 5);
+    rig.set(&[
+        "tally event im:avatar",
+        "tally param n type int",
+        "tally action handler this param n set $globals.guests.count()",
+    ]);
+    assert_eq!(rig.run("tally enable"), Ok("handler tally: enabled".to_string()));
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.ok("tally param n show"), "n\tint\t5");
+    // And counted by: a count is a step of the `int` it is.
+    rig.set(&[
+        "tally disable",
+        "tally action handler this param n add $globals.guests.count()",
+        "tally enable",
+    ]);
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.ok("tally param n show"), "n\tint\t10");
+}
+
+#[test]
+fn a_count_is_no_text() {
+    // Scenario "In a message".
+    let mut rig = Rig::new();
+    rig.set(&[
+        "greet event im:avatar",
+        "greet param seen type set<Avatar>",
+        "greet action im $ev.sender $params.seen.count()",
+    ]);
+    let reason = rig.err("greet enable");
+    assert!(reason.contains("`int`") && reason.contains("`string`"), "{reason}");
+}
+
+#[test]
+fn count_follows_a_variable_that_is_a_list_only() {
+    // Scenario "A variable that is no list".
+    let mut rig = Rig::new();
+    rig.set(&[
+        "greet event im:avatar",
+        "greet param message type string",
+        "greet param message set hi",
+        "greet filter add $params.message.count() > 0",
+        "greet action im $ev.sender hello",
+    ]);
+    let reason = rig.err("greet enable");
+    assert!(reason.contains("`message`") && reason.contains("`string`"), "{reason}");
+    assert!(reason.contains("is for a list and a set"), "{reason}");
+    // Scenario "After count of a variable".
+    let mut rig = made("im:avatar", &["greet param seen type set<Avatar>"]);
+    let reason = rig.err("greet filter add $params.seen.count().x > 1");
+    assert!(reason.contains("nothing follows `count()`"), "{reason}");
+    let reason = rig.err("greet filter add $globals.seen.count().lower() > 1");
+    assert!(reason.contains("nothing follows `count()`"), "{reason}");
+    // Scenario "A list the bot keeps".
+    for list in ["$friends", "$groups", "$nearby.avatars"] {
+        let reason = rig.err(&format!("greet filter add {list}.count() > 10"));
+        assert!(
+            reason.contains(&format!("`{list}` is a list the bot keeps and no value")),
+            "{list}: {reason}"
+        );
+    }
+    // Changed scenario "A field after a variable" of "A variable as a
+    // value", and "A field after it" of "The parameters of the handler
+    // depended on".
+    for word in ["$params.spot.x", "$globals.spot.x", "$parent.params.boss.name"] {
+        let reason = rig.err(&format!("greet filter add {word} > 100"));
+        assert!(
+            reason.contains("nothing follows a parameter or a global but `lower()` and `count()`"),
+            "{word}: {reason}"
+        );
+    }
+    // A count is no list on the right of `in`.
+    let reason = rig.err("greet filter add $ev.sender in $params.seen.count()");
+    assert!(reason.contains("nothing follows them on the right of `in`"), "{reason}");
+}
+
+#[test]
+fn the_count_of_a_set_in_a_command() {
+    // Scenario "The count of a set" of "Values in a command".
+    let mut rig = made("im:avatar", &["greet param seen type set<Avatar>"]);
+    rig.ok("greet filter add $params.seen.count() < 20");
+    assert_eq!(rig.run("greet enable"), Ok("handler greet: enabled".to_string()));
+    // Shown as it was written.
+    assert!(
+        rig.ok("greet show").contains("$params.seen.count() < 20"),
+        "{}",
+        rig.ok("greet show")
+    );
+}
+
+#[test]
+fn a_set_by_its_count_as_a_pause_key() {
+    // Scenario "A set by its count" of "A variable as a value".
+    let mut rig = Rig::new();
+    rig.set(&[
+        "tp event request:tp",
+        "tp param trusted type set<Avatar>",
+        "tp action accept $ev",
+        "tp pause key $params.trusted",
+    ]);
+    let reason = rig.err("tp enable");
+    assert!(reason.contains("`set<Avatar>`"), "{reason}");
+    rig.set(&["tp pause key $params.trusted.count()"]);
+    assert_eq!(rig.run("tp enable"), Ok("handler tp: enabled".to_string()));
+    assert!(rig.ok("tp show").contains("$params.trusted.count()"));
+}
+
+#[test]
+fn a_global_count_on_either_side_and_as_a_pause_key() {
+    let mut rig = Rig::new();
+    guests(&mut rig, 2);
+    rig.set(&[
+        "greet event im:avatar",
+        "greet filter add $globals.guests.count() >= 2",
+        "greet param most type int",
+        "greet param most set 3",
+        "greet filter add $params.most > $globals.guests.count()",
+        "greet pause key $globals.guests.count()",
+        "greet pause period 1h",
+        "greet action im $ev.sender full",
+        "greet enable",
+    ]);
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 1);
+    // The same count is one pause; another count is another.
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 0);
+    rig.global_ok(&format!("guests remove {}", avatar(2).0));
+    rig.global_ok(&format!("guests add {}", avatar(9).0));
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 0);
+    rig.global_ok(&format!("guests add {}", avatar(10).0));
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 0, "three is too many");
+}
+
+#[test]
+fn a_set_an_enabled_handler_only_counts_is_in_use() {
+    let mut rig = Rig::new();
+    guests(&mut rig, 1);
+    rig.set(&[
+        "greet event im:avatar",
+        "greet filter add $globals.guests.count() > 0",
+        "greet action im $ev.sender hello",
+        "greet enable",
+    ]);
+    let reason = rig.global_err("guests delete");
+    assert!(
+        reason.contains("the enabled handler `greet` reads the global `guests`") && reason.contains("`handler greet disable`"),
+        "{reason}"
+    );
+    let reason = rig.global_err("guests type set<Group>");
+    assert!(reason.contains("`global guests clear`"), "{reason}");
+    rig.global_ok("guests clear");
+    let reason = rig.global_err("guests type set<Group>");
+    assert!(reason.contains("`greet`"), "{reason}");
+    rig.ok("greet disable");
+    rig.global_ok("guests delete");
+}
+
+#[test]
+fn the_words_the_readme_quotes() {
+    assert_eq!(
+        enabling("im", "$ev.text.count() > 100"),
+        Err(
+            "test 1 of `greet`: `$ev.text.count()`: `count()` gives how many values a list holds, and is for a list \
+             and a set: `text` is a `string`"
+                .to_string()
+        )
+    );
+    let mut rig = Rig::new();
+    rig.global_ok("seen type int");
+    assert_eq!(
+        rig.global_err("seen add 1"),
+        "the global `seen` has no value to count on: `global seen set VALUE` gives it one"
+    );
+    rig.global_ok("seen set 4");
+    assert_eq!(rig.global_ok("seen add 1"), "global seen = 5");
+    assert_eq!(
+        rig.global_err("seen add 1 2"),
+        "the global `seen` is an `int`, which is counted on by one value, not 2"
+    );
+    rig.global_ok("tips type amount");
+    rig.global_ok("tips set 100");
+    assert_eq!(rig.global_ok("tips add 250"), "global tips = 350");
+    assert_eq!(
+        rig.global_err("tips remove 400"),
+        "the global `tips` is an `amount`, which cannot hold 350 - 400: it is still 350"
+    );
+}

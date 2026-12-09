@@ -86,7 +86,7 @@ fn a_parameter_takes_lower_itself() {
     for word in ["$params.word.get()", "$params.word.x", "$params.word.lower().x"] {
         assert_eq!(
             rig.err(&format!("help action im jane.doe {word}")),
-            format!("`{word}`: nothing follows a parameter or a global but `lower()`")
+            format!("`{word}`: nothing follows a parameter or a global but `lower()` and `count()`")
         );
     }
 }
@@ -98,7 +98,7 @@ fn a_name_before_parentheses_is_one_of_the_five() {
     assert_eq!(
         rig.err("greet filter add $ev.sender.display_name.fetch() == JD"),
         "`$ev.sender.display_name.fetch()`: `fetch()` is no method; the methods are `quick()`, `get()`, `must()` \
-         and `ready()` of a lazy field, and `lower()` of a text"
+         and `ready()` of a lazy field, `lower()` of a text, and `count()` of a list or a set"
     );
     // `lower()` is one of them, in a test, a pause key and an action.
     rig.ok("greet filter add $ev.text.lower() == hi");

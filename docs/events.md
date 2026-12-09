@@ -1900,6 +1900,61 @@ Not taken:
   would then depend on one it is not named after, and deleting that one
   would leave it reading nothing.
 
+### Counters and counts
+
+Built (`add-counters-and-counts`); `openspec/specs/variables` and
+`openspec/specs/event-handlers` specify it.
+
+- **`add` and `remove` count on a number.** On a variable of the type
+  `int`, `float` or `amount` they add one value to it and take one away,
+  for the operator and in an action, and answer with the new value as
+  `set` does: `global seen add 1` is answered `global seen = 5`. The two
+  forms that fill and empty a set are the two that raise and lower a
+  number, so no new form and no name a variable might have is taken.
+  `Type::counts` names the three types, so that the operator's form,
+  the write and `enable` ask one place.
+- **The step has the variable's type.** An `int` is counted by an `int`,
+  an `amount` by an `amount`, a `float` by a `float`, read as `set` reads
+  it or, in an action, a `$` value that fits by `Type::fits`. There is no
+  cast: `global paid add $ev.amount` on an `int` is refused by `enable`.
+  An `int` takes a minus; an `amount` has none, so only `remove` lowers
+  it. One value and no more.
+- **A result the type cannot hold is refused**, with the variable and its
+  type named, and the value stays: an `amount` below nothing or above the
+  largest sum, an `int` past the bounds of 64 bits, a `float` that is no
+  finite number.
+- **A number has to be set first.** `add` and `remove` on one that has no
+  value are refused, naming `set`, and `enable` asks a number an action
+  counts on for a value, as it asks one a handler reads. Only `delete`
+  takes a value away, and it is refused for a variable an enabled
+  handler writes, so what `enable` saw holds for every firing.
+- **`count()` is a last step that gives an `int`**: how many values a
+  list or a set holds, a value held twice by a list counted twice, after
+  a variable (`$params.NAME.count()`, `$globals.NAME.count()`,
+  `$parent.params.NAME.count()`) and after a list of values of an event
+  (`$ev.permissions.count()`, `$ev.buttons.count()`). It stands wherever
+  an `int` may, and nothing follows it. A list that holds nothing counts
+  `0`; the count of an absent list is absent. After a text, a number or a
+  record `enable` refuses it, saying it is for a list and a set. A
+  counted variable is read by the handler, and held against `delete` and
+  a change of type, as any variable it reads.
+- **A filter is read when the event arrives**, for a counter as for a
+  set an action fills: two events that arrive before the first is
+  counted both pass `$params.n < 3`, and a pause keeps it exact.
+
+Not taken:
+
+- `sub`, and `incr` and `decr`: a new word each, where `remove` already
+  is the form that takes away, and a word a variable might be named.
+- Counting from nothing as from zero: it saves one line of a script, and
+  a handler that reads the number needs the line anyway, since `enable`
+  asks a variable that is read for a value. One rule for both is simpler.
+- Clipping an `amount` at nothing: a budget that silently stops at zero
+  hides that more was taken than there was; `try` goes on where an action
+  wants to.
+- `count()` of a text, as its length: a different question from how many
+  values a list holds, and one the methods of a text can answer later.
+
 ### Not taken
 
 - Keeping `list` as another name for `global`: two words for one thing,
@@ -2249,13 +2304,16 @@ one addition to `russel-core`. Nothing changed in the `tp` command.
 
 Decided to wait for later changes:
 
-- an expression in a pause key or an action; `not` in `filter add`;
+- an expression in a pause key or an action, and arithmetic in a test or
+  an argument (`$params.n + 1`); `not` in `filter add`;
   `null` on the right of any operator but `is`; `is` with a scalar type,
-  an enum or an event's name; a count of a list and the length of a text
-  as values, for which `View` has the counts of the lists the bot keeps
-  and the language has no lazy `int` yet. `not` over an expression and
-  the test for empty are built (`add-not-and-empty-tests`), and `is
-  empty` on a variable (`replace-lists-with-variables`);
+  an enum or an event's name; a count of the lists the bot keeps
+  (`$friends.count()`, `$groups.count()`, `$nearby.avatars.count()`),
+  which would be a lazy `int` while the list is not known, though `View`
+  has their counts; and the length of a text. `not` over an expression
+  and the test for empty are built (`add-not-and-empty-tests`), `is
+  empty` on a variable (`replace-lists-with-variables`), and `count()` of
+  a variable and of a list of values (`add-counters-and-counts`);
 - a threshold in metres for `state`, and a distance between two
   positions, which need arithmetic. `state` is built for the `handler`
   command (`add-state-handlers`), and `moved` and `placement` with their
@@ -2272,10 +2330,13 @@ Decided to wait for later changes:
 - `session:logout`, which nothing could act on since the bot exits on
   it;
 - `removefriend`, which the bot does not have, in an action;
-- a counter, which needs arithmetic, and a count of a list as a value;
-  variables that are saved over a restart; an event that fires when a
-  variable changes; and `type` and `delete` in an action. An action that
-  writes a variable is built (`add-variable-writes-and-parent`);
+- variables that are saved over a restart; a counter for each avatar,
+  which needs a map; `add` and `remove` on a `duration`; a number in the
+  text of a message, which waits with the casts; an event that fires
+  when a variable changes; and `type` and `delete` in an action. An
+  action that writes a variable is built
+  (`add-variable-writes-and-parent`), and a counter and a count of a list
+  (`add-counters-and-counts`);
 - a field after a variable (`$params.spot.x`, `$params.boss.name`),
   which would have to say what the fields of an avatar kept by name are;
   and a `Location` and a `time` as the type of a variable;
@@ -2407,3 +2468,14 @@ name inside an action, kept as written, and no handler of either name;
 stand; a variable an enabled handler writes, and a parameter a dependent
 handler reads, in use; and the pause helper's action written with
 `parent`.
+
+After that, `add-counters-and-counts`, which is built: `add` and
+`remove` on a variable of the type `int`, `float` or `amount`, by one
+value of its type, for the operator and in an action, answered with the
+new value; a result the type cannot hold refused with the value kept; a
+number that has no value refused, and asked for by `enable` where an
+action counts on it; the error for a form a variable does not take
+saying what the form is for; and `count()`, an `int`, after a variable
+that is a list or a set and after a list of values of an event, with
+`Word::Var` keeping `lower()` or `count()` as a `VarMethod`. Nothing
+changed in the control protocol's forms.

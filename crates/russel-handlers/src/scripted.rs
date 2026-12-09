@@ -110,14 +110,36 @@ enum Word {
     Literal(String),
     /// `$ev` and the path of fields after it.
     Ev(Vec<String>),
-    /// `$params.NAME`, `$globals.NAME` or `$parent.params.NAME`, and with
-    /// `lower()` after it where `lower` says so.
-    Var { home: Home, name: String, lower: bool },
+    /// `$params.NAME`, `$globals.NAME` or `$parent.params.NAME`, with
+    /// the method written after it, if one is.
+    Var {
+        home: Home,
+        name: String,
+        method: Option<VarMethod>,
+    },
     /// `$me`, the bot's own avatar, and the path of fields after it.
     Me(Vec<String>),
     /// `$friends.ready()`, `$groups.ready()` or `$nearby.avatars.ready()`:
     /// whether the list the bot keeps was ready as the event arrived.
     Ready(Listed),
+}
+
+/// The method after a variable: `lower()` of a text, or `count()` of a
+/// list or a set. One excludes the other: nothing follows either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VarMethod {
+    Lower,
+    Count,
+}
+
+impl VarMethod {
+    /// The method as a path writes it.
+    fn step(self) -> &'static str {
+        match self {
+            VarMethod::Lower => events::LOWER,
+            VarMethod::Count => events::COUNT,
+        }
+    }
 }
 
 impl Word {
@@ -143,8 +165,8 @@ impl Word {
         };
         let named = |step: &str| !step.is_empty() && step.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         // A step of a path: a field, `zone(ZONE)` with a zone that is one,
-        // or a method, which has to be one of the four of a lazy field or
-        // `lower()`. A step is kept as it is written, but for the quotes
+        // or a method, which has to be one of the four of a lazy field,
+        // `lower()` or `count()`. A step is kept as it is written, but for the quotes
         // around a zone.
         let step = |step: &str| -> Result<String, String> {
             if step == "zone()" {
@@ -165,7 +187,7 @@ impl Word {
                 return Ok(events::zone_step(zone));
             }
             match step.strip_suffix("()") {
-                Some(method) if named(method) => match events::METHODS.contains(&step) || step == events::LOWER {
+                Some(method) if named(method) => match events::METHODS.contains(&step) || step == events::LOWER || step == events::COUNT {
                     true => Ok(step.to_string()),
                     false => Err(format!("`{text}`: `{step}` is no method; the methods are {}", events::METHOD_NAMES)),
                 },
@@ -195,7 +217,8 @@ impl Word {
     }
 
     /// Reads `$params.NAME`, `$globals.NAME` and `$parent.params.NAME`,
-    /// with nothing after the name but `lower()`: `None` for a text with
+    /// with nothing after the name but `lower()` or `count()`, and
+    /// nothing after either: `None` for a text with
     /// none of the roots, and an error that is `None` where the text is no
     /// value at all.
     fn variable(text: &str) -> Option<Result<Word, Option<String>>> {
@@ -209,20 +232,29 @@ impl Word {
         if !vars::is_name(name) {
             return Some(Err(None));
         }
-        let lower = match after {
-            None => false,
-            Some(after) if after == events::LOWER => true,
+        let method = match after {
+            None => None,
+            Some(after) if after == events::LOWER => Some(VarMethod::Lower),
+            Some(after) if after == events::COUNT => Some(VarMethod::Count),
+            Some(after) if after.starts_with(&format!("{}.", events::COUNT)) => {
+                return Some(Err(Some(format!(
+                    "`{text}`: `{count}` gives an `int`, which has no `{}`: nothing follows `{count}`",
+                    &after[events::COUNT.len() + 1..],
+                    count = events::COUNT
+                ))))
+            }
             Some(_) => {
                 return Some(Err(Some(format!(
-                    "`{text}`: nothing follows a parameter or a global but `{}`",
-                    events::LOWER
+                    "`{text}`: nothing follows a parameter or a global but `{}` and `{}`",
+                    events::LOWER,
+                    events::COUNT
                 ))))
             }
         };
         Some(Ok(Word::Var {
             home,
             name: name.to_string(),
-            lower,
+            method,
         }))
     }
 
@@ -231,7 +263,7 @@ impl Word {
     fn lowered(&self) -> bool {
         match self {
             Word::Ev(path) | Word::Me(path) => path.last().is_some_and(|step| step == events::LOWER),
-            Word::Var { lower, .. } => *lower,
+            Word::Var { method, .. } => *method == Some(VarMethod::Lower),
             Word::Literal(_) | Word::Ready(_) => false,
         }
     }
@@ -251,10 +283,11 @@ impl Word {
     fn ty(&self, event: &EventDef, scope: Scope) -> Result<Type, String> {
         match self {
             Word::Ev(path) => event.resolve(path).map_err(|reason| format!("`{self}`: {reason}")),
-            Word::Var { home, name, lower } => match scope.var(*home, name) {
-                Ok(var) if *lower => events::lower_of(name, var.ty()).map_err(|reason| format!("`{self}`: {reason}")),
-                Ok(var) => Ok(var.ty()),
-                Err(reason) => Err(format!("`{self}`: {reason}")),
+            Word::Var { home, name, method } => match (scope.var(*home, name), method) {
+                (Ok(var), Some(VarMethod::Lower)) => events::lower_of(name, var.ty()).map_err(|reason| format!("`{self}`: {reason}")),
+                (Ok(var), Some(VarMethod::Count)) => events::count_of(name, var.ty()).map_err(|reason| format!("`{self}`: {reason}")),
+                (Ok(var), None) => Ok(var.ty()),
+                (Err(reason), _) => Err(format!("`{self}`: {reason}")),
             },
             Word::Me(path) => events::own(path).map_err(|reason| format!("`{self}`: {reason}")),
             Word::Ready(_) => Ok(Type::Bool),
@@ -285,12 +318,13 @@ impl Word {
                 Some((first, rest)) if first == "online" => Value::Bool(values.online).read(rest, &outcome),
                 _ => values.me.read(path, &outcome),
             },
-            Word::Var { home, name, lower } => {
+            Word::Var { home, name, method } => {
                 let var = scope.var(*home, name).ok();
                 let value = var.and_then(|var| var.value().cloned()).unwrap_or(Value::Absent);
-                Read::Value(match lower {
-                    true => value.lower(),
-                    false => value,
+                Read::Value(match method {
+                    Some(VarMethod::Lower) => value.lower(),
+                    Some(VarMethod::Count) => value.count(),
+                    None => value,
                 })
             }
             Word::Literal(text) => Read::Value(Value::Text(text.clone())),
@@ -396,8 +430,12 @@ impl fmt::Display for Word {
             Word::Literal(text) => f.write_str(&quote(text)),
             Word::Ev(path) if path.is_empty() => f.write_str("$ev"),
             Word::Ev(path) => write!(f, "$ev.{}", path.join(".")),
-            Word::Var { home, name, lower: false } => write!(f, "{}.{name}", home.root()),
-            Word::Var { home, name, lower: true } => write!(f, "{}.{name}.{}", home.root(), events::LOWER),
+            Word::Var { home, name, method: None } => write!(f, "{}.{name}", home.root()),
+            Word::Var {
+                home,
+                name,
+                method: Some(method),
+            } => write!(f, "{}.{name}.{}", home.root(), method.step()),
             Word::Me(path) if path.is_empty() => f.write_str("$me"),
             Word::Me(path) => write!(f, "$me.{}", path.join(".")),
             Word::Ready(list) => write!(f, "{list}.ready()"),
@@ -629,7 +667,7 @@ impl Listed {
             None => {
                 if let Some(read) = Word::variable(text) {
                     return match read {
-                        Ok(Word::Var { home, name, lower: false }) => Ok(ListSide {
+                        Ok(Word::Var { home, name, method: None }) => Ok(ListSide {
                             list: Listed::Var { home, name },
                             method: None,
                         }),
@@ -3490,7 +3528,8 @@ impl Handlers {
 
     /// Checks a write of an action against the variable it writes, which
     /// `at` says the place of: `add`, `remove` and `clear` are for a list
-    /// or a set, and the values fit its type. A list or a set takes
+    /// or a set, `add` and `remove` for a number too, and the values fit
+    /// its type. A number is counted on by one value, and has a value. A list or a set takes
     /// values of its element and lists of them; a `string` written words
     /// and texts, joined; any other variable written words, read joined
     /// as the operator's `set` reads them, or one value of its type.
@@ -3498,8 +3537,25 @@ impl Handlers {
         let wanted = var.ty();
         let words = form.words();
         let Some(element) = wanted.element() else {
+            if wanted.counts() && matches!(form, WriteForm::Add(_) | WriteForm::Remove(_)) {
+                // A number is counted on by one value of its type, and
+                // has to have a value to be counted on.
+                let [step] = words else {
+                    return Err(vars::one_step(at, var.name(), wanted, words.len()));
+                };
+                match step {
+                    Word::Literal(text) => {
+                        events::read(wanted, text)?;
+                    }
+                    value => Handlers::fits(value, ty(value)?, wanted)?,
+                }
+                if var.value().is_none() {
+                    return Err(vars::nothing_to_count(at, var.name()));
+                }
+                return Ok(());
+            }
             if !matches!(form, WriteForm::Set(_)) {
-                return Err(vars::neither_list_nor_set(at, var.name(), wanted, form.verb()));
+                return Err(vars::not_taken(at, var.name(), wanted, form.verb()));
             }
             let values: Vec<&Word> = words.iter().filter(|word| !matches!(word, Word::Literal(_))).collect();
             if wanted == Type::String {

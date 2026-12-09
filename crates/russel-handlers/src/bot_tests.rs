@@ -18,6 +18,7 @@ pub(crate) mod autoaccept;
 mod chat;
 mod commands;
 mod comparisons;
+mod counts;
 mod dialogs;
 mod empty;
 mod group_chat;

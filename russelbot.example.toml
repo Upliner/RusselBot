@@ -183,6 +183,14 @@ sit = "00000000-0000-0000-0000-000000000000"
 # # handler greet pause on sent:im $ev.to
 # # handler greet action im $ev.sender $params.message
 # # handler greet enable
+# # A counter: `handler count param n show` says how many instant
+# # messages avatars sent, and `handler count param n set 0` starts it
+# # again. `add` and `remove` count on an `int`, a `float` or an `amount`.
+# # handler count event im:avatar
+# # handler count param n type int
+# # handler count param n set 0
+# # handler count action handler this param n add 1
+# # handler count enable
 # # The rest: once the avatar is in place.
 # persist cur cfg
 # '''

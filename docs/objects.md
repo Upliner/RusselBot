@@ -150,7 +150,9 @@ Built:
   values", for `dialog answer` in an action: a `string` in the label's
   place and an `int` in the index's, and a written index read as digits.
 - "Lists" and "Lists the bot keeps" as they stand, `$nearby.avatars`
-  among the lists the bot keeps as "`$nearby`" says.
+  among the lists the bot keeps as "`$nearby`" says; `count()`, the
+  method of a list of values and of a variable that is a list or a set,
+  as "Order and text" says.
 - `lazy<T>` as "Lazy fields" describes it: the seven fields marked
   `lazy<T>` in the tables below, the methods `quick()`, `get()`,
   `must()` and `ready()` at the end of a field or in the middle of a
@@ -442,6 +444,16 @@ literal with a letter `lower()` would change, against a side that ends
 with `lower()`, is refused by `==`, `!=`, `contains`, `starts` and `ends`;
 a `$` value and a list are read as they are.
 
+Built by `add-counters-and-counts`: a list or a set of values has the
+method `count()`, which gives how many values it holds as an `int`, a
+value held twice by a list counted twice, and null for null. It follows
+a list of values of an event, lazy or not, and a variable that is a list
+or a set, and stands wherever an `int` may; nothing follows it. Like
+`lower()` it maps the value at hand and is no method of a lazy field.
+After any other type, a text among them, and before any other step, it
+is refused when the handler is checked. The lists the bot keeps take no
+`count()`.
+
 Built by `add-local-time`: a `time` has the step `zone(ZONE)`, which gives
 the moment as a `localtime` in the zone ZONE (see "Local time"). Like
 `lower()` it is no method of a lazy field: `events::is_method` does not
@@ -538,7 +550,8 @@ handler that depends on it as `$parent.params.NAME`, or a global, which
 every handler reads as `$globals.NAME`. An action may fill it with `add`,
 `remove`, `set` and `clear` (`add-variable-writes-and-parent`): an
 avatar, an object, a group or an experience it takes from an event is
-kept by its UUID.
+kept by its UUID. `count()` after it gives how many values it holds
+(`add-counters-and-counts`).
 
 Decided:
 
@@ -1096,18 +1109,19 @@ names.
 
 Not designed, and said so where it comes up: further lists of the bot's
 own. An action that writes a variable, with `this`, `parent` and
-`$parent.params.NAME`, is built (`add-variable-writes-and-parent`); a
-field after a variable, a `Location` and a `time` as the type of a
-variable, a counter, a count of a list, and variables that are saved
-wait. Casts wait for a
+`$parent.params.NAME`, is built (`add-variable-writes-and-parent`), and
+a counter and `count()` of a variable and of a list of values
+(`add-counters-and-counts`); a field after a variable, a `Location` and
+a `time` as the type of a variable, a counter for each avatar, and
+variables that are saved wait. Casts wait for a
 later change, and so do, for the lazy values, a longer or a configured
 time limit than the 5 seconds of every lookup, a lazy parameter, a list
 the bot keeps anywhere but on the right of `in` and `not in` and on the
 left of `is empty` and `is not empty`, the friends that are online as a
 list, and asking the grid for the avatar's groups again where the list
-did not come. A count of a list and the length of a text as values,
-`count()`, wait too: `View` has the counts of the lists the bot keeps,
-and the language has no lazy `int` yet. `is empty` on a variable is
+did not come. A count of the lists the bot keeps and the length of a
+text wait too: `View` has the counts of the lists the bot keeps, and the
+language has no lazy `int` yet. `is empty` on a variable is
 built (`replace-lists-with-variables`). A zone as a value, a `time` and a
 `localtime` written out and a moment as text wait too (see
 `docs/events.md`, "The time of day"). `docs/events.md` lists what is

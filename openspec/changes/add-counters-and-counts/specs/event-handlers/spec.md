@@ -36,7 +36,7 @@
 - **THEN** the command is answered with an error naming `n` and `handler greet param n set`
 
 #### Scenario: More taken than there is
-- **WHEN** `spend` for `money:received` has the commands `global budget remove $ev.amount` and `im $ev.sender thanks`, the global `budget` of the type `amount` is L$100, and the avatar is paid L$250
+- **WHEN** `spend` for `money:received` has the commands `global budget remove $ev.amount` and `im jane.doe thanks`, the global `budget` of the type `amount` is L$100, and the avatar is paid L$250
 - **THEN** the first command is refused, the action ends there with its line in the operator log, `budget` is still L$100, and no message is sent
 
 #### Scenario: Refused under try

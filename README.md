@@ -1212,7 +1212,7 @@ target/release/rslbot ctl rlv cmd @versionnum=5     # an RLV command, by hand
 | `rlv cmd COMMAND...` | Carry out RLV commands as if an object had sent them, and print what became of each. Restrictions given this way are held apart from every object's |
 | `autoreply message TEXT...`, `autoreply pause DURATION`, `autoreply refresh`, `on`, `off`, `status` | Answer instant messages by itself. See [Autoreplies](#autoreplies) |
 | `handler list`, `handler NAME ...` | Say what the bot does by itself when something happens: an event, a filter, a pause and an action. See [Event handlers](#event-handlers) |
-| `global`, `global NAME type TYPE`, `global NAME set VALUE...`, `global NAME add VALUE...`, `global NAME remove VALUE...`, `global NAME clear`, `show`, `delete` | Keep global variables, a value or a list or set of values, for every handler to read as `$globals.NAME`; an action may `set`, `add`, `remove` and `clear` them. See [Variables](#variables) |
+| `global`, `global NAME type TYPE`, `global NAME set VALUE...`, `global NAME add VALUE...`, `global NAME remove VALUE...`, `global NAME clear`, `show`, `delete` | Keep global variables, a value or a list or set of values, for every handler to read as `$globals.NAME`; `add` and `remove` count on a number; an action may `set`, `add`, `remove` and `clear` them. See [Variables](#variables) |
 | `xmpp enable CHANNEL...`, `xmpp disable CHANNEL...` | Switch channels of the [XMPP gateway](#xmpp-gateway) on or off: `control`, `local`, `dialogs`, `objects`, `groups`. See [Channels](#channels) |
 | `xmpp objects MODE` | Where the instant messages of objects go on the gateway: `local`, `channel` or `separate` |
 | `xmpp status` | Print whether the gateway is connected, each channel with its state and address, and the address of each group |
@@ -3343,10 +3343,10 @@ of the handler itself, `$globals.NAME` a global variable (see
 [Variables](#variables)), and `$parent.params.PARAM` a parameter of the
 handler a handler named `A:B` depends on, `A` (see [Dependent
 handlers](#dependent-handlers)); a global is always written out so, and a
-parameter and a global of one name are two variables. Nothing follows either but `lower()`, and one
-that is a list or a set stands on the right of `in` and `not in` and on
-the left of `in`, `contains` and `is empty`, and is no value for a
-command or a pause key. Any other word that starts with `$` and a letter
+parameter and a global of one name are two variables. Nothing follows either but `lower()` and
+`count()`, and one that is a list or a set stands on the right of `in`
+and `not in` and on the left of `in`, `contains` and `is empty`, and is
+no value for a command or a pause key; its `count()` is one. Any other word that starts with `$` and a letter
 is refused. `$friends`,
 `$groups` and `$nearby.avatars` are no values but lists the bot keeps:
 they stand on the right of `in` and `not in` and nowhere else, so
@@ -3359,6 +3359,12 @@ every letter in lower case: `$ev.text.lower()`,
 `$ev.sender.display_name.lower()`, `$params.word.lower()`,
 `$globals.word.lower()`. It stands
 wherever a value does, and nothing follows it.
+
+A list of values takes `count()`, which gives how many values it holds,
+as an `int`: `$ev.permissions.count()`, `$ev.buttons.count()`,
+`$params.seen.count()`, `$globals.guests.count()`,
+`$parent.params.seen.count()`. It stands wherever an `int` does, and
+nothing follows it. See [Counters and counts](#counters-and-counts).
 
 A value that is a `time` takes `zone(ZONE)`, which gives that moment as
 the calendar and the clock of the time zone ZONE show it: a `localtime`,
@@ -3462,9 +3468,9 @@ grid for the owner's name. `$ev.sender.owner.quick().name` takes the
 owner as it is and looks up its name. A method stands after a lazy field
 only: `enable` refuses `$ev.text.get()` and a field after `ready()`, and
 `filter add` refuses a name before `()` that is none of the four and
-`lower()`: `` `$ev.sender.display_name.fetch()`: `fetch()` is no method; the
-methods are `quick()`, `get()`, `must()` and `ready()` of a lazy field, and
-`lower()` of a text ``. `show` gives a path back as it was written.
+`lower()` and `count()`: `` `$ev.sender.display_name.fetch()`: `fetch()` is
+no method; the methods are `quick()`, `get()`, `must()` and `ready()` of a
+lazy field, `lower()` of a text, and `count()` of a list or a set ``. `show` gives a path back as it was written.
 
 This handler greets an avatar by its display name, waiting for the name
 where the bot has not looked the avatar up:
@@ -4376,8 +4382,8 @@ global trusted delete
 |---|---|
 | `type TYPE` | Makes the variable, of the type `TYPE`, with no value; on one there is, changes the type while it holds nothing |
 | `set VALUE...` | Gives it a value: the words joined with single spaces and read as its type; for a list or a set, the words as its elements, in place of those it held |
-| `add VALUE...` | Adds the values to a list or a set, in the order given; a set drops one it holds. Says how many were added and how many it holds |
-| `remove VALUE...` | Takes out of a list or a set every element written as one of the values, and says how many. A value it does not hold is no error |
+| `add VALUE...` | Adds the values to a list or a set, in the order given; a set drops one it holds. Says how many were added and how many it holds. On a number, adds one value to it: see below |
+| `remove VALUE...` | Takes out of a list or a set every element written as one of the values, and says how many. A value it does not hold is no error. On a number, takes one value away from it |
 | `clear` | Takes out every element of a list or a set, and keeps it and its type |
 | `show` | Prints its name, type and value, or the number of elements and then the elements, one on a line; separated by tabs |
 | `delete` | Removes it |
@@ -4444,6 +4450,44 @@ start.
   [startup script](#startup-script) makes, where `global` and `handler`
   commands are setting commands and run before the first login.
 
+**A number is counted with `add` and `remove`.** On a variable of the
+type `int`, `float` or `amount`, `add` adds one value of that type to
+what it holds and `remove` takes one away, and the answer gives the new
+value, as that of `set` does:
+
+```
+global seen type int
+global seen set 4
+global seen add 1
+global tips type amount
+global tips set 100
+global tips add 250
+```
+
+`global seen add 1` answers `global seen = 5`, and `global tips add 250`
+`global tips = 350`.
+
+* The step is one value of the variable's type, read as `set` reads it:
+  `add 0.5` on an `int` and `add -5` on an `amount` are refused, as `set`
+  refuses them, and so is `add 1 2`: `` the global `seen` is an `int`,
+  which is counted on by one value, not 2 ``. An `int` takes a minus, so
+  `add -1` is `remove 1`; an `amount` has none, and only `remove` lowers
+  it.
+* A number that was never set is not counted on: `` the global `seen` has
+  no value to count on: `global seen set VALUE` gives it one ``.
+* A result the type cannot hold is refused, and the value stays as it
+  was: an `amount` below nothing or above the largest sum, an `int` past
+  the largest or the smallest whole number of 64 bits, a `float` that is
+  no finite number. With L$350 in `tips`, `global tips remove 400` is
+  answered `` the global `tips` is an `amount`, which cannot hold 350 -
+  400: it is still 350 ``. Nothing is cut off at nothing, so that a
+  budget does not hide that more was taken than there was.
+* `clear` is for a list and a set, and on a number it is refused, naming
+  `set` and `delete`. On a variable that is neither a list, a set nor a
+  number, `add` and `remove` are refused too, saying what they are for.
+* A counter is an `int`. A `float` is a number of 32 bits, and one
+  counted many times drifts.
+
 #### An action that writes
 
 An action may change a variable with four of the forms above, the same
@@ -4501,6 +4545,77 @@ $ev.permissions` adds every value of a list.
   comes (see [Pauses](#pauses)).
 * A variable an enabled handler writes is in use, as one it reads is:
   see [Variables](#variables).
+
+#### Counters and counts
+
+An action counts on a number with `add` and `remove` as you do (see
+[Variables](#variables)), by one value: a number written out, or a `$`
+value of the variable's type. This handler answers the first three
+messages and no more:
+
+```
+handler greet event im:avatar
+handler greet param n type int
+handler greet param n set 0
+handler greet filter add $params.n < 3
+handler greet action "
+  im $ev.sender hello
+  handler this param n add 1
+"
+handler greet enable
+```
+
+`handler greet param n show` says how many it answered, and `handler
+greet param n set 0` starts it again. `global tips add $ev.amount` in a
+handler for `money:received` adds up what was paid, where `tips` is an
+`amount`.
+
+`count()` gives how many values a list or a set holds, a value held
+twice by a list counted twice, as an `int`. This one greets every avatar
+once, until twenty have written:
+
+```
+handler greet event im:avatar
+handler greet param seen type set<Avatar>
+handler greet filter add $ev.sender not in $params.seen
+handler greet filter add $params.seen.count() < 20
+handler greet action "
+  im $ev.sender hello
+  handler this param seen add $ev.sender
+"
+handler greet enable
+```
+
+A count stands wherever an `int` does: on either side of a test,
+`$params.room > $globals.guests.count()`; as a pause key; and as a value
+an action writes, `handler this param n set $globals.guests.count()`. A
+list that holds nothing counts `0`, and a list an event may lack, such
+as `$ev.permissions` of a teleport offer, has no count: a test on it
+does not hold.
+
+* `enable` checks a count as it checks the rest. The step has the
+  variable's type: `global paid add $ev.amount` is refused on an `int`,
+  since an `amount` is no `int`. A number an action counts on has to have
+  a value, as one a handler reads does; one it only sets needs none, and
+  `count()` asks a list for no value.
+* A step that cannot be taken refuses the command as the operator's is
+  refused, and the value stays: without `try` the action ends there, with
+  the line of the command in the log; with `try` it goes on.
+* A filter is read when an event arrives, as for a set an action fills.
+  Two messages that arrive before the first is counted both pass
+  `$params.n < 3`, and a fourth may be answered; `handler greet pause
+  period 10s` keeps it to three, since a firing looks at its pause when
+  its turn comes (see [Pauses](#pauses)).
+* `count()` counts a list of values and nothing else: `enable` refuses
+  it after a text, a number and a record with `` test 1 of `greet`:
+  `$ev.text.count()`: `count()` gives how many values a list holds, and
+  is for a list and a set: `text` is a `string` ``. The lists the bot
+  keeps, `$friends`, `$groups` and `$nearby.avatars`, have no count:
+  `$friends.count()` is refused as every method of such a list but
+  `quick()`, `get()`, `must()` and `ready()` is. `$friends is empty`
+  asks whether there is anyone.
+* Nothing follows `count()`, and a count is no text: `im $ev.sender
+  $params.seen.count()` is refused, as any number in a message is.
 
 #### Pauses
 
@@ -4640,8 +4755,8 @@ An action may use:
 | `say WORD...`, `shout WORD...`, `whisper WORD...` | One line of local chat: words and `string` values, joined with single spaces, said as the command of that name says it. The first word of `say`, when it is written out, is read as [the chat bar reads it](#talking): `say /5 open` speaks on channel 5. See [Local chat](#local-chat) |
 | `group chat GROUP MESSAGE...` | One line in a group's chat. The group is a value of the type `Group`, such as `$ev.group`, or written out as for `rslbot ctl group chat`. The message is words and `string` values, joined with single spaces. `group invite` is the one other form of `group` for an action. See [Group chat](#group-chat) |
 | `handler NAME pause start KEY...`, `handler NAME pause reset` | On the handler itself, the one it depends on, and those that depend on that one; `NAME` may be `this` or `parent`, see [Dependent handlers](#dependent-handlers) |
-| `handler NAME param PARAM set VALUE...`, `add VALUE...`, `remove VALUE...`, `clear` | Changes a parameter of a handler of the same family, `NAME` as for `pause`. See [An action that writes](#an-action-that-writes) |
-| `global NAME set VALUE...`, `add VALUE...`, `remove VALUE...`, `clear` | Changes a global. See [An action that writes](#an-action-that-writes) |
+| `handler NAME param PARAM set VALUE...`, `add VALUE...`, `remove VALUE...`, `clear` | Changes a parameter of a handler of the same family, `NAME` as for `pause`; `add` and `remove` count on a number. See [An action that writes](#an-action-that-writes) and [Counters and counts](#counters-and-counts) |
+| `global NAME set VALUE...`, `add VALUE...`, `remove VALUE...`, `clear` | Changes a global; `add` and `remove` count on a number. See [An action that writes](#an-action-that-writes) and [Counters and counts](#counters-and-counts) |
 | `accept $ev`, `decline $ev` | In a handler for a `request` event: accepts or declines the request the event tells of. See [Requests](#requests) |
 | `pay AMOUNT avatar AVATAR [-d DESCRIPTION...]`, `pay AMOUNT object OBJECT` | Pays as `rslbot ctl pay` does, when `payments.perms` lists `handler`. See [Pay in an action](#pay-in-an-action) |
 | `dialog answer $ev LABEL [INDEX]`, `dialog ignore $ev` | In a handler for a `dialog` event: answers or ignores the dialog the event tells of. See [Dialogs](#dialogs) |

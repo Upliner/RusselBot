@@ -310,10 +310,7 @@ fn the_variable_has_to_exist_and_be_of_its_kind() {
         ],
         "note",
     );
-    assert!(
-        reason.contains("`clear` is for those") && reason.contains("neither a list nor a set"),
-        "{reason}"
-    );
+    assert!(reason.contains("`clear` is for a list and a set"), "{reason}");
     assert!(reason.contains("`handler note param last set"), "{reason}");
     // The handler written has to exist when it is enabled.
     let reason = refused(
@@ -915,4 +912,404 @@ fn written_by_an_action_while_it_is_read() {
     rig.fire(&janes("third"));
     rig.fire(&johns("tell"));
     assert_eq!(rig.sent(), [pair("tell", "first"), pair("tell", "second"), pair("tell", "third")]);
+}
+
+// -------------------------------------------------------------- counting
+
+/// The handler `greet` of "The first three": for `im:avatar`, with the
+/// `int` `n` at `0`, which it reads and counts up; enabled.
+fn the_first_three() -> Rig {
+    let mut rig = Rig::new();
+    rig.set(&[
+        "greet event im:avatar",
+        "greet param n type int",
+        "greet param n set 0",
+        "greet filter add $params.n < 3",
+        "greet action \"\nim $ev.sender hello\nhandler this param n add 1\n\"",
+        "greet enable",
+    ]);
+    rig
+}
+
+/// The value of the parameter `param` of `handler`, as `show` gives it.
+fn value_of(rig: &mut Rig, handler: &str, param: &str) -> String {
+    let shown = rig.ok(&format!("{handler} param {param} show"));
+    shown.rsplit('\t').next().unwrap().to_string()
+}
+
+/// The value of a global, as `show` gives it.
+fn global_value(rig: &mut Rig, name: &str) -> String {
+    let shown = rig.global_ok(&format!("{name} show"));
+    shown.rsplit('\t').next().unwrap().to_string()
+}
+
+#[test]
+fn a_count_that_does_not_fit_is_refused_by_enable() {
+    // Scenario "A value of another type" of "Counting in an action".
+    let reason = refused(
+        &[
+            "global paid type int",
+            "global paid set 0",
+            "tips event money:received",
+            "tips action global paid add $ev.amount",
+        ],
+        "tips",
+    );
+    assert!(reason.contains("`amount`") && reason.contains("`int`"), "{reason}");
+    assert!(reason.contains("`global paid add $ev.amount`"), "{reason}");
+    // Scenario "A word that is no number".
+    let counter = |action: &str| {
+        refused(
+            &[
+                "greet event im:avatar",
+                "greet param n type int",
+                "greet param n set 0",
+                &format!("greet action {action}"),
+            ],
+            "greet",
+        )
+    };
+    let reason = counter("handler this param n add many");
+    assert!(reason.contains("`many`") && reason.contains("`int`"), "{reason}");
+    assert!(reason.contains("`handler this param n add many`"), "{reason}");
+    // Scenario "Two steps in one command".
+    let reason = counter("handler this param n add 1 $ev.text");
+    assert!(reason.contains("is an `int`, which is counted on by one value"), "{reason}");
+    assert!(reason.contains("`handler this param n add 1 $ev.text`"), "{reason}");
+    let reason = counter("handler this param n remove 1 2");
+    assert!(reason.contains("counted on by one value, not 2"), "{reason}");
+    // A step of another type, written or a value.
+    let reason = counter("handler this param n add 0.5");
+    assert!(reason.contains("`0.5`") && reason.contains("`int`"), "{reason}");
+    let reason = counter("handler this param n remove $ev.text");
+    assert!(reason.contains("`$ev.text` is a `string`") && reason.contains("`int`"), "{reason}");
+    // A step that is a list.
+    let reason = refused(
+        &[
+            "greet event im:avatar",
+            "greet param n type int",
+            "greet param n set 0",
+            "greet param seen type set<Avatar>",
+            "greet action handler this param n add $params.seen",
+        ],
+        "greet",
+    );
+    assert!(reason.contains("`set<Avatar>`") && reason.contains("`int`"), "{reason}");
+    assert!(reason.contains("`handler this param n add $params.seen`"), "{reason}");
+    let reason = refused(
+        &[
+            "global n type int",
+            "global n set 0",
+            "scripts event request:script",
+            "scripts action global n add $ev.permissions",
+        ],
+        "scripts",
+    );
+    assert!(reason.contains("`$ev.permissions`") && reason.contains("`int`"), "{reason}");
+}
+
+#[test]
+fn a_counter_that_was_never_set_is_refused_by_enable() {
+    // Scenarios "A counter that was never set" of "Counting in an action"
+    // and "A number that is counted on" of "Enabling a handler".
+    let lines = [
+        "greet event im:avatar",
+        "greet param n type int",
+        "greet action handler this param n add 1",
+    ];
+    let reason = refused(&lines, "greet");
+    assert!(reason.contains("`n`") && reason.contains("`handler greet param n set"), "{reason}");
+    assert!(reason.contains("`handler this param n add 1`"), "{reason}");
+    let mut lines = lines.to_vec();
+    lines.push("greet param n set 0");
+    assert_eq!(enabling(&lines, "greet"), Ok("handler greet: enabled".to_string()));
+    // A global, and `remove`, likewise.
+    let reason = refused(
+        &[
+            "global budget type amount",
+            "spend event money:received",
+            "spend action global budget remove $ev.amount",
+        ],
+        "spend",
+    );
+    assert!(reason.contains("`budget`") && reason.contains("`global budget set"), "{reason}");
+    // Scenario "A number that is only set": a number set is asked for no
+    // value.
+    let answer = enabling(
+        &[
+            "greet event im:avatar",
+            "greet param n type int",
+            "greet action handler this param n set 3",
+        ],
+        "greet",
+    );
+    assert_eq!(answer, Ok("handler greet: enabled".to_string()));
+}
+
+#[test]
+fn a_number_takes_add_and_remove_and_not_clear() {
+    // Scenario "A value added to a number" of "The values an action
+    // writes".
+    let answer = enabling(
+        &[
+            "global tips type amount",
+            "global tips set 0",
+            "tips event money:received",
+            "tips action global tips add $ev.amount",
+        ],
+        "tips",
+    );
+    assert_eq!(answer, Ok("handler tips: enabled".to_string()));
+    // `add` and `remove` on a `float` and an `amount`, by a value of the
+    // type and a word written out.
+    for (ty, value, action) in [
+        ("float", "1.5", "global v add $me.state.position.x"),
+        ("float", "1.5", "global v remove 0.25"),
+        ("amount", "100", "global v remove $ev.amount"),
+        ("amount", "100", "global v add 250"),
+    ] {
+        let answer = enabling(
+            &[
+                &format!("global v type {ty}"),
+                &format!("global v set {value}"),
+                "tips event money:received",
+                &format!("tips action {action}"),
+            ],
+            "tips",
+        );
+        assert_eq!(answer, Ok("handler tips: enabled".to_string()), "{action}");
+    }
+    let reason = refused(
+        &[
+            "global v type amount",
+            "global v set 100",
+            "tips event money:received",
+            "tips action global v add 1.5",
+        ],
+        "tips",
+    );
+    assert!(reason.contains("`1.5`") && reason.contains("`amount`"), "{reason}");
+    let reason = refused(
+        &[
+            "global v type float",
+            "global v set 1",
+            "tips event money:received",
+            "tips action global v add $ev.amount",
+        ],
+        "tips",
+    );
+    assert!(reason.contains("`amount`") && reason.contains("`float`"), "{reason}");
+    // Scenario "A number cleared".
+    let reason = refused(
+        &[
+            "greet event im:avatar",
+            "greet param n type int",
+            "greet param n set 5",
+            "greet action handler this param n clear",
+        ],
+        "greet",
+    );
+    assert!(reason.contains("`clear` is for a list and a set"), "{reason}");
+    assert!(reason.contains("`handler greet param n set"), "{reason}");
+    assert!(reason.contains("`handler this param n clear`"), "{reason}");
+}
+
+#[test]
+fn the_first_three_are_answered() {
+    // Scenario "The first three".
+    let mut rig = the_first_three();
+    for _ in 0..4 {
+        rig.fire(&janes("hi"));
+        rig.later(MINUTE);
+    }
+    assert_eq!(rig.sent(), [pair("greet", "hello"), pair("greet", "hello"), pair("greet", "hello")]);
+    assert_eq!(value_of(&mut rig, "greet", "n"), "3");
+}
+
+#[test]
+fn what_was_paid_is_added_up() {
+    // Scenario "What was paid".
+    let mut rig = Rig::new();
+    rig.global_ok("tips type amount");
+    rig.global_ok("tips set 0");
+    rig.set(&["tips event money:received", "tips action global tips add $ev.amount", "tips enable"]);
+    rig.fire(&money_of(&paid_by_jane(100)));
+    rig.later(MINUTE);
+    rig.fire(&money_of(&paid_by_jane(250)));
+    assert_eq!(global_value(&mut rig, "tips"), "350");
+}
+
+#[test]
+fn counted_down_to_nothing() {
+    // Scenario "Counted down to nothing".
+    let mut rig = Rig::new();
+    rig.set(&[
+        "gift event im:avatar",
+        "gift param left type int",
+        "gift param left set 2",
+        "gift filter add $params.left > 0",
+        "gift action \"\nim $ev.sender \\\"here you are\\\"\nhandler this param left remove 1\n\"",
+        "gift enable",
+    ]);
+    for _ in 0..3 {
+        rig.fire(&janes("hi"));
+        rig.later(MINUTE);
+    }
+    assert_eq!(rig.sent(), [pair("gift", "here you are"), pair("gift", "here you are")]);
+    assert_eq!(value_of(&mut rig, "gift", "left"), "0");
+}
+
+#[test]
+fn counted_for_the_handler_depended_on() {
+    // Scenario "Counted for the handler depended on".
+    let mut rig = Rig::new();
+    rig.set(&[
+        "greet event im:avatar",
+        "greet param n type int",
+        "greet param n set 1",
+        "greet action im $ev.sender hello",
+        "greet enable",
+        "greet:seen event sent:im",
+        "greet:seen action handler parent param n add 1",
+        "greet:seen enable",
+    ]);
+    rig.fire(&sent_to_jane("one moment", false, SentBy::Operator));
+    assert_eq!(value_of(&mut rig, "greet", "n"), "2");
+}
+
+/// The handler `spend` of "More taken than there is", whose first
+/// command is `first`, with the global `budget` at L$100; enabled.
+fn spending(first: &str) -> Rig {
+    let mut rig = Rig::new();
+    rig.global_ok("budget type amount");
+    rig.global_ok("budget set 100");
+    rig.set(&[
+        "spend event money:received",
+        &format!("spend action \"\n{first}\nim jane.doe thanks\n\""),
+        "spend enable",
+    ]);
+    rig.log();
+    rig
+}
+
+#[test]
+fn more_taken_than_there_is_ends_the_action() {
+    // Scenario "More taken than there is".
+    let mut rig = spending("global budget remove $ev.amount");
+    rig.fire(&money_of(&paid_by_jane(250)));
+    assert_eq!(global_value(&mut rig, "budget"), "100");
+    assert_eq!(rig.count(), 0);
+    let log = rig.log();
+    assert!(
+        log.iter()
+            .any(|line| line.starts_with("handler spend: global budget remove $ev.amount refused: ")
+                && line.contains("`budget`")
+                && line.contains("`amount`")),
+        "{log:?}"
+    );
+    // Scenario "Refused under try".
+    let mut rig = spending("try global budget remove $ev.amount");
+    rig.fire(&money_of(&paid_by_jane(250)));
+    assert_eq!(global_value(&mut rig, "budget"), "100");
+    assert_eq!(rig.sent(), [pair("spend", "thanks")]);
+    let log = rig.log();
+    assert!(
+        log.iter()
+            .any(|line| line.starts_with("handler spend: try global budget remove $ev.amount refused: ")),
+        "{log:?}"
+    );
+    // What there is is taken.
+    let mut rig = spending("global budget remove $ev.amount");
+    rig.fire(&money_of(&paid_by_jane(100)));
+    assert_eq!(global_value(&mut rig, "budget"), "0");
+    assert_eq!(rig.sent(), [pair("spend", "thanks")]);
+}
+
+#[test]
+fn a_step_read_from_a_variable_counts_by_its_value() {
+    let mut rig = Rig::new();
+    rig.set(&[
+        "greet event im:avatar",
+        "greet param n type int",
+        "greet param n set 1",
+        "greet param step type int",
+        "greet param step set 5",
+        "greet action handler this param n add $params.step",
+        "greet enable",
+    ]);
+    rig.fire(&janes("hi"));
+    assert_eq!(value_of(&mut rig, "greet", "n"), "6");
+    rig.ok("greet param step set -10");
+    rig.fire(&janes("hi"));
+    assert_eq!(value_of(&mut rig, "greet", "n"), "-4");
+}
+
+#[test]
+fn two_handlers_counting_one_global_lose_no_step() {
+    let mut rig = Rig::new();
+    rig.global_ok("seen type int");
+    rig.global_ok("seen set 4");
+    rig.set(&[
+        "one event im:avatar",
+        "one action global seen add 1",
+        "one enable",
+        "two event im:avatar",
+        "two action global seen add 1",
+        "two enable",
+    ]);
+    rig.fire(&janes("hi"));
+    assert_eq!(global_value(&mut rig, "seen"), "6");
+}
+
+#[test]
+fn a_number_an_action_counts_on_is_in_use() {
+    // A number counted on always has a value: a `type` that changes it is
+    // refused by that value, as for any variable with one, and the
+    // `delete` it names by the handler.
+    // `greet` reads `n` in its test as well as counting on it.
+    let mut rig = the_first_three();
+    let reason = rig.err("greet param n type float");
+    assert!(reason.contains("`handler greet param n delete`"), "{reason}");
+    let reason = rig.err("greet param n delete");
+    assert!(
+        reason.contains("the enabled handler `greet` reads the parameter `n` of `greet`") && reason.contains("`handler greet disable`"),
+        "{reason}"
+    );
+    rig.global_ok("seen type int");
+    rig.global_ok("seen set 0");
+    rig.set(&["count event im:avatar", "count action global seen remove 1", "count enable"]);
+    let reason = rig.global_err("seen type amount");
+    assert!(reason.contains("`global seen delete`"), "{reason}");
+    let reason = rig.global_err("seen delete");
+    assert!(
+        reason.contains("the enabled handler `count` writes the global `seen`") && reason.contains("`handler count disable`"),
+        "{reason}"
+    );
+    // The operator's other forms are carried out.
+    rig.global_ok("seen add 2");
+    rig.global_ok("seen set 0");
+    rig.ok("count disable");
+    rig.global_ok("seen delete");
+}
+
+#[test]
+fn two_messages_before_the_first_is_counted() {
+    // A filter is read when an event arrives: two messages that arrive
+    // together both pass `$params.n < 3` with `n` at 2, and a pause keeps
+    // it to three.
+    let together = |rig: &mut Rig| {
+        rig.handlers.fire(&janes("hi"), &rig.sight, rig.now);
+        rig.handlers.fire(&johns("hi"), &rig.sight, rig.now);
+        rig.carry_out();
+    };
+    let mut rig = the_first_three();
+    rig.ok("greet param n set 2");
+    together(&mut rig);
+    assert_eq!(rig.count(), 2);
+    assert_eq!(value_of(&mut rig, "greet", "n"), "4");
+    let mut rig = the_first_three();
+    rig.set(&["greet disable", "greet pause period 10s", "greet enable", "greet param n set 2"]);
+    together(&mut rig);
+    assert_eq!(rig.count(), 1);
+    assert_eq!(value_of(&mut rig, "greet", "n"), "3");
 }

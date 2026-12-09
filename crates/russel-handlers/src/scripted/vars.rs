@@ -11,6 +11,7 @@
 use super::counted;
 use russel_core::control::VarForm;
 use russel_core::events::{self, Type, Value};
+use russel_core::payments::MAX_AMOUNT;
 
 /// The longest name of a variable.
 const MAX_NAME: usize = 32;
@@ -292,20 +293,68 @@ pub(super) enum Change {
 }
 
 /// The error for `add`, `remove` or `clear` (`form`) on the variable
-/// `name` of `place`, of the type `ty`, which is neither a list nor a
+/// `name` of `place`, of the type `ty`, which does not take it: `add` and
+/// `remove` are for a list, a set and a number, `clear` for a list and a
 /// set.
-pub(super) fn neither_list_nor_set(place: Place, name: &str, ty: Type, form: &str) -> String {
+pub(super) fn not_taken(place: Place, name: &str, ty: Type, form: &str) -> String {
     let at = format!("{} {name}", place.prefix());
     let also = match form {
         "add" => String::new(),
         _ => format!(", and `{at} delete` removes it"),
     };
+    let what = match form {
+        "clear" => "a list and a set",
+        _ => "a list, a set and a number",
+    };
     format!(
-        "{} is {}, which is neither a list nor a set, and `{form}` is for those: `{at} set VALUE...` gives it a \
-         value{also}",
+        "{} is {}, and `{form}` is for {what}: `{at} set VALUE...` gives it a value{also}",
         place.named(name),
         super::a_type(ty)
     )
+}
+
+/// The error for a count on the number `name` of `place`, of the type
+/// `ty`, with `given` values where one is asked for.
+pub(super) fn one_step(place: Place, name: &str, ty: Type, given: usize) -> String {
+    format!(
+        "{} is {}, which is counted on by one value, not {given}",
+        place.named(name),
+        super::a_type(ty)
+    )
+}
+
+/// The error for a count on the number `name` of `place`, which has no
+/// value to count on.
+pub(super) fn nothing_to_count(place: Place, name: &str) -> String {
+    format!(
+        "{} has no value to count on: `{} {name} set VALUE` gives it one",
+        place.named(name),
+        place.prefix()
+    )
+}
+
+/// `now` with `step` added, or taken away where `add` is false; `None`
+/// where the result is one the type does not hold: an `int` past the
+/// largest or the smallest whole number of 64 bits, an `amount` below
+/// nothing or above the largest sum, a `float` that is no finite number.
+fn count(now: &Value, step: &Value, add: bool) -> Option<Value> {
+    match (now, step) {
+        (Value::Int(now), Value::Int(step)) => match add {
+            true => now.checked_add(*step),
+            false => now.checked_sub(*step),
+        }
+        .map(Value::Int),
+        (Value::Amount(now), Value::Amount(step)) => match add {
+            true => now.checked_add(*step),
+            false => now.checked_sub(*step),
+        }
+        .filter(|sum| *sum <= MAX_AMOUNT)
+        .map(Value::Amount),
+        (Value::Float(now), Value::Float(step)) => Some(if add { now + step } else { now - step })
+            .filter(|number| number.is_finite())
+            .map(Value::Float),
+        _ => None,
+    }
 }
 
 /// The variables of one place, in the order they were made.
@@ -449,10 +498,12 @@ impl Vars {
         let var = self.get(name).ok_or_else(|| place.none(name))?;
         let ty = var.ty;
         // Every value is read before any is kept: a list's values one by
-        // one as its element, any other variable's words joined.
+        // one as its element, a number's step as its type, any other
+        // variable's words joined.
         let each = |words: &[String], form: &str| match ty.element() {
             Some(element) => words.iter().map(|word| Kept::read(element, word)).collect(),
-            None => Err(neither_list_nor_set(place, name, ty, form)),
+            None if ty.counts() => words.iter().map(|word| Kept::read(ty, word)).collect(),
+            None => Err(not_taken(place, name, ty, form)),
         };
         match form {
             VarForm::Type(_) => unreachable!("carried out above"),
@@ -502,10 +553,29 @@ impl Vars {
             Change::Remove(_) => "remove",
             Change::Clear => "clear",
         };
-        if !var.many() && form != "set" {
-            return Err(neither_list_nor_set(place, name, var.ty, form));
+        let counts = var.ty.counts() && matches!(form, "add" | "remove");
+        if !var.many() && !counts && form != "set" {
+            return Err(not_taken(place, name, var.ty, form));
         }
         match change {
+            Change::Add(kept) | Change::Remove(kept) if counts => {
+                let [Kept { value: step, .. }] = <[Kept; 1]>::try_from(kept).map_err(|kept| one_step(place, name, var.ty, kept.len()))?;
+                let now = var.value.as_ref().ok_or_else(|| nothing_to_count(place, name))?;
+                let sign = if form == "add" { "+" } else { "-" };
+                let result = count(now, &step, form == "add").ok_or_else(|| {
+                    format!(
+                        "{} is {}, which cannot hold {} {sign} {}: it is still {}",
+                        place.named(name),
+                        super::a_type(var.ty),
+                        now.show(),
+                        step.show(),
+                        now.show()
+                    )
+                })?;
+                var.value = Some(result);
+                let shown = var.value_words().unwrap_or_default();
+                Ok(format!("{at} = {shown}"))
+            }
             Change::Set(kept) if var.many() => {
                 var.values_mut().clear();
                 var.written.clear();
@@ -957,6 +1027,164 @@ mod tests {
                 error.contains("`global greeting set") && error.contains("`global greeting delete`"),
                 "{form}: {error}"
             );
+        }
+    }
+
+    // ------------------------------------------------ counting a number
+
+    /// The answers of `lines` on both places, after which the variable
+    /// `v` is shown: the answer of the last line but one, which is an
+    /// error, and what `show` gives.
+    fn refused_and_shown(lines: &[&str]) -> (String, String) {
+        let mut lines = lines.to_vec();
+        lines.push("v show");
+        let mut answers = both(&lines);
+        let shown = answers.pop().unwrap().unwrap();
+        (answers.pop().unwrap().unwrap_err(), shown)
+    }
+
+    #[test]
+    fn add_and_remove_count_on_a_number() {
+        // Scenarios "Counted up", "Below nothing", "A step written with a
+        // minus", "A sum of money" and "A number with a fraction".
+        assert_eq!(
+            ok(&["seen type int", "seen set 4", "seen add 1", "seen show"])[2..],
+            ["global seen = 5", "seen\tint\t5"]
+        );
+        assert_eq!(last(&["seen type int", "seen set 3", "seen remove 10"]), "global seen = -7");
+        assert_eq!(last(&["seen type int", "seen set 3", "seen add -1"]), "global seen = 2");
+        assert_eq!(last(&["seen type int", "seen set 3", "seen remove -2"]), "global seen = 5");
+        assert_eq!(last(&["tips type amount", "tips set 100", "tips add 250"]), "global tips = 350");
+        assert_eq!(
+            last(&["level type float", "level set 1.5", "level add 0.25"]),
+            "global level = 1.75"
+        );
+        assert_eq!(
+            last(&["level type float", "level set 1.5", "level remove 2"]),
+            "global level = -0.5"
+        );
+        // Scenario "Counted down", said as the parameters of `greet`.
+        let mut vars = Vars::default();
+        for line in ["left type int", "left set 3"] {
+            run(&mut vars, Place::Params("greet"), line).unwrap();
+        }
+        assert_eq!(
+            run(&mut vars, Place::Params("greet"), "left remove 2").unwrap(),
+            "handler greet param left = 1"
+        );
+    }
+
+    #[test]
+    fn a_number_is_counted_by_one_value_of_its_type() {
+        // Scenario "Never set".
+        let (error, shown) = refused_and_shown(&["v type int", "v add 1"]);
+        assert!(error.contains("`global v set"), "{error}");
+        assert_eq!(shown, "v\tint\t(no value)");
+        let (error, _) = refused_and_shown(&["v type amount", "v remove 1"]);
+        assert!(error.contains("`global v set"), "{error}");
+        // Scenario "Two steps at once".
+        let (error, shown) = refused_and_shown(&["v type int", "v set 4", "v add 1 2"]);
+        assert!(error.contains("is an `int`, which is counted on by one value"), "{error}");
+        assert_eq!(shown, "v\tint\t4");
+        // Scenarios "A step that is no number" and "A step of another
+        // type".
+        for step in ["one", "0.5"] {
+            let (error, shown) = refused_and_shown(&["v type int", "v set 4", &format!("v add {step}")]);
+            assert!(error.contains(&format!("`{step}`")) && error.contains("`int`"), "{error}");
+            assert_eq!(shown, "v\tint\t4");
+        }
+        let (error, _) = refused_and_shown(&["v type float", "v set 4", "v remove 1e3"]);
+        assert!(error.contains("`1e3`") && error.contains("`float`"), "{error}");
+    }
+
+    #[test]
+    fn a_result_the_type_cannot_hold_is_refused() {
+        // Scenarios "More than there is" and "Down to nothing".
+        let (error, shown) = refused_and_shown(&["v type amount", "v set 100", "v remove 250"]);
+        assert!(error.contains("`v`") && error.contains("`amount`"), "{error}");
+        assert_eq!(shown, "v\tamount\t100");
+        assert_eq!(last(&["tips type amount", "tips set 100", "tips remove 100"]), "global tips = 0");
+        // Scenario "Past the largest whole number", and the smallest.
+        let (error, shown) = refused_and_shown(&["v type int", &format!("v set {}", i64::MAX), "v add 1"]);
+        assert!(error.contains("`v`") && error.contains("`int`"), "{error}");
+        assert_eq!(shown, format!("v\tint\t{}", i64::MAX));
+        let (error, shown) = refused_and_shown(&["v type int", &format!("v set {}", i64::MIN), "v remove 1"]);
+        assert!(error.contains("`v`") && error.contains("`int`"), "{error}");
+        assert_eq!(shown, format!("v\tint\t{}", i64::MIN));
+        // The largest amount, and a float whose sum is no finite number.
+        let (error, shown) = refused_and_shown(&["v type amount", &format!("v set {MAX_AMOUNT}"), "v add 1"]);
+        assert!(error.contains("`v`") && error.contains("`amount`"), "{error}");
+        assert_eq!(shown, format!("v\tamount\t{MAX_AMOUNT}"));
+        let largest = "340282350000000000000000000000000000000";
+        let (error, shown) = refused_and_shown(&["v type float", &format!("v set {largest}"), &format!("v add {largest}")]);
+        assert!(error.contains("`v`") && error.contains("`float`"), "{error}");
+        assert_eq!(shown, format!("v\tfloat\t{}", f32::MAX));
+        // Scenario "A negative amount as a step", refused as `set -5` is.
+        let (error, shown) = refused_and_shown(&["v type amount", "v set 100", "v add -5"]);
+        assert!(error.contains("`-5`") && error.contains("`amount`"), "{error}");
+        assert_eq!(shown, "v\tamount\t100");
+        let set = last_err(&["v type amount", "v set -5"]);
+        assert_eq!(error, set);
+    }
+
+    #[test]
+    fn a_form_a_variable_does_not_take_says_what_it_is_for() {
+        // Scenario "Added to a truth value" of "Adding values".
+        let (error, shown) = refused_and_shown(&["v type bool", "v set true", "v add true"]);
+        assert!(error.contains("`global v set"), "{error}");
+        assert!(error.contains("`add` is for a list, a set and a number"), "{error}");
+        assert_eq!(shown, "v\tbool\ttrue");
+        // Scenario "A number cleared" of "Removing values and clearing".
+        let (error, shown) = refused_and_shown(&["v type int", "v set 5", "v clear"]);
+        assert!(error.contains("`global v set") && error.contains("`global v delete`"), "{error}");
+        assert!(error.contains("`clear` is for a list and a set"), "{error}");
+        assert_eq!(shown, "v\tint\t5");
+        // Scenario "Taken out of a text".
+        let (error, shown) = refused_and_shown(&["v type string", "v set Hello", "v remove Hello"]);
+        assert!(error.contains("`global v set"), "{error}");
+        assert!(error.contains("`remove` is for a list, a set and a number"), "{error}");
+        assert_eq!(shown, "v\tstring\tHello");
+        // Neither counts on an `Avatar`, a `duration` or a `Vector`.
+        for (ty, value) in [("Avatar", "jane.doe"), ("duration", "1h"), ("Vector", "1 2 3")] {
+            for form in ["add", "remove"] {
+                let (error, _) = refused_and_shown(&[&format!("v type {ty}"), &format!("v set {value}"), &format!("v {form} {value}")]);
+                assert!(
+                    error.contains(&format!("`{form}` is for a list, a set and a number")),
+                    "{ty} {form}: {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn values_already_read_count_as_the_words_do() {
+        let cases: [(&str, &[&str]); 3] = [
+            ("int", &["add 1", "set 4", "add 1", "remove 10", "add -1", "clear", "add 1 2"]),
+            ("amount", &["set 100", "add 250", "remove 400", "remove 350"]),
+            ("float", &["set 1.5", "add 0.25", "remove 2"]),
+        ];
+        for (ty, lines) in cases {
+            for (place, _) in places() {
+                let (mut by_words, mut by_values) = (Vars::default(), Vars::default());
+                run(&mut by_words, place, &format!("v type {ty}")).unwrap();
+                run(&mut by_values, place, &format!("v type {ty}")).unwrap();
+                let ty = by_words.get("v").unwrap().ty();
+                for line in lines {
+                    let said = run(&mut by_words, place, &format!("v {line}"));
+                    let words = words(line);
+                    let (form, values) = words.split_first().unwrap();
+                    let kept = || values.iter().map(|word| Kept::read(ty, word).unwrap()).collect();
+                    let change = match form.as_str() {
+                        "set" => Change::Set(kept()),
+                        "add" => Change::Add(kept()),
+                        "remove" => Change::Remove(kept()),
+                        _ => Change::Clear,
+                    };
+                    let written = by_values.write(place, "v", change);
+                    assert_eq!(written, said, "{ty}: {line}");
+                    assert_eq!(by_values, by_words, "{ty}: {line}");
+                }
+            }
         }
     }
 

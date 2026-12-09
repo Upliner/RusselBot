@@ -209,9 +209,13 @@ pub const METHODS: [&str; 4] = ["quick()", "get()", "must()", "ready()"];
 /// The method of a text: the text in lower case.
 pub const LOWER: &str = "lower()";
 
+/// The method of a list and a set: how many values it holds, an `int`.
+pub const COUNT: &str = "count()";
+
 /// The methods in words, as an error lists them: those of a lazy value,
-/// and that of a text.
-pub const METHOD_NAMES: &str = "`quick()`, `get()`, `must()` and `ready()` of a lazy field, and `lower()` of a text";
+/// that of a text and that of a list.
+pub const METHOD_NAMES: &str =
+    "`quick()`, `get()`, `must()` and `ready()` of a lazy field, `lower()` of a text, and `count()` of a list or a set";
 
 const ENTITY_KINDS: [&str; 4] = ["avatar", "object", "group", "system"];
 const DIALOG_KINDS: [&str; 2] = ["buttons", "text"];
@@ -428,6 +432,12 @@ impl Type {
             self,
             Type::Int | Type::Float | Type::Amount | Type::Channel | Type::Duration | Type::Time
         )
+    }
+
+    /// Whether a variable of this type is counted on by `add` and
+    /// `remove`: a number, an `int`, a `float` or an `amount`.
+    pub fn counts(self) -> bool {
+        matches!(self, Type::Int | Type::Float | Type::Amount)
     }
 
     /// The type of the values of a list or a set.
@@ -1042,7 +1052,7 @@ pub fn zone_step(zone: &str) -> String {
 
 /// Whether a step of a path is a method of a lazy value.
 fn is_lazy_method(step: &str) -> bool {
-    is_method(step) && step != LOWER
+    is_method(step) && step != LOWER && step != COUNT
 }
 
 /// The error for a method after a field that is not lazy, or at the
@@ -1050,6 +1060,7 @@ fn is_lazy_method(step: &str) -> bool {
 fn no_lazy_field(field: Option<&str>, method: &str) -> String {
     match (field, method) {
         (None, LOWER) => format!("`{LOWER}` follows no field: it is a method of a text, written after a `string`"),
+        (None, COUNT) => format!("`{COUNT}` follows no field: it is a method of a list and a set, written after one"),
         (Some(field), _) => format!("`{field}` is no lazy field, and `{method}` is a method of a lazy field only"),
         (None, _) => format!("`{method}` follows no field: it is a method of a lazy field only"),
     }
@@ -1062,6 +1073,18 @@ pub fn lower_of(field: &str, ty: Type) -> Result<Type, String> {
         Type::String => Ok(Type::String),
         _ => Err(format!(
             "`{LOWER}` gives a text in lower case, and `{field}` is {}, not a `string`",
+            a_type(ty.read_as())
+        )),
+    }
+}
+
+/// The type of `count()` after `field`, a value of the type `ty`: an
+/// `int`, where `ty` is a list or a set of values, lazy or not.
+pub fn count_of(field: &str, ty: Type) -> Result<Type, String> {
+    match ty.read_as() {
+        Type::List(_) | Type::Set(_) => Ok(Type::Int),
+        _ => Err(format!(
+            "`{COUNT}` gives how many values a list holds, and is for a list and a set: `{field}` is {}",
             a_type(ty.read_as())
         )),
     }
@@ -1109,7 +1132,8 @@ fn step_type(ty: Type, of: Option<Type>, step: &str) -> Result<(Type, Option<Typ
 /// read as its `T` where a method or a field follows it; at the end of
 /// the path it stays `lazy<T>`. A method follows a lazy field only, and
 /// nothing follows `ready()`; `lower()` follows a `string`, lazy or not,
-/// and nothing follows it either. `zone(ZONE)` follows a `time` and
+/// and nothing follows it either, nor `count()`, which follows a list of
+/// values, lazy or not, and gives an `int`. `zone(ZONE)` follows a `time` and
 /// gives a `localtime`, whose fields follow it.
 fn walk_to(from: Type, of: Option<Type>, field: &str, path: &[String]) -> Result<(Type, Option<Type>), String> {
     let mut at = (from, of);
@@ -1125,6 +1149,15 @@ fn walk_to(from: Type, of: Option<Type>, field: &str, path: &[String]) -> Result
                 ));
             }
             return Ok((lowered, None));
+        }
+        if step == COUNT {
+            let counted = count_of(&field, ty)?;
+            if let Some(next) = steps.next() {
+                return Err(format!(
+                    "`{COUNT}` gives an `int`, which has no `{next}`: nothing follows `{COUNT}`"
+                ));
+            }
+            return Ok((counted, None));
         }
         if zone_of(step).is_some() {
             if ty.read_as() != Type::Time {
@@ -1520,6 +1553,16 @@ impl Value {
         }
     }
 
+    /// The value of `count()`: how many values a list holds, as an
+    /// `int`; absent for an absent list, and for any other value, which
+    /// `count()` follows nowhere a type is checked.
+    pub fn count(&self) -> Value {
+        match self {
+            Value::List(values) => Value::Int(i64::try_from(values.len()).unwrap_or(i64::MAX)),
+            _ => Value::Absent,
+        }
+    }
+
     /// The value one step further along a path. A field of an absent
     /// value is absent too.
     fn step(&self, name: &str) -> Value {
@@ -1580,6 +1623,11 @@ impl Value {
             // was read already, with its method or as `get()`.
             if step == LOWER {
                 value = value.lower();
+                continue;
+            }
+            // So does `count()`.
+            if step == COUNT {
+                value = value.count();
                 continue;
             }
             value = value.step(step);
@@ -7825,6 +7873,88 @@ mod tests {
         assert_eq!(Value::Absent.lower(), Value::Absent);
         let failed = [(Lookup::Names(jane()), Err("no answer".to_string()))];
         assert_eq!(read_at(&event, "sender.display_name.lower()", &failed), Read::Value(Value::Absent));
+    }
+
+    // -------------------------------------------------- count()
+
+    #[test]
+    fn count_after_a_list_is_an_int() {
+        assert_eq!(ty("request:script", "permissions.count()"), Ok(Type::Int));
+        assert_eq!(ty("request:script", "granted.count()"), Ok(Type::Int));
+        assert_eq!(ty("request", "permissions.count()"), Ok(Type::Int));
+        assert_eq!(ty("request", "kinds.count()"), Ok(Type::Int));
+        assert_eq!(ty("dialog", "buttons.count()"), Ok(Type::Int));
+        assert_eq!(ty("dialog_closed", "dialog.buttons.count()"), Ok(Type::Int));
+        assert_eq!(declared("dialog", "buttons.count()"), Ok(Type::Int));
+        // `count()` is no method of a lazy value.
+        assert!(!is_lazy_method(COUNT) && !METHODS.contains(&COUNT));
+        assert!(METHOD_NAMES.contains("`count()`"));
+    }
+
+    #[test]
+    fn count_after_anything_but_a_list_is_refused() {
+        let refused = |event: &str, at: &str, error: &str| assert_eq!(ty(event, at), Err(error.to_string()), "{at}");
+        refused(
+            "im",
+            "text.count()",
+            "`count()` gives how many values a list holds, and is for a list and a set: `text` is a `string`",
+        );
+        refused(
+            "im:avatar",
+            "sender.count()",
+            "`count()` gives how many values a list holds, and is for a list and a set: `sender` is an `Avatar`",
+        );
+        refused(
+            "request:group",
+            "fee.count()",
+            "`count()` gives how many values a list holds, and is for a list and a set: `fee` is an `amount`",
+        );
+        refused(
+            "im",
+            "text.lower().count()",
+            "`lower()` gives a `string`, which has no `count()`: nothing follows `lower()`",
+        );
+        refused(
+            "request:script",
+            "permissions.count().lower()",
+            "`count()` gives an `int`, which has no `lower()`: nothing follows `count()`",
+        );
+        refused(
+            "dialog",
+            "buttons.count().x",
+            "`count()` gives an `int`, which has no `x`: nothing follows `count()`",
+        );
+        refused(
+            "request:script",
+            "count()",
+            "`count()` follows no field: it is a method of a list and a set, written after one",
+        );
+        assert_eq!(
+            resolve(Type::Avatar, &path("count()")),
+            Err("`count()` follows no field: it is a method of a list and a set, written after one".to_string())
+        );
+        let error = own(&path("state.region.count()")).unwrap_err();
+        assert!(error.contains("`region` is a `string`"), "{error}");
+    }
+
+    #[test]
+    fn count_gives_how_many_values_a_list_holds() {
+        let three = Value::List(vec![text("a"), text("b"), text("a")]);
+        assert_eq!(three.at(&path("count()")), Value::Int(3));
+        assert_eq!(Value::List(Vec::new()).at(&path("count()")), Value::Int(0));
+        assert_eq!(Value::Absent.at(&path("count()")), Value::Absent);
+        assert_eq!(three.count(), Value::Int(3));
+        assert_eq!(Value::Absent.count(), Value::Absent);
+        // Through an event: the buttons of a dialog, the permissions of a
+        // request, and a request that has none.
+        let dialog = dialog_of(&vendors(6, -7700, &COLOURS));
+        assert_eq!(at(&dialog, "buttons.count()"), Value::Int(3));
+        let events = one_of_every_sort();
+        let [tp, .., script, _] = &events[..] else { panic!("seven sorts") };
+        assert_eq!(at(script, "permissions.count()"), Value::Int(2));
+        assert_eq!(at(script, "granted.count()"), Value::Int(1));
+        assert_eq!(at(tp, "permissions.count()"), Value::Absent);
+        assert_eq!(at(tp, "kinds.count()"), Value::Int(1));
     }
 
     #[test]

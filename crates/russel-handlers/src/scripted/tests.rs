@@ -337,6 +337,7 @@ mod autoaccept;
 mod chat;
 mod commands;
 mod comparisons;
+mod counts;
 mod dialogs;
 mod expressions;
 mod family;
@@ -680,7 +681,7 @@ fn a_dollar_word_is_one_of_the_forms() {
         Ok(Word::Var {
             home: Home::Params,
             name: "message".to_string(),
-            lower: false
+            method: None
         })
     );
     for word in ["hello", "$5", "$", "$$ev", "ev.sender", "5$ev", "$ 1"] {
