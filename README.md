@@ -3361,7 +3361,10 @@ they stand on the right of `in` and `not in` and nowhere else, so
 `im $friends hello` is refused. What is read of one is a value:
 `$friends.ready()` a `bool`, `$friends.count()` an `int`, and
 `${friends.find(name, "Jane Doe")}` an `Avatar` (see [Lists the bot
-keeps](#lists-the-bot-keeps)).
+keeps](#lists-the-bot-keeps)). `$grid.avatars` is no value either, but
+the grid's directory, of which one avatar at a time is looked up:
+`${grid.avatars.by_name("Jane Doe")}` is an `Avatar` (see [The avatars of
+the grid](#the-avatars-of-the-grid)).
 
 A value that is a `string` takes `lower()`, which gives the text with
 every letter in lower case: `$ev.text.lower()`,
@@ -3402,7 +3405,8 @@ gives it so. Between the brackets of a method in braces the arguments are
 separated by commas; one that starts with `$` is a value, and any other a
 word written out, in double quotes or without, a comma between the quotes
 being part of it. `zone()` takes one zone, written out, `find()` and
-`find_quick()` a field and a value, and every other method nothing:
+`find_quick()` a field and a value, `by_name()`, `by_uuid()` and
+`lookup()` one value, and every other method nothing:
 `${ev.time.zone(UTC, SLT)}`, `${ev.text.lower(x)}`,
 `${ev.time.zone($params.tz)}` and `${groups.find(name)}` are each refused
 with what the method takes. Blanks between the brackets need the braces:
@@ -3482,6 +3486,7 @@ $ev.amount` is refused, since an `amount` is no text. The casts there are:
 | `int` | `amount` | The sum, for 0 to 2147483647 |
 | `int`, `float`, `amount`, `uuid`, `duration` | `string` | What `handler NAME show` writes: `-3`, `100.5`, `25`, `250`, a UUID in its 36 characters, `1h30m` |
 | `string` | `int`, `float`, `uuid` | The text read as a word written out of that type is read: `21`, `-0.5`; no blank, no `+` before a `float`, no `1e3` |
+| `string`, `uuid` | `Avatar` | The avatar of that name or UUID, looked up: see below |
 
 A value that does not convert gives null: a text that is no number, an
 `int` below 0 or past 2147483647 as an `amount`, a `float` that is no
@@ -3519,6 +3524,38 @@ message that is no UUID.
   quotes: `rslbot ctl handler thanks action say Received
   '$ev.amount.into<string>()'`.
 
+**`into<Avatar>()` is the one cast that waits.** It is the lookup
+`${grid.avatars.lookup(...)}` of the value before it (see [The avatars of
+the grid](#the-avatars-of-the-grid)): a text that is a UUID is looked up
+by UUID, any other text by name, and a `uuid` by UUID. It gives the
+avatar as a lazy field does, so `quick()`, `get()`, `must()` and
+`ready()` may follow it, and without a method it is read with `get()`:
+the handler waits for the grid's search where the bot does not know the
+avatar. This handler sends whoever a message names a message of its own,
+and nothing where nobody has the name:
+
+```
+handler relay event im:avatar
+handler relay action im $ev.text.into<Avatar>().must() "you were asked for"
+handler relay enable
+```
+
+An avatar that is not found is a lookup that failed, with its line in
+the log, and not a value that did not convert: with `must()` the firing
+is given up,
+
+```
+handler relay: gave up on im:avatar: `$ev.text.into<Avatar>().must()` is absent
+```
+
+and `quick()` after the cast asks nothing:
+`$ev.text.into<Avatar>().quick() is not null` holds for a name the bot
+already knows. A field of the avatar follows the cast, after its method
+or without one: `$ev.text.lower().into<Avatar>().must().name`. `show`
+gives the cast back as it was written. `into<Group>()` and
+`into<Object>()` are refused by `enable`, as every cast the table does
+not have.
+
 #### Lazy fields
 
 Some fields hold what the grid may not have said yet when an event
@@ -3533,6 +3570,11 @@ before, and otherwise looked up when a handler reads them.
 | `name` of an `Experience` | By the service that names experiences |
 | `owner` of an `Object` | By asking the simulator who owns the object; an object without a UUID has none |
 | `name` and `person` of a `Sender` | As the member's `name`, and as the object's `owner`; `person` is ready with null for a group's object and the grid |
+
+A [lookup of the grid](#the-avatars-of-the-grid),
+`${grid.avatars.by_name($ev.text)}`, and a cast into an avatar,
+`$ev.text.into<Avatar>()`, are read as a lazy field is, an `Avatar` the
+bot has or looks up by its name or its UUID.
 
 An avatar's message carries its `name`, and chat the owner of an object;
 a `request` waits for the owner and the owner's name before it fires, and
@@ -3569,12 +3611,16 @@ of the object is not known and its lookup fails, or there is none.
 pause key and an action, and where a path goes on through it, so that
 `$ev.sender.owner.name` asks the simulator for the owner and then the
 grid for the owner's name. `$ev.sender.owner.quick().name` takes the
-owner as it is and looks up its name. A method stands after a lazy field
-only: `enable` refuses `$ev.text.get()` and a field after `ready()`, and
-`filter add` refuses a name before `()` that is none of the four and
-`lower()` and `count()`: `` `$ev.sender.display_name.fetch()`: `fetch()` is
+owner as it is and looks up its name. A method stands after a lazy
+field, a [list the bot keeps](#lists-the-bot-keeps), a [lookup of the
+grid](#the-avatars-of-the-grid) and a cast into an avatar only: `enable`
+refuses `$ev.text.get()` and a field after `ready()`, and `filter add`
+refuses a name before `()` that is no method: `` `$ev.sender.display_name.fetch()`: `fetch()` is
 no method; the methods are `quick()`, `get()`, `must()` and `ready()` of a
-lazy field, `lower()` of a text, and `count()` of a list or a set ``. `show` gives a path back as it was written.
+lazy field, `lower()` of a text, `count()` of a list or a set, `find()`
+and `find_quick()` of a list the bot keeps, `by_name()`, `by_uuid()` and
+`lookup()` of `$grid.avatars`, `zone(ZONE)` of a `time`, and `into<T>()`
+of a value ``. `show` gives a path back as it was written.
 
 This handler greets an avatar by its display name, waiting for the name
 where the bot has not looked the avatar up:
@@ -4210,6 +4256,98 @@ after it, or has a test of its own that lets nothing through then:
 ```
 handler here filter add $nearby.avatars.ready() == true
 ```
+
+#### The avatars of the grid
+
+`$grid.avatars` is the grid's directory of avatars. It is no list: the
+bot cannot read the avatars of a grid, and looks one up at a time, by
+one of three lookups, each with one argument between its brackets and
+written in braces:
+
+| Lookup | Its argument | Finds |
+|---|---|---|
+| `${grid.avatars.by_name(NAME)}` | A `string` | The avatar whose name it is |
+| `${grid.avatars.by_uuid(UUID)}` | A `uuid` | The avatar of that UUID, with its names |
+| `${grid.avatars.lookup(TEXT)}` | A `string` or a `uuid` | By UUID where the text is one, and by name otherwise |
+
+The argument is written out, in double quotes or without, or is a `$`
+value: `${grid.avatars.by_name("Jane Doe")}`,
+`${grid.avatars.by_name($ev.text)}`, `${grid.avatars.by_uuid($params.boss)}`.
+A lookup gives an `Avatar`, which stands wherever one does. This handler
+sends whoever a message names a message of its own:
+
+```
+handler relay event im:avatar
+handler relay action im ${grid.avatars.by_name($ev.text)} "you were asked for"
+handler relay enable
+```
+
+`Jane Doe`, `jane.doe` and `JANE DOE` all send it to Jane Doe. A name is
+written as `im` takes one: `First Last` or `first.last`, in any case, or
+one word, which is the name with the last name `Resident`. A text of
+three words or more, or of more than 63 bytes, is no avatar's name: its
+lookup fails at once, and the grid is asked nothing.
+
+What is read after the lookup is read as after any `Avatar`:
+
+```
+handler relay param boss type uuid
+handler relay action im $ev.sender ${grid.avatars.by_uuid($params.boss).name}
+```
+
+answers with the name of the avatar `boss` holds.
+
+**A lookup is read as a [lazy field](#lazy-fields) is**, and takes its
+four methods, written after the call: `quick()` gives the avatar where the
+bot has it and an absent value otherwise, and asks nothing; `get()`
+searches where the bot does not have it, and waits; `must()` does as
+`get()` and gives the firing up, or turns the event away, where nobody
+is found; and `ready()` gives `true` exactly where `quick()` gives the
+avatar. A lookup without a method is read with `get()`, as
+`${grid.avatars.by_name($ev.text).must().display_name}` reads the display
+name of the avatar found, after a search where it needs one.
+
+**The bot searches what it knows first.** By name: the names it
+resolved for a command such as `im "Jane Doe" hello`, and the avatars
+whose names it learned in the last hour, from their messages and its
+lookups, whatever the case. By UUID: the names it has of that avatar, as
+for `$ev.sender.name`. Where neither has the avatar, the bot asks the
+grid's search, the one `im` uses for a name, and a name found is kept
+for the next command and the next lookup. A command and a handler that
+want one name at once make one search.
+
+**An avatar that is not found is a lookup that failed**, as for any lazy
+field: nobody of that name, a UUID that is no avatar's, a search the grid
+does not answer within 5 seconds, and a lookup without a session. The
+value is absent, `is null` holds, and the log says so, once for an event:
+
+```
+handler relay: lookup of `${grid.avatars.by_name($ev.text)}` failed: the grid knows nobody named `nobody here`
+```
+
+With `must()` the firing is given up instead, or the event turned away.
+Nothing is remembered of a name nobody has: the next event that reads it
+asks the grid again.
+
+**Test the text before it is looked up.** A handler that looks up
+whatever anyone sends has the grid searched for every message of one
+or two words. The filter is read in its order, so a test before the
+lookup spares the search where it does not hold:
+
+```
+handler relay filter add $ev.sender in $friends
+```
+
+and `quick()` asks nothing at all:
+`${grid.avatars.by_name($ev.text).quick()} in $friends` holds only for a
+friend the bot already knows by that name.
+
+`$grid` has the field `avatars` and no other, and `$grid.avatars` is
+followed by one of its three lookups: `$grid`, `$grid.avatars` alone, a
+call without braces and a call with another number of arguments are
+refused when they are written, and so is `$grid.avatars` on the right of
+`in`. `$grid.groups` is kept for the groups of the grid. `show` gives a
+lookup back in braces, with a name written out in double quotes.
 
 #### One of a list's values
 

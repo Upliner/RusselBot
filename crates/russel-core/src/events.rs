@@ -316,10 +316,11 @@ pub fn show_path(path: &[Step]) -> String {
 /// The methods in words, as an error lists them: those of a lazy value,
 /// that of a text and that of a list.
 pub const METHOD_NAMES: &str = "`quick()`, `get()`, `must()` and `ready()` of a lazy field, `lower()` of a text, `count()` of a \
-     list or a set, `find()` and `find_quick()` of a list the bot keeps, `zone(ZONE)` of a `time`, and `into<T>()` of a value";
+     list or a set, `find()` and `find_quick()` of a list the bot keeps, `by_name()`, `by_uuid()` and `lookup()` of \
+     `$grid.avatars`, `zone(ZONE)` of a `time`, and `into<T>()` of a value";
 
 /// The casts: a value of the first type as one of the second.
-const CASTS: [(Type, Type); 12] = [
+const CASTS: [(Type, Type); 14] = [
     (Type::Int, Type::Float),
     (Type::Int, Type::Amount),
     (Type::Int, Type::String),
@@ -332,14 +333,19 @@ const CASTS: [(Type, Type); 12] = [
     (Type::String, Type::Int),
     (Type::String, Type::Float),
     (Type::String, Type::Uuid),
+    // By a lookup, which the reader of a handler makes of the cast: the
+    // step is never read here.
+    (Type::String, Type::Avatar),
+    (Type::Uuid, Type::Avatar),
 ];
 
 /// The casts in words, as an error lists them.
 pub const CAST_NAMES: &str = "`int` into `float`, `amount` and `string`; `float` into `int` and `string`; `amount` into \
-     `int` and `string`; `uuid` and `duration` into `string`; and `string` into `int`, `float` and `uuid`";
+     `int` and `string`; `uuid` into `string` and `Avatar`; `duration` into `string`; and `string` into `int`, `float`, \
+     `uuid` and `Avatar`, the avatar looked up by its name or its UUID";
 
 /// The types a cast goes to, as an error lists them.
-pub const CAST_TYPES: &str = "`int`, `float`, `amount`, `string` or `uuid`";
+pub const CAST_TYPES: &str = "`int`, `float`, `amount`, `string`, `uuid` or `Avatar`";
 
 /// The type of `into<T>()` after a value of the type `from`: T, where
 /// the table has the cast. A lazy value is cast as its `T`.
@@ -1484,6 +1490,10 @@ pub enum Lookup {
     FriendNames,
     /// The names of every element of `$nearby.avatars`, likewise.
     NearbyNames,
+    /// The avatar of a name, by the grid's search for avatars: what it
+    /// finds is an avatar (`Found::Avatar`). The name is no name of an
+    /// avatar where it is empty, and the lookup fails at once then.
+    Avatar(AvatarName),
 }
 
 impl Lookup {
@@ -1492,8 +1502,71 @@ impl Lookup {
     pub fn is_list(&self) -> bool {
         match self {
             Lookup::Friends | Lookup::Groups | Lookup::Nearby | Lookup::FriendNames | Lookup::NearbyNames => true,
-            Lookup::Names(_) | Lookup::Group(_) | Lookup::Experience(_) | Lookup::Owner(_) => false,
+            Lookup::Names(_) | Lookup::Group(_) | Lookup::Experience(_) | Lookup::Owner(_) | Lookup::Avatar(_) => false,
         }
+    }
+}
+
+/// The longest full name of an avatar, in bytes: a first and a last name
+/// of 31 bytes each, with the blank between them.
+pub const MAX_AVATAR_NAME: usize = 63;
+
+/// The full name of an avatar in lower case, as `names::full_name` gives
+/// it, held inside the value so that a `Lookup` stays `Copy`: at most
+/// `MAX_AVATAR_NAME` bytes. The empty one stands for a text that is no
+/// avatar's name.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AvatarName {
+    len: u8,
+    bytes: [u8; MAX_AVATAR_NAME],
+}
+
+impl AvatarName {
+    /// The name `name` is, as it is: `None` where it is longer than any
+    /// avatar's.
+    pub fn new(name: &str) -> Option<AvatarName> {
+        let len = name.len();
+        if len > MAX_AVATAR_NAME {
+            return None;
+        }
+        let mut bytes = [0; MAX_AVATAR_NAME];
+        bytes[..len].copy_from_slice(name.as_bytes());
+        Some(AvatarName { len: len as u8, bytes })
+    }
+
+    /// The name a text is, read as a command reads one (`First Last`,
+    /// `first.last` or one word, whatever the case): the empty name, which
+    /// no avatar has, where it is none of them or longer than any.
+    pub fn of(text: &str) -> AvatarName {
+        full_name(text).and_then(|name| AvatarName::new(&name)).unwrap_or(AvatarName::NONE)
+    }
+
+    /// The name of no avatar.
+    pub const NONE: AvatarName = AvatarName {
+        len: 0,
+        bytes: [0; MAX_AVATAR_NAME],
+    };
+
+    pub fn as_str(&self) -> &str {
+        // Made of a `&str` cut at its end, so whole characters.
+        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or_default()
+    }
+
+    /// Whether it is the name of no avatar.
+    pub fn is_none(&self) -> bool {
+        self.len == 0
+    }
+}
+
+impl fmt::Debug for AvatarName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.as_str())
+    }
+}
+
+impl fmt::Display for AvatarName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -1510,6 +1583,9 @@ pub enum Found {
     /// elements. It carries no elements: a test reads them from the
     /// `View` when it is read.
     Listed,
+    /// The avatar a name is: its UUID, its name as the grid spells it,
+    /// and its display name where the bot has it.
+    Avatar(Avatar),
 }
 
 /// What a lookup came to: what it found, or why it failed.
@@ -1546,8 +1622,8 @@ impl Found {
             (Found::Name(name), Pick::Name) => text_or_absent(name),
             (Found::Owner(owner), Pick::Owner) => owner.value(),
             (Found::Owner(Owner::Avatar(avatar)), Pick::Person) => avatar.value(),
-            // A list is no field's value.
-            (Found::Listed, _) => Value::Absent,
+            // A list is no field's value, nor an avatar found by name.
+            (Found::Listed | Found::Avatar(_), _) => Value::Absent,
             _ => Value::Absent,
         }
     }
@@ -8637,9 +8713,9 @@ mod tests {
         assert!(error.contains("`list<string>`"), "{error}");
         let error = cast_of(Type::Set(&Type::Avatar), Type::String).unwrap_err();
         assert!(error.contains("`set<Avatar>`") && error.contains("`string`"), "{error}");
-        // A cast that needs a lookup.
-        let error = cast_of(Type::String, Type::Avatar).unwrap_err();
-        assert!(error.contains("a `string` into an `Avatar`"), "{error}");
+        // A cast that needs a lookup the bot does not make.
+        let error = cast_of(Type::String, Type::Group).unwrap_err();
+        assert!(error.contains("a `string` into a `Group`"), "{error}");
         // From what is no value to cast.
         assert!(cast_of(Type::Bool, Type::String).is_err());
     }
@@ -8795,5 +8871,66 @@ mod tests {
         );
         let timer = Event::Timer { time: TUESDAY_NIGHT };
         assert_eq!(at(&timer, "time.zone(UTC).hour.into<string>()"), text("23"));
+    }
+
+    // ------------------------------------------------ an avatar by name
+
+    #[test]
+    fn a_name_of_63_bytes_is_held_and_read_back() {
+        let first = "a".repeat(31);
+        let last = "b".repeat(31);
+        let longest = format!("{first} {last}");
+        assert_eq!(longest.len(), MAX_AVATAR_NAME);
+        let held = AvatarName::new(&longest).expect("the longest name");
+        assert_eq!(held.as_str(), longest);
+        assert!(!held.is_none());
+        // Read as a command reads it, whatever the case.
+        assert_eq!(AvatarName::of(&format!("{} {}", first.to_uppercase(), last)).as_str(), longest);
+        assert_eq!(AvatarName::of("Jane.Doe").as_str(), "jane doe");
+        assert_eq!(AvatarName::of("SitBot").as_str(), "sitbot resident");
+        // Whole characters, and shown as the text.
+        let accented = AvatarName::of("Jöhn Röe");
+        assert_eq!(accented.as_str(), "jöhn röe");
+        assert_eq!(format!("{accented} {accented:?}"), "jöhn röe \"jöhn röe\"");
+    }
+
+    #[test]
+    fn a_name_of_64_bytes_is_refused() {
+        let longer = format!("{} {}", "a".repeat(31), "b".repeat(32));
+        assert_eq!(longer.len(), MAX_AVATAR_NAME + 1);
+        assert_eq!(AvatarName::new(&longer), None);
+        // A text that is no name, or too long a one, is the name of no
+        // avatar.
+        for text in [longer.as_str(), "three words here", "", "   "] {
+            assert!(AvatarName::of(text).is_none(), "{text:?}");
+            assert_eq!(AvatarName::of(text), AvatarName::NONE);
+        }
+    }
+
+    #[test]
+    fn two_lookups_of_one_name_are_equal_and_hash_alike() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let hash = |lookup: &Lookup| {
+            let mut hasher = DefaultHasher::new();
+            lookup.hash(&mut hasher);
+            hasher.finish()
+        };
+        let one = Lookup::Avatar(AvatarName::of("Jane Doe"));
+        let other = Lookup::Avatar(AvatarName::of("jane.doe"));
+        assert_eq!(one, other);
+        assert_eq!(hash(&one), hash(&other));
+        // Another name is another lookup, and a copy is the same.
+        let copied = one;
+        assert_eq!(copied, one);
+        assert_ne!(one, Lookup::Avatar(AvatarName::of("Jane Do")));
+        assert!(!one.is_list());
+        // The outcome of one is the outcome of the other.
+        let mut outcomes: HashMap<Lookup, Outcome> = HashMap::new();
+        outcomes.insert(one, Ok(Found::Avatar(Avatar::new(jane(), "Jane Doe", None))));
+        assert!(outcomes.contains_key(&other));
+        // What it finds is no field's value.
+        let found = Found::Avatar(Avatar::new(jane(), "Jane Doe", None));
+        assert_eq!(found.pick(Pick::Legacy), Value::Absent);
     }
 }

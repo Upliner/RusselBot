@@ -344,6 +344,7 @@ mod dialogs;
 mod expressions;
 mod family;
 mod find;
+mod grid;
 mod group_chat;
 mod is;
 mod lazy;

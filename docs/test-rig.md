@@ -4448,3 +4448,59 @@ display name, which the rig's two accounts do not have and which
 of friends long enough for more than one names request, for which the rig
 has one friend. Nothing is saved; the simulator was stopped at the end of
 the run.
+
+## The avatar directory
+
+Run on 2026-12-09 after the grid's avatars could be looked up
+(`add-avatar-directory`): `${grid.avatars.by_name(...)}`,
+`${grid.avatars.lookup(...)}` and `into<Avatar>()`'s lookup, read with
+`quick()` and without a method, and a lookup that fails. The debug build
+was used on a simulator started fresh on a pipe, with `Rig Owner` as the
+second avatar through `listen.py 8 im=2 text=TEXT` (9 seconds for the
+`who` messages), one run for each message, and `Rig Alt`, which was not
+logged in during the run, as the account looked up by name. `ctl` is
+`rslbot ctl` on the run's own socket. The config is `login_url`, `user`,
+`password`, `region = "Target"`, `position = [128.0, 128.0, 25.0]` and
+`socket = true`, and a startup script that makes, each for `im:avatar`:
+`who` with the action `im $ev.sender
+${grid.avatars.lookup($ev.text).uuid.into<string>()}`; `quick` with the
+parameter `name` of the type `string` set to `Rig Alt`, the test
+`$ev.text == quick` and the action `im $ev.sender
+${grid.avatars.by_name($params.name).quick().uuid.into<string>()}`; and
+`ask` the same with the text `ask` and without `quick()`. The answers are
+the helper's `autoresponse` lines. `who` was disabled with `ctl handler`
+while `quick` and `ask` were sent, so that it did not look up their
+texts.
+
+The simulator was to show the searches in its log: `set log level debug`
+makes `HandleAvatarPickerRequest for NAME` a line of it. On this rig that
+line never came, not for a handler's search and not for `ctl im "Nobody
+Atall" hi`, which the grid answered (item 1001); the simulator's console
+has no `debug lludp packet` either. Whether a message was searched for is
+read off the bot's line instead: a search the grid answered fails with
+`the grid knows nobody named`, a text that is no name with `the text is
+no avatar's name`, which is made before any lookup.
+
+| # | Inject | Expected | Result (2026-12-09, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 996 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`; `openspec validate add-avatar-directory --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 3584 tests and 1 ignored in the default build (3516 before the change, and 68 new: 36 in `scripted/tests/grid.rs`, 9 in `scripted/tests/casts.rs`, 13 in `bot.rs`, 3 in `events.rs`, 5 in `bot_tests/grid.rs`, and one each beside the gateway's and the console's own tests of a control line); 108 in `russel-bot` without the modules; no warning of `clippy`; the change is valid |
+| 997 | The bot started with the startup script above | Every line carried out before the login, the lookups as one argument each | Pass: lines 1 to 15 answered at 15:15:12, among them `handler who: action: im $ev.sender ${grid.avatars.lookup($ev.text).uuid.into<string>()}`, before `logging in as Sit Bot`; `connected` in the same second |
+| 998 | `who` disabled; `quick` | Nothing sent: the bot does not know `Rig Alt` | Pass: `handler quick: acting on im:avatar` and ``handler quick: gave up on im:avatar: `${grid.avatars.by_name($params.name).quick().uuid.into<string>()}` is absent`` at 15:15:28, nothing sent, no lookup line |
+| 999 | `ask` | `Rig Alt`'s UUID, after a search | Pass: `7e570000-0000-4000-8000-0000000000a1` at 15:15:38, in the second of the message |
+| 1000 | `quick` again | The UUID `ask` gave, without a search | Pass: `7e570000-0000-4000-8000-0000000000a1` at 15:15:48 |
+| 1001 | The bot stopped and started again (15:16:33 and 15:16:40; a `pkill` meant for the bot also ended the shell of the next step); `ctl im "Nobody Atall" hi` | Refused by the grid's answer; the search in the simulator's log | Partly: `rslbot: the grid knows no avatar named "Nobody Atall"`, and no `HandleAvatarPickerRequest` line in the simulator's log at the level `DEBUG` (see above) |
+| 1002 | To `who`: `Rig Owner`, `rig.owner`, `7e570000-0000-4000-8000-0000000000aa`; `ctl scan avatars` during the first | The UUID of `Rig Owner` for each, as the scan gives it | Pass: `7e570000-0000-4000-8000-0000000000aa` at 15:18:35, 15:18:46 and 15:18:57; the scan `7e570000-0000-4000-8000-0000000000aa	4.3	124,128,26	Rig Owner	Rig Owner` |
+| 1003 | To `who`: `Nobody Here` | Nothing sent; the line of a failed lookup, after the grid's answer | Pass: at 15:19:08 ``handler who: lookup of `${grid.avatars.lookup($ev.text).uuid.into<string>()}` failed: the grid knows nobody named `nobody here` `` and the `gave up` line, in the second of the message |
+| 1004 | To `who`: `three words here` | Nothing sent; the line of a failed lookup, without a search | Pass: at 15:19:19 ``... failed: the text is no avatar's name: a name is `First Last`, `first.last` or one word``, the line made before any lookup, and the `gave up` line |
+| 1005 | `ctl handler who show`; `ctl handler quick show` | The lookups in braces, as they were written | Pass: `im $ev.sender ${grid.avatars.lookup($ev.text).uuid.into<string>()}`; `name (string) = Rig Alt` and `im $ev.sender ${grid.avatars.by_name($params.name).quick().uuid.into<string>()}` |
+
+The line of a failed lookup names the whole value the action reads,
+`.uuid.into<string>()` included, as for any value read in an action.
+Not covered on this rig: a search the grid does not answer within the
+time limit, which `a_search_not_answered_in_time_has_failed` of `bot.rs`
+and `a_silent_grid_gives_the_firing_up_after_5_seconds` of
+`bot_tests/grid.rs` show with the line after 5 seconds; a name with more
+matches than the search returns, for which the rig has too few accounts
+(OpenSim returns up to 500); and the search seen in the simulator's log,
+as said above. Nothing is saved; the simulator was stopped at the end of
+the run.

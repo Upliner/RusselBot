@@ -121,6 +121,23 @@ impl Recorder {
         self.cached(id, now).cloned().flatten()
     }
 
+    /// The avatar whose legacy name is `name`, a full name in lower case
+    /// as `names::full_name` gives it, whatever the case of its letters,
+    /// with its names, where the grid
+    /// has given them lately: a walk over what it gave within the hour.
+    pub fn named(&self, name: &str, now: Instant) -> Option<(Uuid, Names)> {
+        let mut found: Vec<(Uuid, Names)> = self
+            .cache
+            .iter()
+            .filter(|(_, (_, at))| now.duration_since(*at) < CACHE_LIFETIME)
+            .filter_map(|(id, (names, _))| Some((*id, names.clone()?)))
+            .filter(|(_, names)| russel_protocol::names::full_name(&names.legacy).as_deref() == Some(name))
+            .collect();
+        // One avatar has a name; were two given it, the same one wins.
+        found.sort_by_key(|(id, _)| *id);
+        found.into_iter().next()
+    }
+
     /// Whether the grid has answered for `id` lately: with its names, or
     /// that it knows no such avatar.
     pub fn answered(&self, id: Uuid, now: Instant) -> bool {

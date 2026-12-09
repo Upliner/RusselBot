@@ -126,6 +126,8 @@ enum Word {
     /// records is carried by an event yet, and a variable's elements are
     /// no records.
     Find { base: Box<Word>, search: Box<Search> },
+    /// A lookup of `$grid.avatars`, or `into<Avatar>()` after a value.
+    Grid(Box<GridRoot>),
 }
 
 /// What is read of a list the bot keeps.
@@ -383,8 +385,305 @@ impl fmt::Display for ListRoot {
 fn no_value(text: &str) -> String {
     format!(
         "`{text}` is no value: a value is `$ev`, `$ev.FIELD`, `$params.PARAM`, `$globals.NAME`, `$parent.params.PARAM`, \
-         `$me` or `$me.FIELD`"
+         `$me`, `$me.FIELD` or a lookup of `$grid.avatars`, as `${{grid.avatars.by_name(\"Jane Doe\")}}`"
     )
+}
+
+/// What follows `$grid.avatars`, as an error says it.
+const GRID_LOOKUPS: &str = "`$grid.avatars` is followed by one of its lookups, `by_name()`, `by_uuid()` or `lookup()`, \
+     with one argument and in braces, as `${grid.avatars.by_name(\"Jane Doe\")}`";
+
+/// A lookup of the avatars of the grid: `by_name()`, `by_uuid()` or
+/// `lookup()`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum GridLookup {
+    ByName,
+    ByUuid,
+    /// By UUID where the text reads as one, and by name otherwise.
+    Either,
+}
+
+impl GridLookup {
+    const ALL: [GridLookup; 3] = [GridLookup::ByName, GridLookup::ByUuid, GridLookup::Either];
+
+    /// The name of its method, before the brackets.
+    fn name(self) -> &'static str {
+        match self {
+            GridLookup::ByName => "by_name",
+            GridLookup::ByUuid => "by_uuid",
+            GridLookup::Either => "lookup",
+        }
+    }
+
+    /// What it takes, in words: `a name`.
+    fn what(self) -> &'static str {
+        match self {
+            GridLookup::ByName => "name",
+            GridLookup::ByUuid => "UUID",
+            GridLookup::Either => "name or UUID",
+        }
+    }
+
+    /// The types of a `$` value it takes, in words.
+    fn takes(self) -> &'static str {
+        match self {
+            GridLookup::ByName => "a `string`",
+            GridLookup::ByUuid => "a `uuid`",
+            GridLookup::Either => "a `string` or a `uuid`",
+        }
+    }
+
+    /// Whether a `$` value of the type `ty` is its argument.
+    fn fits(self, ty: Type) -> bool {
+        match self {
+            GridLookup::ByName => ty.fits(Type::String),
+            GridLookup::ByUuid => ty.fits(Type::Uuid),
+            GridLookup::Either => ty.fits(Type::String) || ty.fits(Type::Uuid),
+        }
+    }
+}
+
+/// What a lookup of the grid looks an avatar up by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Whom {
+    /// A full name in lower case; the empty one for a text that is no
+    /// name.
+    Name(events::AvatarName),
+    Uuid(uuid::Uuid),
+}
+
+/// The avatar a lazy `Avatar` is.
+const LAZY_AVATAR: Type = Type::Lazy(&Type::Avatar);
+
+/// A lookup of the avatars of the grid at the root of a value: which
+/// lookup, its argument, the method it is read with and the steps after
+/// it. `into<Avatar>()` after a value is one too, `lookup()` of that
+/// value, written as a cast.
+#[derive(Debug, Clone, PartialEq)]
+struct GridRoot {
+    lookup: GridLookup,
+    arg: Arg,
+    /// `quick()`, `get()`, `must()` or `ready()`; none reads as `get()`.
+    method: Option<PathStep>,
+    path: Vec<PathStep>,
+    /// Written as `into<Avatar>()` after the value of `arg`.
+    cast: bool,
+}
+
+impl GridRoot {
+    /// Reads a value that starts with `$grid`, written without braces or
+    /// taken out of them as `shown` is written: `None` where `text` does
+    /// not start with it. Anything but one of the three lookups after
+    /// `$grid.avatars`, in braces with one argument, is refused.
+    fn read(shown: &str, text: &str, braced: bool) -> Option<Result<Word, String>> {
+        let rest = text.strip_prefix("$grid")?;
+        let rest = match rest {
+            "" => return Some(Err(GridRoot::alone(shown))),
+            rest => rest.strip_prefix('.')?,
+        };
+        Some(GridRoot::read_rest(shown, rest, braced))
+    }
+
+    /// The error for `$grid` or `$grid.avatars` where a value stands.
+    fn alone(shown: &str) -> String {
+        format!("`{shown}` is no value: the avatars of the grid are looked up and not listed; {GRID_LOOKUPS}")
+    }
+
+    fn read_rest(shown: &str, rest: &str, braced: bool) -> Result<Word, String> {
+        let steps = path_steps(rest);
+        if steps[0] != "avatars" {
+            return Err(format!("`{shown}`: `$grid` has the field `avatars` and no other; {GRID_LOOKUPS}"));
+        }
+        let Some(call) = steps.get(1) else {
+            return Err(GridRoot::alone(shown));
+        };
+        let open = call.find('(');
+        let name = &call[..open.unwrap_or(call.len())];
+        let lookup = GridLookup::ALL.into_iter().find(|lookup| lookup.name() == name);
+        let (Some(lookup), Some(open)) = (lookup, open) else {
+            return Err(format!(
+                "`{shown}`: the avatars of the grid are looked up and not listed, so `{call}` does not follow \
+                 `$grid.avatars`; {GRID_LOOKUPS}"
+            ));
+        };
+        let what = lookup.what();
+        let example = format!("${{grid.avatars.{name}(\"Jane Doe\")}}");
+        if !braced {
+            return Err(format!(
+                "`{shown}`: a call with arguments is written in braces, as `{example}`: `{name}()` takes one {what}"
+            ));
+        }
+        let Some(inner) = call[open + 1..].strip_suffix(')') else {
+            return Err(format!("`{shown}`: the bracket after `{name}` is not closed"));
+        };
+        let mut args = read_args(shown, inner, braced)?;
+        if args.len() != 1 {
+            return Err(format!(
+                "`{shown}`: `{name}()` takes one {what} between its brackets, written out or a `$` value, as \
+                 `{example}`, and is given {}",
+                args.len()
+            ));
+        }
+        let arg = args.pop().expect("one argument");
+        let rest = &steps[2..];
+        let (method, rest) = match rest.first().and_then(|first| lazy_method(first)) {
+            Some(method) => (Some(method), &rest[1..]),
+            None => (None, rest),
+        };
+        let (path, search) = read_path(shown, rest, braced)?;
+        let root = Word::Grid(Box::new(GridRoot {
+            lookup,
+            arg,
+            method,
+            path,
+            cast: false,
+        }));
+        Ok(match search {
+            Some(search) => Word::Find {
+                base: Box::new(root),
+                search,
+            },
+            None => root,
+        })
+    }
+
+    /// The type of the value this stands for in a handler for `event`
+    /// with these variables: an `Avatar` read through a lazy value, and
+    /// what the steps after it give. The argument is typed first.
+    fn ty(&self, event: &EventDef, scope: Scope) -> Result<Type, String> {
+        let name = self.lookup.name();
+        match &self.arg {
+            Arg::Written(word) => {
+                if self.lookup == GridLookup::ByUuid {
+                    events::read(Type::Uuid, word).map_err(|reason| format!("`{name}()` takes a UUID: {reason}"))?;
+                }
+            }
+            Arg::Value(word) => {
+                let ty = word.ty(event, scope)?;
+                if self.cast {
+                    events::cast_of(ty, Type::Avatar).map_err(|reason| format!("`{word}`: {reason}"))?;
+                } else if !self.lookup.fits(ty) {
+                    return Err(format!("`{word}` is {}, and `{name}()` takes {}", a_type(ty), self.lookup.takes()));
+                }
+            }
+        }
+        let path: Vec<PathStep> = self.method.iter().chain(&self.path).cloned().collect();
+        let field = match self.cast {
+            true => "into<Avatar>()".to_string(),
+            false => format!("{name}()"),
+        };
+        events::resolve_after(&field, LAZY_AVATAR, &path).map(Type::read_as)
+    }
+
+    /// Reads the avatar in an event, in this order, stopping at the first
+    /// thing it needs: the argument, a lazy one as `get()` reads it, and
+    /// null where it is null; which avatar it names, a text that is no
+    /// name being a lookup that fails at once; the avatar the bot has
+    /// without asking, whatever the method; after `quick()` null, and
+    /// otherwise what the lookup kept with the event came to, the lookup
+    /// being needed where none is kept. The steps after it are read off
+    /// the avatar.
+    fn value_in(&self, values: &Values, view: &dyn View, scope: Scope) -> Read {
+        let outcome = |lookup: &Lookup| values.outcome(lookup);
+        let arg = match &self.arg {
+            Arg::Written(word) => Value::Text(word.clone()),
+            Arg::Value(word) => match word.value_in(values, view, scope) {
+                Read::Value(value) => value,
+                other => return other,
+            },
+        };
+        let whom = match (self.lookup, &arg) {
+            (GridLookup::ByUuid | GridLookup::Either, Value::Uuid(id)) => Whom::Uuid(*id),
+            (GridLookup::ByUuid, Value::Text(text)) => match uuid::Uuid::parse_str(text) {
+                Ok(id) => Whom::Uuid(id),
+                Err(_) => return Read::Value(Value::Absent),
+            },
+            (GridLookup::Either, Value::Text(text)) => match uuid::Uuid::parse_str(text) {
+                Ok(id) => Whom::Uuid(id),
+                Err(_) => Whom::Name(events::AvatarName::of(text)),
+            },
+            (GridLookup::ByName, Value::Text(text)) => Whom::Name(events::AvatarName::of(text)),
+            // Null, or what `enable` keeps out.
+            _ => return Read::Value(Value::Absent),
+        };
+        let had = match whom {
+            Whom::Name(name) if name.is_none() => None,
+            Whom::Name(name) => view.avatar_named(name.as_str()),
+            Whom::Uuid(id) => view.avatar_of(id),
+        };
+        let method = self.method.as_ref();
+        if method == Some(&PathStep::Ready) {
+            return Read::Value(Value::Bool(had.is_some()));
+        }
+        let must = method == Some(&PathStep::Must);
+        let avatar = match (had, method) {
+            (Some(avatar), _) => avatar.value(),
+            (None, Some(PathStep::Quick)) => return Read::Value(Value::Absent),
+            (None, _) => {
+                let lookup = match whom {
+                    Whom::Name(name) => Lookup::Avatar(name),
+                    Whom::Uuid(id) => Lookup::Names(id),
+                };
+                // A text that is no name fails here, once for the event,
+                // with its line; nothing is asked.
+                if matches!(whom, Whom::Name(name) if name.is_none()) && values.outcome(&lookup).is_none() {
+                    let reason = "the text is no avatar's name: a name is `First Last`, `first.last` or one word";
+                    let _ = values.keep(lookup, Err(reason.to_string()));
+                    if !must {
+                        let word = Word::Grid(Box::new(self.clone()));
+                        let line = format!("handler {}: lookup of `{word}` failed: {reason}", scope.handler);
+                        scope.log.borrow_mut().push(line);
+                    }
+                }
+                match (values.outcome(&lookup), whom) {
+                    (None, _) => return Read::Needs { lookup, must },
+                    (Some(Ok(events::Found::Avatar(avatar))), _) => avatar.value(),
+                    (Some(Ok(events::Found::Names(names))), Whom::Uuid(id)) => Value::avatar(id, "", Some(&names)),
+                    (Some(_), _) if must => return Read::Must,
+                    (Some(_), _) => Value::Absent,
+                }
+            }
+        };
+        avatar.read(&self.path, &outcome)
+    }
+
+    /// The lookup written without braces: as a cast, the argument bare
+    /// with `.into<Avatar>()` after it; otherwise `$grid.avatars` with the
+    /// lookup and its argument, a word written out between double quotes
+    /// and a `$` value bare. The method and the steps after it follow.
+    fn write(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match (&self.arg, self.cast) {
+            (Arg::Value(word), true) => {
+                word.write_bare(f)?;
+                f.write_str(".into<Avatar>()")?;
+            }
+            (arg, _) => {
+                write!(f, "$grid.avatars.{}(", self.lookup.name())?;
+                match arg {
+                    Arg::Written(word) => write!(f, "\"{}\"", word.replace('\\', "\\\\").replace('"', "\\\""))?,
+                    Arg::Value(word) => word.write_bare(f)?,
+                }
+                f.write_str(")")?;
+            }
+        }
+        self.method.iter().chain(&self.path).try_for_each(|step| write!(f, ".{step}"))
+    }
+
+    /// Whether it is written in braces: a lookup is, and a cast where its
+    /// argument is.
+    fn braced(&self) -> bool {
+        match (&self.arg, self.cast) {
+            (Arg::Value(word), true) => word.searches(),
+            _ => true,
+        }
+    }
+}
+
+/// The method of a lazy value a step as it is written is: `quick()`,
+/// `get()`, `must()` or `ready()`.
+fn lazy_method(step: &str) -> Option<PathStep> {
+    let method = PathStep::method(step.strip_suffix("()")?)?;
+    method.is_lazy_method().then_some(method)
 }
 
 /// Whether a step is a name: a field's, or a method's before its
@@ -411,6 +710,10 @@ enum Kind {
     Field,
     /// A word written out, or a `$` value.
     Value,
+    /// A word written out, or a `$` value, that an avatar of the grid is
+    /// looked up by: the argument of a lookup of `$grid.avatars`, which
+    /// follows nothing else.
+    Lookup,
 }
 
 /// A row of the table of methods: a method's name, as written before its
@@ -424,7 +727,7 @@ struct Method {
 }
 
 /// The methods a value's path may name.
-const METHOD_TABLE: [Method; 9] = [
+const METHOD_TABLE: [Method; 12] = [
     Method { name: "quick", takes: &[] },
     Method { name: "get", takes: &[] },
     Method { name: "must", takes: &[] },
@@ -447,6 +750,18 @@ const METHOD_TABLE: [Method; 9] = [
     Method {
         name: "find_quick",
         takes: &[Kind::Field, Kind::Value],
+    },
+    Method {
+        name: "by_name",
+        takes: &[Kind::Lookup],
+    },
+    Method {
+        name: "by_uuid",
+        takes: &[Kind::Lookup],
+    },
+    Method {
+        name: "lookup",
+        takes: &[Kind::Lookup],
     },
 ];
 
@@ -549,6 +864,13 @@ impl Method {
                 }
             }
             [Kind::Written(written)] => written,
+            // Read where `$grid.avatars` is (`GridRoot::read`).
+            [Kind::Lookup] => {
+                return Err(format!(
+                    "`{shown}`: `{name}()` follows `$grid.avatars` and no other value, as \
+                     `${{grid.avatars.{name}(\"Jane Doe\")}}`"
+                ))
+            }
             _ => {
                 let example = "find(name, \"Jane Doe\")";
                 if args.len() != 2 {
@@ -771,6 +1093,15 @@ impl Word {
     /// Reads `text`, a value written without braces or one taken out of
     /// them, as `shown` is written.
     fn read_as(shown: &str, text: &str, braced: bool) -> Result<Word, String> {
+        Word::read_root(shown, text, braced).map(Word::cast_lookups)
+    }
+
+    /// `read_as`, with `into<Avatar>()` still a step of a path.
+    fn read_root(shown: &str, text: &str, braced: bool) -> Result<Word, String> {
+        // A lookup of the avatars of the grid.
+        if let Some(read) = GridRoot::read(shown, text, braced) {
+            return read;
+        }
         // A list the bot keeps, with what is read of it: the list itself
         // is no value, and no command takes one.
         match ListRoot::read(shown, text, braced, false) {
@@ -859,6 +1190,52 @@ impl Word {
         }))
     }
 
+    /// The value with each `into<Avatar>()` in its path made the lookup
+    /// it stands for: the value before the cast becomes the argument of
+    /// `lookup()` of `$grid.avatars`, written as a cast, and the method
+    /// and the steps after the cast follow that lookup.
+    fn cast_lookups(self) -> Word {
+        let mut word = match self {
+            Word::Find { base, search } => Word::Find {
+                base: Box::new(base.cast_lookups()),
+                search,
+            },
+            word => word,
+        };
+        loop {
+            let Some(path) = word.tail_mut() else {
+                return word;
+            };
+            let Some(at) = path.iter().position(|step| *step == PathStep::Into(Type::Avatar)) else {
+                return word;
+            };
+            let mut after = path.split_off(at);
+            after.remove(0);
+            let method = match after.first() {
+                Some(step) if step.is_lazy_method() => Some(after.remove(0)),
+                _ => None,
+            };
+            word = Word::Grid(Box::new(GridRoot {
+                lookup: GridLookup::Either,
+                arg: Arg::Value(word),
+                method,
+                path: after,
+                cast: true,
+            }));
+        }
+    }
+
+    /// The steps at the end of the value, which nothing follows.
+    fn tail_mut(&mut self) -> Option<&mut Vec<PathStep>> {
+        match self {
+            Word::Ev(path) | Word::Me(path) | Word::Var { path, .. } => Some(path),
+            Word::Kept(ListRoot { of: Of::Count(path), .. }) => Some(path),
+            Word::Kept(ListRoot { of: Of::Find(search), .. }) | Word::Find { search, .. } => Some(&mut search.path),
+            Word::Grid(root) => Some(&mut root.path),
+            Word::Literal(_) | Word::Kept(_) => None,
+        }
+    }
+
     /// Whether this value ends with `lower()`, so that it is a text in
     /// lower case.
     fn lowered(&self) -> bool {
@@ -866,6 +1243,7 @@ impl Word {
             Word::Ev(path) | Word::Me(path) | Word::Var { path, .. } => path.last() == Some(&PathStep::Lower),
             Word::Kept(ListRoot { of: Of::Count(path), .. }) => path.last() == Some(&PathStep::Lower),
             Word::Kept(ListRoot { of: Of::Find(search), .. }) | Word::Find { search, .. } => search.path.last() == Some(&PathStep::Lower),
+            Word::Grid(root) => root.path.last() == Some(&PathStep::Lower),
             Word::Literal(_) | Word::Kept(_) => false,
         }
     }
@@ -891,6 +1269,7 @@ impl Word {
                 .map_err(|reason| format!("`{self}`: {reason}")),
             Word::Me(path) => events::own(path).map_err(|reason| format!("`{self}`: {reason}")),
             Word::Kept(kept) => kept.ty(event, scope).map_err(|reason| format!("`{self}`: {reason}")),
+            Word::Grid(root) => root.ty(event, scope).map_err(|reason| format!("`{self}`: {reason}")),
             Word::Find { base, search } => {
                 let ty = base.ty(event, scope)?;
                 let name = search.name();
@@ -940,6 +1319,7 @@ impl Word {
             }
             Word::Literal(text) => Read::Value(Value::Text(text.clone())),
             Word::Kept(kept) => kept.value_in(values, view, scope),
+            Word::Grid(root) => root.value_in(values, view, scope),
             // `enable` refuses it.
             Word::Find { .. } => Read::Value(Value::Absent),
         }
@@ -961,13 +1341,19 @@ impl Word {
             Word::Var { home: at, name: named, .. } => *at == home && named == name,
             Word::Kept(ListRoot { of: Of::Find(search), .. }) => search.reads(home, name),
             Word::Find { base, search } => base.reads(home, name) || search.reads(home, name),
+            Word::Grid(root) => matches!(&root.arg, Arg::Value(word) if word.reads(home, name)),
             _ => false,
         }
     }
 
-    /// Whether it has a search, which `show` writes in braces.
+    /// Whether it has a search or a lookup of the grid, which `show`
+    /// writes in braces.
     fn searches(&self) -> bool {
-        matches!(self, Word::Kept(ListRoot { of: Of::Find(_), .. }) | Word::Find { .. })
+        match self {
+            Word::Kept(ListRoot { of: Of::Find(_), .. }) | Word::Find { .. } => true,
+            Word::Grid(root) => root.braced(),
+            _ => false,
+        }
     }
 
     /// The value as it is written without braces.
@@ -982,6 +1368,7 @@ impl Word {
             Word::Var { home, name, path } => rooted(f, &format!("{}.{name}", home.root()), path),
             Word::Me(path) => rooted(f, "$me", path),
             Word::Kept(kept) => write!(f, "{kept}"),
+            Word::Grid(root) => root.write(f),
             Word::Find { base, search } => {
                 base.write_bare(f)?;
                 search.write(f)
@@ -1140,6 +1527,9 @@ struct Scope<'a> {
     /// where it depends on none.
     parent: Option<(&'a str, &'a Vars)>,
     globals: &'a Vars,
+    /// The handlers' lines for the operator log, which a lookup that fails
+    /// at once as the value is read writes its line to.
+    log: &'a RefCell<Vec<String>>,
 }
 
 impl<'a> Scope<'a> {
@@ -1153,6 +1543,7 @@ impl<'a> Scope<'a> {
             params: none,
             parent: None,
             globals: none,
+            log: Box::leak(Box::default()),
         }
     }
 
@@ -1432,6 +1823,12 @@ impl Listed {
                             Listed::names("and")
                         )),
                     };
+                }
+                if text == "$grid" || text.starts_with("$grid.") {
+                    return Err(format!(
+                        "`{text}` is no list: the avatars of the grid are looked up one at a time and not listed; {}",
+                        list_side()
+                    ));
                 }
                 // A list once was a bare word.
                 let base = text.split('.').next().unwrap_or(text);
@@ -2787,8 +3184,9 @@ pub struct Handlers {
     list: Vec<Handler>,
     /// The global variables.
     globals: Vars,
-    /// Lines for the operator log, until the bot takes them.
-    log: Vec<String>,
+    /// Lines for the operator log, until the bot takes them. A value read
+    /// through a `Scope` writes to it too: a lookup that fails at once.
+    log: RefCell<Vec<String>>,
     /// A command of an action took, or may take, the avatar off its seat:
     /// the next `sit:stood` is its own and is handed to no handler.
     stood_owed: bool,
@@ -3017,6 +3415,7 @@ impl Handlers {
             params: &handler.params,
             parent: parent.map(|parent| (parent.name.as_str(), &parent.params)),
             globals: &self.globals,
+            log: &self.log,
         }
     }
 
@@ -3047,7 +3446,7 @@ impl Handlers {
 
     /// The lines written for the operator log since this was last asked.
     pub fn take_log(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.log)
+        std::mem::take(self.log.get_mut())
     }
 
     /// What `autoreply status` reads of the handler `name`.
@@ -4844,7 +5243,7 @@ impl Handlers {
                 let waited = match lookup {
                     Lookup::Names(_) | Lookup::Experience(_) | Lookup::Owner(_) => true,
                     Lookup::Group(_) | Lookup::Friends | Lookup::Groups | Lookup::Nearby => false,
-                    Lookup::FriendNames | Lookup::NearbyNames => false,
+                    Lookup::FriendNames | Lookup::NearbyNames | Lookup::Avatar(_) => false,
                 };
                 if waited {
                     let why = "the request waited for it and it did not come".to_string();
@@ -5044,7 +5443,7 @@ impl Handlers {
     /// could not give its value.
     fn turned_away(&mut self, index: usize, fired: &Fired, word: &str) {
         let line = format!("handler {}: turned away {}: `{word}` is absent", self.list[index].name, fired.name);
-        self.log.push(line);
+        self.log.get_mut().push(line);
     }
 
     /// Reads the filter for the first event that waits to be filtered,
@@ -5083,7 +5482,7 @@ impl Handlers {
     fn lookup_line(&mut self, index: usize, need: &Need, outcome: &Outcome) {
         if let (Err(reason), false) = (outcome, need.must) {
             let line = format!("handler {}: lookup of `{}` failed: {reason}", self.list[index].name, need.word);
-            self.log.push(line);
+            self.log.get_mut().push(line);
         }
     }
 
@@ -5571,7 +5970,7 @@ impl Handlers {
                 Some(key) => keys.push(key),
                 None => {
                     let line = format!("handler {}: gave up on {}: `{word}` is absent", handler.name, firing.event.name);
-                    self.log.push(line);
+                    self.log.get_mut().push(line);
                     return false;
                 }
             }
@@ -5597,7 +5996,7 @@ impl Handlers {
             handler.filtering.clear();
             handler.sifter = None;
             handler.forget_state();
-            self.log.push(format!(
+            self.log.get_mut().push(format!(
                 "handler {0}: disabled by its rate limit of {1}; `handler {0} enable` switches it on again",
                 handler.name,
                 handler.rate_words()
@@ -5609,7 +6008,7 @@ impl Handlers {
         if let Some(firing) = handler.firing.as_mut() {
             firing.keys = keys;
         }
-        self.log.push(line);
+        self.log.get_mut().push(line);
         true
     }
 
@@ -5725,7 +6124,7 @@ impl Handlers {
                     None => self.list[index].detached.push(flight),
                     Some(Ok(())) => {
                         if let Some(answered) = &flight.answered {
-                            self.log.push(format!("handler {name}: {answered}"));
+                            self.log.get_mut().push(format!("handler {name}: {answered}"));
                         }
                     }
                     Some(Err(reason)) => {
@@ -5733,7 +6132,9 @@ impl Handlers {
                         if flight.unseats {
                             self.stood_owed = false;
                         }
-                        self.log.push(format!("handler {name}: {} refused: {reason}", flight.described));
+                        self.log
+                            .get_mut()
+                            .push(format!("handler {name}: {} refused: {reason}", flight.described));
                     }
                 }
             }
@@ -5763,7 +6164,7 @@ impl Handlers {
         }
         if let (Ok(()), Some(answered)) = (&outcome, &flight.answered) {
             let line = format!("handler {}: {answered}", self.list[index].name);
-            self.log.push(line);
+            self.log.get_mut().push(line);
         }
         self.settle(index, at, &flight.described, flight.attempt, outcome)
     }
@@ -6594,7 +6995,9 @@ impl Handlers {
             return false;
         }
         if let Err(reason) = &outcome {
-            self.log.push(format!("handler {}: {described} refused: {reason}", handler.name));
+            self.log
+                .get_mut()
+                .push(format!("handler {}: {described} refused: {reason}", handler.name));
         }
         if outcome.is_err() && !attempt {
             handler.firing = None;
@@ -6621,6 +7024,7 @@ impl Handlers {
         let handler = &mut self.list[index];
         if let Some(firing) = handler.firing.take() {
             self.log
+                .get_mut()
                 .push(format!("handler {}: gave up on {}: {why}", handler.name, firing.event.name));
         }
         Stepped::Over

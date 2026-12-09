@@ -429,6 +429,59 @@ fn a_search_is_shown_in_braces_to_the_control_contact() {
 }
 
 #[test]
+fn a_lookup_and_a_cast_are_shown_as_written_to_the_control_contact() {
+    let mut rig = Rig::connected(false);
+    let mut twin = bot_with(full(), russel_handlers::all(&full()));
+    rig.owner_sends(CONTROL, "handler relay event im:avatar");
+    assert_eq!(answer(&mut rig), by_ctl(&mut twin, &["handler", "relay", "event", "im:avatar"]));
+    rig.owner_sends(
+        CONTROL,
+        "handler relay filter add ${grid.avatars.by_name( $ev.text ).quick()} is null",
+    );
+    let ctl = by_ctl(
+        &mut twin,
+        &[
+            "handler",
+            "relay",
+            "filter",
+            "add",
+            "${grid.avatars.by_name( $ev.text ).quick()}",
+            "is",
+            "null",
+        ],
+    );
+    assert!(!ctl.starts_with("error"), "{ctl}");
+    assert_eq!(answer(&mut rig), ctl);
+    rig.owner_sends(CONTROL, "handler relay action im $ev.text.into<Avatar>() \"you were asked for\"");
+    let ctl = by_ctl(
+        &mut twin,
+        &["handler", "relay", "action", "im", "$ev.text.into<Avatar>()", "you were asked for"],
+    );
+    assert!(!ctl.starts_with("error"), "{ctl}");
+    assert_eq!(answer(&mut rig), ctl);
+    rig.owner_sends(CONTROL, "handler relay show");
+    let shown = answer(&mut rig);
+    assert!(
+        shown.contains("\n  1. ${grid.avatars.by_name($ev.text).quick()} is null\n"),
+        "{shown}"
+    );
+    assert!(shown.contains("im $ev.text.into<Avatar>() "), "{shown}");
+    assert_eq!(shown, by_ctl(&mut twin, &["handler", "relay", "show"]));
+    // As it is shown, it reads again as the same test.
+    rig.owner_sends(
+        CONTROL,
+        "handler relay filter add ${grid.avatars.by_name($ev.text).quick()} is null",
+    );
+    assert!(!answer(&mut rig).starts_with("error"));
+    rig.owner_sends(CONTROL, "handler relay show");
+    let again = answer(&mut rig);
+    assert!(
+        again.contains("\n  2. ${grid.avatars.by_name($ev.text).quick()} is null\n"),
+        "{again}"
+    );
+}
+
+#[test]
 fn braces_that_are_not_closed_are_text_to_the_control_contact() {
     let mut rig = Rig::connected(true);
     rig.owner_sends(CONTROL, "say the price is ${5 or so");

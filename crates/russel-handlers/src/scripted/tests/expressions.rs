@@ -973,6 +973,12 @@ impl View for Asking {
     fn looked_up(&self, lookup: &Lookup) -> Option<Outcome> {
         self.sight.looked_up(lookup)
     }
+    fn avatar_named(&self, name: &str) -> Option<events::Avatar> {
+        self.sight.avatar_named(name)
+    }
+    fn avatar_of(&self, id: Uuid) -> Option<events::Avatar> {
+        self.sight.avatar_of(id)
+    }
     fn teleporting(&self) -> bool {
         self.sight.teleporting()
     }

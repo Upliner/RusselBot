@@ -334,8 +334,8 @@ fn a_cast_with_no_rule_is_refused_by_enable() {
     assert!(reason.contains("`Avatar`") && reason.contains("`string`"), "{reason}");
     assert!(reason.contains("the casts are"), "{reason}");
     // Scenario "A cast that needs a lookup".
-    let reason = enabling("greet", "im:avatar", &["action im $ev.text.into<Avatar>() hello"]).unwrap_err();
-    assert!(reason.contains("`string`") && reason.contains("`Avatar`"), "{reason}");
+    let reason = enabling("clubs", "request:group", &["filter add $ev.text.into<Group>() in $groups"]).unwrap_err();
+    assert!(reason.contains("`string`") && reason.contains("`Group`"), "{reason}");
     // Scenario "A type into itself".
     let reason = enabling("big", "money", &["filter add $ev.amount.into<amount>() > 5"]).unwrap_err();
     assert!(reason.contains("no cast of an `amount` into an `amount`"), "{reason}");
@@ -542,4 +542,246 @@ fn braces_in_the_action_of_a_handler() {
     rig.ok("thanks enable");
     rig.fire(&money_of(&paid_by_jane(250)));
     assert_eq!(rig.says(), ["Received 250"]);
+}
+
+// ------------------------------------------------- casting into an avatar
+
+fn by_name(name: &str) -> Lookup {
+    Lookup::Avatar(russel_core::events::AvatarName::of(name))
+}
+
+fn jane_found() -> russel_core::events::Outcome {
+    Ok(Found::Avatar(events::Avatar::new(jane(), "Jane Doe", None)))
+}
+
+/// Where the messages went: the UUID each was sent to, and its text.
+fn sent_to(rig: &mut Rig) -> Vec<(String, String)> {
+    std::mem::take(&mut rig.done)
+        .into_iter()
+        .map(|(_, to, text, _)| (to, text))
+        .collect()
+}
+
+#[test]
+fn a_name_someone_wrote() {
+    // Scenarios "A name someone wrote" of "Casting into an avatar" and "A
+    // text as an avatar" of "The casts".
+    for action in [
+        "action im $ev.text.into<Avatar>() \"you were asked for\"",
+        "action im ${grid.avatars.lookup($ev.text)} \"you were asked for\"",
+    ] {
+        let mut rig = handling("relay", "im:avatar", &[action]);
+        rig.fire(&johns("Jane Doe"));
+        assert_eq!(rig.lookups(), [by_name("jane doe")], "{action}");
+        rig.looked_up(by_name("jane doe"), jane_found());
+        assert_eq!(
+            sent_to(&mut rig),
+            [(jane().to_string(), "you were asked for".to_string())],
+            "{action}"
+        );
+    }
+}
+
+#[test]
+fn a_uuid_kept_in_a_variable() {
+    // Scenario "A UUID kept in a variable".
+    let mut rig = handling(
+        "relay",
+        "im:avatar",
+        &[
+            "param boss type uuid",
+            &format!("param boss set {}", jane()),
+            "action im $params.boss.into<Avatar>() $ev.text",
+        ],
+    );
+    rig.fire(&johns("the report is in"));
+    assert_eq!(rig.lookups(), [Lookup::Names(jane())]);
+    let names = Names {
+        legacy: "Jane Doe".to_string(),
+        display: "JD".to_string(),
+    };
+    rig.looked_up(Lookup::Names(jane()), Ok(Found::Names(names)));
+    assert_eq!(sent_to(&mut rig), [(jane().to_string(), "the report is in".to_string())]);
+}
+
+#[test]
+fn must_after_a_cast() {
+    // Scenario "Must after a cast".
+    let mut rig = handling(
+        "relay",
+        "im:avatar",
+        &["action \"\nim $ev.text.into<Avatar>().must() \\\"you were asked for\\\"\nim $ev.sender done\n\""],
+    );
+    rig.log();
+    rig.fire(&johns("Nobody Here"));
+    rig.looked_up(by_name("nobody here"), Err("the grid knows nobody named `nobody here`".to_string()));
+    assert_eq!(rig.count(), 0, "no instant message goes out");
+    assert_eq!(
+        rig.log(),
+        [
+            "handler relay: acting on im:avatar",
+            "handler relay: gave up on im:avatar: `$ev.text.into<Avatar>().must()` is absent"
+        ]
+    );
+    assert_eq!(rig.state("relay"), "enabled");
+}
+
+#[test]
+fn the_relay_of_the_readme() {
+    // The handler of "Casts" in the README: whoever a message names is
+    // sent a message of its own, and nobody where nobody has the name.
+    let mut rig = Rig::new();
+    rig.set(&[
+        "relay event im:avatar",
+        "relay action im $ev.text.into<Avatar>().must() \"you were asked for\"",
+        "relay enable",
+    ]);
+    rig.log();
+    rig.fire(&johns("Jane Doe"));
+    rig.looked_up(
+        by_name("jane doe"),
+        Ok(Found::Avatar(events::Avatar::new(jane(), "Jane Doe", None))),
+    );
+    assert_eq!(sent_to(&mut rig), [(jane().to_string(), "you were asked for".to_string())]);
+    rig.fire(&johns("Nobody Here"));
+    rig.looked_up(by_name("nobody here"), Err("the grid knows nobody named `nobody here`".to_string()));
+    assert_eq!(sent_to(&mut rig), [] as [(String, String); 0]);
+    assert!(rig
+        .log()
+        .contains(&"handler relay: gave up on im:avatar: `$ev.text.into<Avatar>().must()` is absent".to_string()));
+}
+
+#[test]
+fn quick_after_a_cast() {
+    // Scenario "Quick after a cast".
+    let mut rig = handling("known", "im:avatar", &["filter add $ev.text.into<Avatar>().quick() is not null"]);
+    rig.sight.names = vec![(
+        jane(),
+        Names {
+            legacy: "Jane Doe".to_string(),
+            display: "JD".to_string(),
+        },
+    )];
+    rig.fire(&johns("jane.doe"));
+    rig.fire(&johns("Sam Poe"));
+    assert_eq!(rig.count(), 1, "the name of an avatar the bot has");
+    assert_eq!(rig.lookups(), [], "the grid is asked nothing");
+}
+
+#[test]
+fn a_field_after_a_cast() {
+    // Scenarios "A field after a cast" and "A cast after a lookup".
+    let mut rig = handling(
+        "who",
+        "im:avatar",
+        &["action \"\nim $ev.sender $ev.text.into<Avatar>().name\nim $ev.sender $ev.text.into<Avatar>().uuid.into<string>()\n\""],
+    );
+    rig.fire(&johns("jane.doe"));
+    assert_eq!(rig.lookups(), [by_name("jane doe")], "looked up once for the event");
+    rig.looked_up(by_name("jane doe"), jane_found());
+    assert_eq!(
+        sent_to(&mut rig),
+        [
+            (john().to_string(), "Jane Doe".to_string()),
+            (john().to_string(), jane().to_string())
+        ]
+    );
+}
+
+#[test]
+fn a_cast_into_an_avatar_is_typed_as_its_value() {
+    // Scenarios "An avatar into an avatar" and "A number into an avatar".
+    let reason = enabling("greet", "im:avatar", &["action im $ev.sender.into<Avatar>() hello"]).unwrap_err();
+    assert!(reason.contains("no cast of an `Avatar` into an `Avatar`"), "{reason}");
+    let reason = enabling("thanks", "money:received", &["action im $ev.amount.into<Avatar>() hello"]).unwrap_err();
+    assert!(reason.contains("`amount`") && reason.contains("`Avatar`"), "{reason}");
+    assert!(reason.contains("the casts are"), "{reason}");
+    let reason = enabling("greet", "im:avatar", &["action im $me.into<Avatar>() hello"]).unwrap_err();
+    assert!(reason.contains("no cast of an `Avatar` into an `Avatar`"), "{reason}");
+    // A text, a UUID, a text in lower case and a lazy text are cast, and
+    // the methods of a lazy value and the fields of an avatar follow.
+    for action in [
+        "action im $ev.text.into<Avatar>() hello",
+        "action im $ev.sender.uuid.into<Avatar>() hello",
+        "action im $ev.text.lower().into<Avatar>().must() hello",
+        "action im $ev.sender.display_name.into<Avatar>().get() hello",
+        "action im $ev.sender $ev.text.into<Avatar>().quick().display_name",
+        "action im $ev.sender $ev.text.into<Avatar>().name.into<Avatar>().uuid.into<string>()",
+        "filter add $ev.text.into<Avatar>().ready() == true",
+        "filter add $ev.text.into<Avatar>() in $friends",
+        "pause key $ev.text.into<Avatar>()",
+    ] {
+        assert!(enabling("greet", "im:avatar", &[action]).is_ok(), "{action}");
+    }
+    // What does not follow an avatar does not follow the cast.
+    let reason = enabling("greet", "im:avatar", &["action im $ev.sender $ev.text.into<Avatar>().lower()"]).unwrap_err();
+    assert!(reason.contains("`lower()`"), "{reason}");
+    let reason = enabling("greet", "im:avatar", &["filter add $ev.text.into<Avatar>().ready().name == x"]).unwrap_err();
+    assert!(reason.contains("`ready()` gives a `bool`"), "{reason}");
+}
+
+#[test]
+fn a_cast_into_an_avatar_as_show_gives_it() {
+    // Scenario "A cast into an avatar" of "A braced value as show gives it".
+    let mut rig = Rig::new();
+    rig.set(&["relay event im:avatar", "relay action im ${ev.text.into<Avatar>().must()} hello"]);
+    assert!(rig.ok("relay show").ends_with("action:\n  im $ev.text.into<Avatar>().must() hello"));
+    // Each reads again as it is shown.
+    for (word, shown) in [
+        ("${ev.text.into<Avatar>().must()}", "$ev.text.into<Avatar>().must()"),
+        ("$ev.text.into<Avatar>()", "$ev.text.into<Avatar>()"),
+        ("$params.boss.into<Avatar>()", "$params.boss.into<Avatar>()"),
+        ("$ev.text.into<Avatar>().quick()", "$ev.text.into<Avatar>().quick()"),
+        ("$ev.text.into<Avatar>().name", "$ev.text.into<Avatar>().name"),
+        (
+            "$ev.text.into<Avatar>().uuid.into<string>()",
+            "$ev.text.into<Avatar>().uuid.into<string>()",
+        ),
+        (
+            "$ev.text.lower().into<Avatar>().must().name",
+            "$ev.text.lower().into<Avatar>().must().name",
+        ),
+        (
+            "$ev.text.into<Avatar>().name.into<Avatar>().uuid",
+            "$ev.text.into<Avatar>().name.into<Avatar>().uuid",
+        ),
+    ] {
+        let read = Word::read(word).unwrap();
+        assert_eq!(read.to_string(), shown, "{word}");
+        assert_eq!(Word::read(&read.to_string()), Ok(read), "{word}");
+    }
+}
+
+#[test]
+fn a_cast_into_an_avatar_is_the_lookup_of_its_value() {
+    let read = Word::read("$ev.text.lower().into<Avatar>().must().name").unwrap();
+    let Word::Grid(root) = &read else { panic!("a lookup: {read:?}") };
+    assert_eq!(root.lookup, GridLookup::Either);
+    assert_eq!(root.arg, Arg::Value(Word::Ev(vec![PathStep::field("text"), PathStep::Lower])));
+    assert_eq!(root.method, Some(PathStep::Must));
+    assert_eq!(root.path, [PathStep::field("name")]);
+    assert!(root.cast);
+    // Read in an event: the text in lower case is looked up.
+    let mut rig = handling(
+        "who",
+        "im:avatar",
+        &["action im $ev.sender $ev.text.lower().into<Avatar>().must().name"],
+    );
+    rig.fire(&johns("JANE DOE"));
+    assert_eq!(rig.lookups(), [by_name("jane doe")]);
+    // A path built by hand with the cast as a step reads as absent: the
+    // reader is what makes the lookup of it.
+    let by_hand = Word::Ev(vec![PathStep::field("text"), PathStep::Into(Type::Avatar)]);
+    let values = Values {
+        record: johns("Jane Doe").record(),
+        me: Value::Absent,
+        state: Value::Absent,
+        online: true,
+        groups_ready: true,
+        nearby_ready: true,
+        outcomes: Rc::new(RefCell::new(HashMap::new())),
+    };
+    let sight = Sight::default();
+    assert_eq!(by_hand.value_in(&values, &sight, Scope::bare()), Read::Value(Value::Absent));
+    assert_eq!(Value::Text("Jane Doe".to_string()).cast(Type::Avatar), Value::Absent);
 }

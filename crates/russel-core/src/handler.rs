@@ -152,6 +152,14 @@ pub trait View {
     /// (`Act::Lookup`): what it found, or why it failed. `None` while the
     /// bot is still asking.
     fn looked_up(&self, lookup: &Lookup) -> Option<Outcome>;
+    /// The avatar whose full name is `name`, in lower case as
+    /// `names::full_name` gives it, as far as the bot has it without
+    /// asking the grid: one a command resolved the name to, or one whose
+    /// names the grid gave lately.
+    fn avatar_named(&self, name: &str) -> Option<Avatar>;
+    /// The avatar of `id` with its names, as far as the bot has them
+    /// without asking the grid.
+    fn avatar_of(&self, id: Uuid) -> Option<Avatar>;
     /// Whether a teleport is under way: one that a command, whoever gave
     /// it, an accepted offer or RLV began, until it has arrived or failed.
     /// The bot ends every one within 60 seconds, or with the session.
@@ -332,6 +340,10 @@ pub mod testing {
         pub me: Option<Avatar>,
         /// What has come of each lookup the test has it ask about.
         pub looked_up: Vec<Option<Outcome>>,
+        /// The avatar of each name, and of each UUID, the test has it ask
+        /// about, as far as the bot has it without asking.
+        pub named: Vec<Option<Avatar>>,
+        pub avatars_of: Vec<Option<Avatar>>,
     }
 
     #[derive(Default)]
@@ -365,6 +377,9 @@ pub mod testing {
         dialogs: Vec<u64>,
         /// The lookups it asks about.
         lookups: Vec<Lookup>,
+        /// The names and the UUIDs it asks the bot for the avatars of.
+        names: Vec<String>,
+        ids: Vec<Uuid>,
         seen: Option<Seen>,
         /// How often it was asked for its next step.
         nexts: usize,
@@ -411,6 +426,8 @@ pub mod testing {
                 dialogs: self.dialogs.iter().map(|dialog| view.dialog_waits(*dialog)).collect(),
                 me: view.me(),
                 looked_up: self.lookups.iter().map(|lookup| view.looked_up(lookup)).collect(),
+                named: self.names.iter().map(|name| view.avatar_named(name)).collect(),
+                avatars_of: self.ids.iter().map(|id| view.avatar_of(*id)).collect(),
             });
         }
     }
@@ -462,6 +479,15 @@ pub mod testing {
         /// has come of these lookups.
         pub fn ask_lookups(&self, lookups: &[Lookup]) {
             self.0.borrow_mut().lookups = lookups.to_vec();
+        }
+
+        /// Whenever the bot calls the handler from now on, it asks for
+        /// the avatars of these names, full names in lower case, and of
+        /// these UUIDs, as far as the bot has them without asking.
+        pub fn ask_avatars(&self, names: &[&str], ids: &[Uuid]) {
+            let mut tape = self.0.borrow_mut();
+            tape.names = names.iter().map(|name| name.to_string()).collect();
+            tape.ids = ids.to_vec();
         }
 
         /// The handler says it is to be asked again at this moment.
@@ -638,6 +664,9 @@ pub mod testing {
         /// What has come of the lookups the test answered; one it has not
         /// answered is still being asked.
         pub looked_up: Vec<(Lookup, Outcome)>,
+        /// The avatars whose names a command resolved, which the bot has
+        /// by name beside those of `names`.
+        pub resolved: Vec<Avatar>,
         /// A teleport is under way.
         pub teleporting: bool,
     }
@@ -745,6 +774,23 @@ pub mod testing {
         fn looked_up(&self, lookup: &Lookup) -> Option<Outcome> {
             let found = self.looked_up.iter().find(|(asked, _)| asked == lookup);
             found.map(|(_, outcome)| outcome.clone())
+        }
+
+        fn avatar_named(&self, name: &str) -> Option<Avatar> {
+            let is = |legacy: &str| russel_protocol::names::full_name(legacy).as_deref() == Some(name);
+            if let Some(avatar) = self.resolved.iter().find(|avatar| avatar.name.as_deref().is_some_and(is)) {
+                return Some(avatar.clone());
+            }
+            let (id, names) = self.names.iter().find(|(_, names)| is(&names.legacy))?;
+            Some(Avatar::new(*id, "", Some(names)))
+        }
+
+        fn avatar_of(&self, id: Uuid) -> Option<Avatar> {
+            let named = self.names.iter().find(|(named, names)| *named == id && !names.legacy.is_empty());
+            match named {
+                Some((_, names)) => Some(Avatar::new(id, "", Some(names))),
+                None => self.resolved.iter().find(|avatar| avatar.uuid == id).cloned(),
+            }
         }
 
         fn teleporting(&self) -> bool {

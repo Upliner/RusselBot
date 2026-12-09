@@ -795,6 +795,10 @@ pub struct Commands {
     /// The commands waiting as tasks for the search for a name, in the
     /// order they were given.
     lookups: Vec<NameWait>,
+    /// The searches for a name started for the handlers' lookups (`find`):
+    /// the query, the full name in lower case and when it was started. A
+    /// command for the same name joins one while it may still be answered.
+    searching: Vec<(Uuid, String, Instant)>,
     queries: u128,
     /// The instant messages the tasks sent, for `handle_through` and
     /// `avatars_found` to hand on.
@@ -998,6 +1002,7 @@ impl Commands {
             last_channel: 0,
             known: HashMap::new(),
             lookups: Vec::new(),
+            searching: Vec::new(),
             queries: 0,
             sent: Vec::new(),
             offer_timeout,
@@ -2572,15 +2577,45 @@ impl Commands {
     }
 
     /// The search for `name` (lower case): the one under way for another
-    /// command, or one started now.
+    /// command or for a handler, or one started now.
     fn search<G: Grid + ?Sized>(&mut self, name: &str, grid: &mut G, now: Instant) -> Result<Uuid, String> {
         if let Some(same) = self.lookups.iter().find(|wait| wait.name == name) {
             return Ok(same.query);
+        }
+        // A handler's search that may still be answered.
+        self.searching.retain(|(_, _, started)| now < *started + LOOKUP_LIMIT);
+        if let Some((query, ..)) = self.searching.iter().find(|(_, searched, _)| searched == name) {
+            return Ok(*query);
         }
         self.queries += 1;
         let query = Uuid::from_u128(self.queries);
         grid.find_avatar(query, search_text(name), now)?;
         Ok(query)
+    }
+
+    /// The search for `name` (lower case) a handler's lookup of an avatar
+    /// waits for: the one under way for a command or another lookup, or
+    /// one started now, which a command for the same name joins. The
+    /// answer comes to `avatars_found`, as for a command.
+    pub fn search_for<G: Grid + ?Sized>(&mut self, name: &str, grid: &mut G, now: Instant) -> Result<Uuid, String> {
+        let query = self.search(name, grid, now)?;
+        let known = self.searching.iter().any(|(searching, ..)| *searching == query);
+        if !known && !self.lookups.iter().any(|wait| wait.query == query) {
+            self.searching.push((query, name.to_string(), now));
+        }
+        Ok(query)
+    }
+
+    /// The avatar a command resolved `name` (lower case) to: its UUID and
+    /// its name as the grid spells it.
+    pub fn resolved(&self, name: &str) -> Option<(Uuid, String)> {
+        self.known.get(name).cloned()
+    }
+
+    /// Remembers what `name` (lower case) resolved to for a handler, so
+    /// that a command for it asks nothing.
+    pub fn remember(&mut self, name: &str, id: Uuid, proper: &str) {
+        self.known.insert(name.to_string(), (id, proper.to_string()));
     }
 
     /// Ends the waits for a name that `ends` picks, each with what it
@@ -2764,6 +2799,7 @@ impl Commands {
     ) -> Vec<SentIm> {
         self.money_found(query, avatars, grid.as_deref_mut(), now);
         self.inviter_found(query, avatars, grid.as_deref_mut(), now);
+        self.searching.retain(|(searched, ..)| *searched != query);
         // The tasks that waited for it, in the order they were given. A
         // name is remembered only with a grid to use it on.
         let connected = grid.is_some();
@@ -2791,6 +2827,7 @@ impl Commands {
     pub fn lookup_failed(&mut self, query: Uuid, reason: &str) {
         self.money_lookup_failed(query, reason);
         self.inviter_lookup_failed(query);
+        self.searching.retain(|(searched, ..)| *searched != query);
         self.end_lookups(|wait| (wait.query == query).then(|| NameEnd::Failed(reason.to_string())));
         self.drive(None, None);
     }
@@ -2818,6 +2855,7 @@ impl Commands {
         self.dialogs.session_ended();
         // Refused here, before the sits and the teleports, as ever.
         self.end_lookups(|_| Some(NameEnd::Lost));
+        self.searching.clear();
         self.drive(None, None);
         self.sit_slot.send(SitEnd::Lost);
         self.teleport.send(TeleportEnd::Lost);

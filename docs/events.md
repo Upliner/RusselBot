@@ -2064,6 +2064,62 @@ Not taken:
   another element than the full search where two share a display name.
   Left until a handler shows the need.
 
+### The avatars of the grid
+
+Built (`add-avatar-directory`); `openspec/specs/event-handlers`,
+`openspec/specs/bot-events` and `openspec/specs/bot-handlers` specify
+it, and `docs/objects.md`, "`$grid`", says what each lookup finds.
+
+- **A lookup of the directory is a root of a value** (`Word::Grid`):
+  which of `by_name()`, `by_uuid()` and `lookup()`, its argument, the
+  method it is read with, the steps after it, and whether it was written
+  as a cast. It is read in order: the argument, which lookup, what the
+  bot has, the event's outcome, then the steps after it. `ready()` is
+  whether the bot has the avatar, and never asks.
+- **`into<Avatar>()` is read as that root**: the value before the cast
+  becomes the argument of `lookup()`. The table of casts has the two
+  pairs, so that the error of every other source lists them.
+- **One new lookup, by name, that stays `Copy`**: `Lookup::Avatar` holds
+  the lower-case full name in 63 bytes, the longest a first and a last
+  name of 31 bytes make with the blank; a longer text is no name. By UUID
+  the lookup is `Lookup::Names`, which an event shares with
+  `$ev.sender.display_name`.
+- **The bot answers from what it knows and otherwise joins the
+  command's search**: `Commands::known` and the names of the message
+  log first, and then the search `im` makes for a name, started or
+  joined, so that a command and a handler that want one name make one
+  request. A name found is kept in `Commands::known`.
+- **Not found is a lookup that failed**, with its line, once for an
+  event; `must()` gives the firing up or turns the event away.
+- **5 seconds, and nothing remembered of a failure**: the time limit of
+  every handler's lookup, and the next event that reads the name asks
+  again.
+- **`show` writes the root in braces**, a written name in double quotes,
+  and a cast as a cast, bare.
+
+Not taken:
+
+- Reading the cast in the core, as the others are, with `Read::Needs`
+  for the search: it could not serve `quick()` and `ready()`, which ask
+  what the bot has without asking, and the cast would live in two crates.
+- `into<lazy<Avatar>>()`: `into<Avatar>()` already gives the lazy value.
+- Giving up `Copy` and holding a `String` in the lookup: every match and
+  every closure that moves one would change, in three crates, for one
+  variant; and a number that stands for the name, with a table the
+  handlers and the bot must agree on.
+- A second search of its own beside the command's: two requests and two
+  memories for one name.
+- A `lazy<Avatar?>` for which nobody is an answer, null with no line: it
+  would make `must()` useless for `im $ev.text.into<Avatar>().must()
+  hello`, and give this lookup another rule than every lazy field.
+- The command's 10 seconds, or a time limit of its own: a filter holds
+  back the events behind it while it waits.
+- Remembering that nobody has a name: it would need a lifetime and a way
+  to forget it once the avatar is made.
+- Looking among `$friends` and `$nearby.avatars` by display name where
+  no legacy name matches: a display name is not unique, and `find()`
+  over those lists says which list is meant.
+
 ### Not taken
 
 - Keeping `list` as another name for `global`: two words for one thing,
@@ -2498,20 +2554,22 @@ Decided to wait for later changes:
   come (see "Other avatars");
 - patterns; `upper()` and other methods of a text; `lower()` of a list
   of values; and text compared without regard to accents or width;
-- a cast that needs a lookup (`into<Avatar>()` of a name,
-  `into<Group>()`, `into<Object>()`), a `time`, a `Location` and a
+- a cast into a `Group` or an `Object` (`into<Group>()`,
+  `into<Object>()`), each a lookup of its own, a `time`, a `Location` and a
   `Vector` as text, `string` into `bool`, `duration`, `amount` or an
   enum, `into()` with its type left out, a value inside the text of an
   argument (`"Hello ${ev.sender.name}"`), and arithmetic between two
   values. The casts that need none, and a value in braces, are built
-  (`add-value-expressions`);
+  (`add-value-expressions`), and `into<Avatar>()`, a lookup of the
+  grid's directory (`add-avatar-directory`);
 - lazy fields of later events, such as `state` of another avatar and
   `placement` and `distance` of an object, when an event carries them.
   `lazy<T>` is built (`add-lazy-fields`), and so are the lists the bot
   keeps as lazy values (`add-lazy-kept-lists`, `add-nearby-avatars`),
   with their counts and searches (`add-list-values-and-find`);
   `docs/objects.md`, "Open questions", lists what is still open, a cast
-  that needs a lookup and a longer or a configured time limit among it,
+  into a `Group` or an `Object`, `$grid.groups` and a longer or a
+  configured time limit among it,
   a search of a list inside a record and of a variable, `filter()`, an
   element by its place, a search that turns the event away, a kept list
   as an argument, the friends that are online as a list and asking the
@@ -2598,3 +2656,12 @@ saying what the form is for; and `count()`, an `int`, after a variable
 that is a list or a set and after a list of values of an event, with
 `Word::Var` keeping `lower()` or `count()` as a `VarMethod`. Nothing
 changed in the control protocol's forms.
+
+After that, `add-avatar-directory`, which is built: `$grid.avatars` and
+its lookups `by_name()`, `by_uuid()` and `lookup()`, each with one
+argument and in braces, an `Avatar` read as a lazy field is; and
+`into<Avatar>()` of a `string` or a `uuid`, the one cast that waits, read
+as `lookup()` of the value before it. The bot answers a name from
+`Commands::known` and the message log, and otherwise starts or joins the
+search `im` makes; one that is not found is a lookup that failed. The
+`View` gives the avatar of a name and of a UUID as far as the bot has it.

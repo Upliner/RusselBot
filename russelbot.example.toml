@@ -205,6 +205,14 @@ sit = "00000000-0000-0000-0000-000000000000"
 # # handler fetch filter add ${nearby.avatars.find(name, $ev.text)} is not null
 # # handler fetch action im ${nearby.avatars.find(name, $ev.text)} "you are wanted"
 # # handler fetch enable
+# # A cast into an avatar, `into<Avatar>()` (see "The avatars of the
+# # grid" in the README): a friend's message names an avatar, which is
+# # sent a word; the grid is searched where the bot does not know the
+# # name, and nothing is sent where nobody has it.
+# # handler relay event im:avatar
+# # handler relay filter add $ev.sender in $friends
+# # handler relay action im $ev.text.into<Avatar>().must() "you were asked for"
+# # handler relay enable
 # # The rest: once the avatar is in place.
 # persist cur cfg
 # '''

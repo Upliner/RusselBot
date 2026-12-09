@@ -134,6 +134,9 @@ pub struct Bot {
     me: Option<Uuid>,
     /// The lookups the handlers had the bot make (`Act::Lookup`).
     wanted: lookups::Table,
+    /// The searches for avatars the lookups of a name wait for: the query
+    /// and the name.
+    name_searches: Vec<(Uuid, events::AvatarName)>,
     /// What the grid told the bot in this session of the owners of
     /// objects and the names of groups and experiences: later events are
     /// ready with it.
@@ -550,6 +553,7 @@ impl Bot {
             balance_asked: false,
             me: None,
             wanted: lookups::Table::default(),
+            name_searches: Vec::new(),
             told: events::Told::default(),
             handlers: Set::new(handlers),
             #[cfg(any(test, feature = "testing"))]
@@ -801,6 +805,7 @@ impl Bot {
         // the grid told of owners and names was of this session.
         self.wanted.fail_all("the session was lost", Instant::now());
         self.wanted.forget_lists();
+        self.name_searches.clear();
         self.told = events::Told::default();
         // Those left behind fire no `avatar:left`, and the first list
         // after the next login fires nothing.
@@ -881,8 +886,10 @@ impl Bot {
         }
     }
 
-    /// The grid answered an avatar search: the commands waiting for it go on.
+    /// The grid answered an avatar search: the lookups of a name and the
+    /// commands waiting for it go on.
     pub fn avatars_found(&mut self, query: Uuid, avatars: &[(Uuid, String)], now: Instant) {
+        self.names_searched(query, Some(avatars), "", now);
         #[cfg(any(test, feature = "testing"))]
         if let Some(grid) = self.grid.as_mut() {
             for sent in self.commands.avatars_found(query, avatars, Some(grid), now) {
@@ -900,6 +907,46 @@ impl Bot {
         self.take_moves(now);
         self.service_handlers(now);
         self.take_arrivals(now);
+    }
+
+    /// The grid could not search for avatars: the lookups of a name and
+    /// the commands waiting for the search fail.
+    pub fn avatar_search_failed(&mut self, query: Uuid, reason: &str, now: Instant) {
+        let waited = self.names_searched(query, None, reason, now);
+        self.commands.lookup_failed(query, reason);
+        if waited {
+            self.service_handlers(now);
+        }
+    }
+
+    /// Answers the lookups of a name that waited for the search `query`:
+    /// each by the avatar among `avatars` whose full name is the name,
+    /// whatever the case of its letters, which a command for that name
+    /// then finds without a search, or as failed where there is none, or
+    /// with `reason` where the search gave nothing. True when a handler
+    /// waited for one.
+    fn names_searched(&mut self, query: Uuid, avatars: Option<&[(Uuid, String)]>, reason: &str, now: Instant) -> bool {
+        let searched: Vec<events::AvatarName> = self
+            .name_searches
+            .iter()
+            .filter(|(asked, _)| *asked == query)
+            .map(|(_, name)| *name)
+            .collect();
+        self.name_searches.retain(|(asked, _)| *asked != query);
+        let mut waited = false;
+        for name in searched {
+            let outcome = match avatars.map(|avatars| commands::exact_match(name.as_str(), avatars)) {
+                Some(Some((id, proper))) => {
+                    self.commands.remember(name.as_str(), *id, proper);
+                    let known = self.names_known(*id, now);
+                    Ok(events::Found::Avatar(events::Avatar::new(*id, proper, known.as_ref())))
+                }
+                Some(None) => Err(nobody_named(&name)),
+                None => Err(reason.to_string()),
+            };
+            waited |= self.wanted.answer(events::Lookup::Avatar(name), outcome, now);
+        }
+        waited
     }
 
     /// Fires a `moved` event for every movement the commands have begun
@@ -1748,6 +1795,13 @@ impl Bot {
         if !self.wanted.ask(lookup, now) {
             return;
         }
+        // A text that is no name is no avatar's, and nothing is asked.
+        if let Lookup::Avatar(name) = lookup {
+            if name.is_none() {
+                self.wanted.answer(lookup, Err(NO_AVATAR_NAME.to_string()), now);
+                return;
+            }
+        }
         if !self.in_session() {
             self.wanted.answer(lookup, Err("there is no session".to_string()), now);
             return;
@@ -1795,6 +1849,9 @@ impl Bot {
                     return;
                 }
             },
+            // A name a command resolved, or that of an avatar the grid
+            // gave the names of.
+            Lookup::Avatar(name) => self.named_avatar(name.as_str(), now).map(Found::Avatar),
         };
         if let Some(found) = known {
             self.wanted.answer(lookup, Ok(found), now);
@@ -1825,6 +1882,20 @@ impl Bot {
             // answered above.
             Lookup::Friends | Lookup::Groups | Lookup::Nearby => Ok(()),
             Lookup::FriendNames | Lookup::NearbyNames => Ok(()),
+            // The search a command makes, joined where one is under way;
+            // `avatars_found` answers the lookup.
+            Lookup::Avatar(name) => {
+                let searched = on_simulator!(self, |commands, grid| {
+                    grid.map_or(Err(session::NOT_CONNECTED.to_string()), |grid| {
+                        commands.search_for(name.as_str(), grid, now)
+                    })
+                });
+                // A search that came to nothing in time is no longer
+                // waited for.
+                let wanted = &self.wanted;
+                self.name_searches.retain(|(_, searched)| wanted.waits(&Lookup::Avatar(*searched)));
+                searched.map(|query| self.name_searches.push((query, name)))
+            }
         };
         if let Err(why) = asked {
             self.wanted.answer(lookup, Err(why), now);
@@ -1835,6 +1906,24 @@ impl Bot {
     /// or those of a party it knows.
     fn names_known(&self, id: Uuid, now: Instant) -> Option<names::Names> {
         self.recorder.known(id, now).or_else(|| self.commands.names_of(id))
+    }
+
+    /// The avatar of `name`, a full name in lower case, as far as the bot
+    /// has it without asking: the one a command resolved the name to,
+    /// or one whose legacy name the grid gave lately.
+    fn named_avatar(&self, name: &str, now: Instant) -> Option<events::Avatar> {
+        if let Some((id, proper)) = self.commands.resolved(name) {
+            return Some(events::Avatar::new(id, &proper, self.names_known(id, now).as_ref()));
+        }
+        let (id, names) = self.recorder.named(name, now)?;
+        Some(events::Avatar::new(id, "", Some(&names)))
+    }
+
+    /// The avatar of `id` with its names, as far as the bot has them
+    /// without asking.
+    fn avatar_with_names(&self, id: Uuid, now: Instant) -> Option<events::Avatar> {
+        let names = self.names_known(id, now).filter(|names| !names.legacy.is_empty())?;
+        Some(events::Avatar::new(id, "", Some(&names)))
     }
 
     /// The UUIDs of the avatar's friends; `None` without a session.
@@ -2945,7 +3034,7 @@ impl Bot {
             (Event::Control { request, reply }, _) => return self.control(request, reply, now),
             (Event::Module { from, event }, _) => return self.module_event(from, event, now),
             (Event::Net(NetEvent::AvatarsFound { query, avatars }), _) => self.avatars_found(query, &avatars, now),
-            (Event::Net(NetEvent::AvatarSearchFailed { query, reason }), _) => self.commands.lookup_failed(query, &reason),
+            (Event::Net(NetEvent::AvatarSearchFailed { query, reason }), _) => self.avatar_search_failed(query, &reason, now),
             (Event::Net(NetEvent::Datagram { generation, data }), Some(session)) => session.handle_datagram(generation, &data, now),
             (Event::Net(NetEvent::Caps { generation, event }), Some(session)) => session.handle_caps(generation, event, now),
             (Event::Net(NetEvent::Names { found, missing }), _) => self.names_resolved(found, missing, now),
@@ -3105,6 +3194,15 @@ fn nearby_hidden(rule: &str) -> String {
     format!("RLV hides the avatars nearby ({rule})")
 }
 
+/// Why the lookup of an avatar by a text that is no name failed.
+const NO_AVATAR_NAME: &str = "the text is no avatar's name: a name is `First Last`, `first.last` or one word";
+
+/// Why the lookup of an avatar by a name the grid's search did not find
+/// failed.
+fn nobody_named(name: &events::AvatarName) -> String {
+    format!("the grid knows nobody named `{name}`")
+}
+
 /// The bot as a handler sees it.
 impl handler::View for Bot {
     fn state(&self) -> Option<&events::AvatarState> {
@@ -3259,6 +3357,14 @@ impl handler::View for Bot {
 
     fn looked_up(&self, lookup: &events::Lookup) -> Option<events::Outcome> {
         self.wanted.outcome(lookup)
+    }
+
+    fn avatar_named(&self, name: &str) -> Option<events::Avatar> {
+        self.named_avatar(name, Instant::now())
+    }
+
+    fn avatar_of(&self, id: Uuid) -> Option<events::Avatar> {
+        self.avatar_with_names(id, Instant::now())
     }
 
     fn teleporting(&self) -> bool {
@@ -10469,6 +10575,269 @@ mod tests {
         bot.drop_session();
         pass(&mut bot, now);
         assert_eq!(got.seen().looked_up, [Some(Err("the session was lost".to_string()))]);
+    }
+
+    // ----------------------------------------------- an avatar by name
+
+    fn by_name(name: &str) -> Lookup {
+        Lookup::Avatar(events::AvatarName::of(name))
+    }
+
+    fn sam_id() -> Uuid {
+        Uuid::from_bytes([0x55; 16])
+    }
+
+    /// The searches for avatars the stand-in grid was asked for since the
+    /// last look: the query and the text searched for.
+    fn searches(bot: &mut Bot) -> Vec<(Uuid, String)> {
+        use commands::testing::Call;
+        let find = |call: Call| match call {
+            Call::Find(query, text) => Some((query, text)),
+            _ => None,
+        };
+        asked(bot).into_iter().filter_map(find).collect()
+    }
+
+    /// The one search the stand-in grid was asked for since the last look.
+    fn one_search(bot: &mut Bot) -> Uuid {
+        let searched = searches(bot);
+        let [(query, _)] = searched[..] else {
+            panic!("one search: {searched:?}")
+        };
+        query
+    }
+
+    fn found(id: Uuid, name: &str, names: Option<&names::Names>) -> Option<events::Outcome> {
+        Some(Ok(Found::Avatar(events::Avatar::new(id, name, names))))
+    }
+
+    #[test]
+    fn a_name_the_grid_finds() {
+        // Scenarios "A name the grid finds" of "The lookup of an avatar"
+        // and "An avatar looked up by name for a handler" of "Looking a
+        // value up".
+        let now = Instant::now();
+        let (mut bot, got) = looking_up(by_name("jane doe"), now);
+        let searched = searches(&mut bot);
+        assert_eq!(searched.len(), 1, "{searched:?}");
+        assert_eq!(searched[0].1, "jane doe");
+        assert_eq!(got.seen().looked_up, [None], "still asking");
+        assert_eq!(bot.next_deadline(), Some(now + msglog::NAME_WAIT));
+        got.nexts();
+        let doering = Uuid::from_bytes([0x4E; 16]);
+        let answer = [(doering, "Jane Doering".to_string()), (jane_id(), "Jane Doe".to_string())];
+        bot.avatars_found(searched[0].0, &answer, now + Duration::from_secs(1));
+        assert!(got.nexts() > 0, "the handler is asked for its next step");
+        assert_eq!(got.seen().looked_up, [found(jane_id(), "Jane Doe", None)]);
+        assert_eq!(bot.next_deadline(), None);
+        // A command for the name asks nothing now.
+        assert_eq!(
+            ok(&mut bot, "spawn\tim\tjane.doe\tagain"),
+            format!("sent to Jane Doe <{}>", jane_id())
+        );
+        assert_eq!(searches(&mut bot), []);
+    }
+
+    #[test]
+    fn a_name_resolved_for_a_command_is_found_at_once() {
+        // Scenario "A name resolved for a command".
+        let now = Instant::now();
+        let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+        let answer = send(&mut bot, "im\tJane Doe\thello");
+        let query = one_search(&mut bot);
+        bot.avatars_found(query, &[(jane_id(), "Jane Doe".to_string())], now);
+        assert!(matches!(answer.try_recv(), Ok(Response::Ok(_))));
+        asked(&mut bot);
+        got.ask_avatars(&["jane doe", "sam poe"], &[]);
+        got.look_up(by_name("JANE DOE"));
+        got.ask_lookups(&[by_name("jane doe")]);
+        pass(&mut bot, now);
+        assert_eq!(got.seen().looked_up, [found(jane_id(), "Jane Doe", None)]);
+        assert_eq!(asked(&mut bot), [], "the grid is asked nothing");
+        // The view has her too, and nobody it has not heard of.
+        assert_eq!(got.seen().named, [Some(events::Avatar::new(jane_id(), "Jane Doe", None)), None]);
+    }
+
+    #[test]
+    fn a_name_the_bot_has_seen_is_found_at_once_with_its_display_name() {
+        // Scenario "A name the bot has seen".
+        let now = Instant::now();
+        let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+        bot.names_resolved(vec![(jane_id(), janes_names())], vec![], now);
+        got.ask_avatars(&["jane doe"], &[jane_id(), sam_id()]);
+        got.look_up(by_name("Jane.Doe"));
+        got.ask_lookups(&[by_name("jane doe")]);
+        pass(&mut bot, now);
+        let jane = events::Avatar::new(jane_id(), "", Some(&janes_names()));
+        assert_eq!(jane.display_name.as_deref(), Some("JD"));
+        assert_eq!(got.seen().looked_up, [Some(Ok(Found::Avatar(jane.clone())))]);
+        assert_eq!(asked(&mut bot), [], "the grid is asked nothing");
+        // Scenario "A UUID the bot has the names of": the view has her by
+        // name and by UUID, with both names, and nobody else.
+        assert_eq!(got.seen().named, [Some(jane.clone())]);
+        assert_eq!(got.seen().avatars_of, [Some(jane), None]);
+    }
+
+    #[test]
+    fn one_word_is_the_name_with_the_last_name_resident() {
+        // Scenario "One word".
+        let now = Instant::now();
+        let (mut bot, got) = looking_up(by_name("sitbot"), now);
+        let searched = searches(&mut bot);
+        assert_eq!(searched.len(), 1, "{searched:?}");
+        // The search is for the first name, as a command's is.
+        assert_eq!(searched[0].1, "sitbot");
+        let sitbot = Uuid::from_bytes([0x5B; 16]);
+        bot.avatars_found(searched[0].0, &[(sitbot, "SitBot Resident".to_string())], now);
+        assert_eq!(got.seen().looked_up, [found(sitbot, "SitBot Resident", None)]);
+        assert_eq!(by_name("sitbot"), by_name("SitBot Resident"));
+    }
+
+    #[test]
+    fn a_uuid_is_looked_up_by_the_names_of_the_avatar() {
+        // Scenarios "A UUID the bot has the names of" and "A UUID the bot
+        // asks for": by UUID the lookup is that of the avatar's names.
+        let now = Instant::now();
+        let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+        bot.names_resolved(vec![(jane_id(), janes_names())], vec![], now);
+        got.look_up(Lookup::Names(jane_id()));
+        got.look_up(Lookup::Names(sam_id()));
+        got.ask_lookups(&[Lookup::Names(jane_id()), Lookup::Names(sam_id())]);
+        got.ask_avatars(&[], &[sam_id()]);
+        pass(&mut bot, now);
+        assert_eq!(bot.recorder.take_lookups(), [sam_id()], "Sam's names are asked for");
+        assert_eq!(got.seen().looked_up, [Some(Ok(Found::Names(janes_names()))), None]);
+        assert_eq!(got.seen().avatars_of, [None]);
+        let sams = names::Names {
+            legacy: "Sam Poe".to_string(),
+            display: "Sammy".to_string(),
+        };
+        bot.names_resolved(vec![(sam_id(), sams.clone())], vec![], now + Duration::from_secs(1));
+        assert_eq!(got.seen().looked_up[1], Some(Ok(Found::Names(sams.clone()))));
+        assert_eq!(got.seen().avatars_of, [Some(events::Avatar::new(sam_id(), "", Some(&sams)))]);
+    }
+
+    #[test]
+    fn one_search_serves_a_command_and_a_lookup() {
+        // Scenario "One search for two": the command first.
+        let now = Instant::now();
+        let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+        let answer = send(&mut bot, "im\tSam Poe\thello");
+        let query = one_search(&mut bot);
+        got.look_up(by_name("sam poe"));
+        got.ask_lookups(&[by_name("sam poe")]);
+        pass(&mut bot, now);
+        assert_eq!(searches(&mut bot), [], "the grid is asked once");
+        assert_eq!(got.seen().looked_up, [None]);
+        bot.avatars_found(query, &[(sam_id(), "Sam Poe".to_string())], now);
+        assert_eq!(got.seen().looked_up, [found(sam_id(), "Sam Poe", None)]);
+        assert_eq!(answer.try_recv(), Ok(Response::Ok(Some(format!("sent to Sam Poe <{}>", sam_id())))));
+        // The lookup first, and a command for the name joins its search.
+        let (mut bot, got) = looking_up(by_name("Sam Poe"), now);
+        let query = one_search(&mut bot);
+        let answer = send(&mut bot, "im\tsam.poe\thello");
+        assert_eq!(searches(&mut bot), [], "the grid is asked once");
+        bot.avatars_found(query, &[(sam_id(), "Sam Poe".to_string())], now);
+        assert_eq!(got.seen().looked_up, [found(sam_id(), "Sam Poe", None)]);
+        assert_eq!(answer.try_recv(), Ok(Response::Ok(Some(format!("sent to Sam Poe <{}>", sam_id())))));
+    }
+
+    #[test]
+    fn nobody_of_that_name() {
+        // Scenarios "Nobody of that name" of "An avatar lookup that fails"
+        // and of "Looking a value up".
+        let now = Instant::now();
+        let (mut bot, got) = looking_up(by_name("jane do"), now);
+        let query = one_search(&mut bot);
+        got.nexts();
+        let doering = Uuid::from_bytes([0x4E; 16]);
+        let answer = [(jane_id(), "Jane Doe".to_string()), (doering, "Jane Doering".to_string())];
+        bot.avatars_found(query, &answer, now);
+        assert!(got.nexts() > 0, "the handler is asked for its next step");
+        let [Some(Err(reason))] = &got.seen().looked_up[..] else {
+            panic!("failed: {:?}", got.seen().looked_up)
+        };
+        assert!(reason.contains("nobody named `jane do`"), "{reason}");
+    }
+
+    #[test]
+    fn a_uuid_that_is_no_avatars_has_failed() {
+        // Scenario "A UUID that is no avatar's".
+        let now = Instant::now();
+        let group = Uuid::from_bytes([0x6B; 16]);
+        let (mut bot, got) = looking_up(Lookup::Names(group), now);
+        assert_eq!(bot.recorder.take_lookups(), [group]);
+        bot.names_resolved(vec![], vec![group], now);
+        assert!(matches!(&got.seen().looked_up[..], [Some(Err(_))]), "{:?}", got.seen().looked_up);
+    }
+
+    #[test]
+    fn a_search_not_answered_in_time_has_failed() {
+        // Scenario "No answer".
+        let now = Instant::now();
+        let (mut bot, got) = looking_up(by_name("sam poe"), now);
+        let query = one_search(&mut bot);
+        pass(&mut bot, now + msglog::NAME_WAIT - Duration::from_millis(1));
+        assert_eq!(got.seen().looked_up, [None]);
+        pass(&mut bot, now + msglog::NAME_WAIT);
+        assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late()))]);
+        // An answer after that changes nothing for it.
+        bot.avatars_found(query, &[(sam_id(), "Sam Poe".to_string())], now + msglog::NAME_WAIT);
+        assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late()))]);
+    }
+
+    #[test]
+    fn a_search_that_fails_fails_the_lookup() {
+        let now = Instant::now();
+        let (mut bot, got) = looking_up(by_name("sam poe"), now);
+        let query = one_search(&mut bot);
+        let failed = NetEvent::AvatarSearchFailed {
+            query,
+            reason: "HTTP 500".to_string(),
+        };
+        assert!(matches!(bot.handle(Event::Net(failed)), Flow::Continue));
+        assert_eq!(got.seen().looked_up, [Some(Err("HTTP 500".to_string()))]);
+    }
+
+    #[test]
+    fn a_name_without_a_session_fails_at_once() {
+        // Scenario "No session".
+        let now = Instant::now();
+        let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+        bot.grid_mut().offline = true;
+        got.look_up(by_name("sam poe"));
+        got.ask_lookups(&[by_name("sam poe")]);
+        pass(&mut bot, now);
+        assert_eq!(got.seen().looked_up, [Some(Err("there is no session".to_string()))]);
+        assert_eq!(bot.next_deadline(), None, "nothing is waited for");
+    }
+
+    #[test]
+    fn a_text_that_is_no_name_fails_at_once() {
+        // Scenario "A text that is no name".
+        let now = Instant::now();
+        let (mut bot, got) = looking_up(by_name("three words here"), now);
+        assert_eq!(by_name("three words here"), Lookup::Avatar(events::AvatarName::NONE));
+        assert_eq!(asked(&mut bot), [], "the grid is asked nothing");
+        let [Some(Err(reason))] = &got.seen().looked_up[..] else {
+            panic!("failed: {:?}", got.seen().looked_up)
+        };
+        assert!(reason.contains("no avatar's name"), "{reason}");
+        assert_eq!(bot.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_name_nobody_has_is_asked_for_again_for_a_later_event() {
+        // Scenario "Asked again for a later event".
+        let now = Instant::now();
+        let (mut bot, got) = looking_up(by_name("nobody here"), now);
+        let query = one_search(&mut bot);
+        bot.avatars_found(query, &[], now);
+        assert!(matches!(&got.seen().looked_up[..], [Some(Err(_))]));
+        let later = now + Duration::from_secs(60);
+        got.look_up(by_name("nobody here"));
+        pass(&mut bot, later);
+        assert_eq!(searches(&mut bot).len(), 1, "the grid's search is asked again");
     }
 
     // ------------------------------------------------- the avatars nearby

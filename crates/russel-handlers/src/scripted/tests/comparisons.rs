@@ -348,6 +348,12 @@ impl View for Counting {
     fn looked_up(&self, lookup: &events::Lookup) -> Option<events::Outcome> {
         self.sight.looked_up(lookup)
     }
+    fn avatar_named(&self, name: &str) -> Option<events::Avatar> {
+        self.sight.avatar_named(name)
+    }
+    fn avatar_of(&self, id: Uuid) -> Option<events::Avatar> {
+        self.sight.avatar_of(id)
+    }
 }
 
 #[test]

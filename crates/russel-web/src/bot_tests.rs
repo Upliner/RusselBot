@@ -366,6 +366,40 @@ fn a_search_is_shown_in_braces_by_the_console_and_the_socket() {
     );
 }
 
+#[test]
+fn a_lookup_and_a_cast_are_shown_as_written_by_the_console_and_the_socket() {
+    let mut rig = Rig::new(true);
+    let mut twin = bot_with(full(), russel_handlers::all(&full()));
+    assert_eq!(
+        rig.console("handler relay event im:avatar"),
+        by_socket(&mut twin, "handler\trelay\tevent\tim:avatar")
+    );
+    // `rslbot ctl handler relay filter add '${grid.avatars.by_name( $ev.text ).quick()}' is null`
+    let ctl = by_socket(
+        &mut twin,
+        "handler\trelay\tfilter\tadd\t${grid.avatars.by_name( $ev.text ).quick()}\tis\tnull",
+    );
+    assert!(ctl.starts_with("ok\t"), "{ctl}");
+    assert_eq!(
+        rig.console("handler relay filter add ${grid.avatars.by_name( $ev.text ).quick()} is null"),
+        ctl
+    );
+    // `rslbot ctl handler relay action im '$ev.text.into<Avatar>()' 'you were asked for'`
+    let ctl = by_socket(&mut twin, "handler\trelay\taction\tim\t$ev.text.into<Avatar>()\tyou were asked for");
+    assert!(ctl.starts_with("ok\t"), "{ctl}");
+    assert_eq!(
+        rig.console("handler relay action im $ev.text.into<Avatar>() \"you were asked for\""),
+        ctl
+    );
+    let shown = rig.console("handler relay show");
+    assert!(
+        shown.contains("\\n  1. ${grid.avatars.by_name($ev.text).quick()} is null\\n"),
+        "{shown}"
+    );
+    assert!(shown.contains("im $ev.text.into<Avatar>() "), "{shown}");
+    assert_eq!(shown, by_socket(&mut twin, "handler\trelay\tshow"));
+}
+
 /// Gives `bot` a web interface, on a port of its own.
 fn with_web(mut bot: Bot) -> Bot {
     let config = WebConfig {

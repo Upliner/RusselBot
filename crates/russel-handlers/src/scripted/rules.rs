@@ -272,7 +272,10 @@ impl Handlers {
             let old = self.read_rule(kind);
             match self.write_rule(kind, &old, &new) {
                 Ok(made) if made.is_empty() => {}
-                Ok(made) => self.log.push(format!("the config's rule for {kind} made {}", made.join(", "))),
+                Ok(made) => self
+                    .log
+                    .get_mut()
+                    .push(format!("the config's rule for {kind} made {}", made.join(", "))),
                 Err(reason) => russel_core::info!("the config's rule for {kind} was not set up: {reason}"),
             }
         }
