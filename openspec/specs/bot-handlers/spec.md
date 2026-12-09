@@ -255,7 +255,7 @@ A handler SHALL be able to raise an event of `bot-events` in place of giving a c
 - **THEN** every handler that wants both is handed them in that order
 
 ### Requirement: Looking a value up
-A handler SHALL be able to have the bot look up the names of an avatar, the name of a group, the name of an experience and the owner of an object, as `bot-events`, "Lookups behind a lazy value", says, and the lists of the avatar's friends, of its groups and of the avatars nearby, as `value-lists`, "The lookup behind a list the bot keeps" and "The lookup of the avatars nearby", say, and the names of every friend and of every avatar nearby, as `value-lists`, "The names of a kept list", says. Asked what has come of a lookup, the bot SHALL say the value, or of a list and of the names of a list that the bot has them, that there is none, or that it is still asking. The bot SHALL ask the grid once for a value that several handlers have it look up, and SHALL ask the handlers for their next step when a lookup has been answered or has failed.
+A handler SHALL be able to have the bot look up the names of an avatar, the name of a group, the name of an experience and the owner of an object, as `bot-events`, "Lookups behind a lazy value", says, and the lists of the avatar's friends, of its groups and of the avatars nearby, as `value-lists`, "The lookup behind a list the bot keeps" and "The lookup of the avatars nearby", say, the names of every friend and of every avatar nearby, as `value-lists`, "The names of a kept list", says, and an avatar by a name, as `bot-events`, "The lookup of an avatar", says; by a UUID it has the bot look up the avatar's names. Asked what has come of a lookup, the bot SHALL say the value, or of a list and of the names of a list that the bot has them, that there is none, or that it is still asking. The bot SHALL ask the grid once for a value that several handlers have it look up, and SHALL ask the handlers for their next step when a lookup has been answered or has failed.
 
 #### Scenario: A name looked up for a handler
 - **WHEN** a handler has the bot look up the names of an avatar it knows by UUID, and the grid answers
@@ -295,4 +295,12 @@ A handler SHALL be able to have the bot look up the names of an avatar, the name
 
 #### Scenario: Names that do not come
 - **WHEN** the grid has not answered for a name of a friend within 5 seconds
+- **THEN** the handler is asked for its next step, and is told that there is no value
+
+#### Scenario: An avatar looked up by name for a handler
+- **WHEN** a handler has the bot look up the avatar named `jane doe`, the bot has never heard of her, and the grid's search answers
+- **THEN** the handler is asked for its next step, and is told Jane Doe with her UUID and her name
+
+#### Scenario: Nobody of that name
+- **WHEN** a handler has the bot look up the avatar named `nobody here` and the grid's search finds none of that name
 - **THEN** the handler is asked for its next step, and is told that there is no value
