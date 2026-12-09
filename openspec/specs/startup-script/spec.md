@@ -45,7 +45,7 @@ The script SHALL be read as commands, one per line. A line end inside double quo
 - **THEN** the bot starts and carries out no command by itself
 
 ### Requirement: Arguments of a command
-Each command SHALL be split into its name and arguments at spaces and tabs. A part between double quotes SHALL be one argument and keep its spaces and line ends; inside it `\"` SHALL stand for a double quote and `\\` for a backslash. An argument that starts with `${` SHALL go on to the first `}` after it that is not between double quotes, and to the next space or tab after that, and SHALL be kept as it is written: with its spaces and tabs, its double quotes and its backslashes. A `${` with no such `}` after it in the command, one between double quotes and one that does not start an argument SHALL be text as any other. The arguments SHALL then be passed on as `rslbot ctl` passes on its own, so that the words of a message are joined with single spaces.
+Each command SHALL be split into its name and arguments at spaces and tabs. A part between double quotes SHALL be one argument and keep its spaces and line ends; inside it `\"` SHALL stand for a double quote and `\\` for a backslash. An argument that starts with `${` SHALL go on to the first `}` after it that is not between double quotes, and to the next space or tab after that, and SHALL be kept as it is written: with its spaces and tabs, its double quotes and its backslashes. An argument that starts with `$"` SHALL go on to the double quote that closes it, with `\"` and `\\` inside as in any part between double quotes, and to the next space or tab after that, and SHALL be kept as it is written likewise. A `${` with no such `}` after it in the command, one between double quotes and one that does not start an argument SHALL be text as any other. The arguments SHALL then be passed on as `rslbot ctl` passes on its own, so that the words of a message are joined with single spaces.
 
 #### Scenario: Name of two words
 - **WHEN** the script has the line `perms autoaccept tp "Jane Doe"`
@@ -78,6 +78,22 @@ Each command SHALL be split into its name and arguments at spaces and tabs. A pa
 #### Scenario: Braces in the action of a handler
 - **WHEN** the action of `thanks` is set to a script of the one line `say Received ${ev.amount.into<string>()}`
 - **THEN** the action has the one command `say` with the words `Received` and `$ev.amount.into<string>()`
+
+#### Scenario: A template
+- **WHEN** the script has the line `handler greet action im $ev.sender $"Hello,  ${ev.sender.name}!" now`
+- **THEN** the command has the arguments `$"Hello,  ${ev.sender.name}!"`, with its quotes and its two blanks, and `now` after `$ev.sender`
+
+#### Scenario: A quote in a template
+- **WHEN** the script has the line `say $"she said \"hi\" and left" twice`
+- **THEN** the command has the two arguments `$"she said \"hi\" and left"`, with its backslashes, and `twice`
+
+#### Scenario: A dollar and a quote in the middle of a word
+- **WHEN** the script has the line `say a$"b  c"`
+- **THEN** the avatar says `a$b  c`, as before
+
+#### Scenario: A template that is not closed
+- **WHEN** the script has the line `say $"Hello` and no double quote after it
+- **THEN** the script is refused as one that ends inside double quotes is
 
 ### Requirement: Commands the script takes
 The script SHALL take every command the control socket takes, written without `rslbot ctl` in front, and `sleep` (see `command-timing`), and no other. A command longer than 8192 bytes, or one that ends inside double quotes, is not in its form; `bot-config` says what the bot does with a script that has a command it does not take or one that is not in its form.
