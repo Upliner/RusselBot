@@ -471,6 +471,31 @@ chains teleports should wait for a moment after an arrival.
 Not covered on this rig: a link to a landmark (unit tests of the inventory
 lookup), a landmark whose region is gone, and Second Life.
 
+### Touching a prim by its name
+
+Run on 2026-12-10 with the debug build against OpenSim feccd9cc53, with
+a config of the account alone (no place, no seat) and `socket = true`.
+`stock.py` had put `Radio` into `Bot gear`: a linkset of three prims, the
+root `Radio`, `Volume up`, whose script says `Volume up.`, and `Case`. The
+avatar wore `RLV gear/Relay` on the chest throughout. `listen.py` printed
+the chat.
+
+| # | Inject | Expected | Result (2026-12-10, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 1060 | `ctl touch <radio item> --prim "Volume up"` while `Radio` is not attached | Status 1 after 10 s: the item is not attached, and was not within 10 s; nothing sent | Pass, after 10.0 s. The log has `touch: waiting for <item> to be attached` |
+| 1061 | `ctl touch <bell item>` (a sound) and `ctl touch <unknown uuid>` | Refused as before, as an object not known to the bot: the inventory says neither is an object item, so neither waits for an attachment | Pass. The first took 10 s: it started the object scan and waited for it, as a `touch` of an unknown UUID did before this change; the second came after that scan and was refused at once |
+| 1062 | `ctl attach "Bot gear/Radio" HUD Center`, `ctl scan --of <radio item>` | The child prims listed with their names | Pass: `Volume up` (`scripted,touch,attachment,child`) and `Case`; the root is the object itself and is not listed |
+| 1063 | `ctl touch <radio item> --prim "Volume up" --face 3`; then `--prim "  volume UP "` | Status 0 each; the helper prints `chat 1 Volume up: Volume up.` each time; the log has `control: touched <uuid of Volume up>` | Pass, the first in 0.26 s (the names were asked for), the second in 7 ms |
+| 1064 | `ctl touch <radio item> --prim Radio`; `ctl touch <uuid of Case> --prim "Volume up"` | The root prim is touched by its name; a child prim given as the object stands for the whole linkset | Pass: `touched <root>` and `touched <uuid of Volume up>`, which said `Volume up.` |
+| 1065 | `ctl touch <radio item> --prim Nowhere` | Status 1: `no prim of <radio item> is named "Nowhere"`; nothing sent | Pass. The first run named the root prim's UUID instead of the item the command gave; fixed, and run again with the fix |
+| 1066 | `Radio` worn on HUD Center, `ctl quit`, the config's `startup` set to `touch <radio item> --prim "Volume up" --face 3` and `say ready`, then start the bot with `listen.py` listening | The touch waits for the HUD the simulator brings back, clicks `Volume up`, and only then the script says `ready` | Pass: `waiting for <item> to be attached` at 23:10:59, `item <item> is on HUD Center` in the same second, `touched <uuid>` and `said on channel 0: ready` at 23:11:00. The helper printed `Volume up.` before `ready`. `Volume up` had a new UUID after the login, as HUD prims do |
+| 1067 | `rezprim.py name=Twin child=Button childtouch where east=3`; `ctl touch <root> --prim button --face 2 --at 0.25,0.75` | The child prim's script says where it was touched | Pass: `Touched face 2 at 25,75.` |
+| 1068 | `rezprim.py name=Twin child=Twin east=4`; `ctl touch <root> --prim twin` | Status 1: `2 prims of <root> are named "twin"`; nothing sent | Pass, in 0.26 s (the names were asked for first). The linkset of item 1067, whose root alone is named `Twin`, was touched by that name |
+
+Not covered on this rig: names that never come (a simulator that answers
+ObjectSelect always sends them here; unit tests cover it), the session lost
+or the region changed while a touch waits, and Second Life.
+
 ## Optional region, seat and start
 
 These configs leave out `region`/`position` or the seat. `listen.py` prints

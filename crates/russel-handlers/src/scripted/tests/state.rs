@@ -489,7 +489,7 @@ fn the_seat_in_a_command() {
     rig.state_handler("press", "im:avatar", &[], "touch $me.state.seat");
     rig.sight.state = Some(seated("Bench", true));
     rig.fire(&janes("press"));
-    let touched = Request::Touch(bench().to_string(), russel_protocol::udp::messages::Click::default());
+    let touched = Request::Touch(bench().to_string(), russel_core::control::Aim::default());
     assert_eq!(std::mem::take(&mut rig.given), [("press".to_string(), touched)]);
     // While the avatar stands there is no seat: the firing is given up.
     rig.sight.state = Some(standing("Blue Lagoon", 25.0));

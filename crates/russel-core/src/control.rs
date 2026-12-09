@@ -51,7 +51,7 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl decline group [WHO]
        rslbot ctl accepttp [AVATAR]
        rslbot ctl sendtp AVATAR [MESSAGE...]
-       rslbot ctl touch UUID [--face N] [--at U,V]
+       rslbot ctl touch UUID [--prim NAME] [--face N] [--at U,V]
        rslbot ctl scan [objects] [DISTANCE] [FILTER...]
        rslbot ctl scan avatars [DISTANCE]
        rslbot ctl friends
@@ -470,9 +470,9 @@ pub enum Request {
     /// A landmark of the inventory, as a path or a UUID, still to be read.
     Tplm(String),
     /// A UUID, still to be read.
-    /// `touch UUID [--face N] [--at U,V]`: the object, still to be read,
-    /// and where the click lands.
-    Touch(String, Click),
+    /// `touch UUID [--prim NAME] [--face N] [--at U,V]`: the object,
+    /// still to be read, and where the click lands.
+    Touch(String, Aim),
     /// `[objects] [DISTANCE] [FILTER...]` or `avatars [DISTANCE]`, still
     /// to be read.
     Scan(Vec<String>),
@@ -742,15 +742,43 @@ pub fn parse_amount(text: &str) -> Result<u32, String> {
     }
 }
 
-/// The arguments of `touch`: the object, and with `--face N` and `--at
-/// U,V` where the click lands, which without them is the middle of face 0.
-fn touch_arguments(fields: Vec<String>) -> Result<(String, Click), String> {
-    const USAGE: &str = "`touch` takes an object's UUID and, if wanted, where the click lands: `touch UUID [--face N] [--at U,V]`";
+/// Where a `touch` lands: the prim of the object's linkset that `--prim`
+/// names, if one does, and the face and the point of the click.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Aim {
+    /// The name of the prim, trimmed: matched whatever its case.
+    pub prim: Option<String>,
+    pub click: Click,
+}
+
+impl From<Click> for Aim {
+    /// That click on the object given.
+    fn from(click: Click) -> Aim {
+        Aim { prim: None, click }
+    }
+}
+
+/// The arguments of `touch`: the object, with `--prim NAME` the prim of
+/// it to click, and with `--face N` and `--at U,V` where the click lands,
+/// which without them is the middle of face 0.
+fn touch_arguments(fields: Vec<String>) -> Result<(String, Aim), String> {
+    const USAGE: &str =
+        "`touch` takes an object's UUID and, if wanted, which prim of it and where the click lands: `touch UUID [--prim NAME] [--face N] [--at U,V]`";
     let mut click = Click::default();
+    let mut prim = None;
     let (mut object, mut face, mut at) = (None, false, false);
     let mut fields = fields.into_iter();
     while let Some(field) = fields.next() {
         match field.as_str() {
+            "--prim" if prim.is_some() => return Err(format!("`--prim` is given twice: it takes one name; {USAGE}")),
+            "--prim" => {
+                let given = fields.next().unwrap_or_default();
+                let name = given.trim();
+                if name.is_empty() {
+                    return Err(format!("`--prim` takes one name, the name of a prim of the object; {USAGE}"));
+                }
+                prim = Some(name.to_string());
+            }
             "--face" if face => return Err(format!("`--face` is given twice; {USAGE}")),
             "--face" => {
                 let given = fields
@@ -789,7 +817,7 @@ fn touch_arguments(fields: Vec<String>) -> Result<(String, Click), String> {
         }
     }
     let object = object.ok_or_else(|| format!("`touch` takes 1 argument, not 0; {USAGE}"))?;
-    Ok((object, click))
+    Ok((object, Aim { prim, click }))
 }
 
 /// The highest face a prim has: nine faces at the most, counted from 0.
@@ -1690,8 +1718,8 @@ impl Request {
                 Ok(Request::AddFriend { to, message })
             }
             "touch" => {
-                let (object, click) = touch_arguments(fields)?;
-                Ok(Request::Touch(object, click))
+                let (object, aim) = touch_arguments(fields)?;
+                Ok(Request::Touch(object, aim))
             }
             "scan" => Ok(Request::Scan(fields)),
             "friends" => arguments(0).map(|()| Request::Friends),
@@ -2434,7 +2462,7 @@ mod tests {
                 pay: None,
             })
         );
-        assert_eq!(Request::decode(b"touch\tabc"), Ok(Request::Touch(text("abc"), Click::default())));
+        assert_eq!(Request::decode(b"touch\tabc"), Ok(Request::Touch(text("abc"), Aim::default())));
         assert_eq!(Request::decode(b"home"), Ok(Request::Home));
         assert_eq!(Request::decode(b"persist"), Ok(Request::Persist { location: None, sit: None }));
         assert_eq!(
@@ -3083,7 +3111,7 @@ mod tests {
     #[test]
     fn touch_takes_a_face_and_a_point() {
         let read = |line: &str| Request::decode(line.as_bytes());
-        let touch = |face, at| Ok(Request::Touch("abc".into(), Click { face, at }));
+        let touch = |face, at| Ok(Request::Touch("abc".into(), Click { face, at }.into()));
         // Without them, the middle of face 0.
         assert_eq!(read("touch\tabc"), touch(0, [0.5, 0.5]));
         assert_eq!(read("touch\tabc\t--face\t2"), touch(2, [0.5, 0.5]));
@@ -3111,8 +3139,43 @@ mod tests {
             let error = read(line).unwrap_err();
             assert!(error.contains(said), "{line}: {error}");
         }
-        assert!(help().contains("touch UUID [--face N] [--at U,V]\n"));
+        assert!(help().contains("touch UUID [--prim NAME] [--face N] [--at U,V]\n"));
         assert_eq!(read("touch\tabc").unwrap().name(), "touch");
+    }
+
+    // Scenarios "Malformed prim" and "Options in any order" of
+    // `avatar-commands`.
+    #[test]
+    fn touch_takes_the_name_of_a_prim() {
+        let read = |line: &str| Request::decode(line.as_bytes());
+        let aimed = |prim: &str, face| {
+            let click = Click { face, ..Click::default() };
+            Ok(Request::Touch(
+                "abc".into(),
+                Aim {
+                    prim: Some(prim.into()),
+                    click,
+                },
+            ))
+        };
+        assert_eq!(read("touch\tabc\t--prim\tPlay"), aimed("Play", 0));
+        // Kept as written but for the blanks around it.
+        assert_eq!(read("touch\tabc\t--prim\t Next Page "), aimed("Next Page", 0));
+        assert_eq!(
+            read("touch\t--face\t3\t--prim\tPlay\tabc"),
+            read("touch\tabc\t--prim\tPlay\t--face\t3")
+        );
+        assert_eq!(read("touch\tabc\t--prim\tPlay\t--face\t3"), aimed("Play", 3));
+        for (line, said) in [
+            ("touch\tabc\t--prim", "`--prim` takes one name"),
+            ("touch\tabc\t--prim\t", "`--prim` takes one name"),
+            ("touch\tabc\t--prim\t  ", "`--prim` takes one name"),
+            ("touch\tabc\t--prim\tA\t--prim\tB", "`--prim` is given twice"),
+            ("touch\t--prim\tA", "takes 1 argument, not 0"),
+        ] {
+            let error = read(line).unwrap_err();
+            assert!(error.contains(said), "{line}: {error}");
+        }
     }
 
     #[test]

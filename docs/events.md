@@ -230,7 +230,7 @@ Built:
   in holding mode, and is answered by the handler that holds the
   placement, which is told that the command is a handler's.
 - `tplm ITEM`, `requesttp AVATAR [WORD...]`, `sendtp AVATAR [WORD...]`,
-  `touch OBJECT [--face N] [--at U,V]`, `addfriend AVATAR [WORD...]`,
+  `touch OBJECT [--prim NAME] [--face N] [--at U,V]`, `addfriend AVATAR [WORD...]`,
   `group invite GROUP AVATAR`, `attach ITEM [BODY PART...]`, `wear
   ITEM`, `detach WHAT...`, `anim play ITEM`, `anim stop ITEM` and `sound
   ITEM` in an action: carried out and answered as the operator's
@@ -242,7 +242,10 @@ Built:
   out or an `Object` value; an item is a word written out, a path or a
   UUID, or a `uuid` or `Item` value, never a `string`. The options of
   `touch`, a body part, a `detach` by point or kind and `play` or `stop`
-  are written out. An `Object` or an `Item` without a UUID gives the
+  are written out; `--prim NAME` among them is handed on in the request,
+  and the `touch` command finds the prim, so that a firing waits for the
+  prims' names and refuses a name no prim or several share as the
+  operator's command does. An `Object` or an `Item` without a UUID gives the
   firing up. `tplm` and `requesttp` put the bot in manual mode. The
   flight of `tplm` holds back what that of `tp` does; those of `attach`,
   `wear` and `detach` hold back the `attachment` events (rule 5).

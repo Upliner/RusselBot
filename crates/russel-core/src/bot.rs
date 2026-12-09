@@ -335,6 +335,9 @@ impl Grid for Live<'_> {
     fn attachment_prims(&self, item: Uuid) -> Vec<Uuid> {
         self.session.attachment_prims(item)
     }
+    fn prim_names(&self, prims: &[Uuid]) -> Vec<(Uuid, Option<u32>, Option<String>)> {
+        self.session.prim_names(prims)
+    }
     fn look_for(&mut self, object: Uuid, now: Instant) -> Result<session::Look, String> {
         self.session.look_for(object, now)
     }
@@ -3267,8 +3270,8 @@ impl Bot {
                 self.inventory.urls = Some(urls);
             }
             SessionEvent::Attached { item, point } => {
-                let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
-                if !self.commands.attached(item, point, live.as_mut(), now) {
+                // The touches that wait for it go on with the simulator.
+                if !on_simulator!(self, |commands, grid| commands.attached(item, point, grid, now)) {
                     info!("attachment: item {item} is on {}", inventory::point_name(point));
                 }
                 // A new simulator shows again what the avatar wore in the
@@ -6148,12 +6151,94 @@ mod tests {
     }
 
     #[test]
+    fn a_touch_of_a_prim_of_a_hud_shown_after_the_script_started() {
+        // Scenario "A HUD shown after the script started" of "A touch
+        // waits for an attachment".
+        use russel_protocol::session::{Placement, Thing};
+        use russel_protocol::surroundings::Sighting;
+        use russel_protocol::udp::messages::{Click, Properties};
+        let (item, root, play) = (Uuid::from_bytes([0x64; 16]), Uuid::from_bytes([40; 16]), Uuid::from_bytes([41; 16]));
+        let text = format!("touch {item} --prim Play --face 3\nsay ready\n");
+        let (mut bot, _got) = in_place(bare(), &text);
+        script_lines();
+        let start = Instant::now();
+        assert_eq!(bot.startup_rest_at(start), Ok(true));
+        // The inventory is asked whether the UUID is an item: an object.
+        let jobs = std::mem::take(&mut bot.grid_mut().jobs);
+        let [(job, _, inventory::What::Items(ids))] = &jobs[..] else {
+            panic!("expected the item asked for, got {jobs:?}")
+        };
+        assert_eq!(ids, &vec![item]);
+        let found = inventory::Item {
+            id: item,
+            name: "Player".to_string(),
+            asset_type: inventory::ASSET_OBJECT,
+            ..inventory::Item::default()
+        };
+        inventory_answered(&mut bot, *job, Ok(inventory::Outcome::Items(vec![found])));
+        assert!(asked(&mut bot).is_empty(), "waits for the HUD");
+        assert_eq!(bot.startup_rest_at(start + Duration::from_secs(1)), Ok(false));
+        // Shown 3 seconds after the script started, its prims named.
+        let grid = bot.grid_mut();
+        for (prim, other) in [(root, play), (play, root)] {
+            let thing = Thing {
+                placement: Placement::Hud,
+                prims: vec![prim, other],
+                distance: Some(0.0),
+            };
+            grid.things.push((prim, thing));
+        }
+        let own = grid.own;
+        grid.sightings = [(root, 40, "Player"), (play, 41, "Play")]
+            .map(|(object, local_id, name)| Sighting {
+                object,
+                local_id,
+                distance: 0.0,
+                position: [0.0; 3],
+                flags: 0,
+                attachment: true,
+                child: object == play,
+                parent: Some(if object == play { root } else { own }),
+                properties: Some(Properties {
+                    object,
+                    owner: own,
+                    group: Uuid::nil(),
+                    name: name.to_string(),
+                    description: String::new(),
+                }),
+            })
+            .to_vec();
+        grid.worn = vec![(root, item)];
+        let shown = start + Duration::from_secs(3);
+        hear_at(&mut bot, SessionEvent::Attached { item, point: 31 }, shown);
+        assert_eq!(asked(&mut bot), [commands::testing::Call::Touch(play)]);
+        assert_eq!(
+            bot.grid_mut().clicks,
+            [Click {
+                face: 3,
+                ..Click::default()
+            }]
+        );
+        // The script goes on.
+        assert_eq!(bot.startup_rest_at(shown), Ok(true));
+        assert_eq!(asked(&mut bot), [said("ready")]);
+        assert!(script_is_over(&bot));
+    }
+
+    #[test]
     fn a_sleep_between_a_sit_and_a_touch() {
         // Scenario "A sleep between two commands" of "Commands the script
         // takes": the script of the README's example.
         let (seat, button) = (Uuid::from_bytes([9; 16]), Uuid::from_bytes([10; 16]));
         let text = format!("sit {seat}\nsleep 5s\ntouch {button}\n");
         let (mut bot, _got) = in_place(full(), &text);
+        // The button is an object the bot knows.
+        let button_thing = russel_protocol::session::Thing {
+            placement: russel_protocol::session::Placement::InWorld,
+            prims: vec![button],
+            distance: Some(2.0),
+        };
+        bot.grid_mut().things.push((button, button_thing));
         script_lines();
         let start = Instant::now();
         assert_eq!(bot.startup_rest_at(start), Ok(true));
@@ -9386,6 +9471,8 @@ mod tests {
         fn a_spawned_touch_that_looks_first_touches_when_its_object_is_described() {
             use russel_protocol::session::{Placement, Thing};
             let mut bot = paying(&[Interface::Ctl]);
+            // No inventory service: the door's UUID is no item to wait for.
+            bot.grid_mut().no_inventory = true;
             let door = Uuid::from_bytes([0x61; 16]);
             let collar = crate::rlv::Who::Object(Uuid::from_bytes([0xC0; 16]));
             bot.grid_mut().kept.set(collar, "Collar", "touchattach", None);

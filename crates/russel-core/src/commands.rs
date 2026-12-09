@@ -6,7 +6,7 @@
 
 use crate::avatars::{self, Seen};
 use crate::config::DEFAULT_REQUESTTP_TIMEOUT;
-use crate::control::{ImType, PermsRequest, Request, Response};
+use crate::control::{Aim, ImType, PermsRequest, Request, Response};
 use crate::events::{self, MoveKind, SentBy};
 use crate::friends::Friends;
 use crate::handler::Standing;
@@ -19,7 +19,7 @@ use crate::rt::{self, Task};
 use crate::scan::{self, Query, Sighting};
 use russel_protocol::inventory::{self, Clothes, Entry, Failed, Item, ListArgs, Outcome, Ref, Removal, What};
 use russel_protocol::names::Names;
-use russel_protocol::session::{InventoryOffer, Look, Placement, Thing, Touch, ATTACH_LIMIT, DETACH_LIMIT, NOT_CONNECTED};
+use russel_protocol::session::{InventoryOffer, Look, Placement, Thing, Touch, ATTACH_LIMIT, DETACH_LIMIT, NOT_CONNECTED, TOUCH_WAIT};
 use russel_protocol::udp::messages::Click;
 use russel_protocol::udp::messages::{Vector3, MAX_TEXT};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -438,6 +438,9 @@ pub trait Grid {
     fn thing(&self, object: Uuid) -> Thing;
     /// The prims of the attachment on the avatar made from `item`.
     fn attachment_prims(&self, item: Uuid) -> Vec<Uuid>;
+    /// Each of these prims with its region-local id and its name, as far
+    /// as the simulator has described it and said its name.
+    fn prim_names(&self, prims: &[Uuid]) -> Vec<(Uuid, Option<u32>, Option<String>)>;
     /// Looks for an object the simulator has not described, with the
     /// object scan. A wait ends in the session's `Described` or
     /// `NotDescribed`.
@@ -883,6 +886,9 @@ pub struct Commands {
     /// The `touch` commands that wait as tasks for their object to be
     /// described before the restrictions decide them, likewise.
     looking: Vec<(Uuid, rt::Sender<Looked>)>,
+    /// The `touch` commands that wait as tasks for an object item of the
+    /// inventory to be attached, each until its deadline, likewise.
+    attach_waits: Vec<TouchItemWait>,
     /// The object scans, the `scan avatars` and the `friends` that wait
     /// as tasks for their next turn to look, each table in the order its
     /// commands began to wait.
@@ -1038,6 +1044,7 @@ impl Commands {
             touches: Vec::new(),
             looking: Vec::new(),
             scanning: Vec::new(),
+            attach_waits: Vec::new(),
             scan_poll: None,
             avatar_scans: Vec::new(),
             friend_lists: Vec::new(),
@@ -1195,7 +1202,7 @@ impl Commands {
                 Request::SendTp { to, message } => check_length(&message, MAX_OFFER_TEXT)
                     .map(|()| self.begin_task(sendtp(self.mailbox.cx(), origin, to, message, reply.clone()))),
                 Request::Tplm(landmark) => Ok(self.begin_task(tplm(self.mailbox.cx(), origin, landmark, reply.clone()))),
-                Request::Touch(object, click) => Ok(self.begin_task(touch(self.mailbox.cx(), origin, object, click, reply.clone()))),
+                Request::Touch(object, aim) => Ok(self.begin_task(touch(self.mailbox.cx(), origin, object, aim, reply.clone()))),
                 Request::Scan(args) => Ok(self.begin_task(scan(self.mailbox.cx(), origin, args, reply.clone()))),
                 Request::Friends => Ok(self.begin_task(friends(self.mailbox.cx(), origin, reply.clone()))),
                 Request::Profile(avatar) => Ok(self.begin_task(profile(self.mailbox.cx(), origin, avatar, reply.clone()))),
@@ -1488,16 +1495,56 @@ impl Commands {
         Ok(())
     }
 
+    /// The first round trip of `touch` of `object`: where the bot knows it
+    /// neither as an object nor as an attached item, the question to the
+    /// inventory whether it is an object item, answered by `deadline`.
+    /// Nothing to ask where it is either, where it is no UUID, which the
+    /// next round trip refuses, and where the grid has no inventory
+    /// service.
+    fn ask_touched_item(
+        &mut self,
+        object: &str,
+        grid: Option<&mut (dyn Grid + '_)>,
+        deadline: Instant,
+    ) -> Option<(Uuid, rt::Receiver<JobAnswer>)> {
+        let given = Uuid::parse_str(object.trim()).ok()?;
+        let grid = grid?;
+        if grid.thing(given).placement != Placement::Unknown || !grid.attachment_prims(given).is_empty() {
+            return None;
+        }
+        match self.ask_inventory(Whose::Command, grid, What::Items(vec![given]), deadline) {
+            Ok(wait) => Some((given, wait)),
+            Err(reason) => {
+                crate::debug!("touch: the inventory is not asked about {given}: {reason}");
+                None
+            }
+        }
+    }
+
+    /// Waits for the object item `item` to be attached, until `deadline`:
+    /// `None` where it is already.
+    fn wait_attached(&mut self, item: Uuid, grid: Option<&mut (dyn Grid + '_)>, deadline: Instant) -> Option<rt::Receiver<AttachEnd>> {
+        if grid.is_some_and(|grid| !grid.attachment_prims(item).is_empty()) {
+            return None;
+        }
+        let (end, wait) = rt::oneshot();
+        self.attach_waits.push(TouchItemWait { item, deadline, end });
+        Some(wait)
+    }
+
     /// A round trip of `touch` of `origin`: the object, the restriction,
-    /// and the look where the restriction needs one; then the touch, or
-    /// the wait for it where the simulator connection holds it.
+    /// and the look where the restriction needs one; with `--prim`, the
+    /// look for the object and the names of its prims, until `deadline`;
+    /// then the touch, or the wait for it where the simulator connection
+    /// holds it.
     fn start_touch(
         &mut self,
         origin: Origin,
         object: &str,
-        click: Click,
+        aim: &Aim,
         grid: Option<&mut (dyn Grid + '_)>,
         now: Instant,
+        deadline: Instant,
     ) -> Result<TouchStart, String> {
         let given = Uuid::parse_str(object.trim()).map_err(|_| format!("\"{}\" is not an object's UUID", object.trim()))?;
         let grid = grid.ok_or(NOT_CONNECTED)?;
@@ -1507,6 +1554,21 @@ impl Commands {
             Placement::Unknown => grid.attachment_prims(given).first().copied().unwrap_or(given),
             _ => given,
         };
+        // A prim is found among what the simulator described of the
+        // object, which is waited for first; the simulator connection
+        // would touch the object itself once it is described.
+        if aim.prim.is_some() && grid.thing(object).placement == Placement::Unknown {
+            match grid.look_for(object, now)? {
+                Look::Waiting => {
+                    crate::info!("{}: touch: looking for {object} first, for its prims", origin.tag());
+                    let (looked, wait) = rt::oneshot();
+                    self.looking.push((object, looked));
+                    return Ok(TouchStart::Look(wait));
+                }
+                Look::GaveUp => return Err(grid.unknown_object(object)),
+                Look::Known => {}
+            }
+        }
         let check = origin.limits(grid.restrictions()).touch_on(&grid.thing(object));
         match check {
             Check::Allowed => {}
@@ -1519,7 +1581,7 @@ impl Commands {
                     crate::info!("{}: touch: looking for {object} first{why}", origin.tag());
                     let (looked, wait) = rt::oneshot();
                     self.looking.push((object, looked));
-                    return Ok(TouchStart::Look(object, wait));
+                    return Ok(TouchStart::Look(wait));
                 }
                 Look::GaveUp => return Err(grid.unknown_object(object)),
                 Look::Known => {
@@ -1528,15 +1590,25 @@ impl Commands {
                 }
             },
         }
-        match grid.touch(object, click, now)? {
+        let target = match &aim.prim {
+            None => object,
+            Some(name) => match find_prim(grid, object, given, name, now, deadline)? {
+                Some(prim) => prim,
+                None => {
+                    self.scan_poll = Some(now);
+                    return Ok(TouchStart::Names(next_turn(&mut self.scanning)));
+                }
+            },
+        };
+        match grid.touch(target, aim.click, now)? {
             Touch::Sent => {
-                crate::info!("control: touched {object}");
+                crate::info!("control: touched {target}");
                 Ok(TouchStart::Sent)
             }
             Touch::Waiting => {
-                crate::info!("control: looking for {object} to touch it");
+                crate::info!("control: looking for {target} to touch it");
                 let (end, wait) = rt::oneshot();
-                self.touches.push((object, end));
+                self.touches.push((target, end));
                 Ok(TouchStart::Held(wait))
             }
         }
@@ -2343,6 +2415,17 @@ impl Commands {
     /// whether the bot asked for it, by a command or to restore it; the
     /// log then has its line already.
     pub fn attached<G: Grid>(&mut self, item: Uuid, point: u8, mut grid: Option<&mut G>, now: Instant) -> bool {
+        // The touches that waited for it go on first, with the grid.
+        let (shown, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.attach_waits)
+            .into_iter()
+            .partition(|wait| wait.item == item);
+        self.attach_waits = waiting;
+        if !shown.is_empty() {
+            for wait in shown {
+                let _ = wait.end.send(AttachEnd::On);
+            }
+            self.run(grid.as_deref_mut(), now);
+        }
         let (done, attaching): (Vec<_>, Vec<_>) = std::mem::take(&mut self.attaching).into_iter().partition(|a| a.item.id == item);
         self.attaching = attaching;
         let Some(attach) = done.into_iter().next() else {
@@ -2851,6 +2934,14 @@ impl Commands {
         // Refused here, before what the inventory did not answer, as ever.
         self.end_lookups(|wait| (now >= wait.deadline).then_some(NameEnd::TimedOut));
         self.drive(None, Some(now));
+        let (late, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.attach_waits)
+            .into_iter()
+            .partition(|wait| now >= wait.deadline);
+        self.attach_waits = waiting;
+        for wait in late {
+            let _ = wait.end.send(AttachEnd::NotAttached);
+            self.drive(None, Some(now));
+        }
         // The worker answers by the deadline; this is for one that does not.
         let given_up = |wait: &InventoryWait| (now >= wait.deadline + JOB_GRACE).then_some(JobAnswer::GivenUp);
         // Refused kind by kind, as ever: the commands, the requests being
@@ -2882,6 +2973,10 @@ impl Commands {
         }
         for (_, looked) in std::mem::take(&mut self.looking) {
             let _ = looked.send(Looked::Lost);
+            self.drive(None, None);
+        }
+        for wait in std::mem::take(&mut self.attach_waits) {
+            let _ = wait.end.send(AttachEnd::Lost);
             self.drive(None, None);
         }
         for (_, looked) in std::mem::take(&mut self.sit_looks) {
@@ -2921,6 +3016,7 @@ impl Commands {
         let lookups = self.lookups.iter().map(|wait| wait.deadline);
         let jobs = self.jobs.values().map(|wait| wait.deadline + JOB_GRACE);
         let undecided = self.undecided.iter().map(|waiting| waiting.deadline);
+        let attaches = self.attach_waits.iter().map(|wait| wait.deadline);
         let restore = match self.restore {
             Restore::Due(at) => Some(at),
             _ => None,
@@ -2934,6 +3030,7 @@ impl Commands {
             .chain(groups)
             .chain(jobs)
             .chain(undecided)
+            .chain(attaches)
             .chain(restore)
             .chain(scans)
             .chain(money)
@@ -4034,11 +4131,31 @@ async fn sit(cx: rt::Cx<ForCommands>, origin: Origin, target: String, reply: Sen
 }
 
 /// How far a round trip of `touch` got.
+/// A `touch` that waits for an object item to be attached.
+struct TouchItemWait {
+    item: Uuid,
+    /// When it is given up.
+    deadline: Instant,
+    end: rt::Sender<AttachEnd>,
+}
+
+/// How the wait for an object item to be attached ended.
+enum AttachEnd {
+    /// The simulator shows it on the avatar.
+    On,
+    /// It was not attached by the deadline.
+    NotAttached,
+    Lost,
+}
+
 enum TouchStart {
     /// Touched: answered.
     Sent,
     /// The object is looked for first.
-    Look(Uuid, rt::Receiver<Looked>),
+    Look(rt::Receiver<Looked>),
+    /// The names of the object's prims are waited for: the next turn
+    /// looks again.
+    Names(rt::Receiver<Turn>),
     /// The simulator connection holds the touch until it knows the
     /// object: the end of that comes here.
     Held(rt::Receiver<TouchEnd>),
@@ -4057,14 +4174,100 @@ enum TouchEnd {
 /// restriction needs one; after the look the same again, by the
 /// restrictions in force then; then the touch, and the wait for it where
 /// the simulator connection holds it.
-async fn touch(cx: rt::Cx<ForCommands>, origin: Origin, object: String, click: Click, reply: Sender<Response>) {
-    let mut given = object;
+/// The prim of the linkset of `object` that is named `name`, whatever the
+/// case of its letters and the blanks around either: `None` where the
+/// simulator has yet to name a prim, which it is asked for, with the
+/// object scan started, until `deadline`. No prim of that name, and more
+/// than one, are errors: one is never picked out of several.
+/// `given` is the UUID the command named the object by, which its refusals
+/// say: an attachment's inventory item or a child prim, where it is one.
+fn find_prim(
+    grid: &mut (dyn Grid + '_),
+    object: Uuid,
+    given: Uuid,
+    name: &str,
+    now: Instant,
+    deadline: Instant,
+) -> Result<Option<Uuid>, String> {
+    let prims = grid.thing(object).prims;
+    let named = grid.prim_names(&prims);
+    let unnamed: Vec<Option<u32>> = named.iter().filter(|(_, _, name)| name.is_none()).map(|(_, id, _)| *id).collect();
+    if !unnamed.is_empty() {
+        if now >= deadline {
+            return Err(format!(
+                "the simulator did not name {} of the {} prims of {given} within {} s, so the prim named \"{name}\" cannot be told apart",
+                unnamed.len(),
+                prims.len(),
+                TOUCH_WAIT.as_secs()
+            ));
+        }
+        grid.reach(None, now)?;
+        grid.ask_properties(&unnamed.into_iter().flatten().collect::<Vec<u32>>(), now);
+        return Ok(None);
+    }
+    let wanted = name.trim().to_lowercase();
+    let matching: Vec<Uuid> = named
+        .into_iter()
+        .filter(|(_, _, named)| named.as_deref().is_some_and(|named| named.trim().to_lowercase() == wanted))
+        .map(|(prim, _, _)| prim)
+        .collect();
+    match matching[..] {
+        [prim] => Ok(Some(prim)),
+        [] => Err(format!("no prim of {given} is named \"{name}\"")),
+        _ => Err(format!(
+            "{} prims of {given} are named \"{name}\": `--prim` names a prim that no other prim of the object shares a name with",
+            matching.len()
+        )),
+    }
+}
+
+async fn touch(cx: rt::Cx<ForCommands>, origin: Origin, object: String, aim: Aim, reply: Sender<Response>) {
+    // What a touch waits for itself, it waits for no longer than this.
+    let deadline = cx.now() + TOUCH_WAIT;
+    // An object item of the inventory is waited for until it is attached.
+    let asked = object.clone();
+    let item = cx
+        .with(move |lent| lent.commands.ask_touched_item(&asked, lent.grid.as_deref_mut(), deadline))
+        .await;
+    if let Some((item, answer)) = item {
+        let object_item = match answer.await {
+            Some(JobAnswer::Answered(Ok(Outcome::Items(items)))) => items
+                .iter()
+                .any(|found| found.id == item && found.asset_type == inventory::ASSET_OBJECT),
+            Some(JobAnswer::Dropped(reason)) => return refuse(origin.tag(), "touch", &reply, reason),
+            Some(_) => false,
+            None => return,
+        };
+        if object_item {
+            let waited = cx
+                .with(move |lent| lent.commands.wait_attached(item, lent.grid.as_deref_mut(), deadline))
+                .await;
+            if let Some(shown) = waited {
+                crate::info!("{}: touch: waiting for {item} to be attached", origin.tag());
+                match shown.await {
+                    Some(AttachEnd::On) => {}
+                    Some(AttachEnd::NotAttached) => {
+                        let reason = format!(
+                            "item {item} is not attached to the avatar, and was not within {} s",
+                            TOUCH_WAIT.as_secs()
+                        );
+                        return refuse(origin.tag(), "touch", &reply, reason);
+                    }
+                    Some(AttachEnd::Lost) => return refuse(origin.tag(), "touch", &reply, "the session was lost".to_string()),
+                    None => return,
+                }
+            }
+        }
+    }
+    // Each start is from the object as the command gave it, which the
+    // refusals name: an attachment's item stands for its root prim anew.
     loop {
-        let object = given.clone();
+        let object = object.clone();
+        let aimed = aim.clone();
         let started = cx
             .with(move |lent| {
-                lent.commands
-                    .start_touch(origin, &object, click, lent.grid.as_deref_mut(), lent.now)
+                let grid = lent.grid.as_deref_mut();
+                lent.commands.start_touch(origin, &object, &aimed, grid, lent.now, deadline)
             })
             .await;
         let end = match started {
@@ -4073,12 +4276,14 @@ async fn touch(cx: rt::Cx<ForCommands>, origin: Origin, object: String, click: C
                 let _ = reply.send(Response::Ok(None));
                 return;
             }
-            Ok(TouchStart::Look(object, looked)) => match looked.await {
-                Some(Looked::Again) => {
-                    given = object.to_string();
-                    continue;
-                }
+            Ok(TouchStart::Look(looked)) => match looked.await {
+                Some(Looked::Again) => continue,
                 Some(Looked::Lost) => return refuse(origin.tag(), "touch", &reply, "the session was lost".to_string()),
+                None => return,
+            },
+            Ok(TouchStart::Names(turn)) => match turn.await {
+                Some(Turn::Look(())) => continue,
+                Some(Turn::Ended(reason)) => return refuse(origin.tag(), "touch", &reply, reason),
                 None => return,
             },
             Ok(TouchStart::Held(end)) => end.await,
@@ -5683,7 +5888,7 @@ mod tests {
         let mut rig = Rig::new();
         assert!(error(&rig.command(Request::Sit("chair".into()))).contains("chair"));
         assert!(error(&rig.command(Request::Tp(Rig::words(&["north", "1"])))).contains("`x`"));
-        assert!(error(&rig.command(Request::Touch("thing".into(), Click::default()))).contains("thing"));
+        assert!(error(&rig.command(Request::Touch("thing".into(), Aim::default()))).contains("thing"));
         rig.grid.offline = true;
         let requests = [
             Request::Stand,
@@ -5698,7 +5903,7 @@ mod tests {
                 to: jane().to_string(),
                 message: String::new(),
             },
-            Request::Touch(other_object().to_string(), Click::default()),
+            Request::Touch(other_object().to_string(), Aim::default()),
             Request::Shout("hello".into()),
         ];
         for request in requests {
@@ -6509,13 +6714,14 @@ mod tests {
     #[test]
     fn touch_answers_at_once_for_a_known_object() {
         let mut rig = Rig::new();
-        assert_eq!(ok(&rig.command(Request::Touch(other_object().to_string(), Click::default()))), None);
+        rig.described(other_object(), Placement::InWorld, 2.0);
+        assert_eq!(ok(&rig.command(Request::Touch(other_object().to_string(), Aim::default()))), None);
         assert_eq!(rig.calls(), [Call::Touch(other_object())]);
         assert!(!rig.commands.take_manual());
         // Where the click lands goes with it: the middle of face 0, or
         // where the command aimed it.
         let aimed = Click { face: 2, at: [0.5, 0.9] };
-        assert_eq!(ok(&rig.command(Request::Touch(other_object().to_string(), aimed))), None);
+        assert_eq!(ok(&rig.command(Request::Touch(other_object().to_string(), aimed.into()))), None);
         assert_eq!(rig.grid.clicks, [Click::default(), aimed]);
     }
 
@@ -6530,20 +6736,97 @@ mod tests {
         rig.grid.worn = vec![(radio, item)];
         // Answered at once, with the attachment's root prim touched and
         // no scan started for the item's UUID.
-        assert_eq!(ok(&rig.command(Request::Touch(item.to_string(), Click::default()))), None);
+        assert_eq!(ok(&rig.command(Request::Touch(item.to_string(), Aim::default()))), None);
         assert_eq!(rig.calls(), [Call::Touch(radio)]);
-        // An item that is not attached is an object nobody knows.
-        rig.grid.touch = Err("object is not known to the bot".to_string());
-        assert!(error(&rig.command(Request::Touch(loose.to_string(), Click::default()))).contains("not known"));
-        assert_eq!(rig.calls(), [Call::Touch(loose)]);
+        // An object item that is not attached is waited for: scenarios
+        // "Inventory item that is not attached" and "An item that is not
+        // attached in time".
+        let start = rig.now;
+        let answer = rig.command(Request::Touch(loose.to_string(), Aim::default()));
+        rig.items_are(loose, vec![object_item(loose)]);
+        assert_eq!(rig.commands.next_deadline(), Some(start + TOUCH_WAIT));
+        rig.commands.tick(start + TOUCH_WAIT - Duration::from_millis(1));
+        not_answered(&answer);
+        rig.commands.tick(start + TOUCH_WAIT);
+        assert_eq!(
+            error(&answer),
+            format!("item {loose} is not attached to the avatar, and was not within 10 s")
+        );
+        assert_eq!(rig.calls(), []);
+        assert_eq!(rig.commands.next_deadline(), None);
+    }
+
+    /// An object item of the inventory with this id.
+    fn object_item(id: Uuid) -> Item {
+        Item {
+            id,
+            ..item("Player", ASSET_OBJECT, 0)
+        }
+    }
+
+    #[test]
+    fn a_touch_waits_for_its_item_to_be_attached() {
+        // Scenario "A HUD shown after the script started", with `--prim`.
+        let mut rig = wearing_player(true);
+        rig.grid.worn.clear();
+        let answer = rig.command(touch_prim(hud_item(), "Play", 3));
+        rig.items_are(hud_item(), vec![object_item(hud_item())]);
+        rig.now += Duration::from_secs(3);
+        // Another attachment does not end the wait.
+        rig.commands
+            .attached(Uuid::from_bytes([0x66; 16]), 31, Some(&mut rig.grid), rig.now);
+        not_answered(&answer);
+        rig.grid.worn = vec![(object_id(40), hud_item())];
+        assert!(
+            !rig.commands.attached(hud_item(), 31, Some(&mut rig.grid), rig.now),
+            "no attach asked for it"
+        );
+        assert_eq!(ok(&answer), None);
+        assert_eq!(rig.calls(), [Call::Touch(object_id(41))]);
+        assert_eq!(
+            rig.grid.clicks,
+            [Click {
+                face: 3,
+                ..Click::default()
+            }]
+        );
+        assert_eq!(rig.commands.next_deadline(), None);
+        // Attached while the inventory was asked: not waited for.
+        rig.grid.worn.clear();
+        let answer = rig.command(touch_prim(hud_item(), "Play", 0));
+        rig.grid.worn = vec![(object_id(40), hud_item())];
+        rig.items_are(hud_item(), vec![object_item(hud_item())]);
+        assert_eq!(ok(&answer), None);
+        assert_eq!(rig.calls(), [Call::Touch(object_id(41))]);
+    }
+
+    #[test]
+    fn a_touch_that_waits_for_its_item_ends_with_the_session() {
+        // Scenario "Session lost while waiting".
+        let mut rig = wearing_player(true);
+        rig.grid.worn.clear();
+        let answer = rig.command(touch_prim(hud_item(), "Play", 0));
+        rig.items_are(hud_item(), vec![object_item(hud_item())]);
+        rig.commands.session_lost();
+        assert_eq!(error(&answer), "the session was lost");
+        assert_eq!(rig.commands.next_deadline(), None);
+        // The inventory question dropped with the simulator: refused for
+        // that reason.
+        let answer = rig.command(touch_prim(hud_item(), "Play", 0));
+        rig.grid.jobs.clear();
+        rig.commands.simulator_changed();
+        assert!(error(&answer).contains("changed simulator"));
+        assert_eq!(rig.calls(), []);
     }
 
     #[test]
     fn touch_waits_for_a_scan_and_reports_how_it_ended() {
         let mut rig = Rig::new();
+        // No inventory service: an unknown UUID is no item the touch waits for.
+        rig.grid.no_inventory = true;
         rig.grid.touch = Ok(Touch::Waiting);
-        let found = rig.command(Request::Touch(other_object().to_string(), Click::default()));
-        let missing = rig.command(Request::Touch(jane().to_string(), Click::default()));
+        let found = rig.command(Request::Touch(other_object().to_string(), Aim::default()));
+        let missing = rig.command(Request::Touch(jane().to_string(), Aim::default()));
         assert!(found.try_recv().is_err() && missing.try_recv().is_err());
         rig.commands.touched(other_object());
         assert_eq!(ok(&found), None);
@@ -6551,23 +6834,233 @@ mod tests {
         rig.commands.touch_failed(jane(), "object is not known to the bot");
         assert!(error(&missing).contains("not known"));
 
-        let lost = rig.command(Request::Touch(jane().to_string(), Click::default()));
+        let lost = rig.command(Request::Touch(jane().to_string(), Aim::default()));
         rig.commands.session_lost();
         assert!(error(&lost).contains("session was lost"));
     }
 
     #[test]
     fn touch_is_refused_when_the_object_is_unknown() {
+        // Scenario "A UUID that is no object item": the inventory is asked,
+        // and the touch is then refused as it was before.
         let mut rig = Rig::new();
         rig.grid.touch = Err("object is not known to the bot".to_string());
-        assert!(error(&rig.command(Request::Touch(other_object().to_string(), Click::default()))).contains("not known"));
+        let answer = rig.command(Request::Touch(other_object().to_string(), Aim::default()));
+        assert!(answer.try_recv().is_err());
+        assert_eq!(rig.calls(), []);
+        rig.items_are(other_object(), vec![]);
+        assert!(error(&answer).contains("not known"));
+        assert_eq!(rig.calls(), [Call::Touch(other_object())]);
+        // A notecard is no object item either.
+        let answer = rig.command(Request::Touch(other_object().to_string(), Aim::default()));
+        let mut notecard = item("Rules", ASSET_NOTECARD, 0);
+        notecard.id = other_object();
+        rig.items_are(other_object(), vec![notecard]);
+        assert!(error(&answer).contains("not known"));
+        // Without an inventory service, nothing is asked.
+        rig.grid.no_inventory = true;
+        assert!(error(&rig.command(Request::Touch(other_object().to_string(), Aim::default()))).contains("not known"));
+        assert!(rig.grid.jobs.is_empty());
+        assert_eq!(rig.commands.next_deadline(), None);
+    }
+
+    /// The HUD `Player` the avatar wears, made from the item `hud_item()`:
+    /// its root prim 40 and the child prims `Play`, `Play all`, `Next
+    /// Page` and two named `Object`, each named where `named` says so.
+    fn wearing_player(named: bool) -> Rig {
+        let mut rig = Rig::new();
+        let own = rig.grid.own;
+        let prims = [
+            (40, "Player"),
+            (41, "Play"),
+            (42, "Play all"),
+            (43, "Next Page"),
+            (44, "Object"),
+            (45, "Object"),
+        ];
+        rig.grid.sightings = prims
+            .iter()
+            .map(|(n, name)| Sighting {
+                attachment: true,
+                child: *n != 40,
+                ..seen(*n, 0.0, named.then_some((*name, own)))
+            })
+            .collect();
+        let ids: Vec<Uuid> = prims.iter().map(|(n, _)| object_id(*n)).collect();
+        for prim in &ids {
+            let mut linkset = vec![*prim];
+            linkset.extend(ids.iter().filter(|other| *other != prim));
+            let thing = Thing {
+                placement: Placement::Hud,
+                prims: linkset,
+                distance: Some(0.0),
+            };
+            rig.grid.things.push((*prim, thing));
+        }
+        rig.grid.worn = vec![(object_id(40), hud_item())];
+        rig
+    }
+
+    fn hud_item() -> Uuid {
+        Uuid::from_bytes([0x64; 16])
+    }
+
+    /// `touch` of `object` with `--prim` and `--face`.
+    fn touch_prim(object: Uuid, prim: &str, face: i32) -> Request {
+        let click = Click { face, ..Click::default() };
+        let aim = Aim {
+            prim: Some(prim.to_string()),
+            click,
+        };
+        Request::Touch(object.to_string(), aim)
+    }
+
+    #[test]
+    fn a_touch_clicks_the_prim_it_names() {
+        // Scenarios "A button of a HUD", "The root prim by its name",
+        // "Whatever the case" and "The whole name" of "The prim a touch
+        // names", and "A touch of a prim whose names the bot has" of
+        // "Object scan".
+        let mut rig = wearing_player(true);
+        assert_eq!(ok(&rig.command(touch_prim(hud_item(), "Play", 3))), None);
+        assert_eq!(rig.calls(), [Call::Touch(object_id(41))], "no scan, no properties");
+        assert_eq!(
+            rig.grid.clicks,
+            [Click {
+                face: 3,
+                ..Click::default()
+            }]
+        );
+        for (name, prim) in [(" next page ", 43), ("PLAY", 41), ("play all", 42), ("player", 40)] {
+            assert_eq!(ok(&rig.command(touch_prim(hud_item(), name, 0))), None);
+            assert_eq!(rig.calls(), [Call::Touch(object_id(prim))], "{name}");
+        }
+        // Given by a child prim: the whole linkset is looked at.
+        assert_eq!(ok(&rig.command(touch_prim(object_id(43), "Player", 0))), None);
+        assert_eq!(rig.calls(), [Call::Touch(object_id(40))]);
+        assert_eq!(rig.commands.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_prim_name_that_matches_no_prim_or_several_is_refused() {
+        // Scenarios "No such prim" and "Two prims of one name".
+        let mut rig = wearing_player(true);
+        take_refusals();
+        let reason = error(&rig.command(touch_prim(hud_item(), "Pause", 0)));
+        assert_eq!(reason, format!("no prim of {} is named \"Pause\"", hud_item()));
+        // The operator log names the prim's name and the object.
+        assert_eq!(take_refusals(), [format!("control: touch refused: {reason}")]);
+        let reason = error(&rig.command(touch_prim(hud_item(), "object", 0)));
+        assert!(
+            reason.starts_with(&format!("2 prims of {} are named \"object\"", hud_item())),
+            "{reason}"
+        );
+        assert_eq!(rig.calls(), []);
+    }
+
+    #[test]
+    fn a_touch_asks_for_the_names_of_the_prims_and_waits_for_them() {
+        // Scenario "Names asked for", and "A touch of a prim starts the
+        // scan" of "Object scan".
+        let mut rig = wearing_player(false);
+        let answer = rig.command(touch_prim(hud_item(), "Play", 0));
+        assert!(answer.try_recv().is_err());
+        assert_eq!(rig.calls(), [Call::Reach(None), Call::Properties(vec![40, 41, 42, 43, 44, 45])]);
+        // A look before the names have come asks again, as the session
+        // allows.
+        rig.now += Duration::from_millis(250);
+        rig.look();
+        assert!(answer.try_recv().is_err());
+        rig.calls();
+        let own = rig.grid.own;
+        for (n, name) in [
+            (40, "Player"),
+            (41, "Play"),
+            (42, "Play all"),
+            (43, "Next Page"),
+            (44, "Object"),
+            (45, "Object"),
+        ] {
+            rig.name_object(n, name, own);
+        }
+        rig.now += Duration::from_millis(250);
+        rig.look();
+        assert_eq!(ok(&answer), None);
+        assert_eq!(rig.calls(), [Call::Touch(object_id(41))]);
+        assert_eq!(rig.commands.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_touch_is_refused_when_the_names_do_not_come() {
+        // Scenario "Names that do not come": a name that came does not
+        // decide it while others are lacking.
+        let mut rig = wearing_player(false);
+        let own = rig.grid.own;
+        rig.name_object(40, "Player", own);
+        rig.name_object(41, "Play", own);
+        let answer = rig.command(touch_prim(hud_item(), "Play", 0));
+        rig.now += Duration::from_millis(9_750);
+        rig.look();
+        assert!(answer.try_recv().is_err());
+        rig.now += Duration::from_millis(250);
+        rig.look();
+        let reason = error(&answer);
+        assert!(
+            reason.starts_with(&format!("the simulator did not name 4 of the 6 prims of {}", hud_item())),
+            "{reason}"
+        );
+        assert!(!rig.calls().contains(&Call::Touch(object_id(41))));
+        assert_eq!(rig.commands.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_touch_of_a_prim_that_waits_ends_with_the_session_or_the_region() {
+        let mut rig = wearing_player(false);
+        let answer = rig.command(touch_prim(hud_item(), "Play", 0));
+        rig.commands.session_lost();
+        assert_eq!(error(&answer), "the session was lost");
+        let answer = rig.command(touch_prim(hud_item(), "Play", 0));
+        rig.commands.fail_scans("the avatar left the region");
+        assert_eq!(error(&answer), "the avatar left the region");
+        assert_eq!(rig.commands.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_touch_of_a_prim_is_held_to_the_rules_of_its_object() {
+        // Scenario "A prim under a restriction".
+        let mut rig = wearing_player(true);
+        rig.hold(&["touchhud"]);
+        held_back(&rig.command(touch_prim(hud_item(), "Play", 0)), "touchhud");
+        assert_eq!(rig.calls(), []);
+    }
+
+    #[test]
+    fn a_touch_of_a_prim_waits_for_its_object_to_be_described() {
+        // The session would touch an object it describes later itself:
+        // the prim is found once it is described.
+        let door = object_id(0x61);
+        let mut rig = Rig::new();
+        let answer = rig.command(touch_prim(door, "door", 0));
+        rig.items_are(door, vec![]);
+        assert_eq!(rig.calls(), [Call::LookFor(door)]);
+        assert!(answer.try_recv().is_err());
+        rig.grid.sightings = vec![seen(0x61, 3.0, Some(("Door", john())))];
+        rig.now_described(door, Placement::InWorld, 3.0);
+        assert_eq!(ok(&answer), None);
+        assert_eq!(rig.calls(), [Call::Touch(door)]);
+        // One the look does not turn up: not known.
+        let ghost = object_id(0x63);
+        let answer = rig.command(touch_prim(ghost, "Door", 0));
+        rig.items_are(ghost, vec![]);
+        rig.never_described(ghost);
+        not_known(&answer, ghost);
     }
 
     impl Rig {
         /// `touch` as a command of a handler held to every restriction.
         fn handler_touch(&mut self, object: Uuid) -> Receiver<Response> {
             let (reply, answer) = mpsc::channel();
-            let request = Request::Touch(object.to_string(), Click::default());
+            let request = Request::Touch(object.to_string(), Aim::default());
             let origin = Origin::Handler(crate::handler::Standing::Held);
             self.commands.handle_from(origin, request, reply, Some(&mut self.grid), self.now);
             answer
@@ -6582,6 +7075,8 @@ mod tests {
             Uuid::from_bytes([0x63; 16]),
         );
         let mut rig = Rig::new();
+        // No inventory service: an unknown UUID is no item the touch waits for.
+        rig.grid.no_inventory = true;
         take_refusals();
         // A handler's, refused in the call that gave it: no line.
         rig.described(door, Placement::InWorld, 1.0);
@@ -6617,7 +7112,7 @@ mod tests {
         error(&answer);
         assert_eq!(take_refusals(), ["control: touch refused: the session was lost"]);
         // The operator's refusals are its own lines.
-        let answer = rig.command(Request::Touch("nothing".into(), Click::default()));
+        let answer = rig.command(Request::Touch("nothing".into(), Aim::default()));
         error(&answer);
         assert_eq!(take_refusals(), ["control: touch refused: \"nothing\" is not an object's UUID"]);
         assert_eq!(rig.commands.next_deadline(), None);
@@ -6628,8 +7123,10 @@ mod tests {
         let (door, gate) = (Uuid::from_bytes([0x61; 16]), Uuid::from_bytes([0x62; 16]));
         let aimed = Click { face: 3, at: [0.1, 0.2] };
         let mut rig = Rig::new();
+        // No inventory service: an unknown UUID is no item the touch waits for.
+        rig.grid.no_inventory = true;
         rig.hold(&["touchattach"]);
-        let answer = rig.command(Request::Touch(door.to_string(), aimed));
+        let answer = rig.command(Request::Touch(door.to_string(), aimed.into()));
         assert_eq!(rig.calls(), [Call::LookFor(door)]);
         // A restriction that holds what is in the world comes into force.
         rig.lift_all();
@@ -6640,7 +7137,7 @@ mod tests {
         // One lifted meanwhile: touched, where it was aimed.
         rig.lift_all();
         rig.hold(&["touchattach"]);
-        let answer = rig.command(Request::Touch(gate.to_string(), aimed));
+        let answer = rig.command(Request::Touch(gate.to_string(), aimed.into()));
         rig.lift_all();
         rig.calls();
         rig.now_described(gate, Placement::InWorld, 3.0);
@@ -6651,7 +7148,7 @@ mod tests {
         // object is.
         let ghost = Uuid::from_bytes([0x63; 16]);
         rig.hold(&["touchattach"]);
-        let answer = rig.command(Request::Touch(ghost.to_string(), aimed));
+        let answer = rig.command(Request::Touch(ghost.to_string(), aimed.into()));
         rig.never_described(ghost);
         not_known(&answer, ghost);
         assert_eq!(rig.commands.next_deadline(), None);
@@ -6662,10 +7159,12 @@ mod tests {
         let door = Uuid::from_bytes([0x61; 16]);
         let (first, second) = (Click { face: 1, at: [0.1, 0.1] }, Click { face: 2, at: [0.2, 0.2] });
         let mut rig = Rig::new();
+        // No inventory service: an unknown UUID is no item the touch waits for.
+        rig.grid.no_inventory = true;
         rig.hold(&["touchattach"]);
         let (reply, answers) = mpsc::channel();
         for click in [first, second] {
-            let request = Request::Touch(door.to_string(), click);
+            let request = Request::Touch(door.to_string(), click.into());
             rig.commands.handle(request, reply.clone(), Some(&mut rig.grid), rig.now);
         }
         assert_eq!(rig.calls(), [Call::LookFor(door), Call::LookFor(door)]);
@@ -6680,6 +7179,8 @@ mod tests {
         use crate::payments::{Interface, Ledger, PaymentsConfig};
         let thing = Uuid::from_bytes([0x61; 16]);
         let mut rig = Rig::new();
+        // No inventory service: an unknown UUID is no item the touch waits for.
+        rig.grid.no_inventory = true;
         let config = PaymentsConfig {
             limit: None,
             renew: None,
@@ -6704,7 +7205,7 @@ mod tests {
         };
         rig.commands
             .money_command(Origin::Operator, Interface::Ctl, request, reply, Some(&mut rig.grid), rig.now);
-        let touch = rig.command(Request::Touch(thing.to_string(), Click::default()));
+        let touch = rig.command(Request::Touch(thing.to_string(), Aim::default()));
         assert_eq!(rig.calls(), [(); 4].map(|()| Call::LookFor(thing)));
         rig.grid.money.push((thing, thing, true));
         rig.now_described(thing, Placement::InWorld, 3.0);
@@ -6729,8 +7230,10 @@ mod tests {
     fn touches_the_simulator_connection_holds_end_each_for_its_own_object() {
         let (door, gate) = (Uuid::from_bytes([0x61; 16]), Uuid::from_bytes([0x62; 16]));
         let mut rig = Rig::new();
+        // No inventory service: an unknown UUID is no item the touch waits for.
+        rig.grid.no_inventory = true;
         rig.grid.touch = Ok(Touch::Waiting);
-        let touch = |rig: &mut Rig, object: Uuid| rig.command(Request::Touch(object.to_string(), Click::default()));
+        let touch = |rig: &mut Rig, object: Uuid| rig.command(Request::Touch(object.to_string(), Aim::default()));
         let (one, two, three) = (touch(&mut rig, door), touch(&mut rig, gate), touch(&mut rig, door));
         rig.commands.touched(door);
         assert_eq!(one.try_recv(), Ok(Response::Ok(None)));
@@ -6827,6 +7330,14 @@ mod tests {
 
         fn answer(&mut self, id: u64, result: Result<Outcome, Failed>) {
             self.commands.inventory_answer(id, result, Some(&mut self.grid), self.now);
+        }
+
+        /// Answers a touch's question whether `asked` is an item with
+        /// `found`.
+        fn items_are(&mut self, asked: Uuid, found: Vec<Item>) {
+            let (id, what) = self.job();
+            assert_eq!(what, What::Items(vec![asked]));
+            self.answer(id, Ok(Outcome::Items(found)));
         }
 
         /// Runs a command that names an item and answers its lookup with
@@ -8380,8 +8891,10 @@ mod tests {
     #[test]
     fn touching_is_held_by_what_the_object_is() {
         let (door, lever, button) = (other_object(), Uuid::from_bytes([0x61; 16]), Uuid::from_bytes([0x62; 16]));
-        let touch = |object: Uuid| Request::Touch(object.to_string(), Click::default());
+        let touch = |object: Uuid| Request::Touch(object.to_string(), Aim::default());
         let mut rig = Rig::new();
+        // No inventory service: an unknown UUID is no item the touch waits for.
+        rig.grid.no_inventory = true;
         rig.described(door, Placement::InWorld, 1.0);
         rig.described(lever, Placement::InWorld, 1.0);
         rig.described(button, Placement::InWorld, 6.0);
@@ -8538,7 +9051,7 @@ mod tests {
         // The session lost: every wait is answered.
         rig.grid.offline = false;
         let sit = rig.command(Request::Sit(chair.to_string()));
-        let touch = rig.command(Request::Touch(door.to_string(), Click::default()));
+        let touch = rig.command(Request::Touch(door.to_string(), Aim::default()));
         rig.commands.session_lost();
         assert_eq!(error(&sit), "the session was lost");
         assert_eq!(error(&touch), "the session was lost");
@@ -8570,13 +9083,15 @@ mod tests {
             Uuid::from_bytes([0x62; 16]),
             Uuid::from_bytes([0x63; 16]),
         );
-        let touch = |object: Uuid| Request::Touch(object.to_string(), Click::default());
+        let touch = |object: Uuid| Request::Touch(object.to_string(), Aim::default());
         let mut rig = Rig::new();
+        // No inventory service: an unknown UUID is no item the touch waits for.
+        rig.grid.no_inventory = true;
         rig.hold(&["touchattach"]);
         // Touch under a restriction: looked for, not touched with the
         // session's own wait.
         let aimed = Click { face: 3, at: [0.1, 0.2] };
-        let answer = rig.command(Request::Touch(door.to_string(), aimed));
+        let answer = rig.command(Request::Touch(door.to_string(), aimed.into()));
         not_answered(&answer);
         assert_eq!(rig.calls(), [Call::LookFor(door)]);
         // A door rezzed in the region: touched once it is described,

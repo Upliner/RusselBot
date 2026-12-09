@@ -2260,7 +2260,7 @@ fn under_way_at(stage: Stage) -> UnderWay {
     rig.grid.touch = Ok(Touch::Waiting);
     let touch = |rig: &mut Rig, object: Uuid| {
         let (reply, answer) = mpsc::channel();
-        let request = Request::Touch(object.to_string(), Click::default());
+        let request = Request::Touch(object.to_string(), Aim::default());
         rig.commands.handle(request, reply, Some(&mut rig.grid), rig.now);
         answer
     };
@@ -2369,12 +2369,14 @@ fn commands_answered_last_first_get_each_their_own_answer() {
         ..config()
     });
     hold(&mut rig, "touchattach", None);
+    // No inventory service: the UUID is no item the touch waits for.
+    rig.grid.no_inventory = true;
     let pay = rig.pay(10, PayTo::Object(late));
     let prices = rig.prices_of(late);
     let payees = rig.payees();
     let (reply, touch) = mpsc::channel();
     rig.commands.handle(
-        Request::Touch(late.to_string(), Click::default()),
+        Request::Touch(late.to_string(), Aim::default()),
         reply,
         Some(&mut rig.grid),
         rig.now,

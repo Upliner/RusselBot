@@ -384,6 +384,21 @@ mod tests {
         assert!(error.reason.contains("`sit` takes 1 argument"), "{}", error.reason);
         let error = refused("rlv mode loud");
         assert!(error.reason.contains("`rlv mode` takes"), "{}", error.reason);
+        // A prim of a touch: named, or the script is not in its form.
+        let error = refused("touch 6f1d2c4e-0000-4000-8000-000000000001 --prim");
+        assert!(error.reason.contains("`--prim` takes one name"), "{}", error.reason);
+        let item = "6f1d2c4e-0000-4000-8000-000000000001";
+        let aim = crate::control::Aim {
+            prim: Some("Play".into()),
+            click: russel_protocol::udp::messages::Click {
+                face: 3,
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            requests(&format!("touch {item} --prim Play --face 3")),
+            [Request::Touch(item.into(), aim)]
+        );
     }
 
     #[test]

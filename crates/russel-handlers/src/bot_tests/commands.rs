@@ -228,6 +228,8 @@ fn an_offer_changes_nothing() {
     assert_eq!(asked(&mut bot), [Call::OfferTp(jane_id(), "This way".to_string())]);
     assert_eq!(mode(&mut bot), "holding");
     hear(&mut bot, janes("press"));
+    // The chair is no item of the inventory.
+    inventory(&mut bot, Ok(Outcome::Items(vec![])));
     assert_eq!(asked(&mut bot), [Call::Touch(chair())]);
     assert_eq!(mode(&mut bot), "holding");
     hear(&mut bot, janes("dress"));
@@ -260,6 +262,8 @@ fn an_object_the_bot_has_not_learned_of() {
     let mut bot = seated(&lines(&script, &[]));
     bot.grid_mut().touch = Err(format!("object {ghost} is not known to the bot"));
     hear(&mut bot, janes("press"));
+    // Asked whether it is an item of the inventory first: it is not.
+    inventory(&mut bot, Ok(Outcome::Items(vec![])));
     assert_eq!(asked(&mut bot), [Call::Touch(ghost)]);
     assert_eq!(
         refusals(&mut bot),

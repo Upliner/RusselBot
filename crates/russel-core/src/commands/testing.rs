@@ -436,12 +436,35 @@ impl Grid for FakeGrid {
     fn sitting(&self) -> Sitting {
         self.sitting
     }
+    /// What `things` says; else a prim in the world among the sightings,
+    /// which the simulator has described as a session would know it.
     fn thing(&self, object: Uuid) -> Thing {
-        let described = self.things.iter().find(|(id, _)| *id == object);
-        described.map_or(Thing::unknown(object), |(_, thing)| thing.clone())
+        if let Some((_, thing)) = self.things.iter().find(|(id, _)| *id == object) {
+            return thing.clone();
+        }
+        match self.sightings.iter().find(|seen| seen.object == object && !seen.attachment) {
+            Some(seen) => Thing {
+                placement: Placement::InWorld,
+                prims: vec![object],
+                distance: Some(seen.distance),
+            },
+            None => Thing::unknown(object),
+        }
     }
     fn attachment_prims(&self, item: Uuid) -> Vec<Uuid> {
         self.worn.iter().filter(|(_, of)| *of == item).map(|(prim, _)| *prim).collect()
+    }
+    /// From the sightings: a prim not among them is one the simulator has
+    /// not described.
+    fn prim_names(&self, prims: &[Uuid]) -> Vec<(Uuid, Option<u32>, Option<String>)> {
+        let named = |prim: &Uuid| {
+            let seen = self.sightings.iter().find(|seen| seen.object == *prim);
+            let name = seen
+                .and_then(|seen| seen.properties.as_ref())
+                .map(|properties| properties.name.clone());
+            (*prim, seen.map(|seen| seen.local_id), name)
+        };
+        prims.iter().map(named).collect()
     }
     fn look_for(&mut self, object: Uuid, _: Instant) -> Result<Look, String> {
         self.check()?;

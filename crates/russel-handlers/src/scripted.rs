@@ -75,7 +75,7 @@ const WRITE_FORMS: &str = "an action may use the forms `set VALUE...`, `add VALU
      `handler NAME param PARAM` and of `global NAME`; `type`, `delete` and `show` are the operator's";
 
 /// The form of `touch` in an action, as an error shows it.
-const TOUCH_FORM: &str = "`touch` in an action is `touch OBJECT [--face N] [--at U,V]`, with OBJECT a UUID or a value \
+const TOUCH_FORM: &str = "`touch` in an action is `touch OBJECT [--prim NAME] [--face N] [--at U,V]`, with OBJECT a UUID or a value \
      that is an `Object`, and the options and what they take written out";
 
 /// What names an inventory item in an action, as an error says it.
@@ -2922,8 +2922,8 @@ enum Command {
         to: Word,
         text: Vec<Word>,
     },
-    /// `touch OBJECT [--face N] [--at U,V]`: a UUID written out or a
-    /// value that is an `Object`, and the options as they were written,
+    /// `touch OBJECT [--prim NAME] [--face N] [--at U,V]`: a UUID written
+    /// out or a value that is an `Object`, and the options as they were written,
     /// which the `touch` command read when the action was set.
     Touch { object: Word, options: Vec<String> },
     /// `group invite GROUP AVATAR`: each written out or a value.
@@ -4431,7 +4431,7 @@ impl Handlers {
         Ok(written)
     }
 
-    /// Reads `touch OBJECT [--face N] [--at U,V]` of an action: the
+    /// Reads `touch OBJECT [--prim NAME] [--face N] [--at U,V]` of an action: the
     /// object a UUID written out or a value, and the options written out
     /// and read as the `touch` command reads them, so that a mistake
     /// shows when the action is set.
@@ -4439,7 +4439,7 @@ impl Handlers {
         let (mut object, mut options) = (None, Vec::new());
         let mut words = rest.iter();
         while let Some(word) = words.next() {
-            if let option @ ("--face" | "--at") = *word {
+            if let option @ ("--prim" | "--face" | "--at") = *word {
                 options.push(option.to_string());
                 if let Some(taken) = words.next() {
                     match Word::read(taken)? {
@@ -4470,17 +4470,17 @@ impl Handlers {
         let Some(object) = object else {
             return Err(format!("`touch` takes an object; {TOUCH_FORM}"));
         };
-        Handlers::click(&options)?;
+        Handlers::aim(&options)?;
         Ok(Command::Touch { object, options })
     }
 
-    /// Where the options of a `touch` have the click land, as the `touch`
-    /// command reads them.
-    fn click(options: &[String]) -> Result<russel_protocol::udp::messages::Click, String> {
+    /// Which prim and where the options of a `touch` have the click land,
+    /// as the `touch` command reads them.
+    fn aim(options: &[String]) -> Result<control::Aim, String> {
         let mut args = vec!["touch".to_string(), uuid::Uuid::nil().to_string()];
         args.extend(options.iter().cloned());
         match Request::decode(control::request_line(&args).as_bytes())? {
-            Request::Touch(_, click) => Ok(click),
+            Request::Touch(_, aim) => Ok(aim),
             other => unreachable!("`touch` read as {other:?}"),
         }
     }
@@ -7418,10 +7418,10 @@ impl Handlers {
             Command::Touch { object, options } => {
                 let (object, shown) = named(object, "object")?;
                 // Read when the action was set.
-                let click = Handlers::click(options)?;
+                let aim = Handlers::aim(options)?;
                 let options: Vec<String> = options.iter().map(|option| quote(option)).collect();
                 let described = with(format!("touch {shown}"), &options.join(" "));
-                (Request::Touch(object, click), described, &[], false)
+                (Request::Touch(object, aim), described, &[], false)
             }
             Command::GroupInvite { group, avatar } => {
                 let (group, group_shown) = named(group, "group")?;

@@ -132,6 +132,7 @@ fn the_six_are_read_by_position_and_shown_as_written() {
         "requesttp \"Jane Doe\" please come now",
         "sendtp $ev.sender \"This way\"",
         &format!("touch {} --face 2 --at 0.5,0.9", door()),
+        &format!("touch {} --prim \"Next page\" --face 3", door()),
         "touch $ev.sender",
         "addfriend $ev.sender",
         "group invite Builders $ev.sender",
@@ -157,6 +158,14 @@ fn what_is_written_wrongly_is_refused_when_the_action_is_set() {
     assert!(reason.contains("what `--face` takes is written out"), "{reason}");
     let reason = rig.err("press action touch $ev.sender.Object --at $params.at");
     assert!(reason.contains("what `--at` takes is written out"), "{reason}");
+    // Scenarios "A value for the prim" and "A prim name that is refused
+    // when the action is set".
+    let reason = rig.err("press action touch $ev.sender.Object --prim $ev.text");
+    assert!(reason.contains("what `--prim` takes is written out"), "{reason}");
+    let reason = rig.err(&format!("press action touch {} --prim A --prim B", door()));
+    assert!(reason.contains("`--prim` is given twice"), "{reason}");
+    let reason = rig.err(&format!("press action touch {} --prim", door()));
+    assert!(reason.contains("`--prim` takes one name"), "{reason}");
     // The options as the `touch` command reads them.
     let reason = rig.err(&format!("press action touch {} --face 9000", door()));
     assert!(reason.contains("not the number of a face"), "{reason}");
@@ -313,7 +322,7 @@ fn the_object_that_spoke_is_touched() {
         ],
     );
     rig.fire(&box_says(Some(asker_box()), "touch me"));
-    let touched = Request::Touch(asker_box().to_string(), Click::default());
+    let touched = Request::Touch(asker_box().to_string(), russel_core::control::Aim::default());
     assert_eq!(rig.handed(), [given("press", touched)]);
     rig.fire(&jane_says("touch me"));
     rig.fire(&box_says(Some(asker_box()), "hello"));
@@ -341,13 +350,33 @@ fn a_face_written_out_is_clicked() {
         face: 2,
         ..Click::default()
     };
-    assert_eq!(rig.handed(), [given("door", Request::Touch(door().to_string(), click))]);
+    assert_eq!(rig.handed(), [given("door", Request::Touch(door().to_string(), click.into()))]);
     rig.ok("door disable");
     rig.ok(&format!("door action touch {} --at 0.25,0.75 --face 1", door()));
     rig.ok("door enable");
     rig.fire(&janes("open"));
     let click = Click { face: 1, at: [0.25, 0.75] };
-    assert_eq!(rig.handed(), [given("door", Request::Touch(door().to_string(), click))]);
+    assert_eq!(rig.handed(), [given("door", Request::Touch(door().to_string(), click.into()))]);
+}
+
+#[test]
+fn a_prim_written_out_is_handed_on() {
+    // Scenario "A prim written out": the command finds the prim.
+    let mut rig = Rig::new();
+    rig.made(
+        "door",
+        "im:avatar",
+        &[&format!("action touch {} --prim \" Next \" --face 3", door())],
+    );
+    rig.fire(&janes("open"));
+    let aim = russel_core::control::Aim {
+        prim: Some("Next".into()),
+        click: Click {
+            face: 3,
+            ..Click::default()
+        },
+    };
+    assert_eq!(rig.handed(), [given("door", Request::Touch(door().to_string(), aim))]);
 }
 
 #[test]

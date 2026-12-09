@@ -1720,6 +1720,18 @@ impl<N: Net> Session<N> {
         worn.flat_map(|worn| self.linkset(worn.local_id)).collect()
     }
 
+    /// The names of these prims, as far as the simulator has said them:
+    /// each prim with its region-local id where it has described it, and
+    /// its name where it has said that.
+    pub fn prim_names(&self, prims: &[Uuid]) -> Vec<(Uuid, Option<u32>, Option<String>)> {
+        let named = |prim: &Uuid| {
+            let local_id = self.sim.objects.get(prim).copied();
+            let name = local_id.and_then(|id| self.known(id)).map(|properties| properties.name.clone());
+            (*prim, local_id, name)
+        };
+        prims.iter().map(named).collect()
+    }
+
     /// What `object` is, which prims belong to it, and how far it is from
     /// the avatar, as far as the simulator has described it.
     pub fn thing(&self, object: Uuid) -> Thing {
@@ -6736,6 +6748,29 @@ mod tests {
         // dropped.
         rig.named(&[properties(object(0x7F), "Ghost")]);
         assert_eq!(rig.session.sightings().len(), 2);
+    }
+
+    #[test]
+    fn the_names_of_prims_are_those_the_simulator_said() {
+        let mut rig = Rig::by_a_bench();
+        let (cushion, ghost) = (object(0x72), object(0x7F));
+        rig.describe(&[prim(cushion, 702, BENCH, [0.0, 0.0, 0.5])], &[]);
+        let linkset = rig.session.thing(bench()).prims;
+        assert_eq!(linkset, [bench(), cushion]);
+        let names = |rig: &Rig| rig.session.prim_names(&[bench(), cushion, ghost]);
+        assert_eq!(
+            names(&rig),
+            [(bench(), Some(BENCH), None), (cushion, Some(702), None), (ghost, None, None)]
+        );
+        rig.named(&[properties(bench(), "Bench"), properties(cushion, "Cushion")]);
+        assert_eq!(
+            names(&rig),
+            [
+                (bench(), Some(BENCH), Some("Bench".to_string())),
+                (cushion, Some(702), Some("Cushion".to_string())),
+                (ghost, None, None)
+            ]
+        );
     }
 
     #[test]

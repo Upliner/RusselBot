@@ -1221,7 +1221,7 @@ target/release/rslbot ctl rlv cmd @versionnum=5     # an RLV command, by hand
 | `addfriend AVATAR [MESSAGE...]` | Offer an avatar friendship. See [Friends](#friends) |
 | `accepttp [AVATAR]` | The older name of `accept tp [AVATAR]`; deprecated |
 | `sendtp AVATAR [MESSAGE...]` | Offer the avatar a teleport to the bot |
-| `touch UUID [--face N] [--at U,V]` | Click that object once, in the middle of its face 0, or on the face and the point given |
+| `touch UUID [--prim NAME] [--face N] [--at U,V]` | Click that object once, in the middle of its face 0, or the prim of it named NAME, on the face and the point given. See [Touching objects](#touching-objects) |
 | `scan [objects] [DISTANCE] [FILTER...]` | List the objects around the avatar with their UUID, distance, owner and name. `DISTANCE` is metres, or `shout` (100), `chat` (20) or `whisper` (10). See [Scanning for objects](#scanning-for-objects) |
 | `scan avatars [DISTANCE]` | List the other avatars in the region, or those within `DISTANCE`, with their UUID, distance, position and names. See [Scanning for avatars](#scanning-for-avatars) |
 | `friends` | List the avatar's friends with their UUID, whether they are online, and their names. See [Friends](#friends) |
@@ -1552,6 +1552,18 @@ rslbot ctl inventory -a             # what is attached, with the items' UUIDs
 rslbot ctl touch <item uuid>        # click that attachment
 ```
 
+An object item that is not attached yet is waited for: `touch` asks the
+inventory whether the UUID is one of its objects and, where it is, waits
+up to 10 seconds for the simulator to show it on the avatar. A startup
+script without `sit` starts as soon as the avatar is in the region, often
+before its HUDs are shown, and its `touch` of a HUD lands all the same. An
+item that is not worn is refused once the 10 seconds are up; any other
+UUID the bot does not know is refused as before, as soon as the inventory
+has said it is no object of it. An attachment the simulator dropped comes
+back later than that, 20 seconds after the login (see
+[Attachments](#attachments)): a script that relies on it needs a `sleep`
+before the touch.
+
 A click says where it lands, as a viewer's does: which face of the prim,
 and the point on that face. Scripts can ask for both
 (`llDetectedTouchFace`, `llDetectedTouchST`), and one that picks what to
@@ -1564,6 +1576,28 @@ from the left and up it from the bottom.
 ```sh
 rslbot ctl touch <uuid> --face 2 --at 0.5,0.9   # face 2, in the middle, near the top
 ```
+
+Many objects are a linkset of several prims, and a script often listens
+in one of them: a button of a HUD, the buy button of a vendor. `--prim
+NAME` clicks the prim of the object's linkset that has that name, the root
+prim among them, however the object is given: by its UUID, by that of any
+of its prims, or by the inventory item of an attachment. A HUD's prims get
+new UUIDs with every login, while its item keeps its UUID, so this is how
+a startup script presses a button of a HUD:
+
+```sh
+rslbot ctl scan --of <item uuid>                    # the HUD's prims, with their names
+rslbot ctl touch <item uuid> --prim Play --face 3   # face 3 of the prim named Play
+```
+
+The name is matched as a whole, whatever the case of its letters and the
+blanks around it. A name that no prim of the object has is refused, and so
+is one that two or more prims share: the bot never picks one of several,
+so a button among prims that are all named `Object` cannot be pressed by
+its name. Where the bot does not have the names of the prims yet, it
+starts the object scan, asks the simulator for them, and waits for them up
+to 10 seconds; once it has them, a `touch` with `--prim` sends nothing
+else.
 
 Which face is which, and where on it a row or a button is, the bot cannot
 tell you: it does not see textures. Try the faces in turn, or read them
@@ -7162,7 +7196,7 @@ out and answered as the commands of those names are:
 | `sendtp AVATAR [WORD...]` | Offers the avatar a teleport to where the bot's avatar is, see [Teleport offers](#teleport-offers) | When the offer is sent |
 | `addfriend AVATAR [WORD...]` | Offers the avatar friendship; the words are the offer's text, see [Friends](#friends) | When the offer is sent |
 | `group invite GROUP AVATAR` | Invites the avatar into the group, which the bot's avatar needs the right to invite into, see [Groups](#groups) | When the invitation is sent |
-| `touch OBJECT [--face N] [--at U,V]` | Clicks the object once, see [Touching objects](#touching-objects) | When the click is sent |
+| `touch OBJECT [--prim NAME] [--face N] [--at U,V]` | Clicks the object, or the prim of it named NAME, once, see [Touching objects](#touching-objects) | When the click is sent |
 | `attach ITEM [BODY PART...]` | Attaches the item, to the body part or else to the point the inventory records for it, see [Attachments](#attachments) | When the object shows on the avatar: 30 seconds at most |
 | `wear ITEM` | Wears the item, see [Clothing](#clothing) | When the outfit has changed |
 | `detach WHAT...` | Takes off an item, what is on an attachment point, or a kind of clothing | When it is gone: 15 seconds at most |
@@ -7191,9 +7225,9 @@ How their arguments are given:
   offer does not, gives the firing up.
 * **The options of `touch`, a body part, a point or kind for `detach`,
   and `play` or `stop`** are written out: `touch $ev.sender.Object --face
-  $params.face` and `anim $params.what Dance` are refused when the action
-  is set, and the options are read there as `rslbot ctl touch` reads
-  them.
+  $params.face`, `touch $ev.sender.Object --prim $ev.text` and `anim
+  $params.what Dance` are refused when the action is set, and the options
+  are read there as `rslbot ctl touch` reads them.
 
 **`tplm` and `requesttp` put the bot in manual mode**, as `tp` does; the
 others leave the mode as it is. A `requesttp` is answered when it is sent:

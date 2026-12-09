@@ -4,8 +4,8 @@
 //! `distance` of an object.
 
 use super::*;
+use russel_core::control::Aim;
 use russel_core::events::{Described, Found, Lookup, Object, Owner, Placement, Reach};
-use russel_protocol::udp::messages::Click;
 
 fn id(n: u8) -> Uuid {
     Uuid::from_bytes([n; 16])
@@ -115,7 +115,7 @@ impl Rig {
 }
 
 fn touch(uuid: Uuid) -> Request {
-    Request::Touch(uuid.to_string(), Click::default())
+    Request::Touch(uuid.to_string(), Aim::default())
 }
 
 // ---------------------------------------------------------- writing it
