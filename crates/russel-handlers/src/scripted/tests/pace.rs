@@ -833,7 +833,7 @@ fn a_dependent_handler_for_state() {
     ]);
     assert_eq!(
         rig.ok("watch pause on state $ev.state.region"),
-        "handler watch:pause: made, enabled, for state: handler watch pause start $ev.state.region"
+        "handler watch:pause: made, enabled, for state: handler parent pause start $ev.state.region"
     );
     rig.ok("watch enable");
     // It has a pace of its own.

@@ -178,6 +178,8 @@ sit = "00000000-0000-0000-0000-000000000000"
 # # handler greet filter add $ev.sender != jane.doe
 # # handler greet pause period 2h
 # # handler greet pause key $ev.sender
+# # `pause on` makes `greet:pause`, whose action is
+# # `handler parent pause start $ev.to`: `parent` is `greet`.
 # # handler greet pause on sent:im $ev.to
 # # handler greet action im $ev.sender $params.message
 # # handler greet enable

@@ -138,7 +138,7 @@ fn the_lists_the_bot_keeps_are_named_in_the_errors() {
     assert_eq!(
         reason,
         "`$ev.kinds` is no list: the right of `in` and `not in` is a parameter or a global that is a list or a \
-         set, `$params.NAME` or `$globals.NAME`, `$friends`, `$groups` or `$nearby.avatars`"
+         set, `$params.NAME`, `$parent.params.NAME` or `$globals.NAME`, `$friends`, `$groups` or `$nearby.avatars`"
     );
     let reason = rig.err("tp filter add $ev.sender in $params.trusted.get()");
     assert_eq!(

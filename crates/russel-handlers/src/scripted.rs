@@ -33,7 +33,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
-use vars::{Home, Place as VarPlace, Var, Vars};
+use vars::{Change, Home, Kept, Place as VarPlace, User, Var, Vars};
 
 /// The rate limit of a new handler: so many firings within the period.
 pub const DEFAULT_RATE_LIMIT: u64 = 50;
@@ -60,8 +60,13 @@ const MAX_NAME: usize = 32;
 const ACTION_COMMANDS: &str = "an action may use `im`, `say`, `shout` and `whisper`, `group chat` and `group invite`, \
      `pay`, `tp`, `tplm`, `sit`, `stand` and `home`, `requesttp`, `sendtp` and `addfriend`, `touch`, `attach`, `wear`, \
      `detach`, `anim play`, `anim stop` and `sound`, `sleep`, `accept $ev` and `decline $ev` in a handler for a request, \
-     `dialog answer $ev LABEL [INDEX]` and `dialog ignore $ev` in a handler for a dialog, and `handler NAME pause start` \
-     and `handler NAME pause reset` on its own family";
+     `dialog answer $ev LABEL [INDEX]` and `dialog ignore $ev` in a handler for a dialog, `handler NAME pause start`, \
+     `handler NAME pause reset` and `handler NAME param PARAM` with `set`, `add`, `remove` or `clear` on its own family, \
+     NAME a handler's name, `this` or `parent`, and `global NAME` with the same four forms";
+
+/// The forms of a variable an action may use, as an error lists them.
+const WRITE_FORMS: &str = "an action may use the forms `set VALUE...`, `add VALUE...`, `remove VALUE...` and `clear` of \
+     `handler NAME param PARAM` and of `global NAME`; `type`, `delete` and `show` are the operator's";
 
 /// The form of `touch` in an action, as an error shows it.
 const TOUCH_FORM: &str = "`touch` in an action is `touch OBJECT [--face N] [--at U,V]`, with OBJECT a UUID or a value \
@@ -87,8 +92,8 @@ const PAY_FORMS: &str = "`pay` in an action is `pay AMOUNT avatar AVATAR [-d DES
 /// What stands on the right of `in` and `not in`, as an error says it.
 fn list_side() -> String {
     format!(
-        "the right of `in` and `not in` is a parameter or a global that is a list or a set, `$params.NAME` or \
-         `$globals.NAME`, {}",
+        "the right of `in` and `not in` is a parameter or a global that is a list or a set, `$params.NAME`, \
+         `$parent.params.NAME` or `$globals.NAME`, {}",
         Listed::names("or")
     )
 }
@@ -105,8 +110,8 @@ enum Word {
     Literal(String),
     /// `$ev` and the path of fields after it.
     Ev(Vec<String>),
-    /// `$params.NAME` or `$globals.NAME`, and with `lower()` after it
-    /// where `lower` says so.
+    /// `$params.NAME`, `$globals.NAME` or `$parent.params.NAME`, and with
+    /// `lower()` after it where `lower` says so.
     Var { home: Home, name: String, lower: bool },
     /// `$me`, the bot's own avatar, and the path of fields after it.
     Me(Vec<String>),
@@ -133,8 +138,9 @@ impl Word {
             Some(Err(reason)) => return Err(reason),
             None => {}
         }
-        let no_value =
-            || format!("`{text}` is no value: a value is `$ev`, `$ev.FIELD`, `$params.PARAM`, `$globals.NAME`, `$me` or `$me.FIELD`");
+        let no_value = || {
+            format!("`{text}` is no value: a value is `$ev`, `$ev.FIELD`, `$params.PARAM`, `$globals.NAME`, `$parent.params.PARAM`, `$me` or `$me.FIELD`")
+        };
         let named = |step: &str| !step.is_empty() && step.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         // A step of a path: a field, `zone(ZONE)` with a zone that is one,
         // or a method, which has to be one of the four of a lazy field or
@@ -188,11 +194,12 @@ impl Word {
         }
     }
 
-    /// Reads `$params.NAME` and `$globals.NAME`, with nothing after the
-    /// name but `lower()`: `None` for a text with neither root, and an
-    /// error that is `None` where the text is no value at all.
+    /// Reads `$params.NAME`, `$globals.NAME` and `$parent.params.NAME`,
+    /// with nothing after the name but `lower()`: `None` for a text with
+    /// none of the roots, and an error that is `None` where the text is no
+    /// value at all.
     fn variable(text: &str) -> Option<Result<Word, Option<String>>> {
-        let (home, rest) = [Home::Params, Home::Globals]
+        let (home, rest) = [Home::Params, Home::Globals, Home::Parent]
             .into_iter()
             .find_map(|home| Some((home, text.strip_prefix(home.root())?.strip_prefix('.')?)))?;
         let (name, after) = match rest.split_once('.') {
@@ -233,7 +240,7 @@ impl Word {
     fn value(text: &str, what: &str) -> Result<Word, String> {
         match Word::read(text)? {
             Word::Literal(_) => Err(format!(
-                "`{text}` is no value: {what} is `$ev.FIELD`, `$params.PARAM`, `$globals.NAME` or `$me`"
+                "`{text}` is no value: {what} is `$ev.FIELD`, `$params.PARAM`, `$globals.NAME`, `$parent.params.PARAM` or `$me`"
             )),
             word => Ok(word),
         }
@@ -435,24 +442,20 @@ fn counted(count: usize, one: &str, many: &str) -> String {
     }
 }
 
-/// The variables a handler reads: its parameters, and the globals.
+/// The variables a handler reads: its parameters, those of the handler
+/// it depends on, and the globals. `Handlers::scope` makes one.
 #[derive(Clone, Copy)]
 struct Scope<'a> {
     /// The handler's name, for an error.
     handler: &'a str,
     params: &'a Vars,
+    /// The name and the parameters of the handler it depends on; none
+    /// where it depends on none.
+    parent: Option<(&'a str, &'a Vars)>,
     globals: &'a Vars,
 }
 
 impl<'a> Scope<'a> {
-    fn new(handler: &'a Handler, globals: &'a Vars) -> Scope<'a> {
-        Scope {
-            handler: &handler.name,
-            params: &handler.params,
-            globals,
-        }
-    }
-
     /// A scope with no variables, for a test that reads none.
     #[cfg(test)]
     fn bare() -> Scope<'static> {
@@ -461,23 +464,36 @@ impl<'a> Scope<'a> {
         Scope {
             handler: "test",
             params: none,
+            parent: None,
             globals: none,
         }
     }
 
     /// How the place of a variable of `home` is said.
     fn place(&self, home: Home) -> VarPlace<'a> {
-        match home {
-            Home::Params => VarPlace::Params(self.handler),
-            Home::Globals => VarPlace::Globals,
+        match (home, self.parent) {
+            (Home::Params, _) | (Home::Parent, None) => VarPlace::Params(self.handler),
+            (Home::Parent, Some((parent, _))) => VarPlace::Params(parent),
+            (Home::Globals, _) => VarPlace::Globals,
         }
     }
 
-    /// The variable `name` of `home`, or the error that there is none.
+    /// The variable `name` of `home`, or the error that there is none:
+    /// for a parameter of the handler depended on, also that the handler
+    /// depends on none.
     fn var(&self, home: Home, name: &str) -> Result<&'a Var, String> {
-        let vars = match home {
-            Home::Params => self.params,
-            Home::Globals => self.globals,
+        let vars = match (home, self.parent) {
+            (Home::Params, _) => self.params,
+            (Home::Globals, _) => self.globals,
+            (Home::Parent, Some((_, params))) => params,
+            (Home::Parent, None) => {
+                return Err(format!(
+                    "`{}` depends on no handler, and `{}.{name}` is a parameter of the handler a handler named `A:B` \
+                     depends on",
+                    self.handler,
+                    Home::Parent.root()
+                ))
+            }
         };
         vars.get(name).ok_or_else(|| self.place(home).none(name))
     }
@@ -1134,10 +1150,14 @@ enum Command {
     /// `group chat GROUP WORD...`: one line in a group's chat. The group
     /// is written out, a name or a UUID, or a value that is a `Group`.
     GroupChat { group: Word, text: Vec<Word> },
-    /// `handler NAME pause start KEY...`
-    PauseStart { handler: String, keys: Vec<Word> },
-    /// `handler NAME pause reset`
-    PauseReset { handler: String },
+    /// `handler TARGET pause start KEY...`
+    PauseStart { handler: Target, keys: Vec<Word> },
+    /// `handler TARGET pause reset`
+    PauseReset { handler: Target },
+    /// `handler TARGET param PARAM FORM` or `global NAME FORM`, with FORM
+    /// one of `set`, `add`, `remove` and `clear`: the words as they were
+    /// written.
+    Write { place: WritePlace, name: String, form: WriteForm },
     /// `accept REQUEST`
     Accept(Word),
     /// `decline REQUEST`
@@ -1229,6 +1249,7 @@ impl Command {
                 words.extend(text);
             }
             Command::PauseStart { keys, .. } => words.extend(keys),
+            Command::Write { form, .. } => words.extend(form.words()),
             Command::PauseReset { .. } | Command::Stand | Command::Home | Command::Sit(Seat::Ground(_)) => {}
             Command::Accept(word)
             | Command::Decline(word)
@@ -1292,6 +1313,120 @@ enum Seat {
     Ground(String),
 }
 
+/// The handler a `handler` command of an action names, as it was
+/// written: the handler whose action it is, the one that handler depends
+/// on, or a handler of the family by its name. It is kept so, and `show`
+/// gives it back so; `Target::of` says which handler it is.
+#[derive(Debug, Clone, PartialEq)]
+enum Target {
+    This,
+    Parent,
+    Named(String),
+}
+
+impl Target {
+    /// Reads the word after `handler` in the action of the handler
+    /// `own`: a handler of its own family, by name, as `this`, or, where
+    /// it depends on one, as `parent`.
+    fn read(word: &str, own: &str) -> Result<Target, String> {
+        match word {
+            THIS => Ok(Target::This),
+            PARENT if base(own) == own => Err(format!(
+                "`{PARENT}` is the handler that `{own}` depends on, and `{own}` depends on no handler: `{PARENT}` \
+                 stands in the action of a handler named `A:B`, for `A`"
+            )),
+            PARENT => Ok(Target::Parent),
+            named if base(named) != base(own) => Err(format!(
+                "an action reaches its own family only: `{}` and the handlers that depend on it, not `{named}`",
+                base(own)
+            )),
+            named => Ok(Target::Named(named.to_string())),
+        }
+    }
+
+    /// The name of the handler it is in the action of the handler `own`.
+    fn of<'a>(&'a self, own: &'a str) -> &'a str {
+        match self {
+            Target::This => own,
+            Target::Parent => base(own),
+            Target::Named(name) => name,
+        }
+    }
+}
+
+impl fmt::Display for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Target::This => f.write_str(THIS),
+            Target::Parent => f.write_str(PARENT),
+            Target::Named(name) => f.write_str(name),
+        }
+    }
+}
+
+/// The variable a write of an action changes: a parameter of a handler of
+/// its family, or a global.
+#[derive(Debug, Clone, PartialEq)]
+enum WritePlace {
+    Param(Target),
+    Global,
+}
+
+/// What a write of an action does, with the words of its values as they
+/// were written.
+#[derive(Debug, Clone, PartialEq)]
+enum WriteForm {
+    Set(Vec<Word>),
+    Add(Vec<Word>),
+    Remove(Vec<Word>),
+    Clear,
+}
+
+impl WriteForm {
+    /// Reads the words after the variable's name: `at` is the command up
+    /// to the name, for an error.
+    fn read(at: &str, words: &[&str]) -> Result<WriteForm, String> {
+        let values = |words: &[&str]| words.iter().map(|word| Word::read(word)).collect::<Result<Vec<Word>, String>>();
+        Ok(match words {
+            ["set", rest @ ..] if !rest.is_empty() => WriteForm::Set(values(rest)?),
+            ["add", rest @ ..] if !rest.is_empty() => WriteForm::Add(values(rest)?),
+            ["remove", rest @ ..] if !rest.is_empty() => WriteForm::Remove(values(rest)?),
+            [form @ ("set" | "add" | "remove")] => return Err(format!("`{at} {form}` takes one value or more; {WRITE_FORMS}")),
+            ["clear"] => WriteForm::Clear,
+            ["clear", ..] => return Err(format!("`{at} clear` takes no arguments")),
+            [] => return Err(format!("`{at}` is followed by no form; {WRITE_FORMS}")),
+            [form @ ("type" | "delete" | "show"), ..] => return Err(format!("`{form}` is no form for an action: {WRITE_FORMS}")),
+            [form, ..] => return Err(format!("`{form}` is no form of a variable; {WRITE_FORMS}")),
+        })
+    }
+
+    /// The word of the form.
+    fn verb(&self) -> &'static str {
+        match self {
+            WriteForm::Set(_) => "set",
+            WriteForm::Add(_) => "add",
+            WriteForm::Remove(_) => "remove",
+            WriteForm::Clear => "clear",
+        }
+    }
+
+    /// The words of its values.
+    fn words(&self) -> &[Word] {
+        match self {
+            WriteForm::Set(words) | WriteForm::Add(words) | WriteForm::Remove(words) => words,
+            WriteForm::Clear => &[],
+        }
+    }
+}
+
+/// A value of a write of an action as the firing read it: a word written
+/// out, or what a `$` value stood for, as it was written, with each of
+/// its values (several for a list) and how a name among them was written.
+enum Given {
+    Written(String),
+    Values(String, Vec<(String, Value)>),
+}
+
 /// Whom a `pay` of an action pays.
 #[derive(Debug, Clone, PartialEq)]
 enum PayWord {
@@ -1339,6 +1474,16 @@ impl fmt::Display for Step {
             Command::PauseStart { handler, keys } if keys.is_empty() => write!(f, "handler {handler} pause start"),
             Command::PauseStart { handler, keys } => write!(f, "handler {handler} pause start {}", words(keys)),
             Command::PauseReset { handler } => write!(f, "handler {handler} pause reset"),
+            Command::Write { place, name, form } => {
+                match place {
+                    WritePlace::Param(handler) => write!(f, "handler {handler} param {name} {}", form.verb())?,
+                    WritePlace::Global => write!(f, "global {name} {}", form.verb())?,
+                }
+                match form.words() {
+                    [] => Ok(()),
+                    values => write!(f, " {}", words(values)),
+                }
+            }
             Command::Accept(request) => write!(f, "accept {request}"),
             Command::Decline(request) => write!(f, "decline {request}"),
             Command::Pay { amount, to, description } => {
@@ -1600,11 +1745,12 @@ impl Handler {
         self.pauses.insert(keys, now);
     }
 
-    /// The types of the values of the pause key, beside these globals.
-    fn key_types(&self, globals: &Vars) -> Result<Vec<Type>, String> {
+    /// The types of the values of the pause key, read against the
+    /// handler's scope.
+    fn key_types(&self, scope: Scope) -> Result<Vec<Type>, String> {
         let mut types = Vec::new();
         for word in &self.key {
-            let ty = word.ty(self.event, Scope::new(self, globals))?;
+            let ty = word.ty(self.event, scope)?;
             Handler::keyed(word, ty)?;
             types.push(ty);
         }
@@ -1684,6 +1830,31 @@ impl Handler {
             }
         }
         read
+    }
+
+    /// Whether the action writes the variable `name` of `place`: a
+    /// global, or a parameter of the handler `place` names, by its name,
+    /// as `this` or as `parent`.
+    fn writes(&self, place: VarPlace, name: &str) -> bool {
+        self.action.iter().any(|step| match (&step.command, place) {
+            (
+                Command::Write {
+                    place: WritePlace::Global,
+                    name: written,
+                    ..
+                },
+                VarPlace::Globals,
+            ) => written == name,
+            (
+                Command::Write {
+                    place: WritePlace::Param(target),
+                    name: written,
+                    ..
+                },
+                VarPlace::Params(handler),
+            ) => written == name && target.of(&self.name) == handler,
+            _ => false,
+        })
     }
 
     /// Whether the handler reads the variable `name` of `home`, in a
@@ -1794,8 +1965,25 @@ fn base(name: &str) -> &str {
     name.split(':').next().unwrap_or(name)
 }
 
+/// The words that stand for a handler in an action's `handler` command.
+const THIS: &str = "this";
+const PARENT: &str = "parent";
+
+/// Refuses `this` and `parent` where a handler is named outside an
+/// action: they name none there, and no handler is named so.
+fn no_action_word(name: &str) -> Result<(), String> {
+    match name {
+        THIS | PARENT => Err(format!(
+            "`{name}` names no handler here: `{THIS}` and `{PARENT}` name a handler inside an action only, `{THIS}` \
+             the handler whose action it is and `{PARENT}` the handler that one depends on, and no handler is named \
+             either"
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Checks a handler's name: 1 to 32 letters, digits, `_` and `-`, or two
-/// such words joined by one `:`, and not `list`.
+/// such words joined by one `:`, and not `list`, `this` or `parent`.
 fn check_name(name: &str) -> Result<(), String> {
     let word = |word: &str| (1..=MAX_NAME).contains(&word.len()) && word.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     let words: Vec<&str> = name.split(':').collect();
@@ -1808,7 +1996,7 @@ fn check_name(name: &str) -> Result<(), String> {
     if name == "list" {
         return Err("a handler cannot be named `list`, which is the form that lists the handlers".to_string());
     }
-    Ok(())
+    no_action_word(name)
 }
 
 /// What `autoreply status` reads of a handler.
@@ -2042,6 +2230,26 @@ impl Handlers {
         handlers
     }
 
+    /// What the handler at `index` reads its variables from.
+    fn scope(&self, index: usize) -> Scope<'_> {
+        self.scope_of(&self.list[index])
+    }
+
+    /// The same, for a handler of the list.
+    fn scope_of<'a>(&'a self, handler: &'a Handler) -> Scope<'a> {
+        let depends_on = base(&handler.name);
+        let parent = match depends_on == handler.name {
+            true => None,
+            false => self.list.iter().find(|other| other.name == depends_on),
+        };
+        Scope {
+            handler: &handler.name,
+            params: &handler.params,
+            parent: parent.map(|parent| (parent.name.as_str(), &parent.params)),
+            globals: &self.globals,
+        }
+    }
+
     fn find(&self, name: &str) -> Result<usize, String> {
         let found = self.list.iter().position(|handler| handler.name == name);
         found.ok_or_else(|| format!("there is no handler `{name}`; `handler {name} event EVENT` makes one"))
@@ -2106,6 +2314,8 @@ impl Handlers {
             HandlerRequest::List => return Ok(self.list_text()),
             HandlerRequest::On { name, form } => (name, form),
         };
+        // Before the form: the words of an action name no handler here.
+        no_action_word(&name)?;
         match form {
             HandlerForm::Event(event) => self.set_event(&name, &event),
             HandlerForm::PauseOn { event, keys } => self.pause_on(&name, &event, &keys),
@@ -2145,10 +2355,13 @@ impl Handlers {
         };
         let handlers = &self.list;
         let user = |name: &str| {
-            let user = handlers
-                .iter()
-                .find(|handler| handler.enabled && handler.reads(Home::Globals, name));
-            user.map(|handler| handler.name.clone())
+            handlers.iter().filter(|handler| handler.enabled).find_map(|handler| {
+                let writes = handler.writes(VarPlace::Globals, name);
+                (writes || handler.reads(Home::Globals, name)).then(|| User {
+                    handler: handler.name.clone(),
+                    writes,
+                })
+            })
         };
         self.globals.command(VarPlace::Globals, &name, form, &user)
     }
@@ -2273,27 +2486,44 @@ impl Handlers {
             },
             ["group", form, ..] => return Err(format!("`group {form}` is no command for an action; {ACTION_COMMANDS}")),
             ["handler", target, ref form @ ..] => {
-                if base(target) != base(name) {
-                    return Err(format!(
-                        "an action reaches its own family only: `{}` and the handlers that depend on it, not `{target}`",
-                        base(name)
-                    ));
-                }
+                let target = Target::read(target, name)?;
                 match form {
                     ["pause", "start", keys @ ..] => Command::PauseStart {
-                        handler: target.to_string(),
+                        handler: target,
                         keys: values(keys)?,
                     },
-                    ["pause", "reset"] => Command::PauseReset {
-                        handler: target.to_string(),
-                    },
+                    ["pause", "reset"] => Command::PauseReset { handler: target },
+                    ["param", param, form @ ..] => {
+                        vars::check_name(param)?;
+                        Command::Write {
+                            form: WriteForm::read(&format!("handler {target} param {param}"), form)?,
+                            place: WritePlace::Param(target),
+                            name: param.to_string(),
+                        }
+                    }
                     _ => {
                         return Err(format!(
-                            "an action may use the forms `pause start KEY...` and `pause reset` of `handler` only; {ACTION_COMMANDS}"
+                            "an action may use the forms `pause start KEY...` and `pause reset` of `handler`, and \
+                             `param PARAM` with `set`, `add`, `remove` or `clear`; {ACTION_COMMANDS}"
                         ))
                     }
                 }
             }
+            ["global", ref rest @ ..] => match rest {
+                [] => {
+                    return Err(format!(
+                        "`global` alone lists the globals, which is no command for an action; {WRITE_FORMS}"
+                    ))
+                }
+                [global, form @ ..] => {
+                    vars::check_name(global)?;
+                    Command::Write {
+                        form: WriteForm::read(&format!("global {global}"), form)?,
+                        place: WritePlace::Global,
+                        name: global.to_string(),
+                    }
+                }
+            },
             [answer @ ("accept" | "decline"), ref rest @ ..] => {
                 // The request itself, and nothing else: no kind, no
                 // written word, no `--pay`.
@@ -2803,13 +3033,29 @@ impl Handlers {
 
     /// `handler NAME param PARAM FORM`: every form works on an enabled
     /// handler, but `delete` and a `type` that changes the type of a
-    /// parameter it reads.
+    /// parameter that an enabled handler of its family reads or writes:
+    /// the handler itself, one that depends on it and reads it as
+    /// `$parent.params.PARAM`, or one whose action writes it.
     fn param_form(&mut self, index: usize, param: &str, form: VarForm) -> Result<String, String> {
-        let handler = &mut self.list[index];
-        let reads = |param: &str| (handler.enabled && handler.reads(Home::Params, param)).then(|| handler.name.clone());
-        let mut params = handler.params.clone();
-        let answer = params.command(VarPlace::Params(&handler.name), param, form, &reads)?;
-        handler.params = params;
+        let owner = &self.list[index];
+        let family = self.family(index);
+        let user = |param: &str| {
+            if owner.enabled && owner.reads(Home::Params, param) {
+                return Some(User::reads(&owner.name));
+            }
+            let mut enabled = family.iter().map(|member| &self.list[*member]).filter(|member| member.enabled);
+            enabled.find_map(|member| {
+                let writes = member.writes(VarPlace::Params(&owner.name), param);
+                let reads = base(&member.name) == owner.name && member.name != owner.name && member.reads(Home::Parent, param);
+                (writes || reads).then(|| User {
+                    handler: member.name.clone(),
+                    writes,
+                })
+            })
+        };
+        let mut params = owner.params.clone();
+        let answer = params.command(VarPlace::Params(&owner.name), param, form, &user)?;
+        self.list[index].params = params;
         Ok(answer)
     }
 
@@ -2891,7 +3137,7 @@ impl Handlers {
     /// `index`: as many as its pause key has, of its types.
     fn read_keys(&self, index: usize, keys: &[String]) -> Result<Vec<Key>, String> {
         let handler = &self.list[index];
-        let types = handler.key_types(&self.globals)?;
+        let types = handler.key_types(self.scope(index))?;
         if keys.len() != types.len() {
             return Err(self.key_count(index, &types, keys.len()));
         }
@@ -2949,7 +3195,8 @@ impl Handlers {
     }
 
     /// `handler A pause on EVENT KEY...`: makes a dependent handler,
-    /// enabled, whose action starts `A`'s pause.
+    /// enabled, whose action starts `A`'s pause: `handler parent pause
+    /// start KEY...`.
     fn pause_on(&mut self, name: &str, event: &str, keys: &[String]) -> Result<String, String> {
         let index = self.find(name)?;
         if base(name) != name {
@@ -2968,7 +3215,7 @@ impl Handlers {
             .expect("a name that is not taken");
         check_name(&made).map_err(|_| format!("`{name}` is too long a name for `{made}` to be one"))?;
         let event = Handlers::event_named(event)?;
-        let mut words: Vec<String> = ["handler", name, "pause", "start"].map(str::to_string).to_vec();
+        let mut words: Vec<String> = ["handler", PARENT, "pause", "start"].map(str::to_string).to_vec();
         words.extend(keys.iter().cloned());
         let mut handler = Handler::new(&made, event);
         handler.action = vec![Handlers::read_step(&made, &words)?];
@@ -3037,7 +3284,7 @@ impl Handlers {
         }
         // Every variable it reads exists and, where it is neither a list
         // nor a set, has a value. One it does not read is asked nothing.
-        let scope = Scope::new(handler, &self.globals);
+        let scope = self.scope_of(handler);
         for (home, var) in handler.variables() {
             let place = scope.place(home);
             let var = scope.var(home, &var)?;
@@ -3055,7 +3302,7 @@ impl Handlers {
                 "the handler `{name}` is for `{TIMED}` and has no pace; `handler {name} rate pace DURATION` gives it one"
             ));
         }
-        let ty = |word: &Word| word.ty(handler.event, Scope::new(handler, &self.globals));
+        let ty = |word: &Word| word.ty(handler.event, self.scope_of(handler));
         let mut checks = Vec::new();
         for (place, entry) in handler.filter.iter().enumerate() {
             let checked = match entry {
@@ -3071,7 +3318,7 @@ impl Handlers {
             checks.push(checked);
         }
         handler
-            .key_types(&self.globals)
+            .key_types(self.scope(index))
             .map_err(|reason| format!("the pause key of `{name}`: {reason}"))?;
         for step in &handler.action {
             let fail = |reason: String| format!("the action of `{name}`: `{step}`: {reason}");
@@ -3128,7 +3375,22 @@ impl Handlers {
                     }
                 }
                 Command::PauseStart { handler: target, .. } | Command::PauseReset { handler: target } => {
-                    self.find(target).map_err(fail)?;
+                    self.find(target.of(name)).map_err(fail)?;
+                }
+                Command::Write {
+                    place,
+                    name: written,
+                    form,
+                } => {
+                    let (vars, at) = match place {
+                        WritePlace::Param(target) => {
+                            let target = &self.list[self.find(target.of(name)).map_err(fail)?];
+                            (&target.params, VarPlace::Params(&target.name))
+                        }
+                        WritePlace::Global => (&self.globals, VarPlace::Globals),
+                    };
+                    let var = vars.get(written).ok_or_else(|| at.none(written)).map_err(fail)?;
+                    Handlers::check_write(var, at, form, ty).map_err(fail)?;
                 }
                 Command::Accept(request) | Command::Decline(request) => {
                     Handlers::fits(request, ty(request).map_err(fail)?, Type::Request).map_err(fail)?;
@@ -3226,6 +3488,67 @@ impl Handlers {
         Ok(checks)
     }
 
+    /// Checks a write of an action against the variable it writes, which
+    /// `at` says the place of: `add`, `remove` and `clear` are for a list
+    /// or a set, and the values fit its type. A list or a set takes
+    /// values of its element and lists of them; a `string` written words
+    /// and texts, joined; any other variable written words, read joined
+    /// as the operator's `set` reads them, or one value of its type.
+    fn check_write(var: &Var, at: VarPlace, form: &WriteForm, ty: impl Fn(&Word) -> Result<Type, String>) -> Result<(), String> {
+        let wanted = var.ty();
+        let words = form.words();
+        let Some(element) = wanted.element() else {
+            if !matches!(form, WriteForm::Set(_)) {
+                return Err(vars::neither_list_nor_set(at, var.name(), wanted, form.verb()));
+            }
+            let values: Vec<&Word> = words.iter().filter(|word| !matches!(word, Word::Literal(_))).collect();
+            if wanted == Type::String {
+                for word in values {
+                    Handlers::fits(word, ty(word)?, Type::String)?;
+                }
+                return Ok(());
+            }
+            return match values[..] {
+                [] => {
+                    let written: Vec<&str> = words
+                        .iter()
+                        .map(|word| match word {
+                            Word::Literal(text) => text.as_str(),
+                            _ => unreachable!("written words only"),
+                        })
+                        .collect();
+                    events::read(wanted, &written.join(" ")).map(|_| ())
+                }
+                [value] if words.len() == 1 => Handlers::fits(value, ty(value)?, wanted),
+                _ => Err(format!(
+                    "{} is {}, which takes one value: words written out, read together as the operator's `set` reads \
+                     them, or one `$` value and nothing beside it",
+                    at.named(var.name()),
+                    a_type(wanted)
+                )),
+            };
+        };
+        for word in words {
+            match word {
+                Word::Literal(text) => {
+                    events::read(element, text)?;
+                }
+                value => {
+                    let given = ty(value)?;
+                    if !given.fits(element) && !given.element().is_some_and(|of| of.fits(element)) {
+                        return Err(format!(
+                            "`{value}` is {}, and {} holds values of the type `{element}`: a value of that type or a \
+                             list of them is asked for there",
+                            a_type(given),
+                            at.named(var.name())
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the value `word`, of the type `ty`, can name an inventory
     /// item: a `uuid` or an `Item`. A `string` is no path: a value is
     /// never read again as text.
@@ -3255,7 +3578,7 @@ impl Handlers {
             }
             Left::Value(word) => word,
         };
-        let ty = |word: &Word| word.ty(handler.event, Scope::new(handler, &self.globals));
+        let ty = |word: &Word| word.ty(handler.event, self.scope_of(handler));
         let left = ty(word)?;
         let right = match &test.right {
             Right::List(side) => {
@@ -3494,7 +3817,7 @@ impl Handlers {
             Listed::Friends | Listed::Nearby => Type::Avatar,
             Listed::Groups => Type::Group,
             Listed::Var { home, name } => {
-                let var = Scope::new(handler, &self.globals).var(*home, name)?;
+                let var = self.scope_of(handler).var(*home, name)?;
                 match var.ty().element() {
                     Some(element) => element,
                     None => {
@@ -3533,8 +3856,8 @@ impl Handlers {
                 continue;
             };
             let fail = |reason: String| format!("the action of `{}`: `{step}`: {reason}", handler.name);
-            let target = self.find(target).map_err(fail)?;
-            let types = self.list[target].key_types(&self.globals).map_err(fail)?;
+            let target = self.find(target.of(&handler.name)).map_err(fail)?;
+            let types = self.list[target].key_types(self.scope(target)).map_err(fail)?;
             if keys.len() != types.len() {
                 return Err(fail(self.key_count(target, &types, keys.len())));
             }
@@ -3544,7 +3867,7 @@ impl Handlers {
                         events::read_key(*wanted, text).map_err(fail)?;
                     }
                     value => {
-                        let ty = value.ty(handler.event, Scope::new(handler, &self.globals)).map_err(fail)?;
+                        let ty = value.ty(handler.event, self.scope_of(handler)).map_err(fail)?;
                         Handler::no_kept_avatar(value, ty).map_err(fail)?;
                         if ty != *wanted {
                             return Err(fail(format!(
@@ -4066,14 +4389,14 @@ impl Handlers {
             Left::Kept(side) => return Handlers::kept_empty(side, check.op == FilterOp::Is, values, view),
             Left::Value(word) => word,
         };
-        let left = match Handlers::test_word(word, values, Scope::new(handler, &self.globals)) {
+        let left = match Handlers::test_word(word, values, self.scope_of(handler)) {
             Got::Is(value) => value,
             Got::Needs(need) => return Got::Needs(need),
             Got::Must(word) => return Got::Must(word),
         };
         let right = match &check.right {
             Against::Written(value) => value.clone(),
-            Against::Value(word) => match Handlers::test_word(word, values, Scope::new(handler, &self.globals)) {
+            Against::Value(word) => match Handlers::test_word(word, values, self.scope_of(handler)) {
                 Got::Is(value) => value,
                 Got::Needs(need) => return Got::Needs(need),
                 Got::Must(word) => return Got::Must(word),
@@ -4088,7 +4411,7 @@ impl Handlers {
                     return got;
                 }
                 let within = check.op == FilterOp::In;
-                let scope = Scope::new(handler, &self.globals);
+                let scope = self.scope_of(handler);
                 return Handlers::is_member(&left, &word.to_string(), &side.list, scope, within, holds, values, view);
             }
             // The one test an absent value can pass, `is null`.
@@ -4466,13 +4789,14 @@ impl Handlers {
     /// The pause key of the firing at `index` can be read: the pause,
     /// then the rate limit, and then the action starts. Whether it does.
     fn start(&mut self, index: usize, now: Instant) -> bool {
-        let handler = &mut self.list[index];
+        let handler = &self.list[index];
         let Some(firing) = handler.firing.as_ref() else {
             return false;
         };
+        let scope = self.scope_of(handler);
         let mut keys = Vec::new();
         for word in &handler.key {
-            match events::key(&word.get(&firing.event.values, Scope::new(handler, &self.globals))) {
+            match events::key(&word.get(&firing.event.values, scope)) {
                 Some(key) => keys.push(key),
                 None => {
                     let line = format!("handler {}: gave up on {}: `{word}` is absent", handler.name, firing.event.name);
@@ -4481,6 +4805,10 @@ impl Handlers {
                 }
             }
         }
+        let handler = &mut self.list[index];
+        let Some(firing) = handler.firing.as_ref() else {
+            return false;
+        };
         if handler.pauses.get(&keys).is_some_and(|start| handler.in_pause(*start, now)) {
             return false;
         }
@@ -4526,7 +4854,7 @@ impl Handlers {
             Some(at) => handler.action.get(at)?.command.words(),
         };
         for word in words {
-            match word.value_in(&firing.event.values, Scope::new(handler, &self.globals)) {
+            match word.value_in(&firing.event.values, self.scope_of(handler)) {
                 Read::Needs { lookup, must } => {
                     return Some(Need {
                         lookup,
@@ -4684,10 +5012,16 @@ impl Handlers {
             return Stepped::Over;
         };
         let values = firing.event.values.clone();
+        // Nothing of the handler is changed from here on but by the
+        // methods that end a command.
+        let handler = &self.list[index];
+        let Some(firing) = handler.firing.as_ref() else {
+            return Stepped::Over;
+        };
         let absent = |word: &Word| format!("`{word}` is absent");
         match &step.command {
             Command::Im { kind, to, text } => {
-                let scope = Scope::new(handler, &self.globals);
+                let scope = self.scope_of(handler);
                 let (to, shown) = match to {
                     Word::Literal(word) => (word.clone(), word.clone()),
                     // An avatar a variable keeps by name goes as the name
@@ -4706,7 +5040,7 @@ impl Handlers {
                 };
                 let mut parts = Vec::new();
                 for word in text {
-                    match word.get(&values, Scope::new(handler, &self.globals)) {
+                    match word.get(&values, self.scope_of(handler)) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -4746,7 +5080,7 @@ impl Handlers {
                 // is: nothing of it is read for a channel.
                 let mut parts = Vec::new();
                 for word in text {
-                    match word.get(&values, Scope::new(handler, &self.globals)) {
+                    match word.get(&values, self.scope_of(handler)) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -4785,7 +5119,7 @@ impl Handlers {
                 // names its group by the UUID.
                 let (group, shown) = match group {
                     Word::Literal(word) => (word.clone(), quote(word)),
-                    word => match word.get(&values, Scope::new(handler, &self.globals)) {
+                    word => match word.get(&values, self.scope_of(handler)) {
                         value @ Value::Record(_) => match events::key(&value) {
                             Some(Key::Uuid(uuid)) => (uuid.to_string(), value.show()),
                             _ => return self.give_up(index, &absent(word)),
@@ -4797,7 +5131,7 @@ impl Handlers {
                 // nothing else: none of it is read for a group.
                 let mut parts = Vec::new();
                 for word in text {
-                    match word.get(&values, Scope::new(handler, &self.globals)) {
+                    match word.get(&values, self.scope_of(handler)) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -4823,20 +5157,52 @@ impl Handlers {
                 )
             }
             Command::PauseStart { handler: target, keys } => {
-                let values: Vec<Value> = keys
-                    .iter()
-                    .map(|word| word.get(&values, Scope::new(handler, &self.globals)))
-                    .collect();
+                let values: Vec<Value> = keys.iter().map(|word| word.get(&values, self.scope_of(handler))).collect();
                 if let Some(place) = values.iter().position(Value::is_absent) {
                     return self.give_up(index, &absent(&keys[place]));
                 }
-                let outcome = self.start_from_action(target, keys, &values, now);
+                let target = target.of(&handler.name).to_string();
+                let outcome = self.start_from_action(&target, keys, &values, now);
                 self.next_or_over(index, at, &step.to_string(), step.attempt, outcome)
             }
             Command::PauseReset { handler: target } => {
-                let outcome = self.find(target).map(|target| {
+                let outcome = self.find(target.of(&handler.name)).map(|target| {
                     self.pause_reset(target, now);
                 });
+                self.next_or_over(index, at, &step.to_string(), step.attempt, outcome)
+            }
+            Command::Write { place, name, form } => {
+                // The values are read before any variable is changed: the
+                // handler written may be the one whose step it is.
+                let scope = self.scope_of(handler);
+                let mut given = Vec::new();
+                for word in form.words() {
+                    let value = match word {
+                        Word::Literal(text) => Given::Written(text.clone()),
+                        word => {
+                            let value = word.get(&values, scope);
+                            if value.is_absent() {
+                                return self.give_up(index, &absent(word));
+                            }
+                            // A name as the variable read keeps it written.
+                            let written = |value: &Value| match value {
+                                Value::Name(key) => scope.written(word, key),
+                                _ => String::new(),
+                            };
+                            let values = match value {
+                                Value::List(values) => values.into_iter().map(|value| (written(&value), value)).collect(),
+                                value => vec![(written(&value), value)],
+                            };
+                            Given::Values(word.to_string(), values)
+                        }
+                    };
+                    given.push(value);
+                }
+                let target = match place {
+                    WritePlace::Param(target) => Some(target.of(&handler.name).to_string()),
+                    WritePlace::Global => None,
+                };
+                let outcome = self.write_from_action(target.as_deref(), name, form, given);
                 self.next_or_over(index, at, &step.to_string(), step.attempt, outcome)
             }
             Command::Accept(word) | Command::Decline(word) => {
@@ -4887,14 +5253,14 @@ impl Handlers {
                         Ok(amount) => amount,
                         Err(_) => return self.give_up(index, &absent(amount)),
                     },
-                    word => match word.get(&values, Scope::new(handler, &self.globals)) {
+                    word => match word.get(&values, self.scope_of(handler)) {
                         Value::Amount(amount) => amount,
                         _ => return self.give_up(index, &absent(word)),
                     },
                 };
                 // An avatar written out goes as it is, a name or a UUID,
                 // and a value as its UUID; an object by its UUID always.
-                let scope = Scope::new(handler, &self.globals);
+                let scope = self.scope_of(handler);
                 let uuid_of = |word: &Word| match word.get(&values, scope) {
                     value @ Value::Record(_) => match value.at(&["uuid".to_string()]) {
                         Value::Uuid(uuid) => Some((uuid, value.show())),
@@ -4922,16 +5288,14 @@ impl Handlers {
                     },
                     PayWord::Object(word) => match uuid_of(word) {
                         Some((uuid, shown)) => (PayTo::Object(uuid), format!("object {shown}")),
-                        None if word.get(&values, Scope::new(handler, &self.globals)).is_absent() => {
-                            return self.give_up(index, &absent(word))
-                        }
+                        None if word.get(&values, self.scope_of(handler)).is_absent() => return self.give_up(index, &absent(word)),
                         None => return self.give_up(index, &format!("`{word}` does not say which object it is: it has no UUID")),
                     },
                 };
                 // The words joined into one line, as `pay -d` joins them.
                 let mut parts = Vec::new();
                 for word in description.iter().flat_map(|(_, text)| text) {
-                    match word.get(&values, Scope::new(handler, &self.globals)) {
+                    match word.get(&values, self.scope_of(handler)) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -4966,7 +5330,7 @@ impl Handlers {
             }
             Command::DialogAnswer { dialog, .. } | Command::DialogIgnore(dialog) => {
                 // The dialog by its number in digits, which names no other.
-                let number = match dialog.get(&values, Scope::new(handler, &self.globals)) {
+                let number = match dialog.get(&values, self.scope_of(handler)) {
                     Value::Record(record) if record.ty == Type::Dialog => match record.at(&["number".to_string()]) {
                         Value::Int(number) => number,
                         _ => return self.give_up(index, &absent(dialog)),
@@ -4978,7 +5342,7 @@ impl Handlers {
                     Command::DialogAnswer { label, index: place, .. } => {
                         let label = match label {
                             Word::Literal(text) => text.clone(),
-                            word => match word.get(&values, Scope::new(handler, &self.globals)) {
+                            word => match word.get(&values, self.scope_of(handler)) {
                                 Value::Text(text) => text,
                                 _ => return self.give_up(index, &absent(word)),
                             },
@@ -4986,7 +5350,7 @@ impl Handlers {
                         let place = match place {
                             None => None,
                             Some(Word::Literal(digits)) => Some(digits.clone()),
-                            Some(word) => match word.get(&values, Scope::new(handler, &self.globals)) {
+                            Some(word) => match word.get(&values, self.scope_of(handler)) {
                                 Value::Int(place) => Some(place.to_string()),
                                 _ => return self.give_up(index, &absent(word)),
                             },
@@ -5026,7 +5390,7 @@ impl Handlers {
             Command::Tp(words) => {
                 // The form, as `enable` read it: the event and the
                 // parameters have not changed since.
-                let place = match Handlers::tp_place(words, |word| word.ty(handler.event, Scope::new(handler, &self.globals))) {
+                let place = match Handlers::tp_place(words, |word| word.ty(handler.event, self.scope_of(handler))) {
                     Ok(place) => place,
                     Err(reason) => return self.give_up(index, &reason),
                 };
@@ -5044,7 +5408,7 @@ impl Handlers {
                 let joined = |region: &[Word]| -> Result<String, String> {
                     let mut parts = Vec::new();
                     for word in region {
-                        match word.get(&values, Scope::new(handler, &self.globals)) {
+                        match word.get(&values, self.scope_of(handler)) {
                             Value::Text(part) => parts.push(part),
                             _ => return Err(absent(word)),
                         }
@@ -5053,7 +5417,7 @@ impl Handlers {
                 };
                 let args = match place {
                     TpPlace::Location(word) => {
-                        let value = word.get(&values, Scope::new(handler, &self.globals));
+                        let value = word.get(&values, self.scope_of(handler));
                         match (xyz(&value), field(&value, "region")) {
                             (Some(mut args), Value::Text(region)) => {
                                 args.push(region);
@@ -5063,7 +5427,7 @@ impl Handlers {
                         }
                     }
                     TpPlace::Position { at, region } => {
-                        let Some(mut args) = xyz(&at.get(&values, Scope::new(handler, &self.globals))) else {
+                        let Some(mut args) = xyz(&at.get(&values, self.scope_of(handler))) else {
                             return self.give_up(index, &absent(at));
                         };
                         let region = match joined(region) {
@@ -5080,7 +5444,7 @@ impl Handlers {
                         for word in [Some(x), Some(y), z].into_iter().flatten() {
                             match word {
                                 Word::Literal(text) => args.push(text.clone()),
-                                value => match number(value.get(&values, Scope::new(handler, &self.globals))) {
+                                value => match number(value.get(&values, self.scope_of(handler))) {
                                     Some(text) => args.push(text),
                                     None => return self.give_up(index, &absent(value)),
                                 },
@@ -5128,7 +5492,7 @@ impl Handlers {
                 // object's UUID.
                 let (uuid, shown) = match object {
                     Word::Literal(text) => (text.clone(), text.clone()),
-                    word => match word.get(&values, Scope::new(handler, &self.globals)) {
+                    word => match word.get(&values, self.scope_of(handler)) {
                         value @ Value::Record(_) => match value.at(&["uuid".to_string()]) {
                             Value::Uuid(uuid) => (uuid.to_string(), value.show()),
                             _ => {
@@ -5170,13 +5534,13 @@ impl Handlers {
                     Ok(length) => Stepped::Sleep(length),
                     Err(_) => self.give_up(index, &absent(length)),
                 },
-                word => match word.get(&values, Scope::new(handler, &self.globals)) {
+                word => match word.get(&values, self.scope_of(handler)) {
                     Value::Duration(length) => Stepped::Sleep(length),
                     _ => self.give_up(index, &absent(word)),
                 },
             },
             command => {
-                let scope = Scope::new(handler, &self.globals);
+                let scope = self.scope_of(handler);
                 let (request, described, holds, unseats) = match Handlers::request(command, &values, scope) {
                     Ok(request) => request,
                     Err(why) => return self.give_up(index, &why),
@@ -5335,7 +5699,7 @@ impl Handlers {
     /// go in as they are, and a written one is read as the key's type.
     fn start_from_action(&mut self, target: &str, words: &[Word], values: &[Value], now: Instant) -> Result<(), String> {
         let target = self.find(target)?;
-        let types = self.list[target].key_types(&self.globals)?;
+        let types = self.list[target].key_types(self.scope(target))?;
         if types.len() != values.len() {
             return Err(self.key_count(target, &types, values.len()));
         }
@@ -5349,6 +5713,98 @@ impl Handlers {
         }
         self.list[target].start_pause(keys, now);
         Ok(())
+    }
+
+    /// A write of an action, with the values of its words read: the
+    /// parameter `name` of the handler `target`, or the global `name`
+    /// where there is none, changed as the operator's form changes it.
+    fn write_from_action(&mut self, target: Option<&str>, name: &str, form: &WriteForm, given: Vec<Given>) -> Result<(), String> {
+        let (vars, at) = match target {
+            Some(target) => {
+                let index = self.find(target)?;
+                let handler = &mut self.list[index];
+                (&mut handler.params, VarPlace::Params(&handler.name))
+            }
+            None => (&mut self.globals, VarPlace::Globals),
+        };
+        let ty = vars.get(name).ok_or_else(|| at.none(name))?.ty();
+        let change = match form {
+            WriteForm::Clear => Change::Clear,
+            WriteForm::Set(_) => Change::Set(Handlers::kept(ty, given)?),
+            WriteForm::Add(_) => Change::Add(Handlers::kept(ty, given)?),
+            WriteForm::Remove(_) => Change::Remove(Handlers::kept(ty, given)?),
+        };
+        vars.write(at, name, change).map(|_| ())
+    }
+
+    /// What a write keeps in a variable of the type `ty`: for a list or a
+    /// set each value, those of a list among them; for a `string` the
+    /// words and texts joined with single spaces; for any other variable
+    /// the written words read together, or the one value.
+    fn kept(ty: Type, given: Vec<Given>) -> Result<Vec<Kept>, String> {
+        if let Some(element) = ty.element() {
+            let mut kept = Vec::new();
+            for given in given {
+                match given {
+                    Given::Written(text) => kept.push(Kept::read(element, &text)?),
+                    Given::Values(word, values) => {
+                        for (written, value) in values {
+                            kept.push(Handlers::keep(&word, value, written)?);
+                        }
+                    }
+                }
+            }
+            return Ok(kept);
+        }
+        if ty == Type::String {
+            let mut parts = Vec::new();
+            for given in given {
+                match given {
+                    Given::Written(text) => parts.push(text),
+                    Given::Values(word, values) => match <[(String, Value); 1]>::try_from(values) {
+                        Ok([(_, Value::Text(text))]) => parts.push(text),
+                        _ => return Err(format!("`{word}` is no text")),
+                    },
+                }
+            }
+            return Ok(vec![Kept::read(ty, &parts.join(" "))?]);
+        }
+        let written: Option<Vec<String>> = given
+            .iter()
+            .map(|given| match given {
+                Given::Written(text) => Some(text.clone()),
+                Given::Values(..) => None,
+            })
+            .collect();
+        if let Some(words) = written {
+            return Ok(vec![Kept::read(ty, &words.join(" "))?]);
+        }
+        match <[Given; 1]>::try_from(given) {
+            Ok([Given::Values(word, values)]) => match <[(String, Value); 1]>::try_from(values) {
+                Ok([(written, value)]) => Ok(vec![Handlers::keep(&word, value, written)?]),
+                Err(_) => Err(format!("`{word}` is a list, and {} takes one value", a_type(ty))),
+            },
+            _ => Err(format!("{} takes one value", a_type(ty))),
+        }
+    }
+
+    /// One value a write keeps, `word` as it was written: an avatar, an
+    /// object, a group and an experience by its UUID, as one written as
+    /// that UUID is; any other value as it is, a name with how it was
+    /// written.
+    fn keep(word: &str, value: Value, written: String) -> Result<Kept, String> {
+        match &value {
+            Value::Record(record) if matches!(record.ty, Type::Avatar | Type::Object | Type::Group | Type::Experience) => {
+                match events::key(&value) {
+                    Some(Key::Uuid(uuid)) => Kept::read(record.ty, &uuid.to_string()),
+                    _ => Err(format!(
+                        "`{word}` does not say which {} it is: it has no UUID, and a variable keeps one by its UUID",
+                        record.ty
+                    )),
+                }
+            }
+            _ => Ok(Kept { value, written }),
+        }
     }
 
     /// The `at`-th command of the firing was answered. A refusal ends the

@@ -312,17 +312,24 @@ action may use `im`; `say`, `shout` and `whisper`, where only the first
 word of `say`, when it is written out, is read for a channel or a volume,
 as in `say /5 open`, and `//` is refused; `accept $ev` and `decline $ev`
 in a handler for a
-request, which answer that request and never pay a fee; and `handler NAME
+request, which answer that request and never pay a fee; `handler NAME
 pause start` and `pause reset` on its own handler and those that depend
-on it. A handler for a `sent` event neither sends nor says anything, and
-one for a `moved` event moves nothing. In
+on it; and `handler NAME param PARAM` and `global NAME` with `set`, `add`,
+`remove` or `clear`, whose values may be `$` values, as in `handler this
+param seen add $ev.sender`. In such a `handler` command `this` stands for
+the handler whose action it is and `parent` for the handler that one
+depends on; outside an action neither names a handler, and no handler is
+named either. A
+handler for a `sent` event neither sends nor says anything, and one for
+a `moved` event moves nothing. In
 an action, a test and a
 pause key, `$ev.FIELD` stands for a value of the event, such as
 `$ev.sender` and `$ev.text`, `$me` for the bot's own avatar, with
 `$me.uuid`, `$me.name` and `$me.display_name`, which it knows from its
 first login on, `$me.state` (`region`, `position`, `raw`, `sitting`,
-`seat`) and `$me.online`, `$params.PARAM` for a parameter of the handler
-and `$globals.NAME` for a global variable (see `global`).
+`seat`) and `$me.online`, `$params.PARAM` for a parameter of the handler,
+`$parent.params.PARAM` for one of the handler it depends on and
+`$globals.NAME` for a global variable (see `global`).
 `param PARAM type TYPE` makes a parameter, and the other forms of
 `global` change it; `param` alone lists them. A
 value is one argument whatever it holds, and its type has to be the one
@@ -370,8 +377,10 @@ name, which is not looked up, an object, a group and an experience as a
 UUID. `remove` takes values out, `clear` all of them, `show` prints the
 variable, `delete` removes it, and `global` alone lists them. The type
 changes only while the variable holds nothing, and a variable an enabled
-handler reads is neither deleted nor given another type. No variable is
-saved; the config's startup script makes them at every start.
+handler reads or writes is neither deleted nor given another type. An
+action keeps an avatar, an object, a group and an experience of an event
+by its UUID. No variable is saved; the config's startup script makes them
+at every start.
 
 `xmpp enable` and `xmpp disable` switch channels of the XMPP gateway on and
 off: `control` (commands, at `$control@...`), `local` (local chat, at
@@ -3665,7 +3674,12 @@ mod tests {
         assert!(flowed.contains("`handler` sets up event handlers"));
         assert!(flowed.contains("A shell needs the `$` quoted"));
         assert!(flowed.contains("`$me` for the bot's own avatar"));
-        assert!(flowed.contains("`$params.PARAM` for a parameter of the handler and `$globals.NAME` for a global"));
+        assert!(flowed.contains(
+            "`$params.PARAM` for a parameter of the handler, `$parent.params.PARAM` for one of the handler it depends \
+             on and `$globals.NAME` for a global"
+        ));
+        assert!(flowed.contains("`global NAME` with `set`, `add`, `remove` or `clear`, whose values may be `$` values"));
+        assert!(flowed.contains("`this` stands for the handler whose action it is and `parent` for the handler that one depends on"));
         assert!(flowed.contains("a test on the sender belongs beside it"));
         assert!(flowed.contains("`regular` as a plain instant message, `autoresponse` as an automatic response"));
     }

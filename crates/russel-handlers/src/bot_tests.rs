@@ -35,6 +35,7 @@ mod requests;
 mod state;
 mod timer;
 mod variables;
+mod writes;
 mod zones;
 
 /// A bot that has not logged in, with the handlers `rslbot` gives its
@@ -725,7 +726,7 @@ fn a_handler_is_handed_the_sent_event_of_its_own_answer() {
     assert_eq!(acted(&mut bot), [] as [String; 0]);
     assert_eq!(
         ok(&mut bot, "handler\tgreet:pause\tshow").lines().last(),
-        Some("  handler greet pause start $ev.to")
+        Some("  handler parent pause start $ev.to")
     );
 }
 
@@ -876,7 +877,7 @@ fn the_first_autoreply_command_sets_the_handler_up() {
     assert_eq!(ok(&mut bot, "handler\tautoreply\tshow"), AUTOREPLY_SHOWN);
     assert_eq!(
         ok(&mut bot, "handler\tautoreply:pause\tshow").lines().last(),
-        Some("  handler autoreply pause start $ev.to")
+        Some("  handler parent pause start $ev.to")
     );
     // The pause before the text: the handler is there, disabled.
     let mut bot = rslbot(full());
@@ -1072,4 +1073,16 @@ fn a_setting_command_refused_at_the_head_is_reported_with_its_line() {
     assert!(error.reason.contains("not a duration"), "{}", error.reason);
     let error = head("autoreply on\n");
     assert!(error.reason.contains("autoreply message"), "{}", error.reason);
+}
+
+#[test]
+fn a_handler_named_by_a_word_of_an_action_stops_the_bot_at_its_line() {
+    // Scenario "A word of an action as a name", in a startup script.
+    let mut bot = rslbot(Config {
+        startup: script("handler greet event im\nhandler this event im\n"),
+        ..full()
+    });
+    let error = bot.startup_head(Instant::now()).unwrap_err();
+    assert_eq!(error.line, 2);
+    assert!(error.reason.contains("`this` names no handler here"), "{}", error.reason);
 }

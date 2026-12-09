@@ -2,7 +2,7 @@
 
 This is a design document for the event system sketched in
 `event_system.md`. It lists the value types a handler can meet in `$ev`,
-`$params` and `$globals`: their fields, the type of each field, and where the value
+`$params`, `$globals` and `$parent.params`: their fields, the type of each field, and where the value
 comes from in today's code. `docs/events.md` lists the events that carry
 them.
 
@@ -40,7 +40,11 @@ knows, and `$me.state` and `$me.online`. The change
 built `$nearby.avatars` as a third list the bot keeps (see "`$nearby`").
 The change `replace-lists-with-variables` has made the lists variables,
 kept as a handler's parameters or as globals, with `set<T>` beside
-`list<T>`, `$globals` among the roots, and no `any` (see "Lists").
+`list<T>`, `$globals` among the roots, and no `any` (see "Lists"). The
+change `add-variable-writes-and-parent` has added `$parent.params` to the
+roots, a parameter of the handler a dependent handler depends on, and
+let an action write a variable, keeping an avatar, an object, a group
+and an experience of an event by its UUID (see "Lists").
 Everything else here is design, for later changes.
 
 Built:
@@ -84,7 +88,8 @@ Built:
 - "Order and text" as it stands, for the types that are built: the order
   of `int`, `float`, `amount`, `channel`, `duration` and `time`, and the
   three tests on a `string` with their `not` forms.
-- Of "Literals and `$` values": `$ev`, `$params` and `$globals`, a value put in as
+- Of "Literals and `$` values": `$ev`, `$params`, `$globals` and
+  `$parent.params`, a value put in as
   one argument that is never read again as text, and its type checked
   against the argument's. `say` in an action reads its first written
   word for a channel and no `$` value, as that section asks. `group chat`
@@ -528,8 +533,12 @@ are refused by `enable` with an error that names `$me`.
 A list or a set the operator makes holds values for the filters to test
 against: the avatars a handler trusts, the permissions it grants. It is a
 variable (`replace-lists-with-variables`; `openspec/specs/variables`): a
-parameter of a handler, which that handler reads as `$params.NAME`, or a
-global, which every handler reads as `$globals.NAME`.
+parameter of a handler, which that handler reads as `$params.NAME` and a
+handler that depends on it as `$parent.params.NAME`, or a global, which
+every handler reads as `$globals.NAME`. An action may fill it with `add`,
+`remove`, `set` and `clear` (`add-variable-writes-and-parent`): an
+avatar, an object, a group or an experience it takes from an event is
+kept by its UUID.
 
 Decided:
 
@@ -604,8 +613,8 @@ handler deeded filter add $ev.sender.owner in $groups   # an object of one of th
 Also decided:
 
 - **Written with `$`, as `$me` is.** `$friends`, `$groups` and
-  `$nearby.avatars` are the bot's, and `$params.NAME` and `$globals.NAME`
-  the operator's. The two cannot clash, now or when the bot gets more
+  `$nearby.avatars` are the bot's, and `$params.NAME`, `$globals.NAME`
+  and `$parent.params.NAME` the operator's and the handlers'. The two cannot clash, now or when the bot gets more
   lists. `global` and `param` take a bare name, so they cannot change
   these.
 - **Read when the test is read.** The test sees the list as the grid last
@@ -1087,9 +1096,10 @@ names.
 
 Not designed, and said so where it comes up: further lists of the bot's
 own. An action that writes a variable, with `this`, `parent` and
-`$parent.params.NAME`, is the next change; a field after a variable, a
-`Location` and a `time` as the type of a variable, and variables that
-are saved wait. Casts wait for a
+`$parent.params.NAME`, is built (`add-variable-writes-and-parent`); a
+field after a variable, a `Location` and a `time` as the type of a
+variable, a counter, a count of a list, and variables that are saved
+wait. Casts wait for a
 later change, and so do, for the lazy values, a longer or a configured
 time limit than the 5 seconds of every lookup, a lazy parameter, a list
 the bot keeps anywhere but on the right of `in` and `not in` and on the

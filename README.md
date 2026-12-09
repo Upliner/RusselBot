@@ -675,6 +675,14 @@ The deprecated `persist` takes these forms:
 
 Configs written for earlier versions still load, but these things changed:
 
+* **A handler cannot be named `this` or `parent`.** Inside an action the
+  two words name the handler whose action it is and the one it depends
+  on (see [Dependent handlers](#dependent-handlers)); a startup script
+  that makes a handler of either name stops at that line with an error
+  that says so. The handler `pause on` makes now has the action
+  `handler parent pause start KEY...`, so `handler greet:pause show`
+  gives `parent` where it gave `greet`; it does what it did, and so does
+  `autoreply`. An action that spells the names out works as before.
 * **The `list` command is gone**, and so are `param add` and `param set`:
   a handler's parameters and the global variables are
   [variables](#variables) now, made and changed with one set of forms,
@@ -1204,7 +1212,7 @@ target/release/rslbot ctl rlv cmd @versionnum=5     # an RLV command, by hand
 | `rlv cmd COMMAND...` | Carry out RLV commands as if an object had sent them, and print what became of each. Restrictions given this way are held apart from every object's |
 | `autoreply message TEXT...`, `autoreply pause DURATION`, `autoreply refresh`, `on`, `off`, `status` | Answer instant messages by itself. See [Autoreplies](#autoreplies) |
 | `handler list`, `handler NAME ...` | Say what the bot does by itself when something happens: an event, a filter, a pause and an action. See [Event handlers](#event-handlers) |
-| `global`, `global NAME type TYPE`, `global NAME set VALUE...`, `global NAME add VALUE...`, `global NAME remove VALUE...`, `global NAME clear`, `show`, `delete` | Keep global variables, a value or a list or set of values, for every handler to read as `$globals.NAME`. See [Variables](#variables) |
+| `global`, `global NAME type TYPE`, `global NAME set VALUE...`, `global NAME add VALUE...`, `global NAME remove VALUE...`, `global NAME clear`, `show`, `delete` | Keep global variables, a value or a list or set of values, for every handler to read as `$globals.NAME`; an action may `set`, `add`, `remove` and `clear` them. See [Variables](#variables) |
 | `xmpp enable CHANNEL...`, `xmpp disable CHANNEL...` | Switch channels of the [XMPP gateway](#xmpp-gateway) on or off: `control`, `local`, `dialogs`, `objects`, `groups`. See [Channels](#channels) |
 | `xmpp objects MODE` | Where the instant messages of objects go on the gateway: `local`, `channel` or `separate` |
 | `xmpp status` | Print whether the gateway is connected, each channel with its state and address, and the address of each group |
@@ -3154,7 +3162,7 @@ instant message, once in two hours for each avatar.
 | `handler NAME event EVENT` | Makes the handler `NAME`, disabled, when there is none, and sets the event it is for |
 | `handler NAME action COMMAND...` | Sets what it does: one command, or several, see [Actions](#actions) |
 | `handler NAME param PARAM type TYPE` | Gives it the parameter `PARAM`, a [variable](#variables) of the type `TYPE`, which it reads as `$params.PARAM` |
-| `handler NAME param PARAM set VALUE...`, `add VALUE...`, `remove VALUE...`, `clear`, `show`, `delete` | Sets, changes, shows or deletes the parameter, as `global` does a global; see [Variables](#variables) |
+| `handler NAME param PARAM set VALUE...`, `add VALUE...`, `remove VALUE...`, `clear`, `show`, `delete` | Sets, changes, shows or deletes the parameter, as `global` does a global; see [Variables](#variables). An action may use the first four, see [An action that writes](#an-action-that-writes) |
 | `handler NAME param` | Lists its parameters: a line for each with its name, its type, and its value or how many elements it holds |
 | `handler NAME filter add LEFT == RIGHT`, `handler NAME filter add LEFT != RIGHT` | Adds a test; see [Filters](#filters) |
 | `handler NAME filter add LEFT in LIST`, `handler NAME filter add LEFT not in LIST` | Adds a test against a list or a set, `$params.NAME` or `$globals.NAME` (see [Variables](#variables)), or a list the bot keeps; see [Membership tests](#membership-tests) |
@@ -3174,7 +3182,11 @@ instant message, once in two hours for each avatar.
 | `handler NAME delete` | Removes it, and the handlers that depend on it |
 | `handler NAME show`, `handler list` | Prints one handler in full, or a line for each: name, event, and whether it is `enabled`, `disabled` or `disabled by its rate limit` |
 
-A name is 1 to 32 letters, digits, `_` and `-`, and not `list`.
+A name is 1 to 32 letters, digits, `_` and `-`, or two such words joined
+by one `:` for a [dependent handler](#dependent-handlers), and not
+`list`, `this` or `parent`: in an action, `this` and `parent` name the
+handler whose action it is and the one it depends on, and outside an
+action they name no handler, so `handler this show` is refused.
 
 `event`, `action`, `filter`, `pause key` and `pause on` change a
 disabled handler only: `handler greet disable` first. Events arrive
@@ -3185,7 +3197,8 @@ for `param PARAM delete` and a `param PARAM type` that changes the type
 of a parameter the handler reads (see [Variables](#variables)). `enable`
 checks what can be checked without an event: that there is an action,
 that every parameter and global it reads exists and, where it is no list
-or set, has a value, that a handler for `timer` has a pace, that every
+or set, has a value, that every one its action writes exists, that a
+handler for `timer` has a pace, that every
 field named exists, and that every value has the type its place asks
 for, a list or a set on the right of `in` among them. A parameter it does
 not read is asked nothing. What does not fit is named, and the handler
@@ -3324,11 +3337,13 @@ otherwise, so `$ev.sender.Avatar.uuid` is the UUID of an avatar only.
 #### Values
 
 In a test, a pause key and an action, an argument that is `$ev`,
-`$ev.FIELD`, `$params.PARAM`, `$globals.NAME`, `$me` or `$me.FIELD`
-stands for a value. `$params.PARAM` is a parameter of the handler itself
-and `$globals.NAME` a global variable (see [Variables](#variables)); a
-global is always written out so, and a parameter and a global of one
-name are two variables. Nothing follows either but `lower()`, and one
+`$ev.FIELD`, `$params.PARAM`, `$globals.NAME`, `$parent.params.PARAM`,
+`$me` or `$me.FIELD` stands for a value. `$params.PARAM` is a parameter
+of the handler itself, `$globals.NAME` a global variable (see
+[Variables](#variables)), and `$parent.params.PARAM` a parameter of the
+handler a handler named `A:B` depends on, `A` (see [Dependent
+handlers](#dependent-handlers)); a global is always written out so, and a
+parameter and a global of one name are two variables. Nothing follows either but `lower()`, and one
 that is a list or a set stands on the right of `in` and `not in` and on
 the left of `in`, `contains` and `is empty`, and is no value for a
 command or a pause key. Any other word that starts with `$` and a letter
@@ -3808,7 +3823,8 @@ Lagoon`, and `high` answers only above a height of 100 metres.
 
 `in` and `not in` test a value against a list or a set: a
 [variable](#variables) that is one, a parameter of the handler written
-`$params.NAME` or a global written `$globals.NAME`, or one of the three
+`$params.NAME`, a global written `$globals.NAME` or a parameter of the
+handler depended on written `$parent.params.NAME`, or one of the three
 lists the bot keeps itself, `$friends` (the avatar's friends), `$groups`
 (the groups the avatar is in) and `$nearby.avatars` (the other avatars in
 the avatar's region). A bare name is refused there, naming both ways to
@@ -4415,15 +4431,76 @@ start.
   reads the variable as it is when an event arrives, or, in an action,
   when the command is carried out. `delete`, and a `type` that would
   change the type, are refused while an enabled handler reads the
-  variable, naming the handler: `handler NAME disable` first. A global
-  that no enabled handler reads, and a parameter its own handler does not
-  read, are free.
+  variable or [writes it](#an-action-that-writes), naming the handler
+  and whether it reads or writes: `handler NAME disable` first. A
+  parameter is so held by its own handler and by every handler of its
+  family that reads it as `$parent.params.NAME` or writes it. A global
+  that no enabled handler reads or writes, and a parameter no enabled
+  handler of its family reads or writes, are free.
 * `global` and `param` commands work whether or not the avatar is
   connected, no RLV restriction refuses them, and they do not use up an
   [override](#override). Every change is written to the log.
 * No variable is saved. A restarted bot has the variables its
   [startup script](#startup-script) makes, where `global` and `handler`
   commands are setting commands and run before the first login.
+
+#### An action that writes
+
+An action may change a variable with four of the forms above, the same
+commands the operator runs: `set VALUE...`, `add VALUE...`, `remove
+VALUE...` and `clear`, after `handler NAME param PARAM` for a handler of
+its own family, named or as `this` or `parent` (see [Dependent
+handlers](#dependent-handlers)), or after `global NAME`. `type`,
+`delete` and `show` stay yours, and are refused when the action is set.
+A value is a word written out or a `$` value, so a handler can keep what
+it has seen. This one greets every avatar once:
+
+```
+handler greet event im:avatar
+handler greet param seen type set<Avatar>
+handler greet filter add $ev.sender not in $params.seen
+handler greet action "
+  im $ev.sender hello
+  handler this param seen add $ev.sender
+"
+handler greet enable
+```
+
+and `handler greet param seen clear` makes it greet them all again.
+`global last set $ev.text` keeps the last text a handler was sent, for
+every handler to read as `$globals.last`; `global asked add
+$ev.permissions` adds every value of a list.
+
+* `enable` checks what an action writes as it checks the rest: the
+  variable has to exist, `add`, `remove` and `clear` need a list or a
+  set, and every value has to fit. A `string` takes words and `string`
+  values, joined with single spaces; a `Vector` three numbers or one
+  `Vector` value; any other variable that is no list or set one value; a
+  list or a set of T values of T, or `$` values that are lists of T, each
+  value of which is taken. A parameter an action only writes needs no
+  value to be enabled.
+* An avatar, an object, a group and an experience taken from an event
+  are kept by their UUID, as if the UUID were written out, so `show`
+  gives the UUID and your `remove` with it finds the value. A name you
+  added and the UUID the action added are two values; `in` holds with
+  either. A value read from another variable is kept as that variable
+  keeps it. A value that has no UUID has the command refused, and one
+  that does not come, such as a name the grid could not find, gives the
+  firing up.
+* A write is carried out when the firing comes to it, in the order of the
+  action, and the commands after it read what it wrote. A refused command
+  before it, without `try`, ends the action, and the write is not carried
+  out; a `try im` that [RLV](#restrictions) holds back is no reason not
+  to. No RLV restriction refuses a write, it does not change the
+  placement mode, and it writes no line of its own to the log: the line
+  of the action stands for it.
+* A filter is read when an event arrives. Two messages of one avatar
+  that arrive before the first is acted on both pass a test against
+  `seen`, and both are answered; `pause key $ev.sender` with a pause
+  keeps it to one, since a firing looks at its pause when its turn
+  comes (see [Pauses](#pauses)).
+* A variable an enabled handler writes is in use, as one it reads is:
+  see [Variables](#variables).
 
 #### Pauses
 
@@ -4453,6 +4530,42 @@ A handler named `A:B` depends on the handler `A`. It can be made only
 when `A` exists, it has an `enable` of its own, and it acts only while it
 and `A` are both enabled. `handler A delete` deletes it too.
 
+In the `handler` commands of an action, `this` names the handler whose
+action it is and `parent` the handler it depends on, so that an action
+need not spell either name: `handler this pause reset`, `handler parent
+param seen add $ev.to`. The action keeps the word as written and `show`
+gives it so. `parent` in a handler that depends on none is refused when
+the action is set, and outside an action neither word names a handler.
+An action reaches its own family only: `A`, and the handlers named
+`A:...`.
+
+`$parent.params.PARAM` reads a parameter of the handler depended on,
+wherever `$params.PARAM` may stand: as a value, on the right of `in`, on
+the left of `contains` and `is empty`. `enable` asks of it what it asks
+of the handler's own, and refuses it in a handler that depends on none.
+A handler reads the parameters of no other handler:
+
+```
+handler greet event im:avatar
+handler greet param message type string
+handler greet param message set Away until eight
+handler greet action im $ev.sender $params.message
+handler greet:again event im:avatar
+handler greet:again filter add $ev.text == "again"
+handler greet:again action im $ev.sender $parent.params.message
+```
+
+`handler greet param message set ...` changes what both send. And a
+dependent handler fills a set of its parent's: with
+
+```
+handler greet:seen event sent:im
+handler greet:seen action handler parent param seen add $ev.to
+```
+
+beside the `greet` of [An action that writes](#an-action-that-writes),
+an avatar you wrote to first is not greeted.
+
 This is how an event other than a handler's own starts its pause.
 `pause on` makes such a handler, enabled, and says its name:
 
@@ -4464,7 +4577,7 @@ does what these three lines do:
 
 ```
 handler greet:pause event sent:im
-handler greet:pause action handler greet pause start $ev.to
+handler greet:pause action handler parent pause start $ev.to
 handler greet:pause enable
 ```
 
@@ -4526,7 +4639,9 @@ An action may use:
 | `im [--type TYPE] AVATAR MESSAGE...` | The avatar is a value of the type `Avatar`, or written out as for `rslbot ctl im`. The message is words and `string` values, joined with single spaces. Without `--type` the message is an automatic response, see [Talking](#talking) |
 | `say WORD...`, `shout WORD...`, `whisper WORD...` | One line of local chat: words and `string` values, joined with single spaces, said as the command of that name says it. The first word of `say`, when it is written out, is read as [the chat bar reads it](#talking): `say /5 open` speaks on channel 5. See [Local chat](#local-chat) |
 | `group chat GROUP MESSAGE...` | One line in a group's chat. The group is a value of the type `Group`, such as `$ev.group`, or written out as for `rslbot ctl group chat`. The message is words and `string` values, joined with single spaces. `group invite` is the one other form of `group` for an action. See [Group chat](#group-chat) |
-| `handler NAME pause start KEY...`, `handler NAME pause reset` | On the handler itself, the one it depends on, and those that depend on that one |
+| `handler NAME pause start KEY...`, `handler NAME pause reset` | On the handler itself, the one it depends on, and those that depend on that one; `NAME` may be `this` or `parent`, see [Dependent handlers](#dependent-handlers) |
+| `handler NAME param PARAM set VALUE...`, `add VALUE...`, `remove VALUE...`, `clear` | Changes a parameter of a handler of the same family, `NAME` as for `pause`. See [An action that writes](#an-action-that-writes) |
+| `global NAME set VALUE...`, `add VALUE...`, `remove VALUE...`, `clear` | Changes a global. See [An action that writes](#an-action-that-writes) |
 | `accept $ev`, `decline $ev` | In a handler for a `request` event: accepts or declines the request the event tells of. See [Requests](#requests) |
 | `pay AMOUNT avatar AVATAR [-d DESCRIPTION...]`, `pay AMOUNT object OBJECT` | Pays as `rslbot ctl pay` does, when `payments.perms` lists `handler`. See [Pay in an action](#pay-in-an-action) |
 | `dialog answer $ev LABEL [INDEX]`, `dialog ignore $ev` | In a handler for a `dialog` event: answers or ignores the dialog the event tells of. See [Dialogs](#dialogs) |
@@ -4536,7 +4651,8 @@ An action may use:
 | `sleep DURATION` | Lets the time pass before the next command: written out, `3s` or `1h30m`, or a value of the type `duration`, such as `$params.delay`. See [Sleep and spawn in an action](#sleep-and-spawn-in-an-action) |
 
 Every other command is refused when the action is set, `prices`,
-`payees` and `dialog list` among them, and so are `persist`, `global`,
+`payees` and `dialog list` among them, and so are `persist`, `type`,
+`delete` and `show` of `global` and `param`,
 the forms of `group` that join, leave or activate, and the commands that
 only answer with text, such as `inventory`, `scan` and `status`: an
 action cannot read an answer. A handler for a `sent` event may use none of `im`,

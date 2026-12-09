@@ -15,12 +15,14 @@ use russel_core::events::{self, Type, Value};
 /// The longest name of a variable.
 const MAX_NAME: usize = 32;
 
-/// Where a variable is kept, as a handler reads it: `$params.NAME` or
-/// `$globals.NAME`.
+/// Where a variable is kept, as a handler reads it: `$params.NAME`,
+/// `$globals.NAME` or `$parent.params.NAME`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Home {
     Params,
     Globals,
+    /// The parameters of the handler a handler depends on.
+    Parent,
 }
 
 impl Home {
@@ -29,6 +31,7 @@ impl Home {
         match self {
             Home::Params => "$params",
             Home::Globals => "$globals",
+            Home::Parent => "$parent.params",
         }
     }
 }
@@ -224,12 +227,6 @@ impl Var {
             count => format!("it holds {}", counted(count, "value", "values")),
         }
     }
-
-    /// Reads words as values of a list's or a set's elements: all of
-    /// them, or the error of the first that does not read.
-    fn read_each(element: Type, words: &[String]) -> Result<Vec<Value>, String> {
-        words.iter().map(|word| events::read(element, word)).collect()
-    }
 }
 
 /// Whether `name` can be a variable's name: 1 to 32 letters, digits and
@@ -238,13 +235,77 @@ pub(super) fn is_name(name: &str) -> bool {
     (1..=MAX_NAME).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn check_name(name: &str) -> Result<(), String> {
+pub(super) fn check_name(name: &str) -> Result<(), String> {
     match is_name(name) {
         true => Ok(()),
         false => Err(format!(
             "`{name}` cannot be a variable's name: a name is 1 to {MAX_NAME} letters, digits and `_`"
         )),
     }
+}
+
+/// An enabled handler that holds a variable: it reads it, or its action
+/// writes it.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct User {
+    pub(super) handler: String,
+    pub(super) writes: bool,
+}
+
+impl User {
+    pub(super) fn reads(handler: &str) -> User {
+        User {
+            handler: handler.to_string(),
+            writes: false,
+        }
+    }
+}
+
+/// A value to be kept in a variable, with how it was written: an avatar
+/// given by name is shown and sent as it was typed.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Kept {
+    pub(super) value: Value,
+    pub(super) written: String,
+}
+
+impl Kept {
+    /// A value read from a word, written so.
+    pub(super) fn read(ty: Type, word: &str) -> Result<Kept, String> {
+        Ok(Kept {
+            value: events::read(ty, word)?,
+            written: word.to_string(),
+        })
+    }
+}
+
+/// What `set`, `add`, `remove` and `clear` do to a variable, with values
+/// that are already read: the operator's forms and an action's are this.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Change {
+    /// The elements of a list or a set, or the one value of any other
+    /// variable.
+    Set(Vec<Kept>),
+    Add(Vec<Kept>),
+    Remove(Vec<Kept>),
+    Clear,
+}
+
+/// The error for `add`, `remove` or `clear` (`form`) on the variable
+/// `name` of `place`, of the type `ty`, which is neither a list nor a
+/// set.
+pub(super) fn neither_list_nor_set(place: Place, name: &str, ty: Type, form: &str) -> String {
+    let at = format!("{} {name}", place.prefix());
+    let also = match form {
+        "add" => String::new(),
+        _ => format!(", and `{at} delete` removes it"),
+    };
+    format!(
+        "{} is {}, which is neither a list nor a set, and `{form}` is for those: `{at} set VALUE...` gives it a \
+         value{also}",
+        place.named(name),
+        super::a_type(ty)
+    )
 }
 
 /// The variables of one place, in the order they were made.
@@ -328,23 +389,24 @@ impl Vars {
     }
 
     /// Carries out a form on the variable `name` of `place`; returns its
-    /// answer. `user` names an enabled handler that reads the variable of
-    /// a name, if there is one: such a variable is neither deleted nor
-    /// given another type.
+    /// answer. `user` names an enabled handler that reads or writes the
+    /// variable of a name, if there is one: such a variable is neither
+    /// deleted nor given another type.
     pub(super) fn command(
         &mut self,
         place: Place,
         name: &str,
         form: VarForm,
-        user: &dyn Fn(&str) -> Option<String>,
+        user: &dyn Fn(&str) -> Option<User>,
     ) -> Result<String, String> {
         check_name(name)?;
         let prefix = place.prefix();
         let at = format!("{prefix} {name}");
         let in_use = |what: &str| match user(name) {
-            Some(handler) => Err(format!(
-                "the enabled handler `{handler}` reads {}, which {what} only while no enabled handler reads it: \
+            Some(User { handler, writes }) => Err(format!(
+                "the enabled handler `{handler}` {} {}, which {what} only while no enabled handler reads or writes it: \
                  `handler {handler} disable` first",
+                if writes { "writes" } else { "reads" },
                 place.named(name)
             )),
             None => Ok(()),
@@ -384,81 +446,34 @@ impl Vars {
             }
             return Ok(format!("{at}: type {ty}"));
         }
-        let var = self.get_mut(name).ok_or_else(|| place.none(name))?;
-        let scalar = |form: &str, also: &str| {
-            Err(format!(
-                "{} is {}, which is neither a list nor a set, and `{form}` is for those: `{at} set VALUE...` gives it \
-                 a value{also}",
-                place.named(name),
-                super::a_type(var.ty)
-            ))
+        let var = self.get(name).ok_or_else(|| place.none(name))?;
+        let ty = var.ty;
+        // Every value is read before any is kept: a list's values one by
+        // one as its element, any other variable's words joined.
+        let each = |words: &[String], form: &str| match ty.element() {
+            Some(element) => words.iter().map(|word| Kept::read(element, word)).collect(),
+            None => Err(neither_list_nor_set(place, name, ty, form)),
         };
         match form {
             VarForm::Type(_) => unreachable!("carried out above"),
-            VarForm::Set(words) => match var.ty.element() {
-                Some(element) => {
-                    // Every value is read before any is kept.
-                    let values = Var::read_each(element, &words)?;
-                    var.values_mut().clear();
-                    var.written.clear();
-                    for (value, word) in values.into_iter().zip(&words) {
-                        var.push(value, word);
-                    }
-                    Ok(format!("{at}: set; {}", var.holds()))
-                }
-                None => {
-                    let text = words.join(" ");
-                    let value = events::read(var.ty, &text)?;
-                    var.written.clear();
-                    var.note(&value, &text);
-                    var.value = Some(value);
-                    let shown = var.value_words().unwrap_or_default();
-                    Ok(format!("{at} = {shown}"))
-                }
-            },
+            VarForm::Set(words) => {
+                let kept = match ty.element() {
+                    Some(_) => each(&words, "set")?,
+                    None => vec![Kept::read(ty, &words.join(" "))?],
+                };
+                self.write(place, name, Change::Set(kept))
+            }
             VarForm::Add(words) => {
-                let Some(element) = var.ty.element() else {
-                    return scalar("add", "");
-                };
-                let values = Var::read_each(element, &words)?;
-                let mut added = 0;
-                for (value, word) in values.into_iter().zip(&words) {
-                    if var.push(value, word) {
-                        added += 1;
-                    }
-                }
-                let added = match added {
-                    0 => "nothing added".to_string(),
-                    count => format!("added {}", counted(count, "value", "values")),
-                };
-                Ok(format!("{at}: {added}; {}", var.holds()))
+                let kept = each(&words, "add")?;
+                self.write(place, name, Change::Add(kept))
             }
             VarForm::Remove(words) => {
-                let Some(element) = var.ty.element() else {
-                    return scalar("remove", &format!(", and `{at} delete` removes it"));
-                };
-                let values = Var::read_each(element, &words)?;
-                // The elements written the same: a name removes the
-                // element of that name, never the one of its UUID.
-                let removed = match var.take_out(&values) {
-                    0 => "nothing removed".to_string(),
-                    count => format!("removed {}", counted(count, "value", "values")),
-                };
-                Ok(format!("{at}: {removed}; {}", var.holds()))
+                let kept = each(&words, "remove")?;
+                self.write(place, name, Change::Remove(kept))
             }
-            VarForm::Clear => {
-                if !var.many() {
-                    return scalar("clear", &format!(", and `{at} delete` removes it"));
-                }
-                let removed = std::mem::take(var.values_mut()).len();
-                var.written.clear();
-                Ok(format!(
-                    "{at}: cleared of {}; its type is still {}",
-                    counted(removed, "value", "values"),
-                    var.ty
-                ))
-            }
+            VarForm::Clear => self.write(place, name, Change::Clear),
             VarForm::Show => {
+                let var = self.get(name).ok_or_else(|| place.none(name))?;
                 let mut lines = vec![var.line()];
                 if var.many() {
                     lines.extend(var.values().iter().map(|value| var.shown(value)));
@@ -469,6 +484,80 @@ impl Vars {
                 in_use("is deleted")?;
                 self.vars.retain(|var| var.name != name);
                 Ok(format!("{at}: deleted"))
+            }
+        }
+    }
+
+    /// Changes the variable `name` of `place` with values that are
+    /// already read; returns the answer of the operator's form. A list
+    /// keeps a value as often as it is given, a set once; `remove` takes
+    /// out every element equal to one of its values, so a name the element
+    /// of that name and never the one of its UUID.
+    pub(super) fn write(&mut self, place: Place, name: &str, change: Change) -> Result<String, String> {
+        let at = format!("{} {name}", place.prefix());
+        let var = self.get_mut(name).ok_or_else(|| place.none(name))?;
+        let form = match &change {
+            Change::Set(_) => "set",
+            Change::Add(_) => "add",
+            Change::Remove(_) => "remove",
+            Change::Clear => "clear",
+        };
+        if !var.many() && form != "set" {
+            return Err(neither_list_nor_set(place, name, var.ty, form));
+        }
+        match change {
+            Change::Set(kept) if var.many() => {
+                var.values_mut().clear();
+                var.written.clear();
+                for Kept { value, written } in kept {
+                    var.push(value, &written);
+                }
+                Ok(format!("{at}: set; {}", var.holds()))
+            }
+            Change::Set(kept) => {
+                let [Kept { value, written }] = <[Kept; 1]>::try_from(kept).map_err(|kept| {
+                    format!(
+                        "{} is {}, which takes one value, not {}",
+                        place.named(name),
+                        super::a_type(var.ty),
+                        kept.len()
+                    )
+                })?;
+                var.written.clear();
+                var.note(&value, &written);
+                var.value = Some(value);
+                let shown = var.value_words().unwrap_or_default();
+                Ok(format!("{at} = {shown}"))
+            }
+            Change::Add(kept) => {
+                let mut added = 0;
+                for Kept { value, written } in kept {
+                    if var.push(value, &written) {
+                        added += 1;
+                    }
+                }
+                let added = match added {
+                    0 => "nothing added".to_string(),
+                    count => format!("added {}", counted(count, "value", "values")),
+                };
+                Ok(format!("{at}: {added}; {}", var.holds()))
+            }
+            Change::Remove(kept) => {
+                let values: Vec<Value> = kept.into_iter().map(|kept| kept.value).collect();
+                let removed = match var.take_out(&values) {
+                    0 => "nothing removed".to_string(),
+                    count => format!("removed {}", counted(count, "value", "values")),
+                };
+                Ok(format!("{at}: {removed}; {}", var.holds()))
+            }
+            Change::Clear => {
+                let removed = std::mem::take(var.values_mut()).len();
+                var.written.clear();
+                Ok(format!(
+                    "{at}: cleared of {}; its type is still {}",
+                    counted(removed, "value", "values"),
+                    var.ty
+                ))
             }
         }
     }
@@ -911,7 +1000,7 @@ mod tests {
             let mut vars = Vars::default();
             run(&mut vars, place, "trusted type set<Avatar>").unwrap();
             run(&mut vars, place, "spare type string").unwrap();
-            let reads = |name: &str| (name == "trusted").then(|| "tp".to_string());
+            let reads = |name: &str| (name == "trusted").then(|| User::reads("tp"));
             let form_of = |line: &str| form(line);
             for line in ["delete", "type set<Group>"] {
                 let error = vars.command(place, "trusted", form_of(line), &reads).unwrap_err();
@@ -932,6 +1021,84 @@ mod tests {
             }
             vars.command(place, "spare", form_of("delete"), &reads).unwrap();
             assert!(vars.get("trusted").is_some() && vars.get("spare").is_none());
+        }
+    }
+
+    // ------------------------------------------- values already read
+
+    /// The change a line of a form makes, with its words read as `ty`
+    /// reads them: what an action hands `Vars::write`.
+    fn change(ty: Type, line: &str) -> Change {
+        let words = words(line);
+        let (form, values) = words.split_first().unwrap();
+        let read = |values: &[String]| match ty.element() {
+            Some(element) => values.iter().map(|word| Kept::read(element, word).unwrap()).collect(),
+            None => vec![Kept::read(ty, &values.join(" ")).unwrap()],
+        };
+        match form.as_str() {
+            "set" => Change::Set(read(values)),
+            "add" => Change::Add(read(values)),
+            "remove" => Change::Remove(read(values)),
+            "clear" => Change::Clear,
+            other => panic!("no change: {other}"),
+        }
+    }
+
+    #[test]
+    fn values_already_read_change_a_variable_as_the_words_do() {
+        let cases: [(&str, &[&str]); 3] = [
+            (
+                "list<string>",
+                &[
+                    "add yes no yes",
+                    "remove no",
+                    "add maybe",
+                    "set a b a",
+                    "add a",
+                    "remove a",
+                    "clear",
+                    "add x",
+                ],
+            ),
+            (
+                "set<Avatar>",
+                &[
+                    "add \"Jane Doe\" 01234567-89ab-cdef-0123-456789abcdef",
+                    "add jane.doe",
+                    &format!("add {SOMEBODY}"),
+                    "remove jane.doe",
+                    "set \"John Roe\" john.roe",
+                    "clear",
+                    "add Jane",
+                ],
+            ),
+            ("string", &["set back in  an hour", "set later"]),
+        ];
+        for (ty, lines) in cases {
+            for (place, _) in places() {
+                let (mut by_words, mut by_values) = (Vars::default(), Vars::default());
+                run(&mut by_words, place, &format!("v type {ty}")).unwrap();
+                run(&mut by_values, place, &format!("v type {ty}")).unwrap();
+                let ty = by_words.get("v").unwrap().ty();
+                for line in lines {
+                    let said = run(&mut by_words, place, &format!("v {line}"));
+                    let written = by_values.write(place, "v", change(ty, line));
+                    assert_eq!(written, said, "{ty}: {line}");
+                    assert_eq!(by_values, by_words, "{ty}: {line}");
+                }
+            }
+        }
+        // `add`, `remove` and `clear` on what is neither a list nor a set
+        // say what the operator's forms say.
+        let mut vars = Vars::default();
+        run(&mut vars, Place::Globals, "v type string").unwrap();
+        for (line, change) in [
+            ("add x", Change::Add(Vec::new())),
+            ("remove x", Change::Remove(Vec::new())),
+            ("clear", Change::Clear),
+        ] {
+            let said = run(&mut vars, Place::Globals, &format!("v {line}")).unwrap_err();
+            assert_eq!(vars.write(Place::Globals, "v", change).unwrap_err(), said, "{line}");
         }
     }
 

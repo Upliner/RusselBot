@@ -87,8 +87,12 @@ and a list the bot keeps, with `View::friend_count`, `group_count` and
 `nearby_count` for a handler written in Rust. The change
 `replace-lists-with-variables` has made the lists variables: a
 handler's parameters and the globals, with one set of forms, the types
-`list<T>` and `set<T>`, and `$globals.NAME` (see "Variables"). Everything
-else here is design, for later changes.
+`list<T>` and `set<T>`, and `$globals.NAME` (see "Variables"). The
+change `add-variable-writes-and-parent` has let an action write a
+variable, with `this` and `parent` in place of a handler's name inside
+an action and `$parent.params.NAME` in a dependent handler (see
+"Variables" and "Dependent handlers"). Everything else here is design,
+for later changes.
 
 Built:
 
@@ -1666,7 +1670,7 @@ today's autoreply.
 handler autoreply pause on sent:im $ev.to
 
 handler autoreply:pause event sent:im
-handler autoreply:pause action "handler autoreply pause start $ev.to"
+handler autoreply:pause action "handler parent pause start $ev.to"
 handler autoreply:pause enable
 ```
 
@@ -1680,8 +1684,10 @@ handler autoreply:pause enable
 - **Enabling `A` checks the family.** A `pause start` is checked against
   `A`'s `pause key`, which can change while `A` is disabled.
 - **State commands are apart from the rest.** `pause start` and
-  `pause reset` change a handler's state and may be in an action. The
-  commands that change its values (`param set`, `pause period`, `rate`) or
+  `pause reset` change a handler's state and may be in an action, and so
+  may `set`, `add`, `remove` and `clear` of a parameter
+  (`add-variable-writes-and-parent`, see "Variables"). The commands that
+  change its settings (`pause period`, `rate`), its parameters' types or
   its structure (see "Filters"), and `pause on`, may not.
 - **An action runs `handler` commands on its own family only.** This takes
   the place of refusing `handler` in every action (question 3).
@@ -1689,6 +1695,19 @@ handler autoreply:pause enable
   can be shown, filtered, disabled and deleted. The first is named
   `A:pause`, a second one for another event `A:pause2`, and the command's
   answer says the name.
+
+- **`this` and `parent`, kept as written.** In the `handler` commands of
+  an action, `this` names the handler whose action it is and `parent` the
+  one it depends on; the action keeps the word, and `show` gives it, so
+  the helper's handler reads the same in every family. `parent` in a
+  handler that depends on none is refused when the action is set, and
+  outside an action neither word names a handler, so no handler may have
+  either name (`add-variable-writes-and-parent`).
+- **`$parent.params.NAME`, and no `$this`.** A dependent handler reads a
+  parameter of its parent wherever `$params.NAME` may stand, and `enable`
+  checks it as the handler's own. `$this.params.NAME` would be
+  `$params.NAME` again, so there is none. A parameter a dependent handler
+  reads is in use, as one its own handler reads.
 
 The handler's own answer is a `sent:im` too, with `by` as `handler`, so the
 dependent handler starts the pause for it as well. That does no harm, and a
@@ -1834,6 +1853,52 @@ specifies it.
   and no pause key.
 - No variable is saved; the startup script makes them, before the first
   login.
+
+### An action that writes
+
+Built (`add-variable-writes-and-parent`); `openspec/specs/event-handlers`
+and `openspec/specs/variables` specify it.
+
+- **A write is the operator's command with `$` values.** An action may
+  use `set`, `add`, `remove` and `clear` after `handler TARGET param
+  PARAM`, on its own family, and after `global NAME`, and a firing
+  carries them out by the function the operator's command goes through,
+  handed values already read. `type`, `delete` and `show` stay the
+  operator's. A value is a word written out or a `$` value; a `$` value
+  that is a list adds, removes or sets every value it holds. `enable`
+  checks that the variable exists and that every value fits.
+- **An entity is kept by its UUID.** An avatar, an object, a group and an
+  experience an action takes from an event are kept as if their UUID had
+  been written, so `show` gives the UUID and the operator's `remove` and
+  a test with `in` find it. One that has no UUID has the command refused.
+  A value read from another variable is kept as that variable keeps it.
+- **`this` and `parent` are kept as written** (see "Dependent
+  handlers"), and `$parent.params.NAME` is the one way to read another
+  handler's parameter.
+- **A filter is read when the event arrives.** Two events that arrive
+  before the first is acted on both pass a test against a set the first
+  would fill; a pause key and a pause keep it to one, since a firing looks
+  at its pause when its turn comes.
+- **In order, and quiet.** A write is carried out when the firing comes
+  to it: what follows reads it, a refused command before it without `try`
+  leaves it undone, and no RLV restriction refuses it. It writes no line
+  of its own to the log; the line of the action stands for it.
+- **Written is in use.** A variable an enabled handler writes is held
+  against `delete` and a change of type, as one it reads is, and a
+  parameter by every handler of its family that reads or writes it.
+
+Not taken:
+
+- Reading the filter again when the firing's turn comes, so that a set
+  filled by the first firing stops the second: a test would then be
+  read twice, at arrival and at the turn, with two outcomes to explain;
+  the pause already does this.
+- Keeping an avatar by its name, as a name written out is: the name can
+  change and has to be looked up, the UUID is in the event, and `remove`
+  with it would not find it.
+- Reading a sibling's parameters, or any handler's by name: a handler
+  would then depend on one it is not named after, and deleting that one
+  would leave it reading nothing.
 
 ### Not taken
 
@@ -2207,15 +2272,13 @@ Decided to wait for later changes:
 - `session:logout`, which nothing could act on since the bot exits on
   it;
 - `removefriend`, which the bot does not have, in an action;
-- an action that writes a variable (`handler this param seen add
-  $ev.sender`, `global seen add $ev.sender`, with written words or `$`
-  values, checked by `enable`), with `this` and `parent` in place of a
-  handler's name inside an action and `$parent.params.NAME` in a
-  dependent handler: the next change;
+- a counter, which needs arithmetic, and a count of a list as a value;
+  variables that are saved over a restart; an event that fires when a
+  variable changes; and `type` and `delete` in an action. An action that
+  writes a variable is built (`add-variable-writes-and-parent`);
 - a field after a variable (`$params.spot.x`, `$params.boss.name`),
   which would have to say what the fields of an avatar kept by name are;
-  a `Location` and a `time` as the type of a variable; and variables that
-  are saved over a restart;
+  and a `Location` and a `time` as the type of a variable;
 - other commands of an action that change what the bot is set to do:
   `persist`; `perms` and `rlv`; and the forms of `group` that join, leave
   or activate. Each is a decision about what a handler may reconfigure;
@@ -2332,3 +2395,15 @@ of a variable an enabled handler reads; an `Avatar` variable compared and
 handed on by name or by UUID, and a `Vector` one as the place of `tp`;
 and the sets of the rules of `perms` among the parameters of their
 handlers, so that a rule goes with its handler.
+
+After that, `add-variable-writes-and-parent`, which is built: `set`,
+`add`, `remove` and `clear` of `handler TARGET param PARAM` and of
+`global NAME` as commands of an action, on the action's own family,
+carried out as the operator's command is with values already read, and
+checked by `enable`; an avatar, an object, a group and an experience of
+an event kept by its UUID; `this` and `parent` in place of a handler's
+name inside an action, kept as written, and no handler of either name;
+`$parent.params.NAME` in a dependent handler wherever `$params.NAME` may
+stand; a variable an enabled handler writes, and a parameter a dependent
+handler reads, in use; and the pause helper's action written with
+`parent`.

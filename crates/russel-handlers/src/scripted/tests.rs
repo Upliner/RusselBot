@@ -339,6 +339,7 @@ mod commands;
 mod comparisons;
 mod dialogs;
 mod expressions;
+mod family;
 mod group_chat;
 mod is;
 mod lazy;
@@ -357,6 +358,7 @@ mod session;
 mod state;
 mod timer;
 mod variables;
+mod writes;
 mod zones;
 
 const MINUTE: u64 = 60;
@@ -445,6 +447,45 @@ fn names_are_words_of_letters_digits_and_two_signs() {
     assert!(check_name("list").unwrap_err().contains("`list`"));
     // The word after `handler` is the form that lists them.
     assert!(rig.err("list event im").contains("`handler list` takes no arguments"));
+}
+
+#[test]
+fn this_and_parent_name_no_handler_outside_an_action() {
+    // Scenarios "A word of an action as a name" of "Making and naming a
+    // handler" and "Outside an action" of "This and parent in an action".
+    let mut rig = Rig::new();
+    rig.set(&["greet event im:avatar", "greet action im $ev.sender hello"]);
+    for word in ["this", "parent"] {
+        for form in [
+            "event im",
+            "show",
+            "enable",
+            "disable",
+            "delete",
+            "param",
+            "param seen type string",
+            "filter add $ev.text == hi",
+            "action im $ev.sender hello",
+            "pause on sent:im $ev.to",
+        ] {
+            let reason = rig.err(&format!("{word} {form}"));
+            assert_eq!(
+                reason,
+                format!(
+                    "`{word}` names no handler here: `this` and `parent` name a handler inside an action only, \
+                     `this` the handler whose action it is and `parent` the handler that one depends on, and no \
+                     handler is named either"
+                ),
+                "{word} {form}"
+            );
+        }
+        assert!(check_name(word).unwrap_err().contains("inside an action only"));
+    }
+    assert_eq!(rig.ok("list"), "greet\tim:avatar\tdisabled");
+    // A dependent handler may have either word after its `:`.
+    assert_eq!(rig.ok("greet:this event im"), "handler greet:this: made, disabled, for im");
+    assert_eq!(rig.ok("greet:parent event im"), "handler greet:parent: made, disabled, for im");
+    rig.ok("greet:this show");
 }
 
 #[test]
@@ -1292,15 +1333,7 @@ fn an_action_uses_im_and_two_forms_of_handler() {
     rig.ok("greet:seen action handler greet pause start $ev.to");
     rig.ok("greet action handler greet:seen pause reset");
     rig.ok("greet action handler greet pause reset");
-    for form in [
-        "enable",
-        "disable",
-        "delete",
-        "pause period 1h",
-        "param x set y",
-        "pause on sent:im",
-        "pause",
-    ] {
+    for form in ["enable", "disable", "delete", "pause period 1h", "pause on sent:im", "pause"] {
         let reason = rig.err(&format!("greet action handler greet {form}"));
         assert!(reason.contains("`pause start KEY...` and `pause reset`"), "{form}: {reason}");
     }
@@ -1595,11 +1628,11 @@ fn pause_on_makes_a_dependent_handler_that_starts_the_pause() {
     ]);
     assert_eq!(
         rig.ok("greet pause on sent:im $ev.to"),
-        "handler greet:pause: made, enabled, for sent:im: handler greet pause start $ev.to"
+        "handler greet:pause: made, enabled, for sent:im: handler parent pause start $ev.to"
     );
     let shown = rig.ok("greet:pause show");
     assert!(shown.starts_with("handler greet:pause: enabled, and not acting while `greet` is disabled\nevent: sent:im\n"));
-    assert!(shown.ends_with("action:\n  handler greet pause start $ev.to"), "{shown}");
+    assert!(shown.ends_with("action:\n  handler parent pause start $ev.to"), "{shown}");
     rig.ok("greet enable");
     assert_eq!(rig.ok("list"), "greet\tim:avatar\tenabled\ngreet:pause\tsent:im\tenabled");
     // The operator writes to Jane: her pause starts.

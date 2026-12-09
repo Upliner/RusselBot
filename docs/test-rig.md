@@ -4267,3 +4267,44 @@ take, which the rig's three accounts cannot show. A variable is read by
 `enable` and by the firings as the tests of `scripted/tests/variables.rs`
 show, and is not saved; the simulator was stopped at the end, and the
 friendship of `Rig Owner` and `Sit Bot` was left as it was found.
+
+## An action that writes, and the handler depended on
+
+Run on 2026-12-08 after actions could write variables
+(`add-variable-writes-and-parent`): `set`, `add`, `remove` and `clear` of
+`handler TARGET param PARAM` and of `global NAME` in an action, `this`
+and `parent` in place of a handler's name inside an action, and
+`$parent.params.NAME` in a dependent handler. The debug build was used
+on a simulator started fresh on a pipe, with `Rig Owner` as the second
+avatar through `listen.py`. `ctl` is `rslbot ctl` on the run's own
+socket. The config is `login_url`, `user`, `password`, `region =
+"Target"`, `position = [128.0, 128.0, 25.0]` and `socket = true`, and a
+startup script that makes `greet` (`im:avatar`, the parameter `seen` of
+the type `set<Avatar>`, the parameter `message`, a `string` set to `Hello
+from the rig`, `$ev.sender not in $params.seen`, and the commands `im
+$ev.sender $params.message` and `handler this param seen add
+$ev.sender`); `greet:again` (`im:avatar`, `$ev.sender in
+$parent.params.seen`, `im $ev.sender $parent.params.message again`); the
+global `last`, a `string`; and `note` (`im:avatar`, `global last set
+$ev.text`). The messages are `Rig Owner`'s, sent by `listen.py 14
+im=2,8` or `listen.py 8 im=2` with a `text=`, and the answers are the
+helper's `autoresponse` lines.
+
+| # | Inject | Expected | Result (2026-12-08, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 961 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo test -p russel-core -p russel-handlers`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`; `openspec validate add-variable-writes-and-parent --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 3347 tests and 1 ignored in the default build (3289 before the change, and 58 new: 34 in `scripted/tests/writes.rs`, 14 in `scripted/tests/family.rs`, 7 in `bot_tests/writes.rs`, and one each in `scripted/tests.rs`, `bot_tests.rs` and `scripted/vars.rs`); 108 in `russel-bot` without the modules; no warning of `clippy`; the change is valid |
+| 962 | The bot started with the startup script above | Every line carried out before the login | Pass: lines 1 to 18 answered at 23:57:00, among them `handler greet: action: im $ev.sender $params.message; handler this param seen add $ev.sender` and `handler note: action: global last set $ev.text`, before `logging in as Sit Bot`; `connected` in the same second |
+| 963 | Two messages, 6 s apart | The first answered with the greeting alone, the second with `again` | Pass: `autoresponse Sit Bot ...: Hello from the rig` with `greet` and `note` acting at 23:57:07, then `autoresponse ...: Hello from the rig again` with `greet:again` and `note` at 23:57:13. The log has the line of each action and none for the writes |
+| 964 | `ctl handler greet param seen show`; `ctl handler greet param seen remove` with the UUID it gave; a message | `Rig Owner`'s UUID; 1 removed; greeted anew | Pass: `seen	set<Avatar>	1` and `7e570000-0000-4000-8000-0000000000aa`; `handler greet param seen: removed 1 value; it holds nothing`; `autoresponse ...: Hello from the rig` at 23:57:27 |
+| 965 | `ctl global last show` | The text of the last message | Pass: `last	string	second time`, the text `listen.py` had sent |
+| 966 | `ctl handler greet param message set Good evening from the rig`; a message; `ctl handler greet param seen clear`; a message | Both handlers send the new text | Pass: `autoresponse ...: Good evening from the rig again` from `greet:again` at 23:57:41; `cleared of 1 value; its type is still set<Avatar>`; `autoresponse ...: Good evening from the rig` from `greet` at 23:57:51 |
+| 967 | `ctl handler greet param seen delete`, `ctl global last delete`; `handler greet disable` and `delete` again; `handler greet:again disable` and `delete` again; `handler note disable` and `global last delete` again | Each refused naming a handler, and done once the handlers named are disabled | Pass: status 1, `` the enabled handler `greet` reads the parameter `seen` of `greet`, which is deleted only while no enabled handler reads or writes it: `handler greet disable` first `` and `` the enabled handler `note` writes the global `last`, ... ``; after `greet` was disabled the same naming `greet:again`, which reads it as `$parent.params.seen`; after that one too, `handler greet param seen: deleted`, and after `note`, `global last: deleted` and `there are no globals` |
+| 968 | `ctl handler greet pause on sent:im '$ev.to'`, with `greet` disabled | Answered with `handler parent pause start $ev.to` | Pass once `greet` has a pause key. Without one, as the script above left it, status 1: `` the action of `greet:pause`: `handler parent pause start $ev.to`: the pause key of `greet` has no values, and `handler greet pause start` was given 1 ``, and no `greet:pause`. On a second run of the same script, at 00:02:52 on 2026-12-09, after `pause key '$ev.sender'` and `pause period 1h`: `handler greet:pause: made, enabled, for sent:im: handler parent pause start $ev.to`, and `show` gave that action; with `greet` enabled, `ctl im` to `Rig Owner` had `greet:pause` act, and his next message was answered by no one, `note` alone acting |
+| 969 | `ctl handler this show`; `ctl handler greet action handler parent pause reset` | Each refused with its words | Pass: status 1 each: `` `this` names no handler here: `this` and `parent` name a handler inside an action only, ... ``; `` `parent` is the handler that `greet` depends on, and `greet` depends on no handler: `parent` stands in the action of a handler named `A:B`, for `A` ``, and the action of `greet` unchanged |
+
+Not covered on this rig: an object, a group and an experience kept by an
+action, which the tests of `scripted/tests/writes.rs` show by their
+UUIDs; and two events arriving before the first action, which the rig's
+helpers cannot send close enough together and which the test
+`two_events_before_the_first_is_acted_on` shows. No variable is saved;
+the simulator was stopped at the end of each run.
