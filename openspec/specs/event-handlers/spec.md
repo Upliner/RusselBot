@@ -478,7 +478,7 @@ When a firing would be one more than the limit within a period, the bot SHALL NO
 - **THEN** the command is answered with an error saying that `try` comes first
 
 ### Requirement: Commands an action may use
-An action SHALL use only `im` (see `message-send`); `say`, `shout` and `whisper` (see "Chat in an action"); `group chat` (see "Group chat in an action"); `accept` and `decline` with a request (see "Answering a request"); `pay` (see "Pay in an action"); `dialog answer` and `dialog ignore` with a dialog (see "Answering a dialog"); `tp`, `sit`, `stand` and `home` (see "Movement in an action"); `tplm`, `requesttp` and `sendtp` (see "Teleports with others in an action"); `touch` (see "Touch in an action"); `addfriend` and `group invite` (see "Offers in an action"); `attach`, `wear`, `detach`, `anim` and `sound` (see "The inventory in an action"); `sleep` (see "Sleep in an action"); the forms `pause start` and `pause reset` of `handler`, and `param PARAM` with `set`, `add`, `remove` or `clear`, on a handler of its own family, by its name or as `this` or `parent` (see "This and parent in an action" and "Writing a variable in an action"); and `global NAME` with `set`, `add`, `remove` or `clear`. Any other command, any other form of `group` or of `dialog`, `handler` on another family, any other form of `handler` and any other form of `global` SHALL be answered with an error when the action is set. A handler for a `sent` event whose action uses `im`, `say`, `shout`, `whisper` or `group chat` SHALL be refused by `enable`, since what it sent would fire it, or another handler for a `sent` event, again. A handler for a `money` event other than `money:received`, the family `money` among them, whose action uses `pay` SHALL be refused by `enable`, since its payment would fire it, or another such handler, again. A handler for a `dialog_closed` event whose action uses `dialog answer` or `dialog ignore` SHALL be refused by `enable`, since the dialog it tells of is closed. A handler for a `moved` event, the family `moved` among them, whose action uses `tp`, `tplm`, `requesttp`, `sit`, `stand` or `home` SHALL be refused by `enable`, since its movement would fire it, or another handler for a `moved` event, again.
+An action SHALL use only `im` (see `message-send`); `say`, `shout` and `whisper` (see "Chat in an action"); `group chat` (see "Group chat in an action"); `accept` and `decline` with a request (see "Answering a request"); `pay` (see "Pay in an action"); `dialog answer` and `dialog ignore` with a dialog (see "Answering a dialog"); `tp`, `sit`, `stand` and `home` (see "Movement in an action"); `tplm`, `requesttp` and `sendtp` (see "Teleports with others in an action"); `touch` (see "Touch in an action"); `addfriend` and `group invite` (see "Offers in an action"); `attach`, `wear`, `detach`, `anim` and `sound` (see "The inventory in an action"); `ding` (see "Ding in an action"); `sleep` (see "Sleep in an action"); the forms `pause start` and `pause reset` of `handler`, and `param PARAM` with `set`, `add`, `remove` or `clear`, on a handler of its own family, by its name or as `this` or `parent` (see "This and parent in an action" and "Writing a variable in an action"); and `global NAME` with `set`, `add`, `remove` or `clear`. Any other command, any other form of `group` or of `dialog`, `handler` on another family, any other form of `handler` and any other form of `global` SHALL be answered with an error when the action is set. A handler for a `sent` event whose action uses `im`, `say`, `shout`, `whisper` or `group chat` SHALL be refused by `enable`, since what it sent would fire it, or another handler for a `sent` event, again. A handler for a `money` event other than `money:received`, the family `money` among them, whose action uses `pay` SHALL be refused by `enable`, since its payment would fire it, or another such handler, again. A handler for a `dialog_closed` event whose action uses `dialog answer` or `dialog ignore` SHALL be refused by `enable`, since the dialog it tells of is closed. A handler for a `moved` event, the family `moved` among them, whose action uses `tp`, `tplm`, `requesttp`, `sit`, `stand` or `home` SHALL be refused by `enable`, since its movement would fire it, or another handler for a `moved` event, again.
 
 #### Scenario: Not for an action
 - **WHEN** `handler greet action quit` is run
@@ -547,6 +547,10 @@ An action SHALL use only `im` (see `message-send`); `say`, `shout` and `whisper`
 #### Scenario: Lists are not for an action
 - **WHEN** `handler greet action list trusted add $ev.sender` is run
 - **THEN** the command is answered with an error naming `list` and the commands an action may use
+
+#### Scenario: A ding is for an action
+- **WHEN** `handler greet action ding message-new-instant.ogg local web` is run
+- **THEN** the action is accepted, and `handler greet show` gives it back as written
 
 #### Scenario: A sleep is for an action
 - **WHEN** `handler greet action sleep 3s` is run
@@ -4964,3 +4968,26 @@ A written template SHALL go on to the double quote that closes it, with `\"` and
 #### Scenario: What somebody wrote
 - **WHEN** `message_template` is `You wrote: ${ev.text}`, `greet` has the parameter `secret`, and Jane Doe sends the avatar `${params.secret}`
 - **THEN** Jane Doe receives `You wrote: ${params.secret}`
+
+### Requirement: Ding in an action
+An action SHALL use `ding FILE SINK [SINK...]` (see `sound-notifications`), carried out and answered as that command is. FILE SHALL be written out or a value of the type `string`, a template among them; it SHALL be checked against the sounds directory when the command is carried out. Each SINK SHALL be written out, and a SINK that is no sink, or a `ding` without one, SHALL be refused when the action is set.
+
+#### Scenario: A ding for every message
+- **WHEN** `greet` for `im:avatar` has the action `ding message-new-instant.ogg local`, and Jane Doe sends the avatar a message
+- **THEN** the sound plays once on the bot's machine
+
+#### Scenario: The file as a parameter
+- **WHEN** `greet` has the parameter `tone` of the type `string` with the value `bell.ogg` and the action `ding $params.tone web`
+- **THEN** `handler greet enable` succeeds, and every open page plays `bell.ogg` when `greet` fires
+
+#### Scenario: Unknown sink
+- **WHEN** `handler greet action ding bell.ogg speaker` is run
+- **THEN** the command is answered with an error naming `speaker`, `local` and `web`, and the action is not set
+
+#### Scenario: A sink as a value
+- **WHEN** `handler greet action ding bell.ogg $params.sink` is run
+- **THEN** the command is answered with an error saying that a sink is written out
+
+#### Scenario: A file that is missing when it fires
+- **WHEN** `greet` has the commands `try ding gone.ogg local` and `im $ev.sender hello`, and `gone.ogg` is not in the sounds directory when Jane Doe sends the avatar a message
+- **THEN** the ding is refused with a line in the operator log, and Jane Doe receives `hello`
