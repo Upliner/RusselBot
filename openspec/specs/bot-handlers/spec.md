@@ -140,7 +140,7 @@ A handler SHALL be able to give a command that no RLV restriction holds, or that
 - **THEN** the message is held back, whatever the handler is set to
 
 ### Requirement: What a handler can ask the bot
-When a handler is handed an event, asked for its next step or given a command, it SHALL be able to ask the bot: the avatar's state (see `bot-events`, "Avatar state"); the bot's own avatar, which it has from the first login on (see `event-handlers`, "The bot's own avatar"); the region an object is known to be in; whether forced RLV movements are followed (see `rlv-commands`, "RLV persist setting"); what RLV says of a teleport, a sit, a ground sit or a stand it means to give; whether an avatar is a friend of the avatar, whether a group is one the avatar is in and whether an avatar is in the region with the avatar, each answered with yes, no, or that the bot does not know (see `value-lists`, "A list the bot does not know" and "When the avatars nearby are known"); how many friends the avatar has, how many groups it is in and how many other avatars are in the region with it, each answered with the number, or that the bot does not know while it does not know that list; what has come of a lookup it had the bot make (see "Looking a value up"); whether the request of a number still waits; and whether the dialog of a number still waits.
+When a handler is handed an event, asked for its next step or given a command, it SHALL be able to ask the bot: the avatar's state (see `bot-events`, "Avatar state"); the bot's own avatar, which it has from the first login on (see `event-handlers`, "The bot's own avatar"); the region an object is known to be in; whether forced RLV movements are followed (see `rlv-commands`, "RLV persist setting"); what RLV says of a teleport, a sit, a ground sit or a stand it means to give; whether an avatar is a friend of the avatar, whether a group is one the avatar is in and whether an avatar is in the region with the avatar, each answered with yes, no, or that the bot does not know (see `value-lists`, "A list the bot does not know" and "When the avatars nearby are known"); how many friends the avatar has, how many groups it is in and how many other avatars are in the region with it, each answered with the number, or that the bot does not know while it does not know that list; the friends, the groups and the other avatars in the region themselves, each as `value-lists`, "The elements of a kept list" and "The order of a kept list", give them, or that the bot does not know that list; what has come of a lookup it had the bot make (see "Looking a value up"); whether the request of a number still waits; and whether the dialog of a number still waits.
 
 #### Scenario: State without an event
 - **WHEN** a handler is given the command `persist cur cur` while the avatar sits on a prim
@@ -198,6 +198,18 @@ When a handler is handed an event, asked for its next step or given a command, i
 - **WHEN** a handler asks how many groups the avatar is in after a login and before the grid has listed the groups, how many friends it has while there is no session, or how many avatars are in the region while a collar holds `shownearby`
 - **THEN** it is told that the bot does not know
 
+#### Scenario: The friends themselves
+- **WHEN** the avatar has the friends Jane Doe, whose names the bot has, and Sam Poe, whose names it has not, and a handler asks for the friends
+- **THEN** it is given the two in the order of their UUIDs, Jane Doe with her names and Sam Poe with his UUID alone
+
+#### Scenario: The groups themselves
+- **WHEN** the avatar is in `Builders` and the grid has listed the avatar's groups, and a handler asks for the groups
+- **THEN** it is given `Builders` with its UUID and its name
+
+#### Scenario: The lists themselves, not known
+- **WHEN** a handler asks for the groups after a login and before the grid has listed them, for the friends while there is no session, or for the avatars in the region while a collar holds `shownearby`
+- **THEN** it is told that the bot does not know
+
 ### Requirement: Asking about a step first
 For a step a handler means to give, the bot SHALL answer as `presence-reconciler`, "Steps that RLV restrictions forbid are held back", decides for a step of the bot's own: that nothing holds it; that a restriction would, naming it and a holder, and the persist override setting lets it through; or that a restriction holds it back, and whether only because the bot does not know how far the object is.
 
@@ -243,7 +255,7 @@ A handler SHALL be able to raise an event of `bot-events` in place of giving a c
 - **THEN** every handler that wants both is handed them in that order
 
 ### Requirement: Looking a value up
-A handler SHALL be able to have the bot look up the names of an avatar, the name of a group, the name of an experience and the owner of an object, as `bot-events`, "Lookups behind a lazy value", says, and the lists of the avatar's friends, of its groups and of the avatars nearby, as `value-lists`, "The lookup behind a list the bot keeps" and "The lookup of the avatars nearby", say. Asked what has come of a lookup, the bot SHALL say the value, or of a list that the bot has it, that there is none, or that it is still asking. The bot SHALL ask the grid once for a value that several handlers have it look up, and SHALL ask the handlers for their next step when a lookup has been answered or has failed.
+A handler SHALL be able to have the bot look up the names of an avatar, the name of a group, the name of an experience and the owner of an object, as `bot-events`, "Lookups behind a lazy value", says, and the lists of the avatar's friends, of its groups and of the avatars nearby, as `value-lists`, "The lookup behind a list the bot keeps" and "The lookup of the avatars nearby", say, and the names of every friend and of every avatar nearby, as `value-lists`, "The names of a kept list", says. Asked what has come of a lookup, the bot SHALL say the value, or of a list and of the names of a list that the bot has them, that there is none, or that it is still asking. The bot SHALL ask the grid once for a value that several handlers have it look up, and SHALL ask the handlers for their next step when a lookup has been answered or has failed.
 
 #### Scenario: A name looked up for a handler
 - **WHEN** a handler has the bot look up the names of an avatar it knows by UUID, and the grid answers
@@ -276,3 +288,11 @@ A handler SHALL be able to have the bot look up the names of an avatar, the name
 #### Scenario: The avatars nearby under a restriction
 - **WHEN** a collar holds `shownearby` and a handler has the bot look the avatars nearby up
 - **THEN** it is told that there is no value, without a wait
+
+#### Scenario: The names of the avatars nearby looked up for a handler
+- **WHEN** a handler has the bot look up the names of the avatars nearby while the bot lacks Jane Doe's, and the grid answers
+- **THEN** the handler is asked for its next step, is told that the bot has the names, and is given Jane Doe with her names when it then asks for the avatars in the region
+
+#### Scenario: Names that do not come
+- **WHEN** the grid has not answered for a name of a friend within 5 seconds
+- **THEN** the handler is asked for its next step, and is told that there is no value
