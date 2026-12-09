@@ -3363,8 +3363,12 @@ handlers](#dependent-handlers)); a global is always written out so, and a
 parameter and a global of one name are two variables. Nothing follows either but `lower()`,
 `count()` and `into<T>()`, and one that is a list or a set stands on the right of `in`
 and `not in` and on the left of `in`, `contains` and `is empty`, and is
-no value for a command or a pause key; its `count()` is one. Any other word that starts with `$` and a letter,
-or with `${`, is refused. `$friends`,
+no value for a command or a pause key; its `count()` is one. A word
+that starts with `$"` is a template, a text with values put in, and one
+that starts with `$$` and a letter a template kept in a variable (see
+[Templates](#templates)). Any other word that starts with `$` and a letter,
+with `${`, with `$"` or with `$$` and a letter or a `{`, is refused; `$$5`
+and `$$` alone are words. `$friends`,
 `$groups`, `$nearby.avatars` and `$nearby.objects` are no values but lists the bot keeps:
 they stand on the right of `in` and `not in` and nowhere else, so
 `im $friends hello` is refused. What is read of one is a value:
@@ -3599,6 +3603,116 @@ handler seat enable
 
 and `touch $params.box.into<Object>()` touches the object whose UUID the
 parameter `box` holds.
+
+#### Templates
+
+A template is a text with values put in: `$"TEXT"`, a `string` that
+stands wherever one does. In TEXT, `${`, a value without its `$`, and `}`
+is a value; everything else is text as it is written, blanks and line
+ends among it:
+
+```
+handler greet action im $ev.sender $"Hello, ${ev.sender.name}!"
+```
+
+sends Jane Doe the one message `Hello, Jane Doe!`, where `im $ev.sender
+Hello, $ev.sender.name` could not put the `!` against the name. A
+template is one argument beside the others, which are joined with single
+blanks as always: `im $ev.sender $"Hi, ${ev.sender.name}." how are you`
+sends `Hi, Jane Doe. how are you`. In braces it is `${"TEXT"}`, by the
+rule every value in braces follows, and `show` gives it as `$"TEXT"`.
+
+* **A value** of a template is a `string`, or a value `into<string>()`
+  casts (an `int`, a `float`, an `amount`, a `uuid` or a `duration`), put
+  in as that cast gives it: `say $"n is ${params.n}"` says `n is -3`, and
+  `$"${friends.count()} friends"` is `12 friends`. A lazy value is read as
+  `get()` reads it, so `$"Hello, ${ev.sender.display_name}!"` has the bot
+  look the names up first; `quick()`, `must()` and the other methods may
+  follow it as anywhere. `enable` refuses any other value, naming its
+  type: `$"Hello, ${ev.sender}"` is refused, an `Avatar` being no text,
+  and `${ev.sender.name}` puts the name in.
+* **A null value** makes the template null: a test on it does not hold but
+  `is null`, and an action or a pause key that reads it gives the firing
+  up, as for any absent value.
+* **Where it stands**: an argument of a command, either side of a test
+  (`$ev.text == $"hello ${me.name}"`), a pause key
+  (`$"${ev.sender.uuid}/${ev.text}"`), a value an action writes into a
+  variable (`handler this param last set $"${ev.sender.name}: ${ev.text}"`)
+  and the argument of a method
+  (`${grid.avatars.by_name($"${ev.text} Resident")}`). Nothing follows it,
+  no method and no cast: `$"Hello".lower()` is refused.
+* **Quotes and dollars**: a template goes to the double quote that closes
+  it, and inside it `\"` is a double quote and `\\` a backslash, as
+  between any double quotes: `say $"she said \"${ev.text}\" and left"`.
+  A `$` that no `{` follows is text, so `say $"costs $${params.n}, or L$5
+  for you"` says `costs $5, or L$5 for you`, and `\$` is a `$` that starts
+  no value: `say $"write \${ev.text} for the text"` says `write ${ev.text}
+  for the text`. A value with a quoted argument has its quotes written
+  `\"`: `$"Her UUID is ${grid.avatars.by_name(\"Jane Doe\").uuid}"`. A
+  backslash right before a value cannot be written: put a blank between
+  them.
+* **Not read again**: what a value puts in is text. A message that holds
+  `${me.name}` is sent back as it is by `say $"${ev.text}"`.
+* **Refused when the command is run**: a template that is not closed, a
+  `${` without its `}`, braces around no value (`${5}`), anything after
+  the closing quote, and a value that is a template or holds one.
+
+A text between double quotes without the `$` is text and is never
+touched: `im $ev.sender "Hello, ${ev.sender.name}!"` sends `Hello,
+${ev.sender.name}!` as it is written.
+
+**A template kept in a variable** is written `$$params.NAME`,
+`$$globals.NAME` or `$$parent.params.NAME`, or in braces `${$params.NAME}`:
+the text the variable holds is read as the TEXT of a template each time
+the value is read, so the operator changes the message without touching
+the action. The variable is a `string`:
+
+```
+handler greet param message_template type string
+handler greet param message_template set "Hello, ${ev.sender.name}!"
+handler greet action im $ev.sender $$params.message_template
+handler greet enable
+```
+
+answers Jane Doe `Hello, Jane Doe!`, and after
+
+```
+handler greet param message_template set "Bye, ${ev.sender.name}."
+```
+
+the next message is answered `Bye, Jane Doe.`, the action as it was. In
+the text a variable holds, a value's quoted argument has plain quotes,
+and `\$` is still a `$` as text. `$params.message_template`, with one `$`,
+sends the text as it is held.
+
+`enable` refuses a kept template whose variable is no `string`, and reads
+the text the variable holds then as a written template would be read: a
+text that would be refused is refused, naming the variable. A variable
+without a value passes. A text that is changed later and does not read is
+found when a firing reads it: the template is null, the firing is given
+up, and the log says why, once for the firing:
+
+```
+handler greet: `$$params.message_template` holds `Hello, ${ev.sendr.name}`, which does not read as a template: `$ev.sendr.name`: an `im:avatar` event has no field `sendr`
+handler greet: gave up on im:avatar: `$$params.message_template` is absent
+```
+
+The handler stays enabled, and the next text that reads is used.
+
+Only a variable is a kept template: `$$ev.text` and `$$me.name` are
+refused, and so is a template inside one. The text of an event is
+somebody else's, and read as a template it would let whoever wrote it
+read the handler's variables and start lookups. **Do not copy the text of
+an event into a variable that is read as a template**: an action such as
+`handler this param message_template set $ev.text` hands that text to
+whoever writes to the avatar.
+
+A shell reads `$"..."` and `${...}` itself, so `rslbot ctl` wants a
+template in single quotes, as a `$` value:
+
+```
+rslbot ctl handler greet action im '$ev.sender' '$"Hello, ${ev.sender.name}!"'
+```
 
 #### Lazy fields
 

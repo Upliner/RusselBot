@@ -10,7 +10,7 @@ use russel_protocol::names::Names;
 use russel_protocol::surroundings::Location;
 
 /// Jane Doe's names, with the display name `display`.
-fn janes_names(display: &str) -> (Lookup, Outcome) {
+pub(super) fn janes_names(display: &str) -> (Lookup, Outcome) {
     let names = Names {
         legacy: "Jane Doe".to_string(),
         display: display.to_string(),

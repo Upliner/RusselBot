@@ -38,6 +38,7 @@ mod pace;
 mod pay;
 mod requests;
 mod state;
+mod templates;
 mod timer;
 mod variables;
 mod writes;

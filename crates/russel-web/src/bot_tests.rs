@@ -330,6 +330,59 @@ fn a_value_in_braces_is_one_argument_of_a_console_line() {
 }
 
 #[test]
+fn a_template_is_one_argument_of_a_console_line() {
+    // Scenario "A template" of "Control contact", as the console reads it.
+    let mut rig = Rig::new(true);
+    let mut twin = bot_with(full(), russel_handlers::all(&full()));
+    assert_eq!(
+        rig.console("handler greet event im:avatar"),
+        by_socket(&mut twin, "handler\tgreet\tevent\tim:avatar")
+    );
+    // `rslbot ctl handler greet action im '$ev.sender' '$"Hello,  ${ev.sender.name}!"'`
+    let ctl = by_socket(&mut twin, "handler\tgreet\taction\tim\t$ev.sender\t$\"Hello,  ${ev.sender.name}!\"");
+    assert!(ctl.starts_with("ok\t"), "{ctl}");
+    assert_eq!(
+        rig.console("handler greet action im $ev.sender $\"Hello,  ${ev.sender.name}!\""),
+        ctl
+    );
+    let shown = rig.console("handler greet show");
+    assert!(shown.contains("Hello,  ${ev.sender.name}!"), "{shown}");
+    assert_eq!(shown, by_socket(&mut twin, "handler\tgreet\tshow"));
+}
+
+#[test]
+fn templates_are_shown_by_the_console_and_the_socket_as_they_read() {
+    let mut rig = Rig::new(true);
+    let mut twin = bot_with(full(), russel_handlers::all(&full()));
+    for (console, socket) in [
+        ("handler greet event im:avatar", "handler\tgreet\tevent\tim:avatar"),
+        (
+            "handler greet param message_template type string",
+            "handler\tgreet\tparam\tmessage_template\ttype\tstring",
+        ),
+        (
+            "handler greet action im ${ev.sender} ${\"Hi,  ${ev.sender.name}!\"}",
+            "handler\tgreet\taction\tim\t${ev.sender}\t${\"Hi,  ${ev.sender.name}!\"}",
+        ),
+        ("handler greet show", "handler\tgreet\tshow"),
+    ] {
+        assert_eq!(rig.console(console), by_socket(&mut twin, socket), "{console}");
+    }
+    // The template in braces is shown as `$"TEXT"` by both, and the line
+    // that sets the action is taken in that form.
+    let shown = by_socket(&mut twin, "handler\tgreet\tshow");
+    assert!(shown.contains("action:\\n  im $ev.sender $\"Hi,  ${ev.sender.name}!\""), "{shown}");
+    let set = rig.console("handler greet action im $ev.sender $\"Hi,  ${ev.sender.name}!\"");
+    assert!(set.starts_with("ok\t"), "{set}");
+    assert_eq!(rig.console("handler greet show"), shown);
+    // A kept template is shown as `$$params.NAME`.
+    let set = rig.console("handler greet action im $ev.sender ${$params.message_template}");
+    assert!(set.starts_with("ok\t"), "{set}");
+    let shown = rig.console("handler greet show");
+    assert!(shown.contains("action:\\n  im $ev.sender $$params.message_template"), "{shown}");
+}
+
+#[test]
 fn a_search_is_shown_in_braces_by_the_console_and_the_socket() {
     let mut rig = Rig::new(true);
     let mut twin = bot_with(full(), russel_handlers::all(&full()));

@@ -62,6 +62,7 @@ fn read(word: &str, event: &Event, outcomes: &[(Lookup, Outcome)]) -> Read {
         nearby_ready: true,
         objects_ready: true,
         again: Default::default(),
+        faults: Default::default(),
         outcomes: Rc::new(RefCell::new(outcomes.iter().cloned().collect())),
     };
     Word::read(word)

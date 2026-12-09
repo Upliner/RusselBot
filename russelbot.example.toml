@@ -230,6 +230,17 @@ sit = "00000000-0000-0000-0000-000000000000"
 # # handler club filter add $ev.group == ${grid.groups.by_name("Builders")}
 # # handler club action accept $ev
 # # handler club enable
+# # A greeting kept in a parameter (see "Templates" in the README): the
+# # message `hello` is answered with the text the parameter holds, the
+# # sender's name put in where it says `${ev.sender.name}`. `handler
+# # welcome param message_template set "..."` changes the text, and the
+# # action stays as it is.
+# # handler welcome event im:avatar
+# # handler welcome filter add $ev.text == hello
+# # handler welcome param message_template type string
+# # handler welcome param message_template set "Hello, ${ev.sender.name}! Jane Doe looks after me."
+# # handler welcome action im $ev.sender $$params.message_template
+# # handler welcome enable
 # # The rest: once the avatar is in place.
 # persist cur cfg
 # '''

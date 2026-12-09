@@ -583,7 +583,8 @@ what each takes. `show` writes a value without braces.
 
 Alternatives not taken: the brackets of any word that starts with `$`
 followed with no braces, which sits too close to `say $ev.text (really)`
-and gives no place for a value inside text later; a splitter of its own
+and would have left a value inside text no form, which a template now
+has; a splitter of its own
 for the commands of a handler, which would have to agree with the other
 on everything but the braces; and nested braces, which no value needs.
 
@@ -617,6 +618,27 @@ as `${nearby.objects.lookup(...)}` with the object scan's own distance
 (`into<Experience>()`), a lookup of its own, a `time`, a `Location`
 and a `Vector` as text, `string` into `bool`, `duration`, `amount` or an
 enum, and `into()` with its type left out.
+
+Built by `add-string-interpolation`: the template, a `string` with
+values put in, the last form of a value. It has two sources:
+
+- **Written**, `$"TEXT"`, or `${"TEXT"}` in braces: the splitter keeps
+  an argument that starts with `$"` whole up to its closing quote, as it
+  keeps one that starts with `${`; the reader takes the quotes off, with
+  `\"` and `\\`, and cuts what is left into text and values, each value
+  `${...}` read as a value in braces is and `\$` a `$` as text. Its
+  pieces are kept in the `Word` (`Template::Written`).
+- **Kept in a variable**, `$$params.NAME`, `$$globals.NAME` or
+  `$$parent.params.NAME`: the `Word` holds the variable only
+  (`Template::Var`), and the text the variable holds is cut and typed
+  each time the value is read, so the operator changes it with `set`.
+  Only a variable is one: the text of an event is somebody else's.
+
+Either is a `string` wherever one stands, and is put in as one argument
+that is never read again, as every `$` value is. Its values are a
+`string` or a type `into<string>()` casts, and hold no template. A
+written text between double quotes, without the `$`, is a literal as it
+was. `docs/events.md`, "Templates", has the decisions.
 
 ### `$me`
 
@@ -1470,7 +1492,10 @@ and so are `by_name()`, `by_uuid()` and `lookup()` after it
 a switch of `scan()`, and `placement` and
 `distance` filled as an event is made wait. `is empty` on
 a variable is
-built (`replace-lists-with-variables`). A zone as a value, a `time` and a
+built (`replace-lists-with-variables`). A template, a text with values
+in it, is built (`add-string-interpolation`); a value without braces
+inside one, a method or a cast after one, and formats for a number or a
+time wait. A zone as a value, a `time` and a
 `localtime` written out and a moment as text wait too (see
 `docs/events.md`, "The time of day"). `docs/events.md` lists what is
 still open there.

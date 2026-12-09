@@ -382,6 +382,64 @@ fn a_value_in_braces_is_one_argument_of_the_control_contact() {
 }
 
 #[test]
+fn a_template_is_one_argument_of_the_control_contact() {
+    // Scenario "A template" of "Control contact".
+    let mut rig = Rig::connected(false);
+    let mut twin = bot_with(full(), russel_handlers::all(&full()));
+    rig.owner_sends(CONTROL, "handler greet event im:avatar");
+    assert_eq!(answer(&mut rig), by_ctl(&mut twin, &["handler", "greet", "event", "im:avatar"]));
+    // `rslbot ctl handler greet action im '$ev.sender' '$"Hello,  ${ev.sender.name}!"'`
+    rig.owner_sends(CONTROL, "handler greet action im $ev.sender $\"Hello,  ${ev.sender.name}!\"");
+    let ctl = by_ctl(
+        &mut twin,
+        &["handler", "greet", "action", "im", "$ev.sender", "$\"Hello,  ${ev.sender.name}!\""],
+    );
+    assert!(!ctl.starts_with("error"), "{ctl}");
+    assert_eq!(answer(&mut rig), ctl);
+    rig.owner_sends(CONTROL, "handler greet show");
+    let shown = answer(&mut rig);
+    assert!(shown.contains("Hello,  ${ev.sender.name}!"), "{shown}");
+    assert_eq!(shown, by_ctl(&mut twin, &["handler", "greet", "show"]));
+}
+
+#[test]
+fn templates_are_shown_to_the_control_contact_as_they_read() {
+    let mut rig = Rig::connected(false);
+    let mut twin = bot_with(full(), russel_handlers::all(&full()));
+    let lines: [(&str, &[&str]); 4] = [
+        ("handler greet event im:avatar", &["handler", "greet", "event", "im:avatar"]),
+        (
+            "handler greet param message_template type string",
+            &["handler", "greet", "param", "message_template", "type", "string"],
+        ),
+        (
+            "handler greet action im ${ev.sender} ${\"Hi,  ${ev.sender.name}!\"}",
+            &["handler", "greet", "action", "im", "${ev.sender}", "${\"Hi,  ${ev.sender.name}!\"}"],
+        ),
+        ("handler greet show", &["handler", "greet", "show"]),
+    ];
+    for (body, args) in lines {
+        rig.owner_sends(CONTROL, body);
+        assert_eq!(answer(&mut rig), by_ctl(&mut twin, args), "{body}");
+    }
+    // The template in braces is shown as `$"TEXT"`, and the line that
+    // sets the action is taken in that form too.
+    rig.owner_sends(CONTROL, "handler greet show");
+    let shown = answer(&mut rig);
+    assert!(shown.ends_with("action:\n  im $ev.sender $\"Hi,  ${ev.sender.name}!\""), "{shown}");
+    rig.owner_sends(CONTROL, "handler greet action im $ev.sender $\"Hi,  ${ev.sender.name}!\"");
+    assert!(!answer(&mut rig).starts_with("error"));
+    rig.owner_sends(CONTROL, "handler greet show");
+    assert_eq!(answer(&mut rig), shown);
+    // A kept template is shown as `$$params.NAME`.
+    rig.owner_sends(CONTROL, "handler greet action im $ev.sender ${$params.message_template}");
+    assert!(!answer(&mut rig).starts_with("error"));
+    rig.owner_sends(CONTROL, "handler greet show");
+    let shown = answer(&mut rig);
+    assert!(shown.ends_with("action:\n  im $ev.sender $$params.message_template"), "{shown}");
+}
+
+#[test]
 fn a_search_is_shown_in_braces_to_the_control_contact() {
     let mut rig = Rig::connected(false);
     let mut twin = bot_with(full(), russel_handlers::all(&full()));

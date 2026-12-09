@@ -236,6 +236,7 @@ fn decide(event: &str, test: &str, fired: &Event, outcomes: &[(Lookup, Outcome)]
         nearby_ready: nearby.is_some(),
         objects_ready: true,
         again: Default::default(),
+        faults: Default::default(),
         outcomes: Rc::new(RefCell::new(outcomes.iter().cloned().collect())),
     };
     rig.handlers.filter_holds(0, &values, &rig.sight)

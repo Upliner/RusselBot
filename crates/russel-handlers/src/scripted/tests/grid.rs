@@ -13,7 +13,7 @@ fn sam() -> Uuid {
     Uuid::from_bytes([0x55; 16])
 }
 
-fn by_name(name: &str) -> Lookup {
+pub(super) fn by_name(name: &str) -> Lookup {
     Lookup::Avatar(AvatarName::of(name))
 }
 
@@ -25,7 +25,7 @@ fn names(legacy: &str, display: &str) -> Names {
 }
 
 /// Jane Doe as the grid's search finds her: her UUID and her name.
-fn jane_found() -> Outcome {
+pub(super) fn jane_found() -> Outcome {
     Ok(Found::Avatar(events::Avatar::new(jane(), "Jane Doe", None)))
 }
 
@@ -807,6 +807,7 @@ fn a_text_of_three_words_needs_no_lookup() {
         nearby_ready: true,
         objects_ready: true,
         again: Default::default(),
+        faults: Default::default(),
         outcomes: Rc::new(RefCell::new(HashMap::new())),
     };
     let sight = Sight::default();
@@ -1556,6 +1557,7 @@ fn a_text_of_40_letters_needs_no_lookup() {
         nearby_ready: true,
         objects_ready: true,
         again: Default::default(),
+        faults: Default::default(),
         outcomes: Rc::new(RefCell::new(HashMap::new())),
     };
     let sight = Sight::default();

@@ -4682,3 +4682,59 @@ shows; and the vision limit of RLV, which
 `bot_tests/objects.rs` shows with `@camdrawmax:10=n`. The three objects
 were deleted on the console at the end of the run (`delete object id`),
 and the simulator was stopped.
+
+## Templates
+
+Run on 2026-12-09 after a text could carry values
+(`add-string-interpolation`): a template written in an action, a plain
+quoted text beside it, and a template kept in a parameter and changed
+through the socket while the handler ran, once to a text that does not
+read and once back to one that does. The debug build was used on a
+simulator started fresh on a pipe. As in the run before, port 9000 was
+taken by another program on the host, so the simulator listened on 9100
+(`http_listener_port` and `PublicPort` in the rig's own `OpenSim.ini`,
+put back after it) and `listen.py` was run from a copy whose `LOGIN`
+named 9100; the regions' UDP ports were left as they are. `Rig Owner`
+was the second avatar through `listen.py 8 im=2 text=TEXT`, one run for
+each message; the answers are the helper's `autoresponse` lines. `ctl` is
+`rslbot ctl` on the run's own socket, each argument as the shell gives
+it. The config is `login_url`, `user`, `password`, `region = "Target"`,
+`position = [128.0, 128.0, 25.0]` and `socket = true`, and a startup
+script that makes, each for `im:avatar`: `hello` with the test
+`$ev.text == hello` and the action `im $ev.sender $"Hello,
+${ev.sender.name}!  You are ${ev.sender.uuid}."`, with two blanks after
+the `!`; `plain` with the test `$ev.text == plain` and the action `im
+$ev.sender "Hello, ${ev.sender.name}!"`; and `kept` with the parameter
+`message_template` of the type `string` set to `"Kept: ${ev.sender.name}
+wrote ${ev.text}"`, the test `$ev.text contains kept` and the action `im
+$ev.sender $$params.message_template`. Times are UTC.
+
+| # | Inject | Expected | Result (2026-12-09, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 1038 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`; `openspec validate add-string-interpolation --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 3827 tests in the default build (3782 before the change, and 45 new: 4 in `control.rs`, 31 in `scripted/tests/templates.rs`, 6 in `bot_tests/templates.rs`, and two each beside the gateway's and the console's own tests of a control line); 108 in `russel-bot` without the modules; no warning of `clippy`; the change is valid |
+| 1039 | The bot started with the startup script above | Every line carried out before the login, the templates as written | Pass: the 14 lines answered at 19:41:43, before `logging in as Sit Bot`; `connected, in region "Target"` at 19:41:44. The log line of `hello`'s action has one blank after the `!`, as every log line squeezes its blanks (`one_line` of `russel-protocol`'s `log.rs`, older than this change); the handler keeps both, as rows 1040 and 1045 show |
+| 1040 | `hello` | The name, the two blanks and the UUID | Pass: `Hello, Rig Owner!  You are 7e570000-0000-4000-8000-0000000000aa.` at 19:41:57, the second of the message, with both blanks |
+| 1041 | `plain` | The text and its braces as written | Pass: `Hello, ${ev.sender.name}!` at 19:42:07 |
+| 1042 | `kept one` | The name and `kept one`, through the kept template | Pass: `Kept: Rig Owner wrote kept one` at 19:42:18 |
+| 1043 | `ctl handler kept param message_template set 'Now: ${ev.sendr.name}'`; `kept two`; `kept three` | The text set, since a `string` takes it; neither message answered; a line for each naming `kept`, the variable and `sendr` | Pass: `handler kept param message_template = Now: ${ev.sendr.name}` at 19:42:40; no answer to either; at 19:42:43 ``handler kept: `$$params.message_template` holds `Now: ${ev.sendr.name}`, which does not read as a template: `$ev.sendr.name`: an `im:avatar` event has no field `sendr` ``, then ``gave up on im:avatar: `$$params.message_template` is absent``, and the same two lines for `kept three` at 19:42:54 |
+| 1044 | `ctl handler kept param message_template set 'Now: ${ev.text}'`; `kept ${params.message_template}`; `kept $"${ev.sender.uuid}"` | The text of each message sent back as it came, its markup not read | Pass: set at 19:43:07; `Now: kept ${params.message_template}` at 19:43:10 and `Now: kept $"${ev.sender.uuid}"` at 19:43:21 |
+| 1045 | `ctl handler hello show`; `ctl handler kept show`; `ctl handler kept param message_template show` | The written template as written; the kept one as `$$params.NAME`, its text with the parameters | Pass: `im $ev.sender $"Hello, ${ev.sender.name}!  You are ${ev.sender.uuid}."`, with both blanks; `im $ev.sender $$params.message_template` and `message_template (string) = Now: ${ev.text}`; `message_template`, `string` and `Now: ${ev.text}` between tabs |
+| 1046 | `ctl handler kept disable`; `set 'Bad: ${ev.sendr}'`; `ctl handler kept enable`; `set 'Kept again: ${ev.text}'`; `enable` | The first `enable` refused with what the text says; the second taken | Pass, all at 19:43:38: ``the action of `kept`: `im $ev.sender $$params.message_template`: `$$params.message_template` holds `Bad: ${ev.sendr}`, which does not read as a template: `$ev.sendr`: an `im:avatar` event has no field `sendr` ``, then `handler kept: enabled` |
+| 1047 | With `plain` disabled, its action set to `im $ev.sender` and each of `$"a ${ev.nope}"`, `$${params.message_template}`, `$"open`, `$"Plain: ${$\"x\"}"` and `$"Plain: ${$kept.message_template}"`; `say` and `$"to ${grid.avatars.by_name($\"${ev.text} Resident\").name}"`; then `enable` | An unknown field refused at `enable`, as for any value; each other refused when it is run, saying why | Pass, at 19:43:47 to 19:44:26: `$"a ${ev.nope}"` taken, then `enable` refused with ``$ev.nope`: an `im:avatar` event has no field `nope` ``; `$${params.message_template}` answered that a kept template in braces is written `${$params.message_template}`; `$"open` that a template is closed with a double quote; `${$"x"}` and `${$kept.message_template}` that they are no value, the second that a kept template is a parameter or a global; the lookup that a value of a template holds no template. `plain` was then put back with the argument `Hello, ${ev.sender.name}!` and answered as in row 1041 at 19:44:29 |
+
+Not covered on this rig: `$$globals.NAME` and `$$parent.params.NAME`,
+which `a_global_and_a_parameter_of_the_handler_depended_on` of
+`scripted/tests/templates.rs` shows; a value that has not come yet,
+which `a_template_waits_for_the_display_name` of
+`bot_tests/templates.rs` shows; a null value and a kept variable with no
+value, which `a_null_value_makes_a_template_null` and
+`a_kept_template_without_a_value_is_null` show; a template in a test, a
+key, a write, a lookup and a search, which
+`a_template_in_a_test_a_key_and_a_write` and
+`a_template_is_an_argument_of_a_lookup_and_of_a_search` show; and a
+template given to the bot through XMPP or the web console, which the
+gateway's and the console's own tests show. In row 1047 a first try put
+`plain`'s text back as one argument in double quotes, which `ctl` takes
+as written, so `plain` answered `"Hello, ${ev.sender.name}!"` with the
+quotes at 19:44:01 until it was set again. The bot and the simulator
+were stopped at the end of the run.

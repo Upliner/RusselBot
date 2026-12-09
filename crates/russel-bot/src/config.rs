@@ -1821,7 +1821,7 @@ mod tests {
         // The lines commented out inside the script, without their `# # `.
         let commented = text.lines().filter_map(|line| line.strip_prefix("# # "));
         let lines: Vec<&str> = commented.filter(|line| line.starts_with("handler ")).collect();
-        assert_eq!(lines.len(), 36, "{lines:?}");
+        assert_eq!(lines.len(), 42, "{lines:?}");
         let mut config = parse(text).unwrap().config;
         config.startup = startup::parse(&lines.join("\n")).unwrap();
         assert!(config.startup.iter().all(|line| startup::is_setting(&line.request)));
@@ -1833,7 +1833,8 @@ mod tests {
         assert_eq!(
             listed,
             "greet\tim:avatar\tenabled\ngreet:pause\tsent:im\tenabled\ncount\tim:avatar\tenabled\n\
-             tally\tmoney:received\tenabled\nfetch\tim:avatar\tenabled\nradio\tim:avatar\tenabled\nrelay\tim:avatar\tenabled\nclub\trequest:group\tenabled"
+             tally\tmoney:received\tenabled\nfetch\tim:avatar\tenabled\nradio\tim:avatar\tenabled\nrelay\tim:avatar\tenabled\nclub\trequest:group\tenabled\n\
+             welcome\tim:avatar\tenabled"
         );
         // The counter has its value from the start, as `enable` asks.
         assert_eq!(
@@ -1844,6 +1845,14 @@ mod tests {
             russel_core::bot::testing::ok(&mut bot, "handler\ttally\tparam\ttotal\tshow"),
             "total\tint\t0"
         );
+        // The greeting is kept as it is set, and the action reads it as a
+        // template.
+        assert_eq!(
+            russel_core::bot::testing::ok(&mut bot, "handler\twelcome\tparam\tmessage_template\tshow"),
+            "message_template\tstring\tHello, ${ev.sender.name}! Jane Doe looks after me."
+        );
+        let shown = russel_core::bot::testing::ok(&mut bot, "handler\twelcome\tshow");
+        assert!(shown.contains("im $ev.sender $$params.message_template"), "{shown}");
     }
 
     #[test]

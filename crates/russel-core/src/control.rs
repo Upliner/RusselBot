@@ -1980,7 +1980,12 @@ pub const MAX_COMMAND: usize = 8192;
 /// braces: it is kept as it is written, quotes and backslashes included,
 /// up to the first `}` that is not between double quotes, and goes on
 /// after it as any other. Where no such `}` follows, `${` is two
-/// characters as any other.
+/// characters as any other. An argument that starts with `$"` outside
+/// double quotes is a template: it is kept as it is written, its quotes
+/// and backslashes included, up to the double quote that closes it, with
+/// `\"` and `\\` inside as between any double quotes, and goes on after it
+/// as any other. One that is not closed is a command that ends inside
+/// double quotes.
 pub fn split(body: &str) -> Result<Vec<String>, String> {
     if body.len() > MAX_COMMAND {
         return Err(format!("the command is {} bytes long; the limit is {MAX_COMMAND}", body.len()));
@@ -1998,6 +2003,14 @@ pub fn split(body: &str) -> Result<Vec<String>, String> {
                 }
                 None => current = Some(ch.to_string()),
             },
+            '$' if !quoted && current.is_none() && body[at..].starts_with("$\"") => match quoted_end(&body[at + 1..]) {
+                Some(close) => {
+                    let close = at + 1 + close;
+                    current = Some(body[at..=close].to_string());
+                    while chars.next_if(|(next, _)| *next <= close).is_some() {}
+                }
+                None => return Err(OPEN_QUOTE.to_string()),
+            },
             '"' => {
                 quoted = !quoted;
                 current.get_or_insert_with(String::new);
@@ -2014,10 +2027,30 @@ pub fn split(body: &str) -> Result<Vec<String>, String> {
         }
     }
     if quoted {
-        return Err("the command ends inside double quotes; close the quote with \"".to_string());
+        return Err(OPEN_QUOTE.to_string());
     }
     args.extend(current);
     Ok(args)
+}
+
+/// The error for a command that ends inside double quotes.
+const OPEN_QUOTE: &str = "the command ends inside double quotes; close the quote with \"";
+
+/// Where the part between double quotes at the start of `text`, which
+/// starts with `"`, ends: the place of the double quote that closes it,
+/// with `\"` and `\\` inside. `None` where none comes.
+pub fn quoted_end(text: &str) -> Option<usize> {
+    let mut chars = text.char_indices().skip(1);
+    while let Some((at, ch)) = chars.next() {
+        match ch {
+            '"' => return Some(at),
+            '\\' if matches!(text[at + 1..].chars().next(), Some('"' | '\\')) => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Where the value in braces at the start of `text`, which starts with
@@ -4222,6 +4255,59 @@ mod tests {
             assert_eq!(split("say a${b  c}").unwrap(), words(&["say", "a${b", "c}"]));
             assert_eq!(split(r#"say "${b  c}""#).unwrap(), words(&["say", "${b  c}"]));
             assert_eq!(request_line(&split("say a${b  c}").unwrap()), "say\ta${b c}\n");
+        }
+
+        #[test]
+        fn a_template_is_one_argument_as_written() {
+            // Scenario "A template" of "Arguments of a command".
+            assert_eq!(
+                split(r#"handler greet action im $ev.sender $"Hello,  ${ev.sender.name}!" now"#).unwrap(),
+                words(&[
+                    "handler",
+                    "greet",
+                    "action",
+                    "im",
+                    "$ev.sender",
+                    r#"$"Hello,  ${ev.sender.name}!""#,
+                    "now"
+                ])
+            );
+            // A template in braces is a value in braces, and a `}` between
+            // its quotes does not end it.
+            assert_eq!(split(r#"say ${"a } b"} c"#).unwrap(), words(&["say", r#"${"a } b"}"#, "c"]));
+            // The argument goes on after the closing quote as any other.
+            assert_eq!(split(r#"x $"a".lower() b"#).unwrap(), words(&["x", r#"$"a".lower()"#, "b"]));
+            assert_eq!(split(r#"x $"a"b"c d" e"#).unwrap(), words(&["x", r#"$"a"bc d"#, "e"]));
+            // A line end inside is kept.
+            assert_eq!(split("say $\"a.\nb.\"").unwrap(), words(&["say", "$\"a.\nb.\""]));
+        }
+
+        #[test]
+        fn a_quote_in_a_template() {
+            // Scenario "A quote in a template".
+            assert_eq!(
+                split(r#"say $"she said \"hi\" and left" twice"#).unwrap(),
+                words(&["say", r#"$"she said \"hi\" and left""#, "twice"])
+            );
+            // A backslash before the closing quote is written `\\`.
+            assert_eq!(split(r#"x $"a\\" b"#).unwrap(), words(&["x", r#"$"a\\""#, "b"]));
+        }
+
+        #[test]
+        fn a_dollar_and_a_quote_in_the_middle_of_a_word() {
+            // Scenario "A dollar and a quote in the middle of a word".
+            assert_eq!(split(r#"say a$"b  c""#).unwrap(), words(&["say", "a$b  c"]));
+            // Between double quotes `$"` is text as before.
+            assert_eq!(split(r#"say "x $\"y\"""#).unwrap(), words(&["say", r#"x $"y""#]));
+        }
+
+        #[test]
+        fn a_template_that_is_not_closed() {
+            // Scenario "A template that is not closed".
+            let error = split(r#"say $"Hello"#).unwrap_err();
+            assert!(error.contains("ends inside double quotes"), "{error}");
+            let error = split(r#"say $"Hello \""#).unwrap_err();
+            assert!(error.contains("ends inside double quotes"), "{error}");
         }
 
         #[test]

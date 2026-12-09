@@ -10,6 +10,7 @@
 //! bot carries the commands out and answers them.
 
 mod rules;
+mod template;
 mod vars;
 
 use russel_core::autoreply::{self, format_duration, parse_duration};
@@ -36,6 +37,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
+use template::Template;
 use vars::{Change, Home, Kept, Place as VarPlace, User, Var, Vars};
 
 /// The rate limit of a new handler: so many firings within the period.
@@ -141,6 +143,9 @@ enum Word {
     /// or `into<Avatar>()`, `into<Group>()` or `into<Object>()` after a
     /// value.
     Grid(Box<GridRoot>),
+    /// `$"TEXT"`, a text with values put in, or `$$params.NAME`, the
+    /// template a variable holds: a `string`.
+    Template(Box<Template>),
 }
 
 /// What is read of a list the bot keeps.
@@ -1468,7 +1473,9 @@ const VAR_HOMES: [Home; 3] = [Home::Params, Home::Globals, Home::Parent];
 impl Word {
     /// Reads an argument. One that starts with `$` and a letter is a
     /// value, and has to be one of the forms; so does one in braces, which
-    /// reads as it would without them.
+    /// reads as it would without them, one that starts with `$"`, a
+    /// template, and one that starts with `$$` and a letter or a `{`, a
+    /// kept template.
     fn read(text: &str) -> Result<Word, String> {
         match unbraced(text) {
             None => Word::read_as(text, text, false),
@@ -1488,6 +1495,10 @@ impl Word {
 
     /// `read_as`, with `into<Avatar>()` still a step of a path.
     fn read_root(shown: &str, text: &str, braced: bool) -> Result<Word, String> {
+        // A template, written or kept in a variable.
+        if let Some(read) = Template::read(shown, text) {
+            return read.map(|template| Word::Template(Box::new(template)));
+        }
         // A lookup of the avatars of the grid.
         if let Some(read) = GridRoot::read(shown, text, braced) {
             return read;
@@ -1634,7 +1645,7 @@ impl Word {
             Word::Kept(ListRoot { of: Of::Count(path), .. }) => Some(path),
             Word::Kept(ListRoot { of: Of::Find(search), .. }) | Word::Find { search, .. } => Some(&mut search.path),
             Word::Grid(root) => Some(&mut root.path),
-            Word::Literal(_) | Word::Kept(_) => None,
+            Word::Literal(_) | Word::Kept(_) | Word::Template(_) => None,
         }
     }
 
@@ -1646,7 +1657,7 @@ impl Word {
             Word::Kept(ListRoot { of: Of::Count(path), .. }) => path.last() == Some(&PathStep::Lower),
             Word::Kept(ListRoot { of: Of::Find(search), .. }) | Word::Find { search, .. } => search.path.last() == Some(&PathStep::Lower),
             Word::Grid(root) => root.path.last() == Some(&PathStep::Lower),
-            Word::Literal(_) | Word::Kept(_) => false,
+            Word::Literal(_) | Word::Kept(_) | Word::Template(_) => false,
         }
     }
 
@@ -1672,6 +1683,7 @@ impl Word {
             Word::Me(path) => events::own(path).map_err(|reason| format!("`{self}`: {reason}")),
             Word::Kept(kept) => kept.ty(event, scope).map_err(|reason| format!("`{self}`: {reason}")),
             Word::Grid(root) => root.ty(event, scope).map_err(|reason| format!("`{self}`: {reason}")),
+            Word::Template(template) => template.ty(event, scope),
             Word::Find { base, search } => {
                 let ty = base.ty(event, scope)?;
                 let name = search.name();
@@ -1722,6 +1734,7 @@ impl Word {
             Word::Literal(text) => Read::Value(Value::Text(text.clone())),
             Word::Kept(kept) => kept.value_in(values, view, scope),
             Word::Grid(root) => root.value_in(values, view, scope),
+            Word::Template(template) => template.value_in(values, view, scope),
             // `enable` refuses it.
             Word::Find { .. } => Read::Value(Value::Absent),
         }
@@ -1747,7 +1760,24 @@ impl Word {
                 matches!(&root.arg, Arg::Value(word) if word.reads(home, name))
                     || matches!(&root.scan, Scan::Value(word) if word.reads(home, name))
             }
+            Word::Template(template) => template.reads(home, name),
             _ => false,
+        }
+    }
+
+    /// Whether it is a template or holds one: as the argument of a
+    /// method, a value to search for or the distance of a `scan()`.
+    fn holds_template(&self) -> bool {
+        let arg = |arg: &Arg| matches!(arg, Arg::Value(word) if word.holds_template());
+        let scan = |scan: &Scan| matches!(scan, Scan::Value(word) if word.holds_template());
+        match self {
+            Word::Template(_) => true,
+            Word::Kept(ListRoot { list, of, .. }) => {
+                matches!(list, Listed::Objects(at) if scan(at)) || matches!(of, Of::Find(search) if arg(&search.value))
+            }
+            Word::Find { base, search } => base.holds_template() || arg(&search.value),
+            Word::Grid(root) => arg(&root.arg) || scan(&root.scan),
+            Word::Literal(_) | Word::Ev(_) | Word::Var { .. } | Word::Me(_) => false,
         }
     }
 
@@ -1775,6 +1805,7 @@ impl Word {
             Word::Me(path) => rooted(f, "$me", path),
             Word::Kept(kept) => write!(f, "{kept}"),
             Word::Grid(root) => root.write(f),
+            Word::Template(template) => write!(f, "{template}"),
             Word::Find { base, search } => {
                 base.write_bare(f)?;
                 search.write(f)
@@ -1812,6 +1843,9 @@ struct Values {
     /// for a list the bot no longer gave: asked so once until the bot
     /// gives the list.
     again: Rc<RefCell<HashSet<Lookup>>>,
+    /// The lines a kept template that does not read wrote to the operator
+    /// log for the event: each is written once.
+    faults: Rc<RefCell<HashSet<String>>>,
 }
 
 impl Values {
@@ -1953,6 +1987,9 @@ fn counted(count: usize, one: &str, many: &str) -> String {
 struct Scope<'a> {
     /// The handler's name, for an error.
     handler: &'a str,
+    /// The event it is for, which the text of a kept template is typed
+    /// for as the value is read.
+    event: &'a EventDef,
     params: &'a Vars,
     /// The name and the parameters of the handler it depends on; none
     /// where it depends on none.
@@ -1971,6 +2008,7 @@ impl<'a> Scope<'a> {
         let none = NONE.get_or_init(Vars::default);
         Scope {
             handler: "test",
+            event: events::event("im:avatar").expect("an event"),
             params: none,
             parent: None,
             globals: none,
@@ -3486,30 +3524,43 @@ impl Handler {
     /// The variables the handler reads, each once, in the order it names
     /// them: as a value, and on the right of `in` and `not in`.
     fn variables(&self) -> Vec<(Home, String)> {
-        let mut read: Vec<(Home, String)> = Vec::new();
-        let mut note = |home: Home, name: &String| {
-            if !read.iter().any(|(at, named)| *at == home && named == name) {
-                read.push((home, name.clone()));
+        // A variable as a value, or as a value of a template written out.
+        fn named(word: &Word) -> Vec<(Home, &String)> {
+            let words: Vec<&Word> = match word {
+                Word::Template(template) => template.words().collect(),
+                word => vec![word],
+            };
+            let mut vars = Vec::new();
+            for word in words {
+                if let Word::Var { home, name, .. } = word {
+                    vars.push((*home, name));
+                }
             }
-        };
+            vars
+        }
+        let mut named_in_order: Vec<(Home, &String)> = Vec::new();
         for entry in &self.filter {
             for test in entry.tests() {
-                if let Left::Value(Word::Var { home, name, .. }) = &test.left {
-                    note(*home, name);
+                if let Left::Value(word) = &test.left {
+                    named_in_order.extend(named(word));
                 }
                 match &test.right {
-                    Right::Word(Word::Var { home, name, .. }) => note(*home, name),
+                    Right::Word(word) => named_in_order.extend(named(word)),
                     Right::List(ListSide {
                         list: Listed::Var { home, name },
                         ..
-                    }) => note(*home, name),
+                    }) => named_in_order.push((*home, name)),
                     _ => {}
                 }
             }
         }
         for word in self.key.iter().chain(self.action.iter().flat_map(|step| step.command.words())) {
-            if let Word::Var { home, name, .. } = word {
-                note(*home, name);
+            named_in_order.extend(named(word));
+        }
+        let mut read: Vec<(Home, String)> = Vec::new();
+        for (home, name) in named_in_order {
+            if !read.iter().any(|(at, named)| *at == home && named == name) {
+                read.push((home, name.clone()));
             }
         }
         read
@@ -3928,6 +3979,7 @@ impl Handlers {
         };
         Scope {
             handler: &handler.name,
+            event: handler.event,
             params: &handler.params,
             parent: parent.map(|parent| (parent.name.as_str(), &parent.params)),
             globals: &self.globals,
@@ -5816,6 +5868,7 @@ impl Handlers {
             objects_ready: view.near_object(uuid::Uuid::nil(), Reach::REGION).is_some(),
             outcomes,
             again: Rc::default(),
+            faults: Rc::default(),
         }
     }
 

@@ -362,6 +362,7 @@ mod pay;
 mod requests;
 mod session;
 mod state;
+mod templates;
 mod timer;
 mod variables;
 mod writes;
@@ -689,7 +690,7 @@ fn a_dollar_word_is_one_of_the_forms() {
             path: vec![]
         })
     );
-    for word in ["hello", "$5", "$", "$$ev", "ev.sender", "5$ev", "$ 1"] {
+    for word in ["hello", "$5", "$", "$$5", "$$", "ev.sender", "5$ev", "$ 1"] {
         assert_eq!(Word::read(word), Ok(Word::Literal(word.to_string())), "{word}");
     }
     for word in [
@@ -707,6 +708,7 @@ fn a_dollar_word_is_one_of_the_forms() {
         "$me..name",
         "$meow.name",
         "$ev.a-b",
+        "$$ev",
     ] {
         let reason = Word::read(word).unwrap_err();
         assert!(reason.contains(&format!("`{word}`")), "{word}: {reason}");

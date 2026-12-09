@@ -2007,8 +2007,9 @@ Not taken:
 - A cast of a type into itself: it costs nothing to let through, but it
   is always a mistake while the type cannot be left out.
 - Following the brackets of any word that starts with `$`, with no
-  braces: `say $ev.text (really)` sits too close to it, and it gives no
-  place for a value inside text later.
+  braces: `say $ev.text (really)` sits too close to it, and it would have
+  left a value inside text no form; a template now has one (see
+  "Templates").
 - A splitter of its own for the commands of a handler, which would have
   to agree with the other on everything but the braces; and nested
   braces, which no value needs.
@@ -2312,6 +2313,83 @@ Not taken:
 - `must()` writing the reason of the failed lookup: it gives the firing
   up, or turns the event away, with the line every lazy value has; the
   reason is written for `get()`.
+
+### Templates
+
+Built (`add-string-interpolation`); `openspec/specs/event-handlers`,
+`openspec/specs/startup-script` and `openspec/specs/xmpp-gateway` specify
+it, and `docs/objects.md`, "Literals and `$` values", says where it sits
+among the forms of a value.
+
+- **A text with values is marked with a `$` in front, `$"TEXT"`**, and
+  `${"TEXT"}` is the same by the rule of braces: `unbraced` turns it into
+  `$"TEXT"`. A text between double quotes without the `$` stays text, as
+  it was, so no handler that is written reads otherwise. `show` gives
+  `$"TEXT"`.
+- **The splitter keeps it whole.** `control::split` keeps an argument
+  that starts with `$"` outside double quotes as it is written, up to the
+  quote that closes it (`control::quoted_end`), and goes on after it as
+  any other; without that its quotes would be taken off. One that is not
+  closed is a command that ends inside double quotes.
+- **Two layers: the quotes, then the template.** A written template is
+  read first as a part between double quotes, `\"` and `\\` included,
+  which gives its TEXT; TEXT is then cut into pieces: `${` starts a value
+  that goes to the `}` `braced_end` finds and is read by `Word::read` with
+  its braces, `\$` is a `$` as text, and everything else is text. The text
+  a variable holds is cut the same way, so a value's quoted argument is
+  written `\"` in a written template and with plain quotes in a kept one.
+  A `$` that no `{` follows is text, which is why `\$`, and not `$$`, is
+  the way to write a `$` before a `{`: `L$${ev.amount}` reads as it looks.
+- **One `Word`, two sources**: `Word::Template` with
+  `Template::Written`, its pieces, and `Template::Var`, the variable of
+  `$$params.NAME`, `$$globals.NAME` or `$$parent.params.NAME`
+  (`${$params.NAME}` in braces). `$$` is followed by a variable only;
+  `$${` and `$$` before another root are refused with the forms, and `$$`
+  before anything else is a word as before.
+- **A value of a template is a `string` or what `into<string>()` casts**,
+  put in as that cast gives it; a lazy value is read as `get()` reads it,
+  the first lookup a value needs is the template's, read again when it is
+  answered, and a null value makes the template null, which gives the
+  firing up as any absent value does. `enable` refuses any other type,
+  naming it.
+- **No template in a template**, in the arguments of a value's methods
+  either (`Word::holds_template`); the reader of pieces checks it for a
+  written template and a kept text alike, which also keeps a kept
+  template from reading itself. What a value puts in is never cut again.
+- **A kept template is typed twice.** `enable` asks its variable to be a
+  `string` and reads the text it holds then as a written template, so
+  that a slip is found there; a variable without a value passes. Each
+  time the value is read the text is cut and typed again for the
+  handler's event (`Scope::event`): one that does not read makes the
+  template null, with a line in the log that names the handler, the
+  variable and the reason, once for the event (`Values::faults`). The
+  pieces of the last text cut are kept beside the word (`template::Cut`,
+  shared by its clones), so a firing read again after a lookup does not
+  cut it again.
+- **Only a variable is a kept template.** A variable is set by the
+  operator, or by an action the operator wrote; the text of an event is
+  somebody else's, and `$$ev.text` would let whoever writes to the avatar
+  read every variable the handler can read, start lookups of the grid and
+  raise the object scan. An action can still copy `$ev.text` into a
+  variable that is read as a template; the README says not to.
+
+Not taken:
+
+- The braced form only, `${"TEXT"}`: it would have left the splitter
+  alone, and had every message carry two more characters for nothing.
+- Quotes that nest inside the braces of a written template: the
+  splitter would have to follow values inside text inside values to find
+  where an argument ends.
+- `$$` as the way to write a `$`: `L$${ev.amount}` would then be `L$`
+  and `{ev.amount}`, against how it reads.
+- `$$` before any `string` value: one character more for the operator who
+  knows what they do, and an open door for the one who does not.
+
+Still open: a value without braces inside a template
+(`$"Hello $ev.sender.name"`), with a rule for where it ends; a method or
+a cast after a template; formats for numbers and times; and whether
+setting a `string` variable that an enabled handler reads as a template
+should check the new text then.
 
 ### Not taken
 
@@ -2750,10 +2828,10 @@ Decided to wait for later changes:
 - a cast into an `Experience` (`into<Experience>()`), a lookup of its
   own, a `time`, a `Location`
   and a `Vector` as text, `string` into `bool`, `duration`, `amount` or an
-  enum, `into()` with its type left out, a value inside the text of an
-  argument (`"Hello ${ev.sender.name}"`), and arithmetic between two
+  enum, `into()` with its type left out, and arithmetic between two
   values. The casts that need none, and a value in braces, are built
-  (`add-value-expressions`), and `into<Avatar>()` and `into<Group>()`,
+  (`add-value-expressions`), and so is a text with values in it, the
+  template `$"..."` (`add-string-interpolation`, see "Templates"), and `into<Avatar>()` and `into<Group>()`,
   lookups of the grid's directory (`add-avatar-directory`,
   `add-group-directory`), and `into<Object>()`, a lookup of the objects
   nearby (`add-object-lookups`);
@@ -2883,3 +2961,12 @@ the sequence that began with `add-value-expressions`. Still open:
 avatars wear as a list, `into<Experience>()`, and a type inferred for
 `into()`. See "The groups of the grid" for the questions
 about Second Life.
+
+After that, `add-string-interpolation`, which is built: the template
+`$"TEXT"`, a `string` with the values written in it put in, wherever a
+`string` stands, and `$$params.NAME`, the template a `string` variable
+holds, read each time the value is (see "Templates"). `control::split`
+keeps an argument that starts with `$"` whole, as it keeps one that
+starts with `${`. An argument written `$"..."` was the text with a `$`
+before it, and is a template now; `"..."` without the `$` reads as
+before.
