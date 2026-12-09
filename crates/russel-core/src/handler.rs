@@ -8,7 +8,7 @@
 
 use crate::commands::Origin;
 use crate::control::{Request, Response};
-use crate::events::{Avatar, AvatarState, Event, Lookup, Outcome};
+use crate::events::{Avatar, AvatarState, Event, Group, Lookup, Outcome};
 use crate::rlv::Who;
 use russel_protocol::surroundings::Location;
 use std::sync::mpsc::Sender;
@@ -128,6 +128,17 @@ pub trait View {
     /// How many other avatars are in the region with the bot's avatar.
     /// `None` exactly where `nearby` is.
     fn nearby_count(&self) -> Option<usize>;
+    /// The bot's avatar's friends, in the order of their UUIDs, each with
+    /// the names the bot has for it. `None` exactly where `friend_count`
+    /// is.
+    fn friends(&self) -> Option<Vec<Avatar>>;
+    /// The groups the bot's avatar is in, in the order of their UUIDs,
+    /// each with its name. `None` exactly where `group_count` is.
+    fn groups(&self) -> Option<Vec<Group>>;
+    /// The other avatars in the region with the bot's avatar, in the
+    /// order of their UUIDs, each with the names the bot has for it.
+    /// `None` exactly where `nearby_count` is.
+    fn nearby_avatars(&self) -> Option<Vec<Avatar>>;
     /// Whether the request of this number still waits.
     fn waits(&self, request: u64) -> bool;
     /// Whether the dialog of this number still waits.
@@ -309,6 +320,11 @@ pub mod testing {
         pub friend_count: Option<usize>,
         pub group_count: Option<usize>,
         pub nearby_count: Option<usize>,
+        /// The friends, the groups and the other avatars in the region
+        /// themselves, as the bot gave them.
+        pub friend_list: Option<Vec<Avatar>>,
+        pub group_list: Option<Vec<Group>>,
+        pub nearby_list: Option<Vec<Avatar>>,
         pub waits: Vec<bool>,
         /// Whether each dialog the test has it ask about waits.
         pub dialogs: Vec<bool>,
@@ -372,6 +388,11 @@ pub mod testing {
                     "the count of the {what} is {count:?} and the answers {answers:?}"
                 );
             }
+            let (friend_list, group_list, nearby_list) = (view.friends(), view.groups(), view.nearby_avatars());
+            // So is a list itself, and it holds as many as its count.
+            assert_eq!(friend_list.as_ref().map(Vec::len), friend_count, "the friends");
+            assert_eq!(group_list.as_ref().map(Vec::len), group_count, "the groups");
+            assert_eq!(nearby_list.as_ref().map(Vec::len), nearby_count, "the avatars nearby");
             self.seen = Some(Seen {
                 state: view.state().cloned(),
                 follows: view.follows(),
@@ -383,6 +404,9 @@ pub mod testing {
                 friend_count,
                 group_count,
                 nearby_count,
+                friend_list,
+                group_list,
+                nearby_list,
                 waits: self.requests.iter().map(|request| view.waits(*request)).collect(),
                 dialogs: self.dialogs.iter().map(|dialog| view.dialog_waits(*dialog)).collect(),
                 me: view.me(),
@@ -598,6 +622,11 @@ pub mod testing {
         /// The avatars in the region; `None` where the bot does not know
         /// them.
         pub nearby: Option<Vec<Uuid>>,
+        /// The names the bot has for avatars, which the friends and the
+        /// avatars nearby are given with; one that is not here has none.
+        pub names: Vec<(Uuid, russel_protocol::names::Names)>,
+        /// The names of the groups; one that is not here has none.
+        pub group_names: Vec<(Uuid, String)>,
         /// The numbers of the requests that wait.
         pub waiting: Vec<u64>,
         /// The numbers of the dialogs that wait.
@@ -611,6 +640,22 @@ pub mod testing {
         pub looked_up: Vec<(Lookup, Outcome)>,
         /// A teleport is under way.
         pub teleporting: bool,
+    }
+
+    impl Sight {
+        /// These avatars with the names the test gave, in the order of
+        /// their UUIDs.
+        fn avatars(&self, ids: &[Uuid]) -> Vec<Avatar> {
+            let mut avatars: Vec<Avatar> = ids
+                .iter()
+                .map(|id| {
+                    let names = self.names.iter().find(|(named, _)| named == id).map(|(_, names)| names);
+                    Avatar::new(*id, "", names)
+                })
+                .collect();
+            avatars.sort_by_key(|avatar| avatar.uuid);
+            avatars
+        }
     }
 
     impl View for Sight {
@@ -664,6 +709,25 @@ pub mod testing {
 
         fn nearby_count(&self) -> Option<usize> {
             self.nearby.as_ref().map(Vec::len)
+        }
+
+        fn friends(&self) -> Option<Vec<Avatar>> {
+            self.friends.as_ref().map(|friends| self.avatars(friends))
+        }
+
+        fn groups(&self) -> Option<Vec<Group>> {
+            let groups = self.groups.as_ref()?;
+            let named = |group: &Uuid| {
+                let name = self.group_names.iter().find(|(id, _)| id == group);
+                Group::new(*group, name.map_or("", |(_, name)| name.as_str()))
+            };
+            let mut groups: Vec<Group> = groups.iter().map(named).collect();
+            groups.sort_by_key(|group| group.uuid);
+            Some(groups)
+        }
+
+        fn nearby_avatars(&self) -> Option<Vec<Avatar>> {
+            self.nearby.as_ref().map(|nearby| self.avatars(nearby))
         }
 
         fn waits(&self, request: u64) -> bool {

@@ -326,6 +326,15 @@ impl View for Counting {
     fn nearby_count(&self) -> Option<usize> {
         self.sight.nearby_count()
     }
+    fn friends(&self) -> Option<Vec<events::Avatar>> {
+        self.sight.friends()
+    }
+    fn groups(&self) -> Option<Vec<events::Group>> {
+        self.sight.groups()
+    }
+    fn nearby_avatars(&self) -> Option<Vec<events::Avatar>> {
+        self.sight.nearby_avatars()
+    }
     fn waits(&self, request: u64) -> bool {
         self.sight.waits(request)
     }

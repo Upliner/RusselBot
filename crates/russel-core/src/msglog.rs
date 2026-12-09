@@ -121,6 +121,12 @@ impl Recorder {
         self.cached(id, now).cloned().flatten()
     }
 
+    /// Whether the grid has answered for `id` lately: with its names, or
+    /// that it knows no such avatar.
+    pub fn answered(&self, id: Uuid, now: Instant) -> bool {
+        self.cached(id, now).is_some()
+    }
+
     fn awaited(&self, id: Uuid) -> bool {
         self.in_flight.contains(&id) || self.wanted.contains(&id)
     }

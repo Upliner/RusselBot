@@ -22,6 +22,7 @@ mod comparisons;
 mod counts;
 mod dialogs;
 mod empty;
+mod find;
 mod group_chat;
 mod lazy;
 mod lazy_lists;

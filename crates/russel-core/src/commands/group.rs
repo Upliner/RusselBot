@@ -1277,6 +1277,13 @@ impl Commands {
         groups.known().then(|| groups.count())
     }
 
+    /// The avatar's groups, UUID and name, as the grid last listed them.
+    /// `None` exactly where `member` is.
+    pub fn group_list(&self) -> Option<Vec<(Uuid, String)>> {
+        let groups = &self.group.groups;
+        groups.known().then(|| groups.names())
+    }
+
     /// Whether the grid has listed the avatar's groups since the login.
     pub fn groups_known(&self) -> bool {
         self.group.groups.known()

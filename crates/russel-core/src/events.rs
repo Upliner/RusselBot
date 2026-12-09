@@ -316,7 +316,7 @@ pub fn show_path(path: &[Step]) -> String {
 /// The methods in words, as an error lists them: those of a lazy value,
 /// that of a text and that of a list.
 pub const METHOD_NAMES: &str = "`quick()`, `get()`, `must()` and `ready()` of a lazy field, `lower()` of a text, `count()` of a \
-     list or a set, `zone(ZONE)` of a `time`, and `into<T>()` of a value";
+     list or a set, `find()` and `find_quick()` of a list the bot keeps, `zone(ZONE)` of a `time`, and `into<T>()` of a value";
 
 /// The casts: a value of the first type as one of the second.
 const CASTS: [(Type, Type); 12] = [
@@ -496,8 +496,8 @@ impl Type {
         scalars.into_iter().find(|ty| ty.name() == word).ok_or_else(refused)
     }
 
-    /// The fields of a record.
-    fn fields(self) -> &'static [Field] {
+    /// The fields of a record; none for any other type.
+    pub fn fields(self) -> &'static [Field] {
         match self {
             Type::Avatar => &AVATAR,
             Type::Object => &OBJECT,
@@ -1479,13 +1479,19 @@ pub enum Lookup {
     /// region the avatar is in since it entered it, and RLV hides none of
     /// them. Nothing is asked of the simulator for it.
     Nearby,
+    /// The names of every element of `$friends`: the bot has each
+    /// friend's names, or knows that the grid has none.
+    FriendNames,
+    /// The names of every element of `$nearby.avatars`, likewise.
+    NearbyNames,
 }
 
 impl Lookup {
-    /// Whether it is the lookup of a list the bot keeps.
+    /// Whether it is the lookup of a list the bot keeps, or of the names
+    /// of one.
     pub fn is_list(&self) -> bool {
         match self {
-            Lookup::Friends | Lookup::Groups | Lookup::Nearby => true,
+            Lookup::Friends | Lookup::Groups | Lookup::Nearby | Lookup::FriendNames | Lookup::NearbyNames => true,
             Lookup::Names(_) | Lookup::Group(_) | Lookup::Experience(_) | Lookup::Owner(_) => false,
         }
     }
@@ -1500,8 +1506,9 @@ pub enum Found {
     Name(String),
     /// Who owns an object.
     Owner(Owner),
-    /// The bot has the list a list lookup is for. It carries no
-    /// elements: a test reads them from the `View` when it is read.
+    /// The bot has the list a list lookup is for, or the names of its
+    /// elements. It carries no elements: a test reads them from the
+    /// `View` when it is read.
     Listed,
 }
 
@@ -2287,7 +2294,8 @@ impl Group {
         }
     }
 
-    fn value(&self) -> Value {
+    /// The group as the value a filter, a pause key and an action read.
+    pub fn value(&self) -> Value {
         Value::group(self.uuid, self.name.as_deref().unwrap_or_default())
     }
 }

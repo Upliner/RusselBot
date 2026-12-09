@@ -3358,9 +3358,10 @@ no value for a command or a pause key; its `count()` is one. Any other word that
 or with `${`, is refused. `$friends`,
 `$groups` and `$nearby.avatars` are no values but lists the bot keeps:
 they stand on the right of `in` and `not in` and nowhere else, so
-`im $friends hello` is refused. `$friends.ready()`, `$groups.ready()` and
-`$nearby.avatars.ready()` are values, of the type `bool` (see [Lists the
-bot keeps](#lists-the-bot-keeps)).
+`im $friends hello` is refused. What is read of one is a value:
+`$friends.ready()` a `bool`, `$friends.count()` an `int`, and
+`${friends.find(name, "Jane Doe")}` an `Avatar` (see [Lists the bot
+keeps](#lists-the-bot-keeps)).
 
 A value that is a `string` takes `lower()`, which gives the text with
 every letter in lower case: `$ev.text.lower()`,
@@ -3399,17 +3400,28 @@ brackets can be given it with blanks around it or in quotes:
 `${ev.time.zone( "UTC" ).hour}` is `$ev.time.zone(UTC).hour`, and `show`
 gives it so. Between the brackets of a method in braces the arguments are
 separated by commas; one that starts with `$` is a value, and any other a
-word written out, in double quotes or without. `zone()` takes one zone,
-written out, and every other method nothing: `${ev.time.zone(UTC, SLT)}`,
-`${ev.text.lower(x)}` and `${ev.time.zone($params.tz)}` are each refused
+word written out, in double quotes or without, a comma between the quotes
+being part of it. `zone()` takes one zone, written out, `find()` and
+`find_quick()` a field and a value, and every other method nothing:
+`${ev.time.zone(UTC, SLT)}`, `${ev.text.lower(x)}`,
+`${ev.time.zone($params.tz)}` and `${groups.find(name)}` are each refused
 with what the method takes. Blanks between the brackets need the braces:
-without them `$ev.time.zone( UTC ).hour` is three words. `rslbot ctl`
+without them `$ev.time.zone( UTC ).hour` is three words. A call that
+takes two arguments always needs them: `$groups.find(name,Builders)` is
+refused, and is written `${groups.find(name, Builders)}`. `rslbot ctl`
 passes its arguments on as the shell gives them, so there a value in
 braces goes in single quotes, as a `$` value does:
 
 ```
 rslbot ctl handler morning filter add '${ev.time.zone( "UTC" ).hour}' == 8
+rslbot ctl handler fetch filter add '${nearby.avatars.find(name, $ev.text)}' is not null
 ```
+
+`show` gives a value without braces where it needs none, and a search
+in them, with a comma and a space between the two arguments, the field
+bare and a value written out in double quotes:
+`${groups.find( "name",Builders )}` is shown as
+`${groups.find(name, "Builders")}`.
 
 In a test, a pause key and an action an argument that starts with `${`
 is a value, in double quotes or not, and one that is none is refused,
@@ -4064,14 +4076,92 @@ holds for it also in a filter that is read after the list has come:
 handler clubs filter add $groups.ready() == true
 ```
 
+**How many.** `count()` after a list the bot keeps gives how many it
+holds, as an `int` (see [Counters and counts](#counters-and-counts)):
+`$friends.count()`, `$groups.count()`, `$nearby.avatars.count()`. The
+list is read as on the right of `in`: without a method and with `get()`
+the count waits for a list that is not ready, up to 5 seconds, and with
+`must()` the event is turned away where it does not come. After
+`quick()` it waits for nothing, and is null where the list is not ready.
+A count is of the list as the bot knows it when the value is read: an
+action that counts after a `sleep` counts who is there then. This
+handler answers nobody while ten other avatars are in the region:
+
+```
+handler busy event im:avatar
+handler busy filter add $nearby.avatars.count() >= 10
+handler busy action im $ev.sender "not now"
+handler busy enable
+```
+
+and this one tells the sender how many there are, as a text:
+
+```
+handler here action im $ev.sender $nearby.avatars.count().into<string>() here
+```
+
+A count of a list that does not come is null, so a test on it does not
+hold, with the line of the failed lookup; `$groups.quick().count() >= 0`
+does not hold before the grid has listed the groups.
+
+**Finding one.** `find(FIELD, VALUE)` after a list the bot keeps gives
+its first element whose field FIELD equals VALUE, as `==` compares the
+two, and null where there is none. An element of `$friends` and of
+`$nearby.avatars` is an `Avatar`, with `uuid`, `name` and
+`display_name`; one of `$groups` is a `Group`, with `uuid` and `name`.
+A search is written in braces (see [Values](#values)), FIELD written out
+and VALUE a word or a `$` value of the field's type. This handler sends
+the avatar named in a message a word, where that avatar is in the
+region:
+
+```
+handler fetch event im:avatar
+handler fetch filter add ${nearby.avatars.find(name, $ev.text)} is not null
+handler fetch action im ${nearby.avatars.find(name, $ev.text)} "you are wanted"
+handler fetch enable
+```
+
+The list is read as for `count()`: without a method and with `get()` it
+is waited for, with `must()` the event is turned away where it does not
+come, and after `quick()` the search is null where it is not ready. The
+value is read first, a lazy one as `get()` reads it, and a null value
+gives null without waiting for the list. `name` and `display_name` are
+lazy: `find()` by one of them has the bot ask the grid for the names it
+lacks of every element, once for the event, and searches when they have
+come. Where some do not come within 5 seconds the search is made with
+the names the bot has, and the log has the line of the failed lookup:
+
+```
+handler fetch: lookup of `${nearby.avatars.find(name, $ev.text)}` failed: the grid did not answer within 5s
+```
+
+`find_quick(FIELD, VALUE)` asks for no names: an element whose names the
+bot does not have does not match. It still waits for the list as `find()`
+does. A search by `uuid`, and one of `$groups`, whose names come with
+the list, asks the grid for nothing either way. The comparison is letter
+for letter: `jane doe` finds no `Jane Doe`. Where several elements
+match, the first is the one with the lowest UUID, the same for as long as
+the list holds it. What follows the search is what follows a value of
+the element's type: `${groups.find(name, "Builders").uuid.into<string>()}`
+is the group's UUID as a text, and `${friends.find(name,
+$ev.text).display_name.get()}` looks the display name up where the bot
+does not have it. A search is of the list as the bot knows it when the
+value is read. It is refused after anything but a list the bot keeps,
+`$ev.buttons`, `$ev.sender` and a variable among them; a list you made
+is searched with `in`.
+
 **Where such a list stands.** A list the bot keeps stands on the right
 of `in` and `not in`, and on the left of `is empty` and `is not empty`
 (see [Tests with is](#tests-with-is)), with the same three methods in
 both places. `filter add` refuses `ready()` on the right of `in` and `not
 in`, since it gives a `bool`, any other name before `()`, a method after
-a list you made, and anything after the method. A list the bot keeps is
-no value otherwise: `im $friends.get() hello`, `$friends.quick() is null`
-and `$nearby.avatars == $me` are refused. `show` gives the list back as it was written: `$groups` as
+a list you made, and anything after the method; `count()` there is
+refused too, since a count is no list. A list the bot keeps is no value
+otherwise: `im $friends.get() hello`, `$friends.quick() is null` and
+`$nearby.avatars == $me` are refused. What is read of it is:
+`ready()`, a `bool`, `count()`, an `int`, and `find()` and `find_quick()`,
+an element; an element is no list, so `$ev.sender in ${friends.find(name,
+"Jane Doe")}` is refused. `show` gives the list back as it was written: `$groups` as
 `$groups`, `$groups.get()` as `$groups.get()`.
 
 **The avatars nearby.** `$nearby.avatars` holds every other avatar in the
@@ -4703,12 +4793,15 @@ does not hold.
   it after a text, a number and a record with `` test 1 of `greet`:
   `$ev.text.count()`: `count()` gives how many values a list holds, and
   is for a list and a set: `text` is a `string` ``. The lists the bot
-  keeps, `$friends`, `$groups` and `$nearby.avatars`, have no count:
-  `$friends.count()` is refused as every method of such a list but
-  `quick()`, `get()`, `must()` and `ready()` is. `$friends is empty`
-  asks whether there is anyone.
-* Nothing follows `count()`, and a count is no text: `im $ev.sender
-  $params.seen.count()` is refused, as any number in a message is.
+  keeps, `$friends`, `$groups` and `$nearby.avatars`, have a count too,
+  alone or after `quick()`, `get()` or `must()`: `$friends.count() > 10`.
+  It waits for a list that is not ready, as a test with `in` does, and
+  `$groups.quick().count()` does not (see [Lists the bot
+  keeps](#lists-the-bot-keeps)). `$friends is empty` asks the same as
+  `$friends.count() == 0`.
+* Nothing follows `count()` but `into<T>()`, and a count is no text:
+  `im $ev.sender $params.seen.count()` is refused, as any number in a
+  message is, and `$nearby.avatars.count().into<string>()` is a text.
 
 #### Pauses
 

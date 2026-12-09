@@ -329,6 +329,43 @@ fn a_value_in_braces_is_one_argument_of_a_console_line() {
     assert_eq!(shown, by_socket(&mut twin, "handler\tmorning\tshow"));
 }
 
+#[test]
+fn a_search_is_shown_in_braces_by_the_console_and_the_socket() {
+    let mut rig = Rig::new(true);
+    let mut twin = bot_with(full(), russel_handlers::all(&full()));
+    assert_eq!(
+        rig.console("handler fetch event im:avatar"),
+        by_socket(&mut twin, "handler\tfetch\tevent\tim:avatar")
+    );
+    // `rslbot ctl handler fetch filter add '${nearby.avatars.find( "name",$ev.text )}' is not null`
+    let ctl = by_socket(
+        &mut twin,
+        "handler\tfetch\tfilter\tadd\t${nearby.avatars.find( \"name\",$ev.text )}\tis\tnot\tnull",
+    );
+    assert!(ctl.starts_with("ok\t"), "{ctl}");
+    assert_eq!(
+        rig.console("handler fetch filter add ${nearby.avatars.find( \"name\",$ev.text )} is not null"),
+        ctl
+    );
+    let shown = rig.console("handler fetch show");
+    assert!(
+        shown.contains("\\n  1. ${nearby.avatars.find(name, $ev.text)} is not null\\n"),
+        "{shown}"
+    );
+    assert_eq!(shown, by_socket(&mut twin, "handler\tfetch\tshow"));
+    // As it is shown, it reads again as the same test.
+    let again = by_socket(
+        &mut twin,
+        "handler\tfetch\tfilter\tadd\t${nearby.avatars.find(name, $ev.text)}\tis\tnot\tnull",
+    );
+    assert!(again.starts_with("ok\t"), "{again}");
+    let shown = by_socket(&mut twin, "handler\tfetch\tshow");
+    assert!(
+        shown.contains("\\n  2. ${nearby.avatars.find(name, $ev.text)} is not null\\n"),
+        "{shown}"
+    );
+}
+
 /// Gives `bot` a web interface, on a port of its own.
 fn with_web(mut bot: Bot) -> Bot {
     let config = WebConfig {

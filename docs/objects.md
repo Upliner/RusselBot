@@ -465,8 +465,9 @@ or a set, and stands wherever an `int` may; nothing follows it but
 `into<T>()` (`add-value-expressions`). Like
 `lower()` it maps the value at hand and is no method of a lazy field.
 After any other type, a text among them, and before any other step, it
-is refused when the handler is checked. The lists the bot keeps take no
-`count()`.
+is refused when the handler is checked. The lists the bot keeps take
+`count()` too, as a value of their own (`add-list-values-and-find`; see
+"Lists the bot keeps").
 
 Built by `add-local-time`: a `time` has the step `zone(ZONE)`, which gives
 the moment as a `localtime` in the zone ZONE (see "Local time"). Like
@@ -714,6 +715,49 @@ Also decided:
   list is not known.
 - **`ready()` is a `bool` value** wherever a `bool` stands:
   `$groups.ready() == false` is a test. It never waits.
+- **`count()` is an `int` value** (`add-list-values-and-find`):
+  `$nearby.avatars.count() >= 10`, alone or after `quick()`, `get()` or
+  `must()`. The list is read as on the right of `in`: waited for, not
+  after `quick()`, and with `must()` the event is turned away where it
+  does not come. The count is of the list as the bot knows it when the
+  value is read, and null where the bot does not know the list then.
+  Nothing follows it but `into<T>()`, and it is refused on the right of
+  `in`.
+- **The elements** (`add-list-values-and-find`). An element of `$friends`
+  and of `$nearby.avatars` is an `Avatar` with its UUID and the names the
+  bot has for it when the list is read, each lazy as in an event
+  (`events::Avatar::new` with what `names_of` gives); one of `$groups` is
+  a `Group` with its UUID and its name, which come with the list. A Rust
+  handler reads them with `View::friends`, `View::groups` and
+  `View::nearby_avatars`, each `None` where the bot does not know the
+  list.
+- **In the order of their UUIDs**, the lowest first, so that the first of
+  several elements a search matches is the same for as long as the list
+  holds them. The order the grid lists them in, or the order they came
+  in, would change from one login or one region to the next.
+- **`find(FIELD, VALUE)` and `find_quick(FIELD, VALUE)` give an element**
+  (`add-list-values-and-find`), written in braces:
+  `${nearby.avatars.find(name, $ev.text)}`. The first element whose
+  field FIELD equals VALUE, as `==` compares the two, or null. FIELD is a
+  field of the element's type written out; VALUE a word read as the
+  field's type or a `$` value that fits it. The list is read as for
+  `count()`, after any of the three methods. VALUE is read first, and a
+  null VALUE gives null without waiting for the list. What follows is
+  what follows a value of the element's type, `uuid`, `name` and
+  `display_name.get()` among them; an element is no list, so a search is
+  refused on the right of `in`.
+- **The names of a kept list** (`Lookup::FriendNames`,
+  `Lookup::NearbyNames`). `find()` by `name` or `display_name` of
+  `$friends` or `$nearby.avatars` first has the bot look up the names it
+  lacks of every element, as one lookup for the list, made once for an
+  event and answered with `Found::Listed`. It is answered at once where
+  the bot has every name or knows the grid has none, and otherwise asks
+  the grid for those it lacks, as the message log asks for the names it
+  wants; it fails where the bot does not know the list, when the session
+  ends and after 5 seconds. Where it fails the search is made with the
+  names the bot has, and the log has the line of the failed lookup.
+  `find_quick()` makes no such lookup, and a search by `uuid` or of
+  `$groups` needs none.
 - **The lookup behind a list** (`Lookup::Friends`, `Lookup::Groups`,
   `Lookup::Nearby`) is one of the handlers' lookups, with their 5
   seconds and their lines: the lookup of `$groups` waits for the list the
@@ -727,9 +771,14 @@ Also decided:
   still answer about one avatar or group.
 - **A list is no value.** `is null` does not ask it, and `$friends is not
   null`, naming `is empty`, and `im $friends.get() hello` are refused.
-- **Compared by UUID.** The lists hold UUIDs, so no name is looked up and
-  none is compared.
-- **For filters only.** No command takes a list as an argument yet.
+  `ready()`, `count()`, `find()` and `find_quick()` give values of it.
+- **Compared by UUID on the right of `in`.** The lists hold UUIDs, so
+  `in` looks no name up and compares none; a search by a name compares
+  names.
+- **No list as an argument.** No command takes a kept list as an
+  argument yet. What is read of one is a value, and stands in a test, a
+  pause key and an action: `$friends.count()`, and
+  `${friends.find(name, $ev.text)}`, an `Avatar` a command may take.
 
 More such lists are to be expected, the friends that are online among
 them, and are not designed here.
@@ -747,7 +796,10 @@ Built by `add-nearby-avatars`: `$nearby.avatars` is a list the bot keeps
 (see "Lists the bot keeps"), of the type `Avatar`, and not yet a field of
 a root. It stands on the right of `in` and `not in` and on the left of
 `is empty` and `is not empty`, alone or with `quick()`, `get()` or
-`must()`, and `$nearby.avatars.ready()` is a `bool`. `$nearby` alone, `$nearby.objects` and a field after `avatars`
+`must()`, and `$nearby.avatars.ready()` is a `bool`. Since
+`add-list-values-and-find` `$nearby.avatars.count()` is an `int`, and
+`${nearby.avatars.find(name, $ev.text)}` the first avatar in the region
+of that name, in the order of their UUIDs (see "Lists the bot keeps"). `$nearby` alone, `$nearby.objects` and a field after `avatars`
 are refused when a test is added. The bot's own avatar is not in it. It
 becomes a field of the type `list<Avatar>` once a list can be a value;
 the spelling stays.
@@ -1176,12 +1228,16 @@ variables that are saved wait. The casts that need no lookup are built
 `Location` as text, and `into()` with its type left out wait, and so do,
 for the lazy values, a longer or a configured
 time limit than the 5 seconds of every lookup, a lazy parameter, a list
-the bot keeps anywhere but on the right of `in` and `not in` and on the
-left of `is empty` and `is not empty`, the friends that are online as a
+the bot keeps as a value of its own, the friends that are online as a
 list, and asking the grid for the avatar's groups again where the list
-did not come. A count of the lists the bot keeps and the length of a
-text wait too: `View` has the counts of the lists the bot keeps, and the
-language has no lazy `int` yet. `is empty` on a variable is
+did not come. The count of a list the bot keeps, its elements and the
+searches `find()` and `find_quick()` are built
+(`add-list-values-and-find`); the length of a text waits, and so do a
+search of a list inside a record and of a variable, `filter()` that
+gives every element that matches, an element by its place, a search
+that turns the event away where it finds nothing, and a kept list as an
+argument of a command. `is empty` on
+a variable is
 built (`replace-lists-with-variables`). A zone as a value, a `time` and a
 `localtime` written out and a moment as text wait too (see
 `docs/events.md`, "The time of day"). `docs/events.md` lists what is
@@ -1275,7 +1331,7 @@ the bot keeps"):
   list, also where the filter is read after the list has come.
 - **A list is still no value**: not on the left of a test, not in `is
   null`, a pause key or a command. `$friends.get()` gives nothing that can
-  stand there.
+  stand there; `count()` and `find()` of it do (`add-list-values-and-find`).
 
 Decided: `Object.owner` and `Sender.person` are among the lazy fields.
 A test on `$ev.sender.person`, those of the `perms` short form among

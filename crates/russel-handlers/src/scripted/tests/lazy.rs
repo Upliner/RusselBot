@@ -61,7 +61,9 @@ fn read(word: &str, event: &Event, outcomes: &[(Lookup, Outcome)]) -> Read {
         nearby_ready: true,
         outcomes: Rc::new(RefCell::new(outcomes.iter().cloned().collect())),
     };
-    Word::read(word).expect("a value").value_in(&values, Scope::bare())
+    Word::read(word)
+        .expect("a value")
+        .value_in(&values, &russel_core::handler::testing::Sight::default(), Scope::bare())
 }
 
 fn needs(lookup: Lookup) -> Read {

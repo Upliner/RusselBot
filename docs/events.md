@@ -2011,6 +2011,59 @@ Not taken:
   list of typed steps now, so that the methods that take values as
   arguments can come as rows of the table.
 
+### Counting and searching the lists the bot keeps
+
+Built (`add-list-values-and-find`); `openspec/specs/event-handlers`,
+`openspec/specs/value-lists` and `openspec/specs/bot-handlers` specify
+it, and `docs/objects.md`, "Lists the bot keeps", says what a list holds.
+
+- **A kept list is a root of a value**, with the method it is read with
+  and what is read of it: the list itself, which only `in` and `is
+  empty` take; `ready()`; `count()` and the steps after it; or a search
+  with its field, its value and the steps after it (`Word::Kept`). A
+  search is no step of a path: its value is a value of the handler, with
+  its root and its variables, which `russel-core` does not know, and it
+  is read from the bot rather than from the event.
+- **`find()` and `find_quick()` are two rows of the method table** that
+  take a field written out and a value written out or a `$` value. A call
+  with arguments is written in braces. `enable` checks that the field is
+  one of the element's type, and that the value reads as, or fits, the
+  type of the field's value.
+- **A search reads its value first**, then the list as for a test on it,
+  then, for `find()` on a lazy field, the names of the list, then the
+  elements, compared by `events::equal`. A null value gives null and
+  waits for nothing, as a test whose left side is absent does.
+- **Where the names do not come, the search is made with what the bot
+  has**, with the line of the failed lookup, so that one friend whose
+  account is gone does not make every search by name fail.
+- **One lookup for the names of a list** (`Lookup::FriendNames`,
+  `Lookup::NearbyNames`), answered with `Found::Listed` once no element
+  wants a name, through the names the message log asks for.
+- **The `View` gives the elements in the order of their UUIDs** when the
+  value is read, so an action after a `sleep` reads the list as it is
+  then, and the first of several matches stays the same.
+- **`show` writes a search in braces**, the field bare and a written
+  value always in double quotes.
+
+Not taken:
+
+- Typing a kept list as a `lazy<list<T>>` and refusing it at `enable`
+  where no list may stand: a dozen errors would move from the command
+  that writes the value to `enable`, for no gain.
+- A `Lookup::Names` for each element: a region of forty avatars would be
+  forty rounds of lookups. A lookup that carries the UUIDs would not be
+  `Copy`, and not one lookup for two handlers reading the list a moment
+  apart.
+- Null where the names do not come: one account that never answers
+  would spoil every search of the list.
+- The order the grid lists them in, or that of arrival: it would change
+  from one list of the simulator to the next.
+- Quoting a written value only where it needs it: a rule for when a word
+  may go without quotes, for the cost of a pair of quotes on a UUID.
+- Ending a search early where a name the bot has matches: it would give
+  another element than the full search where two share a display name.
+  Left until a handler shows the need.
+
 ### Not taken
 
 - Keeping `list` as another name for `global`: two words for one thing,
@@ -2363,13 +2416,12 @@ Decided to wait for later changes:
 - an expression in a pause key or an action, and arithmetic in a test or
   an argument (`$params.n + 1`); `not` in `filter add`;
   `null` on the right of any operator but `is`; `is` with a scalar type,
-  an enum or an event's name; a count of the lists the bot keeps
-  (`$friends.count()`, `$groups.count()`, `$nearby.avatars.count()`),
-  which would be a lazy `int` while the list is not known, though `View`
-  has their counts; and the length of a text. `not` over an expression
-  and the test for empty are built (`add-not-and-empty-tests`), `is
-  empty` on a variable (`replace-lists-with-variables`), and `count()` of
-  a variable and of a list of values (`add-counters-and-counts`);
+  an enum or an event's name; and the length of a text. `not` over an
+  expression and the test for empty are built (`add-not-and-empty-tests`),
+  `is empty` on a variable (`replace-lists-with-variables`), `count()` of
+  a variable and of a list of values (`add-counters-and-counts`), and
+  `count()`, `find()` and `find_quick()` of the lists the bot keeps
+  (`add-list-values-and-find`);
 - a threshold in metres for `state`, and a distance between two
   positions, which need arithmetic. `state` is built for the `handler`
   command (`add-state-handlers`), and `moved` and `placement` with their
@@ -2456,11 +2508,14 @@ Decided to wait for later changes:
 - lazy fields of later events, such as `state` of another avatar and
   `placement` and `distance` of an object, when an event carries them.
   `lazy<T>` is built (`add-lazy-fields`), and so are the lists the bot
-  keeps as lazy values (`add-lazy-kept-lists`, `add-nearby-avatars`); `docs/objects.md`, "Open
-  questions", lists what is still open, a cast that needs a lookup and a longer or a
-  configured time limit among it, and a list the bot keeps as a value,
-  the friends that are online as a list and asking the grid for the
-  groups again.
+  keeps as lazy values (`add-lazy-kept-lists`, `add-nearby-avatars`),
+  with their counts and searches (`add-list-values-and-find`);
+  `docs/objects.md`, "Open questions", lists what is still open, a cast
+  that needs a lookup and a longer or a configured time limit among it,
+  a search of a list inside a record and of a variable, `filter()`, an
+  element by its place, a search that turns the event away, a kept list
+  as an argument, the friends that are online as a list and asking the
+  grid for the groups again.
 
 After that, `add-avatar-arrival-events`, which is built: `avatar:arrived`
 and `avatar:left`, with the family `avatar`, for every handler, each

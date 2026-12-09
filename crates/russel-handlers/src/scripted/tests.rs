@@ -343,6 +343,7 @@ mod counts;
 mod dialogs;
 mod expressions;
 mod family;
+mod find;
 mod group_chat;
 mod is;
 mod lazy;

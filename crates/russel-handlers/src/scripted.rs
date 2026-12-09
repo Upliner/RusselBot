@@ -117,9 +117,266 @@ enum Word {
     Var { home: Home, name: String, path: Vec<PathStep> },
     /// `$me`, the bot's own avatar, and the path after it.
     Me(Vec<PathStep>),
-    /// `$friends.ready()`, `$groups.ready()` or `$nearby.avatars.ready()`:
-    /// whether the list the bot keeps was ready as the event arrived.
-    Ready(Listed),
+    /// `$friends`, `$groups` or `$nearby.avatars`, with the method it is
+    /// read with and what is read of it. `Word::read` gives none that is
+    /// the list itself: a list is no value.
+    Kept(ListRoot),
+    /// A search after a value that is no list the bot keeps: written,
+    /// and refused by `enable`, which names the value's type. No list of
+    /// records is carried by an event yet, and a variable's elements are
+    /// no records.
+    Find { base: Box<Word>, search: Box<Search> },
+}
+
+/// What is read of a list the bot keeps.
+#[derive(Debug, Clone, PartialEq)]
+enum Of {
+    /// The list itself, which the right of `in` and `not in` and the left
+    /// of `is empty` take: no value.
+    List,
+    /// `ready()`: whether the list was ready as the event arrived.
+    Ready,
+    /// `count()`: how many elements the list holds as the bot knows it
+    /// when the value is read, an `int`; and the steps after it.
+    Count(Vec<PathStep>),
+    /// `find()` or `find_quick()`: the first element whose field is the
+    /// value, and the steps after it.
+    Find(Box<Search>),
+}
+
+/// A list the bot keeps at the root of a value: the list, the method it
+/// is read with, and what is read of it.
+#[derive(Debug, Clone, PartialEq)]
+struct ListRoot {
+    list: Listed,
+    method: Option<ListMethod>,
+    of: Of,
+}
+
+impl ListRoot {
+    /// Reads a value that starts with a list the bot keeps, written
+    /// without braces or taken out of them as `shown` is written: `None`
+    /// where `text` starts with none. With `side` it is read as the right
+    /// of `in` and the left of `is empty` read it, which take the list
+    /// itself, and its errors are theirs; otherwise as a value. `$nearby`
+    /// with no field or another than `avatars` is refused either way.
+    fn read(shown: &str, text: &str, braced: bool, side: bool) -> Option<Result<ListRoot, String>> {
+        let (list, rest) = match Listed::split(text)? {
+            Ok(split) => split,
+            Err(reason) => return Some(Err(reason)),
+        };
+        Some(ListRoot::read_rest(shown, text, list, rest, braced, side))
+    }
+
+    fn read_rest(shown: &str, text: &str, list: Listed, rest: Option<&str>, braced: bool, side: bool) -> Result<ListRoot, String> {
+        let kept = |method: Option<ListMethod>, of: Of| ListRoot {
+            list: list.clone(),
+            method,
+            of,
+        };
+        let Some(rest) = rest else {
+            return Ok(kept(None, Of::List));
+        };
+        let steps = path_steps(rest);
+        let (method, steps) = match ListMethod::read(steps[0]) {
+            Some(method) => (Some(method), &steps[1..]),
+            None => (None, &steps[..]),
+        };
+        let Some((first, after)) = steps.split_first() else {
+            return Ok(kept(method, Of::List));
+        };
+        // What follows `count()` is read as any step is, and its type is
+        // `enable`'s to check.
+        let path = || -> Result<Vec<PathStep>, String> { after.iter().map(|step| read_step(shown, step, braced)).collect() };
+        if !side {
+            return match (*first, method, after) {
+                ("ready()", None, []) => Ok(kept(None, Of::Ready)),
+                (events::COUNT, method, _) => Ok(kept(method, Of::Count(path()?))),
+                (step, method, _) if is_search(step) => match read_path(shown, steps, braced)? {
+                    (_, Some(search)) => Ok(kept(method, Of::Find(search))),
+                    (_, None) => Err(ListRoot::no_value(&list)),
+                },
+                _ => Err(ListRoot::no_value(&list)),
+            };
+        }
+        // On the right of `in` and the left of `is empty`, in the words
+        // they have.
+        Err(match (*first, method, after) {
+            (step, _, _) if is_search(step) => format!(
+                "`{text}`: `{}()` gives an element, and the right of `in` and `not in` is a list: `{list}` alone, or \
+                 with {LIST_METHODS}",
+                step.split('(').next().unwrap_or(step)
+            ),
+            (events::COUNT, _, _) => format!(
+                "`{text}`: `count()` gives an `int`, and the right of `in` and `not in` is a list: `{list}` alone, or \
+                 with {LIST_METHODS}"
+            ),
+            ("ready()", None, []) => format!(
+                "`{text}`: `ready()` gives a `bool`, and the right of `in` and `not in` is a list: `{list}` alone, \
+                 or with {LIST_METHODS}"
+            ),
+            (_, Some(_), _) | ("ready()", _, _) => format!("`{text}`: nothing follows the method of a list"),
+            (step, _, _) if step.ends_with("()") => format!(
+                "`{text}`: `{}` is no method of a list; the methods of a list the bot keeps are {LIST_METHODS}",
+                step.trim_end_matches("()")
+            ),
+            _ => format!("`{text}`: a list the bot keeps has no fields; it takes {LIST_METHODS}"),
+        })
+    }
+
+    /// The error for a list the bot keeps where a value stands.
+    fn no_value(list: &Listed) -> String {
+        format!(
+            "`{list}` is a list the bot keeps and no value: it stands on the right of `in` and `not in` and on the left \
+             of `is empty` and `is not empty` only, and `{list}.ready()` is a `bool`"
+        )
+    }
+
+    /// Reads what is read of the list in an event, from the bot as it is
+    /// now: a value, the lookup it needs first, or a `must()` that cannot
+    /// give its value. The list itself is no value, and reads as absent.
+    fn value_in(&self, values: &Values, view: &dyn View, scope: Scope) -> Read {
+        let outcome = |lookup: &Lookup| values.outcome(lookup);
+        let read = match &self.of {
+            Of::Ready => return Read::Value(Value::Bool(values.ready(&self.list))),
+            Of::List => return Read::Value(Value::Absent),
+            Of::Count(path) => path,
+            Of::Find(search) => return self.search(search, values, view, scope),
+        };
+        let must = self.method == Some(ListMethod::Must);
+        match self.list.state(self.method, values, view) {
+            ListState::Read => {}
+            ListState::GivenUp if must => return Read::Must,
+            ListState::GivenUp | ListState::NotWaited => return Read::Value(Value::Absent),
+            ListState::Needs(lookup) => return Read::Needs { lookup, must },
+        }
+        match self.list.count(view) {
+            Some(count) => Value::Int(count as i64).read(read, &outcome),
+            None => Read::Value(Value::Absent),
+        }
+    }
+
+    /// A search of the list, read in this order, each step stopping at
+    /// the first thing it needs: VALUE, a lazy one as `get()` reads it,
+    /// and null where it is null; the list, as for a count; for `find()`
+    /// on a lazy field of an avatar, the names of the list, once for the
+    /// event, the search being made with what the bot has where they did
+    /// not come; and the elements as the bot gives them now, the first
+    /// whose field equals VALUE as `==` compares the two. The steps after
+    /// it are read off the element found.
+    fn search(&self, search: &Search, values: &Values, view: &dyn View, scope: Scope) -> Read {
+        let outcome = |lookup: &Lookup| values.outcome(lookup);
+        let element = self.list.element().unwrap_or(Type::Any);
+        let field = element.fields().iter().find(|field| field.name == search.field);
+        let Some(field) = field else {
+            return Read::Value(Value::Absent);
+        };
+        let wanted = match &search.value {
+            Arg::Written(word) => events::read(field.ty.read_as(), word).unwrap_or(Value::Absent),
+            Arg::Value(word) => match word.value_in(values, view, scope) {
+                Read::Value(value) => value,
+                other => return other,
+            },
+        };
+        if wanted.is_absent() {
+            return Read::Value(Value::Absent);
+        }
+        let must = self.method == Some(ListMethod::Must);
+        match self.list.state(self.method, values, view) {
+            ListState::Read => {}
+            ListState::GivenUp if must => return Read::Must,
+            ListState::GivenUp | ListState::NotWaited => return Read::Value(Value::Absent),
+            ListState::Needs(lookup) => return Read::Needs { lookup, must },
+        }
+        let lazy = matches!(field.ty, Type::Lazy(_));
+        if let Some(lookup) = self.list.names_lookup().filter(|_| lazy && !search.quick) {
+            if values.outcome(&lookup).is_none() {
+                return Read::Needs { lookup, must: false };
+            }
+        }
+        let Some(elements) = self.list.elements(view) else {
+            return Read::Value(Value::Absent);
+        };
+        let matches = |element: &Value| match element {
+            Value::Record(record) => events::equal(record.at(&[search.field.as_str()]).ready(), &wanted) == Some(true),
+            _ => false,
+        };
+        match elements.into_iter().find(matches) {
+            Some(found) => found.read(&search.path, &outcome),
+            None => Read::Value(Value::Absent),
+        }
+    }
+
+    /// The type of the value this stands for in a handler for `event`
+    /// with these variables.
+    fn ty(&self, event: &EventDef, scope: Scope) -> Result<Type, String> {
+        let element = self.list.element().unwrap_or(Type::Any);
+        match &self.of {
+            Of::Ready => Ok(Type::Bool),
+            Of::List => Err(ListRoot::no_value(&self.list)),
+            Of::Count(path) => {
+                let path: Vec<PathStep> = std::iter::once(PathStep::Count).chain(path.iter().cloned()).collect();
+                events::resolve_after(&self.side().to_string(), element_list(element), &path)
+            }
+            Of::Find(search) => {
+                let fields = element.fields();
+                let Some(field) = fields.iter().find(|field| field.name == search.field) else {
+                    let mut names: Vec<String> = fields.iter().map(|field| format!("`{}`", field.name)).collect();
+                    let last = names.pop().unwrap_or_default();
+                    let names = if names.is_empty() {
+                        last
+                    } else {
+                        format!("{} and {last}", names.join(", "))
+                    };
+                    return Err(format!("{} has no field `{}`, only {names}", a_type(element), search.field,));
+                };
+                let of = field.ty.read_as();
+                match &search.value {
+                    Arg::Written(word) => {
+                        events::read(of, word)
+                            .map_err(|reason| format!("`{word}` is no value of the field `{}`, {}: {reason}", field.name, a_type(of)))?;
+                    }
+                    Arg::Value(word) => {
+                        let ty = word.ty(event, scope)?;
+                        if !ty.fits(of) {
+                            return Err(format!(
+                                "`{word}` is {}, and the field `{}` of {} is {}",
+                                a_type(ty),
+                                field.name,
+                                a_type(element),
+                                a_type(of)
+                            ));
+                        }
+                    }
+                }
+                events::resolve(element, &search.path)
+            }
+        }
+    }
+
+    /// The right of `in` or the left of `is empty` this is: the list and
+    /// its method.
+    fn side(&self) -> ListSide {
+        ListSide {
+            list: self.list.clone(),
+            method: self.method,
+        }
+    }
+}
+
+impl fmt::Display for ListRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.side())?;
+        match &self.of {
+            Of::List => Ok(()),
+            Of::Ready => f.write_str(".ready()"),
+            Of::Count(path) => {
+                f.write_str(".count()")?;
+                path.iter().try_for_each(|step| write!(f, ".{step}"))
+            }
+            Of::Find(search) => search.write(f),
+        }
+    }
 }
 
 /// The error for an argument that starts with `$` and is no value.
@@ -146,48 +403,132 @@ struct Written {
     make: fn(&str) -> Result<PathStep, String>,
 }
 
+/// What a method takes as one argument between its brackets.
+enum Kind {
+    /// A word written out, of the sort `Written` says.
+    Written(Written),
+    /// The name of a field of the elements of a list, written out.
+    Field,
+    /// A word written out, or a `$` value.
+    Value,
+}
+
 /// A row of the table of methods: a method's name, as written before its
-/// brackets, and what it takes between them, nothing or one word written
-/// out. Every method may be written without braces; a call with blanks
-/// between its brackets needs them.
+/// brackets, and what it takes between them, one kind for each argument.
+/// A method that takes one word or none may be written without braces,
+/// though a call with blanks between its brackets needs them; a call with
+/// more than one argument is written in braces.
 struct Method {
     name: &'static str,
-    takes: Option<Written>,
+    takes: &'static [Kind],
 }
 
 /// The methods a value's path may name.
-const METHOD_TABLE: [Method; 7] = [
-    Method {
-        name: "quick",
-        takes: None,
-    },
-    Method { name: "get", takes: None },
-    Method { name: "must", takes: None },
-    Method {
-        name: "ready",
-        takes: None,
-    },
-    Method {
-        name: "lower",
-        takes: None,
-    },
-    Method {
-        name: "count",
-        takes: None,
-    },
+const METHOD_TABLE: [Method; 9] = [
+    Method { name: "quick", takes: &[] },
+    Method { name: "get", takes: &[] },
+    Method { name: "must", takes: &[] },
+    Method { name: "ready", takes: &[] },
+    Method { name: "lower", takes: &[] },
+    Method { name: "count", takes: &[] },
     Method {
         name: "zone",
-        takes: Some(Written {
+        takes: &[Kind::Written(Written {
             what: "zone",
             example: "zone(UTC)",
             forms: zones::ZONE_FORMS,
             make: |zone| Zone::read(zone).map(|_| PathStep::Zone(zone.to_string())),
-        }),
+        })],
+    },
+    Method {
+        name: "find",
+        takes: &[Kind::Field, Kind::Value],
+    },
+    Method {
+        name: "find_quick",
+        takes: &[Kind::Field, Kind::Value],
     },
 ];
 
+/// Whether a step as it is written is a search: `find(...)` or
+/// `find_quick(...)`.
+fn is_search(step: &str) -> bool {
+    step.starts_with("find(") || step.starts_with("find_quick(")
+}
+
+/// What a call of a method of the table comes to: a step of a path, or a
+/// search with its field and its value.
+enum Call {
+    Step(PathStep),
+    Search { quick: bool, field: String, value: Arg },
+}
+
+/// A search of a list: `find(FIELD, VALUE)`, or with `quick`
+/// `find_quick(FIELD, VALUE)`, and the steps after it, read off the
+/// element found.
+#[derive(Debug, Clone, PartialEq)]
+struct Search {
+    quick: bool,
+    field: String,
+    value: Arg,
+    path: Vec<PathStep>,
+}
+
+impl Search {
+    /// `find` or `find_quick`.
+    fn name(&self) -> &'static str {
+        match self.quick {
+            true => "find_quick",
+            false => "find",
+        }
+    }
+
+    /// The search written without braces, from its `.` on: the field
+    /// bare, a value written out between double quotes, a `$` value as it
+    /// is written bare, and the steps after it.
+    fn write(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, ".{}({}, ", self.name(), self.field)?;
+        match &self.value {
+            Arg::Written(word) => write!(f, "\"{}\")", word.replace('\\', "\\\\").replace('"', "\\\""))?,
+            Arg::Value(word) => {
+                word.write_bare(f)?;
+                f.write_str(")")?;
+            }
+        }
+        self.path.iter().try_for_each(|step| write!(f, ".{step}"))
+    }
+
+    /// Whether its value reads the variable `name` of `home`.
+    fn reads(&self, home: Home, name: &str) -> bool {
+        matches!(&self.value, Arg::Value(word) if word.reads(home, name))
+    }
+}
+
+/// The steps of a path as they are written, read: those before the first
+/// search, and the search with the steps after it. Another search after
+/// an element is refused.
+fn read_path(shown: &str, steps: &[&str], braced: bool) -> Result<(Vec<PathStep>, Option<Box<Search>>), String> {
+    let mut path = Vec::new();
+    for (at, step) in steps.iter().enumerate() {
+        match read_call(shown, step, braced)? {
+            Call::Step(step) => path.push(step),
+            Call::Search { quick, field, value } => {
+                let after: Result<Vec<PathStep>, String> = steps[at + 1..].iter().map(|step| read_step(shown, step, braced)).collect();
+                let search = Search {
+                    quick,
+                    field,
+                    value,
+                    path: after?,
+                };
+                return Ok((path, Some(Box::new(search))));
+            }
+        }
+    }
+    Ok((path, None))
+}
+
 /// An argument between the brackets of a method, as it is written.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum Arg {
     /// A value: it starts with `$`.
     Value(Word),
@@ -196,22 +537,49 @@ enum Arg {
 }
 
 impl Method {
-    /// The step of a call of this method with `args`, in the value
+    /// What a call of this method with `args` comes to, in the value
     /// `shown`; the error where the method takes other arguments.
-    fn call(&self, shown: &str, args: Vec<Arg>) -> Result<PathStep, String> {
+    fn call(&self, shown: &str, mut args: Vec<Arg>) -> Result<Call, String> {
         let name = self.name;
-        let Some(written) = &self.takes else {
-            return match args.is_empty() {
-                true => Ok(PathStep::method(name).expect("a method of the table")),
-                false => Err(format!("`{shown}`: `{name}()` takes no argument")),
-            };
+        let written = match self.takes {
+            [] => {
+                return match args.is_empty() {
+                    true => Ok(Call::Step(PathStep::method(name).expect("a method of the table"))),
+                    false => Err(format!("`{shown}`: `{name}()` takes no argument")),
+                }
+            }
+            [Kind::Written(written)] => written,
+            _ => {
+                let example = "find(name, \"Jane Doe\")";
+                if args.len() != 2 {
+                    return Err(format!(
+                        "`{shown}`: `{name}()` takes a field and a value between its brackets, as `{example}`, and is \
+                         given {}",
+                        args.len()
+                    ));
+                }
+                let value = args.pop().expect("two arguments");
+                return match args.pop().expect("two arguments") {
+                    Arg::Written(field) => Ok(Call::Search {
+                        quick: name == "find_quick",
+                        field,
+                        value,
+                    }),
+                    Arg::Value(word) => Err(format!(
+                        "`{shown}`: the field of `{name}()` is written out, the name of a field of the elements, as \
+                         `{example}`, and `{word}` is a value"
+                    )),
+                };
+            }
         };
         let Written { what, example, forms, .. } = written;
         match args.as_slice() {
             [] => Err(format!(
                 "`{shown}`: `{name}()` takes a {what} between its brackets, as `{example}`; {forms}"
             )),
-            [Arg::Written(word)] => (written.make)(word).map_err(|reason| format!("`{shown}`: {reason}")),
+            [Arg::Written(word)] => (written.make)(word)
+                .map(Call::Step)
+                .map_err(|reason| format!("`{shown}`: {reason}")),
             [Arg::Value(value)] => Err(format!(
                 "`{shown}`: a {what} is written out between the brackets of `{name}()`, and `{value}` is a value; {forms}"
             )),
@@ -311,14 +679,27 @@ fn is_cast(step: &str) -> bool {
 }
 
 /// Reads a step of the value `shown`: a field, a method of the table
-/// with what it takes between its brackets, or `into<T>()`.
+/// with what it takes between its brackets, or `into<T>()`. A search is
+/// no step: it is read where a list may be searched (`read_path`), and
+/// an element found is no list.
 fn read_step(shown: &str, step: &str, braced: bool) -> Result<PathStep, String> {
+    match read_call(shown, step, braced)? {
+        Call::Step(step) => Ok(step),
+        Call::Search { quick, .. } => Err(format!(
+            "`{shown}`: `{}()` gives an element, which is no list, and a list is searched once",
+            if quick { "find_quick" } else { "find" }
+        )),
+    }
+}
+
+/// Reads a step of the value `shown`, or a search.
+fn read_call(shown: &str, step: &str, braced: bool) -> Result<Call, String> {
     if is_cast(step) {
-        return read_cast(shown, step);
+        return read_cast(shown, step).map(Call::Step);
     }
     let Some(open) = step.find('(') else {
         return match named(step) {
-            true => Ok(PathStep::field(step)),
+            true => Ok(Call::Step(PathStep::field(step))),
             false => Err(no_value(shown)),
         };
     };
@@ -338,6 +719,13 @@ fn read_step(shown: &str, step: &str, braced: bool) -> Result<PathStep, String> 
             events::METHOD_NAMES
         ));
     };
+    if method.takes.len() > 1 && !braced {
+        return Err(format!(
+            "`{shown}`: a call with arguments is written in braces, as `${{groups.find(name, \"Builders\")}}`: \
+             `{name}()` takes {}",
+            method.takes.len()
+        ));
+    }
     method.call(shown, read_args(shown, inner, braced)?)
 }
 
@@ -383,17 +771,11 @@ impl Word {
     /// Reads `text`, a value written without braces or one taken out of
     /// them, as `shown` is written.
     fn read_as(shown: &str, text: &str, braced: bool) -> Result<Word, String> {
-        // A list the bot keeps, alone or with a method or a field after
-        // it, but for `ready()`: a list is no value, and no command takes
-        // one.
-        match Listed::split(text) {
-            Some(Ok((kept, Some("ready()")))) => return Ok(Word::Ready(kept)),
-            Some(Ok((kept, _))) => {
-                return Err(format!(
-                    "`{kept}` is a list the bot keeps and no value: it stands on the right of `in` and `not in` and on \
-                     the left of `is empty` and `is not empty` only, and `{kept}.ready()` is a `bool`"
-                ))
-            }
+        // A list the bot keeps, with what is read of it: the list itself
+        // is no value, and no command takes one.
+        match ListRoot::read(shown, text, braced, false) {
+            Some(Ok(ListRoot { list, of: Of::List, .. })) => return Err(ListRoot::no_value(&list)),
+            Some(Ok(kept)) => return Ok(Word::Kept(kept)),
             Some(Err(reason)) => return Err(reason),
             None => {}
         }
@@ -411,22 +793,27 @@ impl Word {
     /// variable, and the path after it: `None` for a text that starts
     /// with none of them.
     fn rooted(shown: &str, text: &str, braced: bool) -> Option<Result<Word, String>> {
-        let path = |rest: &str| -> Option<Result<Vec<PathStep>, String>> {
-            match rest {
-                "" => Some(Ok(Vec::new())),
-                rest => Some(
-                    path_steps(rest.strip_prefix('.')?)
-                        .into_iter()
-                        .map(|step| read_step(shown, step, braced))
-                        .collect(),
-                ),
-            }
+        // A search after the root's path is written, and `enable`
+        // refuses it with the type of what it follows.
+        let found = |word: Word, search: Option<Box<Search>>| match search {
+            Some(search) => Word::Find {
+                base: Box::new(word),
+                search,
+            },
+            None => word,
+        };
+        let path = |rest: &str, make: fn(Vec<PathStep>) -> Word| -> Option<Result<Word, String>> {
+            let steps = match rest {
+                "" => Vec::new(),
+                rest => path_steps(rest.strip_prefix('.')?),
+            };
+            Some(read_path(shown, &steps, braced).map(|(path, search)| found(make(path), search)))
         };
         if let Some(rest) = text.strip_prefix("$ev") {
-            return path(rest).map(|path| path.map(Word::Ev));
+            return path(rest, Word::Ev);
         }
         if let Some(rest) = text.strip_prefix("$me") {
-            return path(rest).map(|path| path.map(Word::Me));
+            return path(rest, Word::Me);
         }
         let (home, rest) = VAR_HOMES
             .into_iter()
@@ -438,8 +825,9 @@ impl Word {
         }
         // Nothing but `lower()`, `count()` and `into<T>()` follows the
         // name, and nothing follows the first two but `into<T>()`; what
-        // follows a cast is said by its type.
-        let method = |step: &str| step == events::LOWER || step == events::COUNT || is_cast(step);
+        // follows a cast is said by its type. A search is written, and
+        // `enable` refuses it.
+        let method = |step: &str| step == events::LOWER || step == events::COUNT || is_cast(step) || is_search(step);
         if after.first().is_some_and(|first| !method(first)) {
             return Some(Err(format!(
                 "`{shown}`: nothing follows a parameter or a global but `{}`, `{}` and `into<T>()`",
@@ -460,11 +848,14 @@ impl Word {
                 )));
             }
         }
-        let path: Result<Vec<PathStep>, String> = after.iter().map(|step| read_step(shown, step, braced)).collect();
-        Some(path.map(|path| Word::Var {
-            home,
-            name: name.to_string(),
-            path,
+        let read = read_path(shown, after, braced);
+        Some(read.map(|(path, search)| {
+            let var = Word::Var {
+                home,
+                name: name.to_string(),
+                path,
+            };
+            found(var, search)
         }))
     }
 
@@ -473,7 +864,9 @@ impl Word {
     fn lowered(&self) -> bool {
         match self {
             Word::Ev(path) | Word::Me(path) | Word::Var { path, .. } => path.last() == Some(&PathStep::Lower),
-            Word::Literal(_) | Word::Ready(_) => false,
+            Word::Kept(ListRoot { of: Of::Count(path), .. }) => path.last() == Some(&PathStep::Lower),
+            Word::Kept(ListRoot { of: Of::Find(search), .. }) | Word::Find { search, .. } => search.path.last() == Some(&PathStep::Lower),
+            Word::Literal(_) | Word::Kept(_) => false,
         }
     }
 
@@ -497,7 +890,22 @@ impl Word {
                 .and_then(|var| events::resolve_after(name, var.ty(), path))
                 .map_err(|reason| format!("`{self}`: {reason}")),
             Word::Me(path) => events::own(path).map_err(|reason| format!("`{self}`: {reason}")),
-            Word::Ready(_) => Ok(Type::Bool),
+            Word::Kept(kept) => kept.ty(event, scope).map_err(|reason| format!("`{self}`: {reason}")),
+            Word::Find { base, search } => {
+                let ty = base.ty(event, scope)?;
+                let name = search.name();
+                Err(match **base {
+                    Word::Var { .. } => format!(
+                        "`{self}`: `{base}` is {}: `{name}()` is for a list the bot keeps, and `in` for a variable",
+                        a_type(ty)
+                    ),
+                    _ => format!(
+                        "`{self}`: `{base}` is {}, and `{name}()` is for a list of records, as the lists the bot keeps \
+                         are",
+                        a_type(ty)
+                    ),
+                })
+            }
             Word::Literal(_) => Err(format!("`{self}` is a word and has no type")),
         }
     }
@@ -514,7 +922,7 @@ impl Word {
     /// Reads the value this stands for in an event: a value, a lookup
     /// that has to be made first, or a `must()` that cannot give its
     /// value.
-    fn value_in(&self, values: &Values, scope: Scope) -> Read {
+    fn value_in(&self, values: &Values, view: &dyn View, scope: Scope) -> Read {
         let outcome = |lookup: &Lookup| values.outcome(lookup);
         match self {
             Word::Ev(path) => Value::Record(values.record.clone()).read(path, &outcome),
@@ -531,15 +939,17 @@ impl Word {
                 value.read(path, &outcome)
             }
             Word::Literal(text) => Read::Value(Value::Text(text.clone())),
-            Word::Ready(list) => Read::Value(Value::Bool(values.ready(list))),
+            Word::Kept(kept) => kept.value_in(values, view, scope),
+            // `enable` refuses it.
+            Word::Find { .. } => Read::Value(Value::Absent),
         }
     }
 
     /// The value this stands for at a firing, once the lookups it needs
     /// have been made: where `must()` cannot give its value it is absent,
     /// and the firing is given up as for any absent value.
-    fn get(&self, values: &Values, scope: Scope) -> Value {
-        match self.value_in(values, scope) {
+    fn get(&self, values: &Values, view: &dyn View, scope: Scope) -> Value {
+        match self.value_in(values, view, scope) {
             Read::Value(value) => value,
             Read::Needs { .. } | Read::Must => Value::Absent,
         }
@@ -547,7 +957,36 @@ impl Word {
 
     /// Whether this is the variable `name` of `home`.
     fn reads(&self, home: Home, name: &str) -> bool {
-        matches!(self, Word::Var { home: at, name: named, .. } if *at == home && named == name)
+        match self {
+            Word::Var { home: at, name: named, .. } => *at == home && named == name,
+            Word::Kept(ListRoot { of: Of::Find(search), .. }) => search.reads(home, name),
+            Word::Find { base, search } => base.reads(home, name) || search.reads(home, name),
+            _ => false,
+        }
+    }
+
+    /// Whether it has a search, which `show` writes in braces.
+    fn searches(&self) -> bool {
+        matches!(self, Word::Kept(ListRoot { of: Of::Find(_), .. }) | Word::Find { .. })
+    }
+
+    /// The value as it is written without braces.
+    fn write_bare(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let rooted = |f: &mut fmt::Formatter<'_>, root: &str, path: &[PathStep]| {
+            f.write_str(root)?;
+            path.iter().try_for_each(|step| write!(f, ".{step}"))
+        };
+        match self {
+            Word::Literal(text) => f.write_str(&quote(text)),
+            Word::Ev(path) => rooted(f, "$ev", path),
+            Word::Var { home, name, path } => rooted(f, &format!("{}.{name}", home.root()), path),
+            Word::Me(path) => rooted(f, "$me", path),
+            Word::Kept(kept) => write!(f, "{kept}"),
+            Word::Find { base, search } => {
+                base.write_bare(f)?;
+                search.write(f)
+            }
+        }
     }
 }
 
@@ -627,19 +1066,24 @@ impl<T> Got<T> {
     }
 }
 
+/// A word as it writes itself bare.
+struct Bare<'a>(&'a Word);
+
+impl fmt::Display for Bare<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.write_bare(f)
+    }
+}
+
+/// A value is written as it reads again: bare, and in braces where it has
+/// a call that needs them.
 impl fmt::Display for Word {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let rooted = |f: &mut fmt::Formatter<'_>, root: &str, path: &[PathStep]| {
-            f.write_str(root)?;
-            path.iter().try_for_each(|step| write!(f, ".{step}"))
-        };
-        match self {
-            Word::Literal(text) => f.write_str(&quote(text)),
-            Word::Ev(path) => rooted(f, "$ev", path),
-            Word::Var { home, name, path } => rooted(f, &format!("{}.{name}", home.root()), path),
-            Word::Me(path) => rooted(f, "$me", path),
-            Word::Ready(list) => write!(f, "{list}.ready()"),
+        if !self.searches() {
+            return self.write_bare(f);
         }
+        let bare = Bare(self).to_string();
+        write!(f, "${{{}}}", bare.strip_prefix('$').unwrap_or(&bare))
     }
 }
 
@@ -799,6 +1243,29 @@ impl ListMethod {
     }
 }
 
+/// Where a list stands for an event before it is read (`Listed::state`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ListState {
+    /// It is to be read.
+    Read,
+    /// It is not to be had for the event: what reads it is not decided,
+    /// and `must()` turns the event away.
+    GivenUp,
+    /// `quick()` reads it as it is, and the bot does not know it.
+    NotWaited,
+    /// It is to be looked up first.
+    Needs(Lookup),
+}
+
+/// A list of values of the type `element`.
+fn element_list(element: Type) -> Type {
+    match element {
+        Type::Avatar => Type::List(&Type::Avatar),
+        Type::Group => Type::List(&Type::Group),
+        _ => Type::List(&Type::Any),
+    }
+}
+
 /// The right side of a membership test as it was written: the list, and
 /// the method after a list the bot keeps.
 #[derive(Debug, Clone, PartialEq)]
@@ -854,6 +1321,77 @@ impl Listed {
         nearby.then(|| Err(format!("`{text}`: {NEARBY_FIELDS}")))
     }
 
+    /// The type of the elements of a list the bot keeps.
+    fn element(&self) -> Option<Type> {
+        match self {
+            Listed::Friends | Listed::Nearby => Some(Type::Avatar),
+            Listed::Groups => Some(Type::Group),
+            Listed::Var { .. } => None,
+        }
+    }
+
+    /// The lookup of the names of every element of a list the bot keeps,
+    /// for a list of avatars.
+    fn names_lookup(&self) -> Option<Lookup> {
+        match self {
+            Listed::Friends => Some(Lookup::FriendNames),
+            Listed::Nearby => Some(Lookup::NearbyNames),
+            Listed::Groups | Listed::Var { .. } => None,
+        }
+    }
+
+    /// The elements of a list the bot keeps as values, in the order the
+    /// bot gives them, with what it knows of each now; `None` where it
+    /// does not know the list.
+    fn elements(&self, view: &dyn View) -> Option<Vec<Value>> {
+        match self {
+            Listed::Friends => view.friends().map(|avatars| avatars.iter().map(events::Avatar::value).collect()),
+            Listed::Groups => view.groups().map(|groups| groups.iter().map(events::Group::value).collect()),
+            Listed::Nearby => view
+                .nearby_avatars()
+                .map(|avatars| avatars.iter().map(events::Avatar::value).collect()),
+            Listed::Var { .. } => None,
+        }
+    }
+
+    /// How many elements a list the bot keeps holds, as the bot knows it
+    /// now; `None` where it does not know the list.
+    fn count(&self, view: &dyn View) -> Option<usize> {
+        match self {
+            Listed::Friends => view.friend_count(),
+            Listed::Groups => view.group_count(),
+            Listed::Nearby => view.nearby_count(),
+            Listed::Var { .. } => None,
+        }
+    }
+
+    /// Where a list the bot keeps stands for an event before it is read,
+    /// with `method` after it. In this order: a lookup of the list that
+    /// failed for the event is not made again; a list the bot knows is
+    /// read, whatever the method; `quick()` does not wait; and otherwise
+    /// the list is looked up, unless it was for this event and the bot no
+    /// longer knows it since, as when the session ended. A variable is
+    /// read.
+    fn state(&self, method: Option<ListMethod>, values: &Values, view: &dyn View) -> ListState {
+        let Some(lookup) = self.lookup() else {
+            return ListState::Read;
+        };
+        let outcome = values.outcome(&lookup);
+        if let Some(Err(_)) = outcome {
+            return ListState::GivenUp;
+        }
+        if Handlers::kept_known(self, view) {
+            return ListState::Read;
+        }
+        if method == Some(ListMethod::Quick) {
+            return ListState::NotWaited;
+        }
+        match outcome {
+            None => ListState::Needs(lookup),
+            Some(_) => ListState::GivenUp,
+        }
+    }
+
     /// The lookup behind a list the bot keeps.
     fn lookup(&self) -> Option<Lookup> {
         match self {
@@ -875,8 +1413,8 @@ impl Listed {
     }
 
     fn read_bare(text: &str) -> Result<ListSide, String> {
-        let (list, rest) = match Listed::split(text) {
-            Some(split) => split?,
+        match ListRoot::read(text, text, false, true) {
+            Some(kept) => Ok(kept?.side()),
             None => {
                 if VAR_HOMES
                     .iter()
@@ -904,36 +1442,9 @@ impl Listed {
                         list_side()
                     ));
                 }
-                return Err(format!("`{text}` is no list: {}", list_side()));
+                Err(format!("`{text}` is no list: {}", list_side()))
             }
-        };
-        let Some(rest) = rest else {
-            return Ok(ListSide { list, method: None });
-        };
-        if let Some(method) = ListMethod::read(rest) {
-            return Ok(ListSide {
-                list,
-                method: Some(method),
-            });
         }
-        let (step, after) = match rest.split_once('.') {
-            Some((step, after)) => (step, Some(after)),
-            None => (rest, None),
-        };
-        Err(match (step, after) {
-            ("ready()", None) => format!(
-                "`{text}`: `ready()` gives a `bool`, and the right of `in` and `not in` is a list: `{list}` alone, \
-                 or with {LIST_METHODS}"
-            ),
-            (step, Some(_)) if ListMethod::read(step).is_some() || step == "ready()" => {
-                format!("`{text}`: nothing follows the method of a list")
-            }
-            (step, _) if step.ends_with("()") => format!(
-                "`{text}`: `{}` is no method of a list; the methods of a list the bot keeps are {LIST_METHODS}",
-                step.trim_end_matches("()")
-            ),
-            _ => format!("`{text}`: a list the bot keeps has no fields; it takes {LIST_METHODS}"),
-        })
     }
 }
 
@@ -1072,9 +1583,10 @@ impl Test {
             Some(Ok(bare)) => bare,
             _ => left.to_string(),
         };
-        let kept = match Listed::split(&bare) {
-            Some(Ok((_, rest))) => rest != Some("ready()"),
-            _ => false,
+        let kept = match ListRoot::read(&bare, &bare, true, false) {
+            Some(Ok(kept)) => kept.of == Of::List,
+            Some(Err(_)) => Listed::split(&bare).is_some_and(|split| split.is_ok()),
+            None => false,
         };
         let left = match op.kind() == OpKind::Is && right == "empty" && kept {
             true => Left::Kept(Listed::read(left)?),
@@ -2356,7 +2868,7 @@ fn answer_of(answer: &Receiver<Response>) -> Option<Result<(), String>> {
 /// awaited, and settled.
 async fn firing(cx: rt::Cx<ForHandlers>) {
     resolve(&cx, None).await;
-    if !cx.with(|lent| lent.handlers.start(lent.index, lent.now)).await {
+    if !cx.with(|lent| lent.handlers.start(lent.index, lent.view, lent.now)).await {
         return;
     }
     let mut at = 0;
@@ -2423,7 +2935,7 @@ async fn looked_up(cx: &rt::Cx<ForHandlers>, lookup: Lookup) -> Outcome {
 /// of its `at`-th command, one after the other, until each can be read.
 async fn resolve(cx: &rt::Cx<ForHandlers>, at: Option<usize>) {
     loop {
-        let Some(need) = cx.with(move |lent| lent.handlers.firing_needs(lent.index, at)).await else {
+        let Some(need) = cx.with(move |lent| lent.handlers.firing_needs(lent.index, lent.view, at)).await else {
             return;
         };
         cx.with(|lent| lent.handlers.firing_waits(lent.index, true)).await;
@@ -4332,6 +4844,7 @@ impl Handlers {
                 let waited = match lookup {
                     Lookup::Names(_) | Lookup::Experience(_) | Lookup::Owner(_) => true,
                     Lookup::Group(_) | Lookup::Friends | Lookup::Groups | Lookup::Nearby => false,
+                    Lookup::FriendNames | Lookup::NearbyNames => false,
                 };
                 if waited {
                     let why = "the request waited for it and it did not come".to_string();
@@ -4575,8 +5088,8 @@ impl Handlers {
     }
 
     /// Reads a word for a test: its value, or what it needs first.
-    fn test_word(word: &Word, values: &Values, scope: Scope) -> Got<Value> {
-        match word.value_in(values, scope) {
+    fn test_word(word: &Word, values: &Values, view: &dyn View, scope: Scope) -> Got<Value> {
+        match word.value_in(values, view, scope) {
             Read::Value(value) => Got::Is(value),
             Read::Needs { lookup, must } => Got::Needs(Need {
                 lookup,
@@ -4665,14 +5178,14 @@ impl Handlers {
             Left::Kept(side) => return Handlers::kept_empty(side, check.op == FilterOp::Is, values, view),
             Left::Value(word) => word,
         };
-        let left = match Handlers::test_word(word, values, self.scope_of(handler)) {
+        let left = match Handlers::test_word(word, values, view, self.scope_of(handler)) {
             Got::Is(value) => value,
             Got::Needs(need) => return Got::Needs(need),
             Got::Must(word) => return Got::Must(word),
         };
         let right = match &check.right {
             Against::Written(value) => value.clone(),
-            Against::Value(word) => match Handlers::test_word(word, values, self.scope_of(handler)) {
+            Against::Value(word) => match Handlers::test_word(word, values, view, self.scope_of(handler)) {
                 Got::Is(value) => value,
                 Got::Needs(need) => return Got::Needs(need),
                 Got::Must(word) => return Got::Must(word),
@@ -4767,30 +5280,17 @@ impl Handlers {
     /// `must()` turns the event away. A membership test and an empty test
     /// share it.
     fn kept_list(side: &ListSide, values: &Values, view: &dyn View) -> Option<Got<Option<bool>>> {
-        let lookup = side.list.lookup()?;
         let must = side.method == Some(ListMethod::Must);
-        let undecided = || match must {
-            true => Got::Must(side.to_string()),
-            false => Got::Is(None),
-        };
-        let outcome = values.outcome(&lookup);
-        if let Some(Err(_)) = outcome {
-            return Some(undecided());
-        }
-        if Handlers::kept_known(&side.list, view) {
-            return None;
-        }
-        if side.method == Some(ListMethod::Quick) {
-            return Some(Got::Is(None));
-        }
-        Some(match outcome {
-            None => Got::Needs(Need {
+        match side.list.state(side.method, values, view) {
+            ListState::Read => None,
+            ListState::GivenUp if must => Some(Got::Must(side.to_string())),
+            ListState::GivenUp | ListState::NotWaited => Some(Got::Is(None)),
+            ListState::Needs(lookup) => Some(Got::Needs(Need {
                 lookup,
                 word: side.to_string(),
                 must,
-            }),
-            Some(_) => undecided(),
-        })
+            })),
+        }
     }
 
     /// Whether a list the bot keeps holds nothing, or with `affirm` false
@@ -4800,13 +5300,8 @@ impl Handlers {
         if let Some(got) = Handlers::kept_list(side, values, view) {
             return got;
         }
-        let count = match side.list {
-            Listed::Friends => view.friend_count(),
-            Listed::Groups => view.group_count(),
-            Listed::Nearby => view.nearby_count(),
-            // `Test::read` reads no variable as a list kept on the left.
-            Listed::Var { .. } => None,
-        };
+        // `Test::read` reads no variable as a list kept on the left.
+        let count = side.list.count(view);
         Got::Is(count.map(|count| (count == 0) == affirm))
     }
 
@@ -5064,7 +5559,7 @@ impl Handlers {
 
     /// The pause key of the firing at `index` can be read: the pause,
     /// then the rate limit, and then the action starts. Whether it does.
-    fn start(&mut self, index: usize, now: Instant) -> bool {
+    fn start(&mut self, index: usize, view: &dyn View, now: Instant) -> bool {
         let handler = &self.list[index];
         let Some(firing) = handler.firing.as_ref() else {
             return false;
@@ -5072,7 +5567,7 @@ impl Handlers {
         let scope = self.scope_of(handler);
         let mut keys = Vec::new();
         for word in &handler.key {
-            match events::key(&word.get(&firing.event.values, scope)) {
+            match events::key(&word.get(&firing.event.values, view, scope)) {
                 Some(key) => keys.push(key),
                 None => {
                     let line = format!("handler {}: gave up on {}: `{word}` is absent", handler.name, firing.event.name);
@@ -5122,7 +5617,7 @@ impl Handlers {
     /// needs, or the words of its `at`-th command; none where every one
     /// can be read, or where a `must()` cannot give its value, which
     /// gives the firing up.
-    fn firing_needs(&self, index: usize, at: Option<usize>) -> Option<Need> {
+    fn firing_needs(&self, index: usize, view: &dyn View, at: Option<usize>) -> Option<Need> {
         let handler = &self.list[index];
         let firing = handler.firing.as_ref()?;
         let words: Vec<&Word> = match at {
@@ -5130,7 +5625,7 @@ impl Handlers {
             Some(at) => handler.action.get(at)?.command.words(),
         };
         for word in words {
-            match word.value_in(&firing.event.values, self.scope_of(handler)) {
+            match word.value_in(&firing.event.values, view, self.scope_of(handler)) {
                 Read::Needs { lookup, must } => {
                     return Some(Need {
                         lookup,
@@ -5302,7 +5797,7 @@ impl Handlers {
                     Word::Literal(word) => (word.clone(), word.clone()),
                     // An avatar a variable keeps by name goes as the name
                     // was written, as one written out does.
-                    word => match word.get(&values, scope) {
+                    word => match word.get(&values, view, scope) {
                         Value::Name(key) => {
                             let written = scope.written(word, &key);
                             (written.clone(), written)
@@ -5316,7 +5811,7 @@ impl Handlers {
                 };
                 let mut parts = Vec::new();
                 for word in text {
-                    match word.get(&values, self.scope_of(handler)) {
+                    match word.get(&values, view, self.scope_of(handler)) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -5356,7 +5851,7 @@ impl Handlers {
                 // is: nothing of it is read for a channel.
                 let mut parts = Vec::new();
                 for word in text {
-                    match word.get(&values, self.scope_of(handler)) {
+                    match word.get(&values, view, self.scope_of(handler)) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -5395,7 +5890,7 @@ impl Handlers {
                 // names its group by the UUID.
                 let (group, shown) = match group {
                     Word::Literal(word) => (word.clone(), quote(word)),
-                    word => match word.get(&values, self.scope_of(handler)) {
+                    word => match word.get(&values, view, self.scope_of(handler)) {
                         value @ Value::Record(_) => match events::key(&value) {
                             Some(Key::Uuid(uuid)) => (uuid.to_string(), value.show()),
                             _ => return self.give_up(index, &absent(word)),
@@ -5407,7 +5902,7 @@ impl Handlers {
                 // nothing else: none of it is read for a group.
                 let mut parts = Vec::new();
                 for word in text {
-                    match word.get(&values, self.scope_of(handler)) {
+                    match word.get(&values, view, self.scope_of(handler)) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -5433,7 +5928,7 @@ impl Handlers {
                 )
             }
             Command::PauseStart { handler: target, keys } => {
-                let values: Vec<Value> = keys.iter().map(|word| word.get(&values, self.scope_of(handler))).collect();
+                let values: Vec<Value> = keys.iter().map(|word| word.get(&values, view, self.scope_of(handler))).collect();
                 if let Some(place) = values.iter().position(Value::is_absent) {
                     return self.give_up(index, &absent(&keys[place]));
                 }
@@ -5456,7 +5951,7 @@ impl Handlers {
                     let value = match word {
                         Word::Literal(text) => Given::Written(text.clone()),
                         word => {
-                            let value = word.get(&values, scope);
+                            let value = word.get(&values, view, scope);
                             if value.is_absent() {
                                 return self.give_up(index, &absent(word));
                             }
@@ -5529,7 +6024,7 @@ impl Handlers {
                         Ok(amount) => amount,
                         Err(_) => return self.give_up(index, &absent(amount)),
                     },
-                    word => match word.get(&values, self.scope_of(handler)) {
+                    word => match word.get(&values, view, self.scope_of(handler)) {
                         Value::Amount(amount) => amount,
                         _ => return self.give_up(index, &absent(word)),
                     },
@@ -5537,7 +6032,7 @@ impl Handlers {
                 // An avatar written out goes as it is, a name or a UUID,
                 // and a value as its UUID; an object by its UUID always.
                 let scope = self.scope_of(handler);
-                let uuid_of = |word: &Word| match word.get(&values, scope) {
+                let uuid_of = |word: &Word| match word.get(&values, view, scope) {
                     value @ Value::Record(_) => match value.at(&["uuid".to_string()]) {
                         Value::Uuid(uuid) => Some((uuid, value.show())),
                         _ => None,
@@ -5547,8 +6042,8 @@ impl Handlers {
                 let (payee, shown) = match to {
                     PayWord::Avatar(Word::Literal(avatar)) => (PayTo::Avatar(avatar.clone()), format!("avatar {}", quote(avatar))),
                     // An avatar a variable keeps by name, as one written out.
-                    PayWord::Avatar(word) if matches!(word.get(&values, scope), Value::Name(_)) => {
-                        let Value::Name(key) = word.get(&values, scope) else {
+                    PayWord::Avatar(word) if matches!(word.get(&values, view, scope), Value::Name(_)) => {
+                        let Value::Name(key) = word.get(&values, view, scope) else {
                             unreachable!("matched above")
                         };
                         let written = scope.written(word, &key);
@@ -5564,14 +6059,14 @@ impl Handlers {
                     },
                     PayWord::Object(word) => match uuid_of(word) {
                         Some((uuid, shown)) => (PayTo::Object(uuid), format!("object {shown}")),
-                        None if word.get(&values, self.scope_of(handler)).is_absent() => return self.give_up(index, &absent(word)),
+                        None if word.get(&values, view, self.scope_of(handler)).is_absent() => return self.give_up(index, &absent(word)),
                         None => return self.give_up(index, &format!("`{word}` does not say which object it is: it has no UUID")),
                     },
                 };
                 // The words joined into one line, as `pay -d` joins them.
                 let mut parts = Vec::new();
                 for word in description.iter().flat_map(|(_, text)| text) {
-                    match word.get(&values, self.scope_of(handler)) {
+                    match word.get(&values, view, self.scope_of(handler)) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -5606,7 +6101,7 @@ impl Handlers {
             }
             Command::DialogAnswer { dialog, .. } | Command::DialogIgnore(dialog) => {
                 // The dialog by its number in digits, which names no other.
-                let number = match dialog.get(&values, self.scope_of(handler)) {
+                let number = match dialog.get(&values, view, self.scope_of(handler)) {
                     Value::Record(record) if record.ty == Type::Dialog => match record.at(&["number".to_string()]) {
                         Value::Int(number) => number,
                         _ => return self.give_up(index, &absent(dialog)),
@@ -5618,7 +6113,7 @@ impl Handlers {
                     Command::DialogAnswer { label, index: place, .. } => {
                         let label = match label {
                             Word::Literal(text) => text.clone(),
-                            word => match word.get(&values, self.scope_of(handler)) {
+                            word => match word.get(&values, view, self.scope_of(handler)) {
                                 Value::Text(text) => text,
                                 _ => return self.give_up(index, &absent(word)),
                             },
@@ -5626,7 +6121,7 @@ impl Handlers {
                         let place = match place {
                             None => None,
                             Some(Word::Literal(digits)) => Some(digits.clone()),
-                            Some(word) => match word.get(&values, self.scope_of(handler)) {
+                            Some(word) => match word.get(&values, view, self.scope_of(handler)) {
                                 Value::Int(place) => Some(place.to_string()),
                                 _ => return self.give_up(index, &absent(word)),
                             },
@@ -5684,7 +6179,7 @@ impl Handlers {
                 let joined = |region: &[Word]| -> Result<String, String> {
                     let mut parts = Vec::new();
                     for word in region {
-                        match word.get(&values, self.scope_of(handler)) {
+                        match word.get(&values, view, self.scope_of(handler)) {
                             Value::Text(part) => parts.push(part),
                             _ => return Err(absent(word)),
                         }
@@ -5693,7 +6188,7 @@ impl Handlers {
                 };
                 let args = match place {
                     TpPlace::Location(word) => {
-                        let value = word.get(&values, self.scope_of(handler));
+                        let value = word.get(&values, view, self.scope_of(handler));
                         match (xyz(&value), field(&value, "region")) {
                             (Some(mut args), Value::Text(region)) => {
                                 args.push(region);
@@ -5703,7 +6198,7 @@ impl Handlers {
                         }
                     }
                     TpPlace::Position { at, region } => {
-                        let Some(mut args) = xyz(&at.get(&values, self.scope_of(handler))) else {
+                        let Some(mut args) = xyz(&at.get(&values, view, self.scope_of(handler))) else {
                             return self.give_up(index, &absent(at));
                         };
                         let region = match joined(region) {
@@ -5720,7 +6215,7 @@ impl Handlers {
                         for word in [Some(x), Some(y), z].into_iter().flatten() {
                             match word {
                                 Word::Literal(text) => args.push(text.clone()),
-                                value => match number(value.get(&values, self.scope_of(handler))) {
+                                value => match number(value.get(&values, view, self.scope_of(handler))) {
                                     Some(text) => args.push(text),
                                     None => return self.give_up(index, &absent(value)),
                                 },
@@ -5768,7 +6263,7 @@ impl Handlers {
                 // object's UUID.
                 let (uuid, shown) = match object {
                     Word::Literal(text) => (text.clone(), text.clone()),
-                    word => match word.get(&values, self.scope_of(handler)) {
+                    word => match word.get(&values, view, self.scope_of(handler)) {
                         value @ Value::Record(_) => match value.at(&["uuid".to_string()]) {
                             Value::Uuid(uuid) => (uuid.to_string(), value.show()),
                             _ => {
@@ -5810,14 +6305,14 @@ impl Handlers {
                     Ok(length) => Stepped::Sleep(length),
                     Err(_) => self.give_up(index, &absent(length)),
                 },
-                word => match word.get(&values, self.scope_of(handler)) {
+                word => match word.get(&values, view, self.scope_of(handler)) {
                     Value::Duration(length) => Stepped::Sleep(length),
                     _ => self.give_up(index, &absent(word)),
                 },
             },
             command => {
                 let scope = self.scope_of(handler);
-                let (request, described, holds, unseats) = match Handlers::request(command, &values, scope) {
+                let (request, described, holds, unseats) = match Handlers::request(command, &values, view, scope) {
                     Ok(request) => request,
                     Err(why) => return self.give_up(index, &why),
                 };
@@ -5839,13 +6334,18 @@ impl Handlers {
     /// events it holds back while it waits for its answer, and whether it
     /// may take the avatar off its seat. Err says why the firing is given
     /// up: a value it needs is absent, or does not say which it is.
-    fn request(command: &Command, values: &Values, scope: Scope) -> Result<(Request, String, &'static [&'static str], bool), String> {
+    fn request(
+        command: &Command,
+        values: &Values,
+        view: &dyn View,
+        scope: Scope,
+    ) -> Result<(Request, String, &'static [&'static str], bool), String> {
         // A word written out goes as it is, a value by its UUID, and an
         // avatar a variable keeps by name as its name was written.
         let named = |word: &Word, what: &str| -> Result<(String, String), String> {
             match word {
                 Word::Literal(text) => Ok((text.clone(), quote(text))),
-                word => match word.get(values, scope) {
+                word => match word.get(values, view, scope) {
                     Value::Name(key) => {
                         let written = scope.written(word, &key);
                         let shown = quote(&written);
@@ -5864,7 +6364,7 @@ impl Handlers {
         let joined = |words: &[Word]| -> Result<String, String> {
             let mut parts = Vec::new();
             for word in words {
-                match word.get(values, scope) {
+                match word.get(values, view, scope) {
                     Value::Text(part) => parts.push(part),
                     _ => return Err(format!("`{word}` is absent")),
                 }

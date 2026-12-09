@@ -4,6 +4,8 @@
 
 use super::requests::{jane_doe, script, tp, ANIM, ATTACH, CONTROLS};
 use super::*;
+use russel_core::events::{Found, Lookup};
+use russel_core::lookups::too_late;
 
 /// Camera tracking, a fourth kind of permission beside these three.
 const CAMERA: i32 = 0x400;
@@ -302,13 +304,12 @@ fn count_follows_a_variable_that_is_a_list_only() {
     assert!(reason.contains("nothing follows `count()`"), "{reason}");
     let reason = rig.err("greet filter add $globals.seen.count().lower() > 1");
     assert!(reason.contains("nothing follows `count()`"), "{reason}");
-    // Scenario "A list the bot keeps".
+    // Scenario "A list the bot keeps": taken now, see "The count of a
+    // list the bot keeps" below.
     for list in ["$friends", "$groups", "$nearby.avatars"] {
-        let reason = rig.err(&format!("greet filter add {list}.count() > 10"));
-        assert!(
-            reason.contains(&format!("`{list}` is a list the bot keeps and no value")),
-            "{list}: {reason}"
-        );
+        let mut rig = made("im:avatar", &[]);
+        rig.ok(&format!("greet filter add {list}.count() > 10"));
+        assert_eq!(rig.run("greet enable"), Ok("handler greet: enabled".to_string()), "{list}");
     }
     // Changed scenario "A field after a variable" of "A variable as a
     // value", and "A field after it" of "The parameters of the handler
@@ -438,4 +439,247 @@ fn the_words_the_readme_quotes() {
         rig.global_err("tips remove 400"),
         "the global `tips` is an `amount`, which cannot hold 350 - 400: it is still 350"
     );
+}
+
+// ------------------------------------------- after a list the bot keeps
+
+/// Ten avatars other than Jane Doe and John Roe.
+fn others(count: u128) -> Vec<Uuid> {
+    (1..=count).map(|n| Uuid::from_u128(0x5000 + n)).collect()
+}
+
+/// A rig whose bot knows the friends, Jane Doe among them, and not yet
+/// the avatar's groups.
+fn after_login() -> Rig {
+    let mut rig = Rig::new();
+    rig.sight.friends = Some(vec![jane()]);
+    rig
+}
+
+fn groups_listed() -> Option<Vec<Uuid>> {
+    Some(vec![super::requests::builders()])
+}
+
+/// The lines of the log that tell of a lookup that failed or of an event
+/// turned away.
+fn failures(rig: &mut Rig) -> Vec<String> {
+    let failed = |line: &String| line.contains(": lookup of ") || line.contains(": turned away ");
+    rig.log().into_iter().filter(failed).collect()
+}
+
+#[test]
+fn a_crowd() {
+    // Scenario "A crowd" of "The count of a list the bot keeps".
+    let mut rig = Rig::new();
+    rig.set(&[
+        "busy event im:avatar",
+        "busy filter add $nearby.avatars.count() >= 10",
+        "busy action im $ev.sender \"not now\"",
+        "busy enable",
+    ]);
+    rig.sight.nearby = Some(others(10));
+    rig.fire(&johns("hi"));
+    assert_eq!(rig.sent(), [pair("busy", "not now")]);
+    rig.sight.nearby = Some(others(9));
+    rig.fire(&johns("hi"));
+    assert_eq!(rig.count(), 0);
+    assert_eq!(rig.lookups(), [] as [Lookup; 0]);
+}
+
+#[test]
+fn a_count_in_a_message() {
+    // Scenario "In a message".
+    let mut rig = Rig::new();
+    rig.set(&[
+        "here event im:avatar",
+        "here action im $ev.sender $nearby.avatars.count().into<string>() here",
+        "here enable",
+    ]);
+    rig.sight.nearby = Some(others(3));
+    rig.fire(&johns("how many?"));
+    assert_eq!(rig.sent(), [pair("here", "3 here")]);
+}
+
+#[test]
+fn a_count_waits_for_the_list() {
+    // Scenario "Waited for".
+    let mut rig = after_login();
+    rig.set(&[
+        "clubs event im:avatar",
+        "clubs filter add $groups.count() > 0",
+        "clubs action im $ev.sender member",
+        "clubs enable",
+    ]);
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 0);
+    assert_eq!(rig.lookups(), [Lookup::Groups]);
+    rig.later(1);
+    rig.sight.groups = groups_listed();
+    rig.looked_up(Lookup::Groups, Ok(Found::Listed));
+    assert_eq!(rig.sent(), [pair("clubs", "member")]);
+    assert_eq!(failures(&mut rig), [] as [String; 0]);
+}
+
+#[test]
+fn quick_counts_the_list_as_it_is() {
+    // Scenario "As it is".
+    let mut rig = after_login();
+    rig.set(&[
+        "clubs event im:avatar",
+        "clubs filter add $groups.quick().count() >= 0",
+        "clubs action im $ev.sender member",
+        "clubs enable",
+    ]);
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.count(), 0, "the count is null");
+    assert_eq!(rig.lookups(), [] as [Lookup; 0], "nothing is waited for");
+    assert_eq!(failures(&mut rig), [] as [String; 0]);
+}
+
+#[test]
+fn a_count_of_a_list_that_does_not_come() {
+    // Scenario "A list that does not come".
+    let mut rig = after_login();
+    rig.set(&[
+        "clubs event im:avatar",
+        "clubs filter add $groups.count() >= 0",
+        "clubs action im $ev.sender member",
+        "clubs enable",
+    ]);
+    rig.fire(&janes("hi"));
+    rig.later(5);
+    rig.looked_up(Lookup::Groups, Err(too_late()));
+    assert_eq!(rig.count(), 0);
+    assert_eq!(
+        failures(&mut rig),
+        ["handler clubs: lookup of `$groups.count()` failed: the grid did not answer within 5s"]
+    );
+}
+
+#[test]
+fn must_turns_the_event_away_where_the_count_does_not_come() {
+    // Scenario "Must".
+    let mut rig = after_login();
+    rig.set(&[
+        "clubs event im:avatar",
+        "clubs filter add $groups.must().count() >= 0",
+        "clubs action im $ev.sender member",
+        "clubs enable",
+    ]);
+    rig.fire(&janes("hi"));
+    rig.looked_up(Lookup::Groups, Err(too_late()));
+    assert_eq!(rig.count(), 0);
+    assert_eq!(
+        failures(&mut rig),
+        ["handler clubs: turned away im:avatar: `$groups.must().count()` is absent"]
+    );
+}
+
+#[test]
+fn no_friends() {
+    // Scenario "No friends".
+    for test in ["$friends.count() == 0", "$friends is empty"] {
+        let mut rig = Rig::new();
+        rig.sight.friends = Some(Vec::new());
+        rig.set(&[
+            "lonely event im:avatar",
+            &format!("lonely filter add {test}"),
+            "lonely action im $ev.sender alone",
+            "lonely enable",
+        ]);
+        rig.fire(&janes("hi"));
+        assert_eq!(rig.count(), 1, "{test}");
+        rig.sight.friends = Some(vec![jane()]);
+        rig.fire(&janes("hi"));
+        assert_eq!(rig.count(), 0, "{test}");
+    }
+}
+
+#[test]
+fn a_count_in_a_pause_key() {
+    // Scenario "In a pause key".
+    let mut rig = Rig::new();
+    rig.set(&[
+        "busy event im:avatar",
+        "busy action im $ev.sender \"not now\"",
+        "busy pause period 1h",
+    ]);
+    rig.ok("busy pause key $nearby.avatars.count()");
+    assert_eq!(rig.run("busy enable"), Ok("handler busy: enabled".to_string()));
+    rig.sight.nearby = Some(others(2));
+    rig.fire(&johns("hi"));
+    rig.fire(&johns("again"));
+    assert_eq!(rig.count(), 1, "the pause runs for 2");
+    rig.sight.nearby = Some(others(3));
+    rig.fire(&johns("three"));
+    assert_eq!(rig.count(), 1, "3 is another key");
+    assert!(rig.ok("busy show").contains("key: $nearby.avatars.count()"));
+}
+
+#[test]
+fn a_count_is_no_list() {
+    // Scenario "A count is no list".
+    let mut rig = Rig::new();
+    rig.ok("tp event request:tp");
+    for list in ["$friends", "$groups.get()", "$nearby.avatars"] {
+        let reason = rig.err(&format!("tp filter add $ev.sender in {list}.count()"));
+        assert!(reason.contains("`count()` gives an `int`"), "{reason}");
+        assert!(reason.contains("the right of `in` and `not in` is a list"), "{reason}");
+    }
+}
+
+#[test]
+fn nothing_follows_the_count_of_a_kept_list_but_a_cast() {
+    // Scenario "After count of a list the bot keeps" of "What count() may
+    // follow".
+    let mut rig = made("im:avatar", &[]);
+    rig.ok("greet filter add $friends.count().name == x");
+    let reason = rig.err("greet enable");
+    assert!(reason.contains("nothing follows `count()` but `into<T>()`"), "{reason}");
+    // A cast follows it.
+    let mut rig = made("im:avatar", &["greet filter add $friends.count().into<string>() == 3"]);
+    assert_eq!(rig.run("greet enable"), Ok("handler greet: enabled".to_string()));
+}
+
+#[test]
+fn the_count_of_a_kept_list_in_a_command() {
+    // Scenario "The count of a list the bot keeps" of "Values in a
+    // command".
+    let mut rig = Rig::new();
+    rig.set(&["busy event im:avatar", "busy action im $ev.sender \"not now\""]);
+    rig.ok("busy filter add $nearby.avatars.count() >= 10");
+    assert_eq!(rig.run("busy enable"), Ok("handler busy: enabled".to_string()));
+}
+
+#[test]
+fn a_count_of_a_kept_list_is_shown_as_it_was_written() {
+    let mut rig = Rig::new();
+    rig.set(&[
+        "shown event im:avatar",
+        "shown action im $ev.sender $friends.count().into<string>() friends",
+    ]);
+    let words = [
+        "$friends.count() > 1",
+        "$groups.quick().count() >= 0",
+        "$groups.get().count() == 1",
+        "$nearby.avatars.must().count() < 3",
+        "${nearby.avatars.count()} > 0",
+    ];
+    for test in words {
+        rig.ok(&format!("shown filter add {test}"));
+    }
+    rig.ok("shown pause key $nearby.avatars.count()");
+    let shown = rig.ok("shown show");
+    for test in &words[..4] {
+        assert!(shown.contains(test), "{test}: {shown}");
+    }
+    assert!(shown.contains("$nearby.avatars.count() > 0"), "{shown}");
+    assert!(shown.contains("  im $ev.sender $friends.count().into<string>() friends"), "{shown}");
+    assert!(shown.contains("key: $nearby.avatars.count()"), "{shown}");
+    // And each reads again as the same value.
+    for word in ["$friends.count()", "$groups.quick().count()", "$nearby.avatars.must().count()"] {
+        let read = Word::read(word).unwrap();
+        assert_eq!(read.to_string(), word);
+        assert_eq!(Word::read(&read.to_string()), Ok(read));
+    }
 }

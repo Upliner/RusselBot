@@ -1738,6 +1738,13 @@ impl Bot {
         if lookup == Lookup::Nearby && !matches!(self.nearby_avatars(), Nearby::Known(_)) {
             self.wanted.forget_found(&lookup);
         }
+        // The names of a list found lately are of the elements it held
+        // then: where one is wanting now, they are looked up again.
+        if matches!(lookup, Lookup::FriendNames | Lookup::NearbyNames)
+            && !self.names_wanting(lookup, now).is_ok_and(|wanting| wanting.is_empty())
+        {
+            self.wanted.forget_found(&lookup);
+        }
         if !self.wanted.ask(lookup, now) {
             return;
         }
@@ -1772,6 +1779,22 @@ impl Bot {
                 }
                 Nearby::Unknown => None,
             },
+            // The names the bot lacks are asked with those the message log
+            // wants, and `settle_list_names` answers the lookup when the
+            // last has come.
+            Lookup::FriendNames | Lookup::NearbyNames => match self.names_wanting(lookup, now) {
+                Ok(wanting) if wanting.is_empty() => Some(Found::Listed),
+                Ok(wanting) => {
+                    for id in wanting {
+                        self.recorder.want(id, now);
+                    }
+                    None
+                }
+                Err(why) => {
+                    self.wanted.answer(lookup, Err(why), now);
+                    return;
+                }
+            },
         };
         if let Some(found) = known {
             self.wanted.answer(lookup, Ok(found), now);
@@ -1801,10 +1824,82 @@ impl Bot {
             // `settle_nearby` answers the lookup then. The friends are
             // answered above.
             Lookup::Friends | Lookup::Groups | Lookup::Nearby => Ok(()),
+            Lookup::FriendNames | Lookup::NearbyNames => Ok(()),
         };
         if let Err(why) = asked {
             self.wanted.answer(lookup, Err(why), now);
         }
+    }
+
+    /// The names the bot has for an avatar: those the grid gave lately,
+    /// or those of a party it knows.
+    fn names_known(&self, id: Uuid, now: Instant) -> Option<names::Names> {
+        self.recorder.known(id, now).or_else(|| self.commands.names_of(id))
+    }
+
+    /// The UUIDs of the avatar's friends; `None` without a session.
+    fn friend_ids(&self) -> Option<Vec<Uuid>> {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(grid) = &self.grid {
+            return (!grid.offline).then(|| grid.friends.ids());
+        }
+        Some(self.session.as_ref()?.friends().ids())
+    }
+
+    /// These avatars, in the order of their UUIDs, each with the names
+    /// the bot has for it.
+    fn avatars_named(&self, mut ids: Vec<Uuid>) -> Vec<events::Avatar> {
+        ids.sort();
+        let now = Instant::now();
+        ids.into_iter()
+            .map(|id| events::Avatar::new(id, "", self.names_known(id, now).as_ref()))
+            .collect()
+    }
+
+    /// The elements whose names the lookup of the names of a list waits
+    /// for: those the bot has no names for and the grid has not answered
+    /// for lately. The reason it fails where the bot does not know the
+    /// list.
+    fn names_wanting(&self, lookup: events::Lookup, now: Instant) -> Result<Vec<Uuid>, String> {
+        use events::Lookup;
+        let ids = match lookup {
+            Lookup::FriendNames => self.friend_ids().ok_or_else(|| "there is no session".to_string())?,
+            Lookup::NearbyNames => match self.nearby_avatars() {
+                Nearby::Known(ids) => ids,
+                Nearby::Hidden(rule) => return Err(nearby_hidden(&rule)),
+                Nearby::Unknown => return Err("the simulator has not listed the avatars in the region".to_string()),
+            },
+            _ => return Ok(Vec::new()),
+        };
+        let wanting = |id: &Uuid| !self.recorder.answered(*id, now) && self.commands.names_of(*id).is_none();
+        Ok(ids.into_iter().filter(wanting).collect())
+    }
+
+    /// The lookups of the names of a list under way, looked at again
+    /// after names came or failed: one is answered once no element is
+    /// left wanting, and fails where the bot no longer knows the list.
+    /// With `ask`, the names still wanting are asked for, an avatar that
+    /// arrived meanwhile among them; after a failure they are not, and
+    /// the time limit ends the lookup.
+    fn settle_list_names(&mut self, ask: bool, now: Instant) -> Vec<(events::Lookup, events::Outcome)> {
+        use events::{Found, Lookup};
+        let mut answers = Vec::new();
+        for lookup in [Lookup::FriendNames, Lookup::NearbyNames] {
+            if !self.wanted.waits(&lookup) {
+                continue;
+            }
+            match self.names_wanting(lookup, now) {
+                Ok(wanting) if wanting.is_empty() => answers.push((lookup, Ok(Found::Listed))),
+                Ok(wanting) if ask => {
+                    for id in wanting {
+                        self.recorder.want(id, now);
+                    }
+                }
+                Ok(_) => {}
+                Err(why) => answers.push((lookup, Err(why))),
+            }
+        }
+        answers
     }
 
     /// The grid answered lookups a handler may wait for: the handlers go
@@ -2099,30 +2194,34 @@ impl Bot {
             self.with_grid(|commands, grid| commands.names_resolved(&found, &missing, Some(grid), now));
             self.recorder.names_resolved(found, missing, now);
             self.take_arrivals(now);
+            answers.extend(self.settle_list_names(true, now));
             return self.answer_lookups(answers, now);
         }
         let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
         self.commands.names_resolved(&found, &missing, live.as_mut(), now);
         self.recorder.names_resolved(found, missing, now);
         self.take_arrivals(now);
+        answers.extend(self.settle_list_names(true, now));
         self.answer_lookups(answers, now);
     }
 
     /// A name lookup came to nothing.
     fn names_failed(&mut self, ids: &[Uuid], now: Instant) {
         let failed = |id: &Uuid| (events::Lookup::Names(*id), Err("the name lookup failed".to_string()));
-        let answers = ids.iter().map(failed).collect();
+        let mut answers: Vec<_> = ids.iter().map(failed).collect();
         #[cfg(any(test, feature = "testing"))]
         if let Some(grid) = self.grid.as_mut() {
             self.commands.names_failed(ids, Some(grid), now);
             self.recorder.lookup_failed(ids);
             self.take_arrivals(now);
+            answers.extend(self.settle_list_names(false, now));
             return self.answer_lookups(answers, now);
         }
         let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
         self.commands.names_failed(ids, live.as_mut(), now);
         self.recorder.lookup_failed(ids);
         self.take_arrivals(now);
+        answers.extend(self.settle_list_names(false, now));
         self.answer_lookups(answers, now);
     }
 
@@ -3104,6 +3203,35 @@ impl handler::View for Bot {
     fn nearby_count(&self) -> Option<usize> {
         match self.nearby_avatars() {
             Nearby::Known(avatars) => Some(avatars.len()),
+            Nearby::Unknown | Nearby::Hidden(_) => None,
+        }
+    }
+
+    fn friends(&self) -> Option<Vec<events::Avatar>> {
+        self.friend_ids().map(|ids| self.avatars_named(ids))
+    }
+
+    fn groups(&self) -> Option<Vec<events::Group>> {
+        #[cfg(any(test, feature = "testing"))]
+        let offline = self.grid.as_ref().map(|grid| grid.offline);
+        #[cfg(not(any(test, feature = "testing")))]
+        let offline: Option<bool> = None;
+        if offline.unwrap_or(self.session.is_none()) {
+            return None;
+        }
+        let mut groups: Vec<events::Group> = self
+            .commands
+            .group_list()?
+            .into_iter()
+            .map(|(id, name)| events::Group::new(id, &name))
+            .collect();
+        groups.sort_by_key(|group| group.uuid);
+        Some(groups)
+    }
+
+    fn nearby_avatars(&self) -> Option<Vec<events::Avatar>> {
+        match Bot::nearby_avatars(self) {
+            Nearby::Known(avatars) => Some(self.avatars_named(avatars)),
             Nearby::Unknown | Nearby::Hidden(_) => None,
         }
     }
@@ -10939,6 +11067,289 @@ mod tests {
             ok(&mut bot, "rlv\tmode\toff");
             lists(&mut bot, &[jane_id()]);
             assert_eq!(came(&got), [(ARRIVED, jane_id())]);
+        }
+    }
+
+    // ------------------------------------- the elements of the kept lists
+
+    mod kept_lists {
+        use super::*;
+        use crate::config::testing::rlv_on;
+        use crate::events::{Avatar, Found, Group, Lookup};
+        use russel_protocol::friends::Friends;
+
+        fn sam_id() -> Uuid {
+            Uuid::from_bytes([0x05; 16])
+        }
+
+        fn names(legacy: &str, display: &str) -> names::Names {
+            names::Names {
+                legacy: legacy.to_string(),
+                display: display.to_string(),
+            }
+        }
+
+        /// Jane Doe with the names the grid gives her.
+        fn jane_named() -> Avatar {
+            Avatar::new(jane_id(), "", Some(&names("Jane Doe", "JD")))
+        }
+
+        /// An avatar of whom the bot has the UUID alone.
+        fn unnamed(id: Uuid) -> Avatar {
+            Avatar::new(id, "", None)
+        }
+
+        /// The grid has given the bot Jane Doe's names.
+        fn knows_jane(bot: &mut Bot, now: Instant) {
+            bot.names_resolved(vec![(jane_id(), names("Jane Doe", "JD"))], vec![], now);
+        }
+
+        fn listed(id: Uuid) -> avatars::Seen {
+            avatars::Seen {
+                id,
+                position: [60.0, 20.0],
+                height: None,
+                hidden: false,
+            }
+        }
+
+        /// A bot with RLV on whose stand-in simulator has listed these
+        /// avatars in the region, and a recording handler.
+        fn among(avatars: &[Uuid]) -> (Bot, Recording) {
+            let (mut bot, got) = recorded_by(rlv_on(), &["im:avatar"]);
+            let grid = bot.grid_mut();
+            grid.avatars = avatars.iter().copied().map(listed).collect();
+            grid.avatars_known = true;
+            pass(&mut bot, Instant::now());
+            (bot, got)
+        }
+
+        /// The handler has the bot look `lookup` up and asks what came of
+        /// it.
+        fn look(bot: &mut Bot, got: &Recording, lookup: Lookup, now: Instant) {
+            got.look_up(lookup);
+            got.ask_lookups(&[lookup]);
+            pass(bot, now);
+        }
+
+        fn sorted(mut ids: Vec<Uuid>) -> Vec<Uuid> {
+            ids.sort();
+            ids
+        }
+
+        #[test]
+        fn the_friends_themselves() {
+            // Scenario "The friends themselves" of "What a handler can ask
+            // the bot".
+            let now = Instant::now();
+            let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+            bot.grid_mut().friends = Friends::new(&[(jane_id(), 1), (sam_id(), 1)]);
+            knows_jane(&mut bot, now);
+            bot.service_handlers(now);
+            assert_eq!(got.seen().friend_list, Some(vec![unnamed(sam_id()), jane_named()]));
+        }
+
+        #[test]
+        fn three_friends_are_given_in_the_order_of_their_uuids() {
+            let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+            let (high, low) = (Uuid::from_bytes([0xF0; 16]), Uuid::from_bytes([0x01; 16]));
+            bot.grid_mut().friends = Friends::new(&[(high, 1), (jane_id(), 1), (low, 1)]);
+            bot.service_handlers(Instant::now());
+            let given: Vec<Uuid> = got.seen().friend_list.unwrap().iter().map(|friend| friend.uuid).collect();
+            assert_eq!(given, [low, jane_id(), high]);
+        }
+
+        #[test]
+        fn the_groups_themselves() {
+            // Scenario "The groups themselves".
+            let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+            let builders = in_builders(&mut bot);
+            bot.service_handlers(Instant::now());
+            assert_eq!(got.seen().group_list, Some(vec![Group::new(builders, "Builders")]));
+        }
+
+        #[test]
+        fn the_lists_themselves_not_known() {
+            // Scenario "The lists themselves, not known": the groups
+            // before the grid has listed them, the friends without a
+            // session, the avatars nearby under `shownearby`.
+            let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+            bot.service_handlers(Instant::now());
+            assert_eq!(got.seen().group_list, None);
+            assert!(got.seen().friend_list.is_some());
+            bot.grid_mut().offline = true;
+            bot.service_handlers(Instant::now());
+            assert_eq!(got.seen().friend_list, None);
+            let (mut bot, got) = among(&[jane_id()]);
+            assert_eq!(got.seen().nearby_list, Some(vec![unnamed(jane_id())]));
+            says(&mut bot, &collar(), "@shownearby=n");
+            pass(&mut bot, Instant::now());
+            assert_eq!(got.seen().nearby_list, None);
+        }
+
+        #[test]
+        fn an_avatar_nearby_is_given_with_the_names_learned_meanwhile() {
+            let now = Instant::now();
+            let (mut bot, got) = among(&[jane_id()]);
+            assert_eq!(got.seen().nearby_list, Some(vec![unnamed(jane_id())]));
+            knows_jane(&mut bot, now);
+            bot.service_handlers(now);
+            assert_eq!(got.seen().nearby_list, Some(vec![jane_named()]));
+        }
+
+        // ------------------------------------- the names of a kept list
+
+        #[test]
+        fn every_name_known_is_told_at_once() {
+            // Scenario "Every name known" of "The names of a kept list".
+            let now = Instant::now();
+            let (mut bot, got) = among(&[jane_id()]);
+            knows_jane(&mut bot, now);
+            look(&mut bot, &got, Lookup::NearbyNames, now);
+            assert_eq!(got.seen().looked_up, [Some(Ok(Found::Listed))]);
+            assert_eq!(testing::name_lookups(&mut bot), Vec::<Uuid>::new(), "the grid is asked nothing");
+            assert_eq!(bot.next_deadline(), None);
+        }
+
+        #[test]
+        fn some_names_lacking_are_asked_for_once() {
+            // Scenario "Some names lacking", and "The names of the avatars
+            // nearby looked up for a handler" of "Looking a value up".
+            let now = Instant::now();
+            let ids: Vec<Uuid> = (1..=5u8).map(|n| Uuid::from_bytes([n * 0x10; 16])).collect();
+            let (mut bot, got) = among(&ids);
+            let named = |n: usize| (ids[n], names(&format!("Avatar{n} Resident"), ""));
+            bot.names_resolved(vec![named(0), named(1), named(2)], vec![], now);
+            look(&mut bot, &got, Lookup::NearbyNames, now);
+            assert_eq!(got.seen().looked_up, [None], "still asking");
+            assert_eq!(sorted(testing::name_lookups(&mut bot)), [ids[3], ids[4]]);
+            got.nexts();
+            bot.names_resolved(vec![named(3)], vec![], now + Duration::from_secs(1));
+            assert_eq!(got.seen().looked_up, [None], "one is still wanted");
+            assert_eq!(testing::name_lookups(&mut bot), Vec::<Uuid>::new(), "asked once");
+            bot.names_resolved(vec![named(4)], vec![], now + Duration::from_secs(1));
+            assert!(got.nexts() > 0, "the handler is asked for its next step");
+            assert_eq!(got.seen().looked_up, [Some(Ok(Found::Listed))]);
+            let given = got.seen().nearby_list.unwrap();
+            assert!(given.iter().all(|avatar| avatar.name.is_some()), "{given:?}");
+            assert_eq!(bot.next_deadline(), None);
+        }
+
+        #[test]
+        fn an_avatar_the_grid_does_not_know_answers_the_lookup() {
+            // Scenario "An avatar the grid does not know".
+            let now = Instant::now();
+            let gone = Uuid::from_bytes([0x66; 16]);
+            let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+            bot.grid_mut().friends = Friends::new(&[(jane_id(), 1), (gone, 1)]);
+            look(&mut bot, &got, Lookup::FriendNames, now);
+            assert_eq!(sorted(testing::name_lookups(&mut bot)), sorted(vec![jane_id(), gone]));
+            bot.names_resolved(vec![(jane_id(), names("Jane Doe", "JD"))], vec![gone], now);
+            assert_eq!(got.seen().looked_up, [Some(Ok(Found::Listed))]);
+            assert_eq!(got.seen().friend_list, Some(vec![jane_named(), unnamed(gone)]));
+        }
+
+        #[test]
+        fn a_name_that_does_not_come_fails_the_lookup() {
+            // Scenario "A name that does not come", and "Names that do not
+            // come" of "Looking a value up".
+            let now = Instant::now();
+            let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+            bot.grid_mut().friends = Friends::new(&[(jane_id(), 1), (sam_id(), 1)]);
+            look(&mut bot, &got, Lookup::FriendNames, now);
+            testing::name_lookups(&mut bot);
+            knows_jane(&mut bot, now + Duration::from_secs(1));
+            testing::names_failed(&mut bot, &[sam_id()], now + Duration::from_secs(2));
+            got.nexts();
+            pass(&mut bot, now + msglog::NAME_WAIT - Duration::from_millis(1));
+            assert_eq!(got.seen().looked_up, [None]);
+            assert_eq!(
+                testing::name_lookups(&mut bot),
+                Vec::<Uuid>::new(),
+                "a failed name is not asked again meanwhile"
+            );
+            pass(&mut bot, now + msglog::NAME_WAIT);
+            assert!(got.nexts() > 0);
+            assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late()))]);
+            // The name that came is one the bot has.
+            assert_eq!(got.seen().friend_list, Some(vec![unnamed(sam_id()), jane_named()]));
+        }
+
+        #[test]
+        fn many_friends_are_asked_for_together() {
+            // Scenario "Many friends".
+            let now = Instant::now();
+            let ids: Vec<Uuid> = (0..300u32).map(|n| Uuid::from_u128(0x1000 + u128::from(n))).collect();
+            let list: Vec<(Uuid, i32)> = ids.iter().map(|id| (*id, 1)).collect();
+            let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+            bot.grid_mut().friends = Friends::new(&list);
+            look(&mut bot, &got, Lookup::FriendNames, now);
+            assert_eq!(sorted(testing::name_lookups(&mut bot)), ids);
+            let (first, last) = ids.split_at(299);
+            let named = |ids: &[Uuid]| ids.iter().map(|id| (*id, names("Some Resident", ""))).collect();
+            bot.names_resolved(named(first), vec![], now + Duration::from_secs(1));
+            assert_eq!(got.seen().looked_up, [None]);
+            bot.names_resolved(named(last), vec![], now + Duration::from_secs(1));
+            assert_eq!(got.seen().looked_up, [Some(Ok(Found::Listed))]);
+        }
+
+        #[test]
+        fn the_next_event_finds_the_names() {
+            // Scenario "The next event".
+            let now = Instant::now();
+            let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+            bot.grid_mut().friends = Friends::new(&[(jane_id(), 1)]);
+            look(&mut bot, &got, Lookup::FriendNames, now);
+            testing::name_lookups(&mut bot);
+            knows_jane(&mut bot, now);
+            assert_eq!(got.seen().looked_up, [Some(Ok(Found::Listed))]);
+            let later = now + Duration::from_secs(300);
+            pass(&mut bot, later);
+            look(&mut bot, &got, Lookup::FriendNames, later);
+            assert_eq!(got.seen().looked_up, [Some(Ok(Found::Listed))]);
+            assert_eq!(testing::name_lookups(&mut bot), Vec::<Uuid>::new());
+        }
+
+        #[test]
+        fn names_found_lately_are_asked_again_for_an_avatar_that_arrived() {
+            let now = Instant::now();
+            let (mut bot, got) = among(&[jane_id()]);
+            knows_jane(&mut bot, now);
+            look(&mut bot, &got, Lookup::NearbyNames, now);
+            assert_eq!(got.seen().looked_up, [Some(Ok(Found::Listed))]);
+            bot.grid_mut().avatars = vec![listed(jane_id()), listed(sam_id())];
+            look(&mut bot, &got, Lookup::NearbyNames, now + Duration::from_secs(1));
+            assert_eq!(got.seen().looked_up, [None], "Sam Poe's names are wanted");
+            assert_eq!(testing::name_lookups(&mut bot), [sam_id()]);
+        }
+
+        #[test]
+        fn the_names_of_a_list_the_bot_does_not_know_fail_at_once() {
+            // Scenario "A list the bot does not know".
+            let now = Instant::now();
+            let (mut bot, got) = among(&[jane_id()]);
+            says(&mut bot, &collar(), "@shownearby=n");
+            look(&mut bot, &got, Lookup::NearbyNames, now);
+            let why = "RLV hides the avatars nearby (shownearby)".to_string();
+            assert_eq!(got.seen().looked_up, [Some(Err(why))]);
+            assert_eq!(testing::name_lookups(&mut bot), Vec::<Uuid>::new());
+            assert_eq!(bot.next_deadline(), None);
+            // Nor without a session.
+            let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+            bot.grid_mut().offline = true;
+            look(&mut bot, &got, Lookup::FriendNames, now);
+            assert_eq!(got.seen().looked_up, [Some(Err("there is no session".to_string()))]);
+        }
+
+        #[test]
+        fn the_names_lookup_fails_when_the_session_is_lost() {
+            let now = Instant::now();
+            let (mut bot, got) = recorded_by(full(), &["im:avatar"]);
+            bot.grid_mut().friends = Friends::new(&[(jane_id(), 1)]);
+            look(&mut bot, &got, Lookup::FriendNames, now);
+            bot.drop_session();
+            pass(&mut bot, now);
+            assert_eq!(got.seen().looked_up, [Some(Err("the session was lost".to_string()))]);
         }
     }
 }

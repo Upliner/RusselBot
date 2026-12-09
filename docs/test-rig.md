@@ -4392,3 +4392,59 @@ L$250, which make 350; and a `float` beyond
 an `int`, which no value of the rig gives and which
 `numbers_cast_into_each_other` of `events.rs` shows to be absent. Nothing
 is saved; the simulator and Prosody were stopped at the end of the run.
+
+## List values and find()
+
+Run on 2026-12-09 after the lists the bot keeps could be counted and
+searched (`add-list-values-and-find`): `count()` after `$friends`,
+`$groups` and `$nearby.avatars`, and `find()` and `find_quick()` of an
+element by a field, with the names of the list looked up for `find()`.
+The debug build was used on a simulator started fresh on a pipe, with
+`Rig Owner` as the second avatar through `listen.py 8 im=4 text=TEXT`
+(one run for each message) and `Rig Alt` as a third through `listen.py 30
+as=alt`, and a group made for the run by `Rig Owner`, `Find Club`, open,
+which the bot's account joined with `group.py as=bot join` before the bot
+started. `ctl` is `rslbot ctl` on the run's own socket. The config is
+`login_url`, `user`, `password`, `region = "Target"`, `position = [128.0,
+128.0, 25.0]` and `socket = true`, and a startup script that makes, each
+for `im:avatar`: `fetch` with the test `${nearby.avatars.find(name,
+$ev.text)} is not null` and the action `im $ev.sender found
+${nearby.avatars.find(name, $ev.text).uuid.into<string>()}`; `quick` the
+same with `find_quick`; `crowd` with the test `$ev.text == count` and the
+action `im $ev.sender $nearby.avatars.count().into<string>() here and
+$friends.count().into<string>() friends`; and `club` with the test
+`$ev.text == club` and the action `im $ev.sender ${groups.find(name, "Find
+Club").uuid.into<string>()}`. The answers are the helper's `autoresponse`
+lines; `fetch` and `quick` were enabled and disabled with `ctl handler`
+so that each message went to the one the row names.
+
+The bot logs no names request, so the simulator counted them: `debug http
+in 3` on its console logs every HTTP request, and a request for names is
+the one with `?ids=` (the simulator's log is in local time, two hours
+ahead of the bot's). A first start of the bot was given up: `ctl friends`,
+run to look, asked for `Rig Owner`'s names, so the bot was started again
+at 13:57:31 and nothing asked for a name before item 988.
+
+| # | Inject | Expected | Result (2026-12-09, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 986 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`; `openspec validate add-list-values-and-find --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 3516 tests and 1 ignored in the default build (3451 before the change, and 65 new: 32 in `scripted/tests/find.rs`, 12 in `scripted/tests/counts.rs`, 14 in `bot.rs`, 5 in `bot_tests/find.rs`, and one each beside the gateway's and the console's own tests of a control line); 108 in `russel-bot` without the modules; no warning of `clippy`; the change is valid |
+| 987 | The bot started with the startup script above | Every line carried out before the login, the searches as one argument each | Pass: lines 1 to 16 answered at 13:57:31, among them `handler fetch: test 1: ${nearby.avatars.find(name, $ev.text)} is not null`, before `logging in as Sit Bot`; `connected` and `the grid lists 1 group of the avatar` in the same second |
+| 988 | `fetch` disabled; `Rig Owner` sends `Rig Owner` | `quick` answers nothing: the bot does not have the names as the event arrives | Pass: `im [im] Rig Owner (Rig Owner): Rig Owner` at 13:57:46, no handler acting, nothing sent, no log line; one names request, `?ids=7e570000-0000-4000-8000-0000000000aa` in the same second, which is the message log's for the sender |
+| 989 | `quick` disabled, `fetch` enabled; `Rig Owner` again | `fetch` answers with `Rig Owner`'s UUID | Pass: `handler fetch: acting on im:avatar` and `found 7e570000-0000-4000-8000-0000000000aa` at 13:58:02; no names request, the bot having the names since item 988 |
+| 990 | `fetch` disabled, `quick` enabled; `Rig Owner` again | `quick` answers now | Pass: `handler quick: acting on im:avatar` and `found 7e570000-0000-4000-8000-0000000000aa` at 13:58:17 |
+| 991 | `fetch` enabled beside `quick`; `Rig Alt` in the region, never seen by the bot; `Rig Owner` sends `Rig Alt` | The search asks for the names it lacks, once, and `fetch` finds her; `quick` does not | Pass: one names request, `?ids=7e570000-0000-4000-8000-0000000000a1` alone, at 13:58:42; `handler fetch: acting on im:avatar` and `found 7e570000-0000-4000-8000-0000000000a1` in the same second; `quick` did not act |
+| 992 | `Nobody Here` | Nothing sent, no log line | Pass: `im [im] Rig Owner (Rig Owner): Nobody Here` at 13:59:00 and nothing else |
+| 993 | `count`; while `Rig Owner` was in the region again, `ctl scan avatars` and `ctl friends`, and `count` | The two counts, against the scan and the friends | Pass: `1 here and 1 friends` at 13:59:10 and again; the scan lists `Rig Owner` alone, at 4.3 m, and `friends` lists `Rig Owner`, `online` |
+| 994 | `club`; `ctl group list` | The UUID of `Find Club`, as the group list has it | Pass: `8b36ee30-b9b6-411c-b80f-49c6363dba65` at 13:59:21; `8b36ee30-b9b6-411c-b80f-49c6363dba65	active,notices	Find Club` |
+| 995 | `ctl handler fetch show`; `ctl handler club show` | The searches in braces, as they were written | Pass: `1. ${nearby.avatars.find(name, $ev.text)} is not null` and `im $ev.sender found ${nearby.avatars.find(name, $ev.text).uuid.into<string>()}`; `im $ev.sender ${groups.find(name, "Find Club").uuid.into<string>()}` |
+
+No `lookup of`, `gave up`, `turned away` or error line was written in the
+whole run. Not covered on this rig: a name that does not come within the
+time limit, which `names_that_do_not_come` of `scripted/tests/find.rs` and
+`names_that_do_not_come_write_the_line_of_the_failed_lookup` of
+`bot_tests/find.rs` show with the line after 5 seconds; two avatars of one
+display name, which the rig's two accounts do not have and which
+`two_avatars_of_one_display_name` shows, the lower UUID first; and a list
+of friends long enough for more than one names request, for which the rig
+has one friend. Nothing is saved; the simulator was stopped at the end of
+the run.

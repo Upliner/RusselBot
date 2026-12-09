@@ -382,6 +382,53 @@ fn a_value_in_braces_is_one_argument_of_the_control_contact() {
 }
 
 #[test]
+fn a_search_is_shown_in_braces_to_the_control_contact() {
+    let mut rig = Rig::connected(false);
+    let mut twin = bot_with(full(), russel_handlers::all(&full()));
+    rig.owner_sends(CONTROL, "handler fetch event im:avatar");
+    assert_eq!(answer(&mut rig), by_ctl(&mut twin, &["handler", "fetch", "event", "im:avatar"]));
+    // `rslbot ctl handler fetch filter add '${nearby.avatars.find( "name",$ev.text )}' is not null`
+    rig.owner_sends(
+        CONTROL,
+        "handler fetch filter add ${nearby.avatars.find( \"name\",$ev.text )} is not null",
+    );
+    let ctl = by_ctl(
+        &mut twin,
+        &[
+            "handler",
+            "fetch",
+            "filter",
+            "add",
+            "${nearby.avatars.find( \"name\",$ev.text )}",
+            "is",
+            "not",
+            "null",
+        ],
+    );
+    assert!(!ctl.starts_with("error"), "{ctl}");
+    assert_eq!(answer(&mut rig), ctl);
+    rig.owner_sends(CONTROL, "handler fetch show");
+    let shown = answer(&mut rig);
+    assert!(
+        shown.contains("\n  1. ${nearby.avatars.find(name, $ev.text)} is not null\n"),
+        "{shown}"
+    );
+    assert_eq!(shown, by_ctl(&mut twin, &["handler", "fetch", "show"]));
+    // As it is shown, it reads again as the same test.
+    rig.owner_sends(
+        CONTROL,
+        "handler fetch filter add ${nearby.avatars.find(name, $ev.text)} is not null",
+    );
+    assert!(!answer(&mut rig).starts_with("error"));
+    rig.owner_sends(CONTROL, "handler fetch show");
+    let again = answer(&mut rig);
+    assert!(
+        again.contains("\n  2. ${nearby.avatars.find(name, $ev.text)} is not null\n"),
+        "{again}"
+    );
+}
+
+#[test]
 fn braces_that_are_not_closed_are_text_to_the_control_contact() {
     let mut rig = Rig::connected(true);
     rig.owner_sends(CONTROL, "say the price is ${5 or so");
