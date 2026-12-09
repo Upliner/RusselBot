@@ -255,7 +255,7 @@ A handler SHALL be able to raise an event of `bot-events` in place of giving a c
 - **THEN** every handler that wants both is handed them in that order
 
 ### Requirement: Looking a value up
-A handler SHALL be able to have the bot look up the names of an avatar, the name of a group, the name of an experience and the owner of an object, as `bot-events`, "Lookups behind a lazy value", says, and the lists of the avatar's friends, of its groups and of the avatars nearby, as `value-lists`, "The lookup behind a list the bot keeps" and "The lookup of the avatars nearby", say, the names of every friend and of every avatar nearby, as `value-lists`, "The names of a kept list", says, and an avatar by a name, as `bot-events`, "The lookup of an avatar", says; by a UUID it has the bot look up the avatar's names. It SHALL be able to have the bot look up a group by a name too, as `bot-events`, "The lookup of a group", says; by a UUID it has the bot look up the group's name. It SHALL be able to have the bot look up the objects nearby, as far as the object scan reaches or within a distance, and an object by its UUID, as `value-lists`, "The lookup of the objects nearby" and "The objects within a distance", and `bot-events`, "The lookup of an object", say. Asked what has come of a lookup, the bot SHALL say the value, or of a list and of the names of a list that the bot has them, that there is none, or that it is still asking. The bot SHALL ask the grid once for a value that several handlers have it look up, and SHALL ask the handlers for their next step when a lookup has been answered or has failed.
+A handler SHALL be able to have the bot look up the names of an avatar, the name of a group, the name of an experience and the owner of an object, as `bot-events`, "Lookups behind a lazy value", says, and the lists of the avatar's friends, of its groups and of the avatars nearby, as `value-lists`, "The lookup behind a list the bot keeps" and "The lookup of the avatars nearby", say, the names of every friend and of every avatar nearby, as `value-lists`, "The names of a kept list", says, and an avatar by a name, as `bot-events`, "The lookup of an avatar", says; by a UUID it has the bot look up the avatar's names. It SHALL be able to have the bot look up a group by a name too, as `bot-events`, "The lookup of a group", says; by a UUID it has the bot look up the group's name. It SHALL be able to have the bot look up the objects nearby, as far as the object scan reaches or within a distance, and an object by its UUID, as `value-lists`, "The lookup of the objects nearby" and "The objects within a distance", and `bot-events`, "The lookup of an object", say. It SHALL be able to have the bot look an object nearby up by a name and by a UUID, as far as the object scan reaches or within a distance, as `bot-events`, "The lookup of an object nearby", says, and SHALL be given the object as the bot has it when it asks for it. Asked what has come of a lookup, the bot SHALL say the value, or of a list and of the names of a list that the bot has them, that there is none, or that it is still asking. The bot SHALL ask the grid once for a value that several handlers have it look up, and SHALL ask the handlers for their next step when a lookup has been answered or has failed.
 
 #### Scenario: A name looked up for a handler
 - **WHEN** a handler has the bot look up the names of an avatar it knows by UUID, and the grid answers
@@ -323,4 +323,16 @@ A handler SHALL be able to have the bot look up the names of an avatar, the name
 
 #### Scenario: An object that is not around
 - **WHEN** a handler has the bot look up an object by a UUID the simulator describes no object of, and the surroundings settle
+- **THEN** the handler is asked for its next step, and is told that there is no value
+
+#### Scenario: An object nearby looked up by its name for a handler
+- **WHEN** a handler has the bot look up the object named `radio box` in a region where nothing has started the object scan, and the simulator describes and names `Radio box` 4 metres away
+- **THEN** the handler is asked for its next step when the box is named, is told that the bot has the object, and is given the box with its UUID, its name, its placement and its distance when it then asks for the object of that name
+
+#### Scenario: An object nearby looked up by its UUID for a handler
+- **WHEN** a handler has the bot look up a child prim by its UUID and the simulator has described it and given its properties
+- **THEN** it is told without a wait that the bot has the object, and is given it with the child prim's name
+
+#### Scenario: No object of the name
+- **WHEN** a handler has the bot look up the object named `No such thing` and the list is complete without one
 - **THEN** the handler is asked for its next step, and is told that there is no value
