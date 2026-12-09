@@ -289,7 +289,7 @@ The bot SHALL answer a `scan` once the simulator has described no object new to 
 - **THEN** the command exits with status 0 within 31 seconds, with `?` as that object's owner, owner's name, name and description
 
 ### Requirement: What a scan asks for
-For the sake of a `scan` the bot SHALL ask the simulator for the properties only of prims that are within the distance and meet the flag filters and switches of that command, and only of those whose properties it does not have. Without a `scan` command the bot SHALL NOT ask for the properties of objects, the seat excepted (see `avatar-commands`, "Status command"). It SHALL ask for owners' names through the name service the message log uses.
+For the sake of a `scan` the bot SHALL ask the simulator for the properties only of prims that are within the distance and meet the flag filters and switches of that command, and only of those whose properties it does not have. Without a `scan` command and without a lookup of the objects nearby a handler makes, which asks for those of its own list only (see `value-lists`, "The lookup of the objects nearby"), the bot SHALL NOT ask for the properties of objects, the seat excepted (see `avatar-commands`, "Status command"). It SHALL ask for owners' names through the name service the message log uses.
 
 #### Scenario: Only what the command reaches
 - **WHEN** `scan_distance = 256` is configured and `rslbot ctl scan 10` is run
@@ -302,6 +302,10 @@ For the sake of a `scan` the bot SHALL ask the simulator for the properties only
 #### Scenario: Owners' names
 - **WHEN** the objects listed belong to two avatars
 - **THEN** the name service is asked for those two avatars and for no other
+
+#### Scenario: A handler's list
+- **WHEN** `scan_distance = 256` is configured and a handler reads `${nearby.objects.scan(10).count()}`
+- **THEN** the bot asks for the properties of the root prims within 10 metres and of what its own avatar wears, and of no other prim
 
 ### Requirement: Properties are kept for the stay
 The bot SHALL keep the properties the simulator gave it for an object until the object is gone, the avatar leaves the region or the session is lost, and SHALL NOT ask for them again in that time.

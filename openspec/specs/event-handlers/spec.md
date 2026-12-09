@@ -102,7 +102,7 @@ The `handler` command SHALL be carried out whether or not the bot is in a region
 - **THEN** the new handler has no parameter
 
 ### Requirement: Values in a command
-In a filter test, a pause key and an action, an argument that is `$ev`, `$ev.` with a path of fields, `$params.` with a parameter's name, `$globals.` with a global variable's name, `$parent.params.` with a parameter's name, or `$me`, alone or with a path of fields, SHALL stand for that value. A field of a path that is lazy MAY be followed by a method (see "Methods of a lazy value"), and a value that is a `string`, a parameter, a global and a parameter of the handler depended on among them, by `lower()` (see "Text in lower case"), a list of values, a variable that is a list or a set among them, by `count()` (see "The count of a list"), and a value that is a `time` by `zone(ZONE)` and a field of the `localtime` it gives (see "A time in a zone"). A value MAY be followed by `into<T>()`, which gives it as a value of another type (see "Casting a value"), and MAY be written in braces, as `${ev.sender}` (see "A value in braces"). "A variable as a value" says what a parameter and a global stand for, "The parameters of the handler depended on" what `$parent.params.NAME` reads, and "Membership tests" where one that is a list or a set stands. On the right of `in` and `not in`, `$friends`, `$groups` and `$nearby.avatars` SHALL stand for the lists the bot keeps (see `value-lists`), alone or with a method, and `$friends.ready()`, `$groups.ready()` and `$nearby.avatars.ready()` SHALL stand for a `bool` wherever a value may stand (see "Methods of a list the bot keeps", "Whether a kept list is ready" and "Writing the avatars nearby"). A list the bot keeps MAY be followed by `count()`, `find(FIELD, VALUE)` and `find_quick(FIELD, VALUE)`, each of which gives a value (see "The count of a list the bot keeps", "Finding an element of a list" and "Finding without a lookup"). `$grid.avatars` and `$grid.groups` with `by_name()`, `by_uuid()` or `lookup()` SHALL stand for an avatar and for a group the bot looks up (see "The avatars of the grid", "The groups of the grid" and "Writing the collections of the grid"). An argument that starts with `$` and a letter, or with `${`, and is none of these SHALL be an error. A value SHALL be put in as one argument, with its type, and SHALL NOT be read again as text: not split into arguments, and not read for a channel, an option or a name.
+In a filter test, a pause key and an action, an argument that is `$ev`, `$ev.` with a path of fields, `$params.` with a parameter's name, `$globals.` with a global variable's name, `$parent.params.` with a parameter's name, or `$me`, alone or with a path of fields, SHALL stand for that value. A field of a path that is lazy MAY be followed by a method (see "Methods of a lazy value"), and a value that is a `string`, a parameter, a global and a parameter of the handler depended on among them, by `lower()` (see "Text in lower case"), a list of values, a variable that is a list or a set among them, by `count()` (see "The count of a list"), and a value that is a `time` by `zone(ZONE)` and a field of the `localtime` it gives (see "A time in a zone"). A value MAY be followed by `into<T>()`, which gives it as a value of another type (see "Casting a value"), and MAY be written in braces, as `${ev.sender}` (see "A value in braces"). "A variable as a value" says what a parameter and a global stand for, "The parameters of the handler depended on" what `$parent.params.NAME` reads, and "Membership tests" where one that is a list or a set stands. On the right of `in` and `not in`, `$friends`, `$groups`, `$nearby.avatars` and `$nearby.objects` SHALL stand for the lists the bot keeps (see `value-lists`), alone or with a method, the last also with a `scan()` (see "The objects within a distance, as written"), and `ready()` after each SHALL stand for a `bool` wherever a value may stand (see "Methods of a list the bot keeps", "Whether a kept list is ready" and "Writing the lists of what is nearby"). A list the bot keeps MAY be followed by `count()`, `find(FIELD, VALUE)` and `find_quick(FIELD, VALUE)`, each of which gives a value (see "The count of a list the bot keeps", "Finding an element of a list" and "Finding without a lookup"). `$grid.avatars` and `$grid.groups` with `by_name()`, `by_uuid()` or `lookup()` SHALL stand for an avatar and for a group the bot looks up (see "The avatars of the grid", "The groups of the grid" and "Writing the collections of the grid"). An argument that starts with `$` and a letter, or with `${`, and is none of these SHALL be an error. A value SHALL be put in as one argument, with its type, and SHALL NOT be read again as text: not split into arguments, and not read for a channel, an option or a name.
 
 #### Scenario: Text with spaces
 - **WHEN** the parameter `message` is `back in an hour` and the action `im $ev.sender $params.message` is carried out
@@ -182,6 +182,14 @@ In a filter test, a pause key and an action, an argument that is `$ev`, `$ev.` w
 
 #### Scenario: A group of the grid
 - **WHEN** `handler club filter add $ev.group == ${grid.groups.by_name(Builders)}` is run and `club`, which is for `request:group`, is enabled
+- **THEN** both succeed
+
+#### Scenario: An object nearby as the object of a command
+- **WHEN** `handler radio action touch ${nearby.objects.find(name, "Radio box")}` is run and `radio`, which is for `im:avatar`, is enabled
+- **THEN** both succeed
+
+#### Scenario: Where an object is
+- **WHEN** `handler near filter add $ev.sender.distance < 10` is run and `near`, which is for `im:object`, is enabled
 - **THEN** both succeed
 
 ### Requirement: Types of values in a command
@@ -1324,8 +1332,12 @@ Where one side of `==`, `!=`, `contains`, `starts` or `ends`, with `not` or with
 - **THEN** `enable` succeeds
 
 #### Scenario: A field of a later change
-- **WHEN** a handler has the test `$me.state.seat.distance < 5` and is enabled
-- **THEN** `enable` is answered with an error naming `distance`
+- **WHEN** a handler has the test `$me.state.seat.distance < 5`, a field `add-nearby-objects` built, and is enabled
+- **THEN** `enable` succeeds
+
+#### Scenario: A field an object does not have
+- **WHEN** a handler has the test `$me.state.seat.description == x` and is enabled
+- **THEN** `enable` is answered with an error naming `description` and `Object`
 
 #### Scenario: Before the first login
 - **WHEN** an event arrives before any login has succeeded and a handler for it has the test `$ev.sender != $me`
@@ -2442,7 +2454,7 @@ A `lazy<T?>` ready with null SHALL read as null with `quick()`, `get()` and `mus
 - **THEN** it holds for a script in a group's object, and the event is turned away where the request did not get the owner
 
 ### Requirement: Where a method may stand
-`quick()`, `get()`, `must()` and `ready()` SHALL be written after a lazy field, after a list the bot keeps, after a lookup of `$grid.avatars` or of `$grid.groups`, and after `into<Avatar>()` and `into<Group>()`, and nowhere else, in a filter test, a pause key and a command of an action alike; `lower()` stands where "Text in lower case" says, `count()` where "The count of a list" and "The count of a list the bot keeps" say, `find()` and `find_quick()` where "Finding an element of a list" says, `by_name()`, `by_uuid()` and `lookup()` where "Writing the collections of the grid" says, and `into<T>()` where "Casting a value" says. A name before `()` that is none of these SHALL be refused when the test or the command is added, and a method after a field that is not lazy, and a field after `ready()`, by `enable`. The value of `quick()`, `get()` and `must()` SHALL have the type of the lazy value's own.
+`quick()`, `get()`, `must()` and `ready()` SHALL be written after a lazy field, after a list the bot keeps, after a lookup of `$grid.avatars` or of `$grid.groups`, and after `into<Avatar>()` and `into<Group>()`, and nowhere else, in a filter test, a pause key and a command of an action alike; `lower()` stands where "Text in lower case" says, `count()` where "The count of a list" and "The count of a list the bot keeps" say, `find()` and `find_quick()` where "Finding an element of a list" says, `scan()` where "The objects within a distance, as written" says, `by_name()`, `by_uuid()` and `lookup()` where "Writing the collections of the grid" says, and `into<T>()` where "Casting a value" says. A name before `()` that is none of these SHALL be refused when the test or the command is added, and a method after a field that is not lazy, and a field after `ready()`, by `enable`. The value of `quick()`, `get()` and `must()` SHALL have the type of the lazy value's own.
 
 #### Scenario: Not a lazy field
 - **WHEN** a handler for `im` has the test `$ev.text.get() == hello` and is enabled
@@ -2467,6 +2479,10 @@ A `lazy<T?>` ready with null SHALL read as null with `quick()`, `get()` and `mus
 #### Scenario: After a lookup of a group
 - **WHEN** a handler has the test `${grid.groups.by_name($ev.text).get()} in $groups` and is enabled
 - **THEN** `enable` succeeds, and the left side is a `Group`
+
+#### Scenario: After the placement of an object
+- **WHEN** a handler for `im:object` has the test `$ev.sender.placement.quick() == hud` and is enabled
+- **THEN** `enable` succeeds
 
 ### Requirement: A lazy value read without a method
 A lazy field that is read without a method SHALL be read with `get()`: in a filter test, in a pause key, in a command of an action, and where a path goes on through it to a field of its value. `is null` SHALL so hold for a lazy field only when its lookup gave nothing, and a type test SHALL be decided on the value the lookup gave.
@@ -2548,7 +2564,7 @@ Where an `Avatar` is compared with an avatar written by name, on the right of `=
 - **THEN** a test `$ev.party in $params.trusted` is decided at once, and nothing is asked of the grid
 
 ### Requirement: Methods of a list the bot keeps
-On the right of `in` and `not in`, `$friends`, `$groups` and `$nearby.avatars` SHALL each take `quick()`, `get()` or `must()`. `quick()` SHALL read the list as it is and SHALL never wait: where the list is not ready, the test does not hold. `get()` SHALL wait for the list first where it is not ready (see `value-lists`, "The lookup behind a list the bot keeps"). `must()` SHALL do as `get()` and turn the event away where the list does not come.
+On the right of `in` and `not in`, `$friends`, `$groups`, `$nearby.avatars` and `$nearby.objects`, the last with a `scan()` or without, SHALL each take `quick()`, `get()` or `must()`. `quick()` SHALL read the list as it is and SHALL never wait: where the list is not ready, the test does not hold. `get()` SHALL wait for the list first where it is not ready (see `value-lists`, "The lookup behind a list the bot keeps"). `must()` SHALL do as `get()` and turn the event away where the list does not come.
 
 #### Scenario: As it is
 - **WHEN** a handler for `request:group` has the test `$ev.group not in $groups.quick()` and an invitation arrives before the grid has listed the avatar's groups
@@ -2573,6 +2589,10 @@ On the right of `in` and `not in`, `$friends`, `$groups` and `$nearby.avatars` S
 #### Scenario: The avatars nearby waited for
 - **WHEN** the test is `$ev.sender not in $nearby.avatars`, the message is John Roe's, who is not in the region, and the simulator lists the region's avatars a second after it
 - **THEN** the test holds once the list has come, and the handler acts on the message
+
+#### Scenario: The objects nearby as they are
+- **WHEN** a handler for `im:object` has the test `$ev.sender in $nearby.objects.quick()` and the list has not been looked up in the region
+- **THEN** the test does not hold at once, and the simulator is asked nothing
 
 ### Requirement: A kept list read without a method
 A list the bot keeps that is written without a method SHALL be read with `get()`. A filter SHALL wait for it as "A filter that waits" and "Events behind a filter that waits" say of every lookup. A test whose LEFT is absent SHALL NOT wait for the list.
@@ -2695,41 +2715,6 @@ A handler for `placement` SHALL be handed every `placement` event raised while i
 #### Scenario: The first of a run
 - **WHEN** the head of the startup script makes the handler `alone` for `placement` and enables it
 - **THEN** `alone` is not handed the `placement` event the bot raises at its start, and is handed the next one
-
-### Requirement: Writing the avatars nearby
-`$nearby.avatars` SHALL be written whole: `$nearby` alone, `$nearby` with another field, and a field after `avatars` SHALL be refused when the test or the command is added, with an error naming `$nearby.avatars`. Like every list the bot keeps it SHALL be no value by itself: it stands on the right of `in` and `not in` and on the left of `is empty` and `is not empty`, `is null` does not ask it, and no pause key and no command takes it. `count()`, `find()` and `find_quick()` after it give values, which stand where values do.
-
-#### Scenario: Nearby alone
-- **WHEN** `handler here filter add $ev.sender in $nearby` is run
-- **THEN** the command is answered with an error naming `$nearby.avatars`
-
-#### Scenario: Objects are not built
-- **WHEN** `handler here filter add $ev.sender in $nearby.objects` is run
-- **THEN** the command is answered with an error saying that `$nearby` has the field `avatars` and no other
-
-#### Scenario: No field of the list
-- **WHEN** `handler here filter add $ev.sender.name in $nearby.avatars.name` is run
-- **THEN** the command is answered with an error saying that a list the bot keeps has no fields
-
-#### Scenario: On the left
-- **WHEN** `handler here filter add $nearby.avatars contains $ev.sender` is run
-- **THEN** the command is answered with an error naming `$nearby.avatars` and saying that it stands on the right of `in` and `not in` only
-
-#### Scenario: Not asked for null
-- **WHEN** `handler here filter add $nearby.avatars is not null` or `handler here pause key $nearby.avatars.get()` is run
-- **THEN** the command is answered with an error naming `$nearby.avatars`
-
-#### Scenario: Shown as written
-- **WHEN** `here` has the test `$ev.sender in $nearby.avatars.must()` and `handler here show` is run
-- **THEN** the test is shown as it was written
-
-#### Scenario: Counted and searched
-- **WHEN** `handler here filter add $nearby.avatars.count() > 0` and `handler here filter add ${nearby.avatars.find(name, $ev.text)} is not null` are run
-- **THEN** both succeed
-
-#### Scenario: Nearby alone, in braces
-- **WHEN** `handler here filter add '${nearby.find(name, x)}' is not null` is run with `rslbot ctl`
-- **THEN** the command is answered with an error naming `$nearby.avatars`
 
 ### Requirement: Handlers for the state
 A handler for `state` SHALL read `$ev.state`, the avatar's state as it is, and `$ev.old`, the state as it was, each an `AvatarState` or absent (see `bot-events`, "State event" and "Avatar state"). Each SHALL be read through its fields, as "What a state, a position and a float stand in" says of `$me.state`. A test that reads a field of an absent state SHALL NOT hold.
@@ -3585,7 +3570,7 @@ A variable of the type `Vector` SHALL stand where a command takes a position as 
 - **THEN** the filter has one entry of one test, on `$ev.text.lower()`
 
 ### Requirement: Arguments of a method
-Between the brackets of a method in braces the arguments SHALL be separated by commas, and the spaces and tabs around each left out. An argument that starts with `$` SHALL be a value; any other a word written out, between double quotes or without, with `\"` and `\\` inside the quotes. A method SHALL be given as many arguments as it takes, each of the kind it asks for: `zone()` takes one, written out; `find()` and `find_quick()` take two, a field written out and a value that is written out or a `$` value (see "The arguments of find()"); `by_name()`, `by_uuid()` and `lookup()` take one, written out or a `$` value (see "The argument of a lookup of the grid"); and every other method none. Any other call SHALL be refused when the command is run.
+Between the brackets of a method in braces the arguments SHALL be separated by commas, and the spaces and tabs around each left out. An argument that starts with `$` SHALL be a value; any other a word written out, between double quotes or without, with `\"` and `\\` inside the quotes. A method SHALL be given as many arguments as it takes, each of the kind it asks for: `zone()` takes one, written out; `find()` and `find_quick()` take two, a field written out and a value that is written out or a `$` value (see "The arguments of find()"); `by_name()`, `by_uuid()` and `lookup()` take one, written out or a `$` value (see "The argument of a lookup of the grid"); `scan()` takes one, a distance written out or a `$` value, or none (see "The objects within a distance, as written"); and every other method none. Any other call SHALL be refused when the command is run.
 
 #### Scenario: A quoted zone with blanks around it
 - **WHEN** a startup script has the line `handler morning filter add ${ev.time.zone( "UTC" ).hour} == 8`
@@ -3626,6 +3611,10 @@ Between the brackets of a method in braces the arguments SHALL be separated by c
 #### Scenario: A name with a blank
 - **WHEN** a startup script has the line `handler relay filter add ${grid.avatars.by_name( "Jane Doe" )} in $friends`
 - **THEN** the test is the one `${grid.avatars.by_name("Jane Doe")} in $friends` gives
+
+#### Scenario: A distance with blanks around it
+- **WHEN** a startup script has the line `handler near filter add ${nearby.objects.scan( 64 ).count()} > 0`
+- **THEN** the test is the one `${nearby.objects.scan(64).count()} > 0` gives
 
 ### Requirement: Casting a value
 `into<T>()` after a value SHALL stand for that value as one of the type T, for the pairs of types "The casts" gives. It SHALL follow a `$` value only, written with braces or without; after a word written out it is part of the word. The result SHALL stand wherever a value of the type T may: on either side of a test, in a pause key, as an argument of a command and as a value an action writes into a variable. A lazy value SHALL be read as `get()` reads it before it is cast.
@@ -3775,7 +3764,7 @@ What follows `into<T>()` SHALL be what may follow a value of the type T: `lower(
 - **THEN** John Roe receives `Builders`
 
 ### Requirement: A braced value as show gives it
-`handler NAME show` SHALL give a value in the form that reads as the same value. A value with no call that needs braces SHALL be given without them, though it was written in them: the zone of a `zone()` without its quotes and without the blanks around it, and `into<T>()` as it was written. A value with a `find()` or a `find_quick()` SHALL be given in braces, with a comma and a space between the two arguments, FIELD without quotes, a VALUE that was written out between double quotes, with `\"` and `\\` inside them, and a VALUE that is a `$` value as that value is given. A value with a `by_name()`, a `by_uuid()` or a `lookup()` SHALL be given in braces, with its argument as the VALUE of a `find()` is given.
+`handler NAME show` SHALL give a value in the form that reads as the same value. A value with no call that needs braces SHALL be given without them, though it was written in them: the zone of a `zone()` without its quotes and without the blanks around it, and `into<T>()` as it was written. A value with a `find()` or a `find_quick()` SHALL be given in braces, with a comma and a space between the two arguments, FIELD without quotes, a VALUE that was written out between double quotes, with `\"` and `\\` inside them, and a VALUE that is a `$` value as that value is given. A value with a `by_name()`, a `by_uuid()` or a `lookup()` SHALL be given in braces, with its argument as the VALUE of a `find()` is given. A value with a `scan()` that has a distance SHALL be given in braces, a distance that was written out without quotes; a `scan()` without one is given as it was written.
 
 #### Scenario: Braces and blanks
 - **WHEN** a startup script has the line `handler morning filter add ${ev.time.zone( "UTC" ).hour} == 8` and `handler morning show` is run
@@ -3812,6 +3801,14 @@ What follows `into<T>()` SHALL be what may follow a value of the type T: `lower(
 #### Scenario: A cast into a group
 - **WHEN** `club` has the test `$ev.group == ${params.name.into<Group>().must()}` and `handler club show` is run
 - **THEN** the test is shown as `$ev.group == $params.name.into<Group>().must()`
+
+#### Scenario: A scan with a distance
+- **WHEN** a startup script has the line `handler radio action touch ${nearby.objects.scan( "64" ).find(name, "Radio box")}` and `handler radio show` is run
+- **THEN** the action is shown as `touch ${nearby.objects.scan(64).find(name, "Radio box")}`
+
+#### Scenario: A list of the objects within a distance
+- **WHEN** `near` has the test `$ev.sender in ${nearby.objects.scan($params.reach).quick()}` and `handler near show` is run
+- **THEN** the test is shown as it was written
 
 ### Requirement: The count of a list the bot keeps
 `count()` after `$friends`, `$groups` or `$nearby.avatars`, alone or after `quick()`, `get()` or `must()`, SHALL stand for how many elements the list holds as the bot knows it when the value is read: an `int`, wherever an `int` may stand. The list SHALL be read as on the right of `in`: waited for without a method and with `get()`, not with `quick()`, and with `must()` the event is turned away where it does not come. Where the bot does not know the list, the count SHALL be null.
@@ -3942,7 +3939,7 @@ Where FIELD is lazy, `find()` SHALL first have the bot look that field up for ev
 - **THEN** the grid is asked for the missing names once, and both tests are decided when they have come
 
 ### Requirement: Finding without a lookup
-`find_quick(FIELD, VALUE)` SHALL stand for what `find(FIELD, VALUE)` stands for, with one difference: it SHALL NOT have the bot look a lazy FIELD up. It compares that field where the bot has it, and an element whose field the bot does not have does not match. It SHALL be written, typed and refused as `find()` is, and SHALL read the list and VALUE as `find()` does.
+`find_quick(FIELD, VALUE)` SHALL stand for what `find(FIELD, VALUE)` stands for, with one difference: it SHALL NOT have the bot look a lazy FIELD up. It compares that field where the bot has it, and an element whose field the bot does not have does not match. It SHALL be written, typed and refused as `find()` is, and SHALL read the list and VALUE as `find()` does, with one exception: directly after `$nearby.objects`, or after its `scan()`, it SHALL read the list as `quick()` does, and SHALL NOT start the lookup of the list, which starts the object scan of the region; written after `get()` or `must()` it waits for the list as `find()` does.
 
 #### Scenario: A name the bot has
 - **WHEN** Jane Doe is in the region, the bot has her names, and a handler for `im:avatar` has the test `${nearby.avatars.find_quick(name, $ev.text)} is not null`
@@ -3963,6 +3960,10 @@ Where FIELD is lazy, `find()` SHALL first have the bot look that field up for ev
 #### Scenario: A field that is not lazy
 - **WHEN** a handler has the tests `${friends.find(uuid, $ev.sender.uuid)} is not null` and `${friends.find_quick(uuid, $ev.sender.uuid)} is not null`
 - **THEN** the two hold for the same messages
+
+#### Scenario: The objects nearby not looked up for
+- **WHEN** a handler has the test `${nearby.objects.find_quick(name, "Radio box")} is null` and the list of the objects nearby has not been looked up in the region
+- **THEN** the test holds at once, no object scan is started, and the operator log has no line of one
 
 ### Requirement: What find() may follow, and what may follow it
 `find()` and `find_quick()` after anything but a list of records SHALL be refused by `enable`, naming the type: a list of texts or enums, a variable and a value that is no list among them. So SHALL a FIELD the elements have not, naming those they have, and a VALUE that does not fit the field. A FIELD that is a `$` value, a number of arguments other than two and a call without braces SHALL be refused when written. What follows SHALL be what follows a value of the elements' type.
@@ -4337,3 +4338,190 @@ A lookup of `$grid.groups` that fails (see `bot-events`, "A group lookup that fa
 #### Scenario: A lookup of a group without braces
 - **WHEN** `handler club filter add '$grid.groups.by_name(Builders)' is null` is run with `rslbot ctl`
 - **THEN** the command is answered with an error naming the value, and saying that a call with arguments is written in braces
+
+### Requirement: The objects nearby in a test and a command
+`$nearby.objects` SHALL be read as the other lists the bot keeps are: what "Membership tests", "Empty tests on a list the bot keeps", "Methods of a list the bot keeps", "Whether a kept list is ready", "The count of a list the bot keeps", "Finding an element of a list" and "Finding without a lookup" say of `$nearby.avatars` SHALL hold for it, with `Object` for `Avatar` and with the lookup of `value-lists`, "The lookup of the objects nearby", and its time limit for the 5 seconds.
+
+#### Scenario: An object that is around
+- **WHEN** `near` for `im:object` has the test `$ev.sender in $nearby.objects`, and a bench 5 metres from the avatar sends it a message
+- **THEN** the test holds, and it does not hold for a message of an object in another region
+
+#### Scenario: Nothing around
+- **WHEN** a handler has the test `$nearby.objects is empty`, no object is within the object scan's distance and the avatar wears nothing
+- **THEN** the test holds once the list has been looked up
+
+#### Scenario: Counted
+- **WHEN** a handler has the test `$nearby.objects.count() > 100` and 40 objects are in the list
+- **THEN** the test does not hold
+
+#### Scenario: The nearest of a name, touched
+- **WHEN** a handler for `im:avatar` has the action `touch ${nearby.objects.find(name, "Radio box")}`, and two objects of that name stand 4 and 12 metres from the avatar
+- **THEN** a firing touches the one 4 metres away
+
+#### Scenario: A seat by its name
+- **WHEN** a handler has the action `sit ${nearby.objects.find(name, Bench)}` and a bench stands near the avatar
+- **THEN** a firing has the avatar sit on it
+
+#### Scenario: Waited for
+- **WHEN** a filter reads `$nearby.objects` in a region where nothing has started the object scan
+- **THEN** the filter is decided when the lookup of the list is answered, between 3 and 30 seconds after the event
+
+#### Scenario: As it is
+- **WHEN** a handler has the test `${nearby.objects.find_quick(name, Bench)} is not null` and the list has not been looked up in the region
+- **THEN** the test does not hold at once, and the simulator is asked nothing
+
+#### Scenario: As it is, waited for
+- **WHEN** the test is `${nearby.objects.get().find_quick(name, Bench)} is not null`, the list has not been looked up in the region, and a bench named `Bench` is around
+- **THEN** the lookup of the list is started, and the test holds once it is answered
+
+#### Scenario: Must
+- **WHEN** a handler has the test `$ev.sender in $nearby.objects.must()` and the avatar is teleported away while the list is waited for
+- **THEN** the event is turned away, with a line in the operator log
+
+#### Scenario: A field of the object found
+- **WHEN** a handler for `im:avatar` has the action `im $ev.sender ${nearby.objects.find(name, "Radio box").distance.into<string>()}` and the box stands 4 metres from the avatar
+- **THEN** the sender receives `4`
+
+### Requirement: What a search of the objects takes
+FIELD of a `find()` and of a `find_quick()` of `$nearby.objects` SHALL be `uuid`, `name` or `placement`. A `name` SHALL match as a whole, with its letters as they are; a `placement` SHALL be one of `hud`, `worn`, `worn_by` and `in_world`, written out, or a `$` value that is a `Placement`. Any other field of an `Object`, and a word that is no placement, SHALL be refused with an error naming what may stand there.
+
+#### Scenario: By UUID
+- **WHEN** a handler has the parameter `box` of the type `uuid` and the test `${nearby.objects.find(uuid, $params.box)} is not null`
+- **THEN** the test holds while the object of that UUID is in the list
+
+#### Scenario: By placement
+- **WHEN** the avatar wears a HUD and a handler has the test `${nearby.objects.find(placement, hud)} is not null`
+- **THEN** the test holds
+
+#### Scenario: The whole name
+- **WHEN** an object named `Radio box` stands near the avatar
+- **THEN** `${nearby.objects.find(name, "Radio box")}` is that object, and `${nearby.objects.find(name, Radio)}` and `${nearby.objects.find(name, "radio box")}` are null
+
+#### Scenario: By distance, or by owner
+- **WHEN** a handler has the test `${nearby.objects.find(distance, 4)} is not null` or `${nearby.objects.find(owner, $ev.sender)} is not null` and is enabled
+- **THEN** `enable` is answered with an error naming the field, and `uuid`, `name` and `placement`
+
+#### Scenario: A word that is no placement
+- **WHEN** a handler has the test `${nearby.objects.find(placement, floating)} is not null` and is enabled
+- **THEN** `enable` is answered with an error naming `floating` and the four placements
+
+### Requirement: The objects within a distance, as written
+`scan(DISTANCE)` after `$nearby.objects` SHALL stand for the list within DISTANCE metres (see `value-lists`, "The objects within a distance"), read and followed as the list is. DISTANCE SHALL be a whole number from 1 to 1024 or one of `shout`, `chat` and `whisper`, written out, or a `$` value that is an `int`; `scan()` without it SHALL be the list. With a distance it SHALL be written in braces. It SHALL follow `$nearby.objects` only, once, and only what follows the list SHALL follow it.
+
+#### Scenario: Further than the object scan reaches
+- **WHEN** a handler has the action `touch ${nearby.objects.scan(96).find(name, "Radio box")}`, `scan_distance` is not configured, and the box stands 80 metres from the avatar
+- **THEN** a firing has the simulator describe objects within 96 metres, and touches the box
+
+#### Scenario: A distance by a word
+- **WHEN** a handler has the test `${nearby.objects.scan(chat).count()} > 0`
+- **THEN** the objects within 20 metres are counted, as with `scan(20)`
+
+#### Scenario: A distance kept in a variable
+- **WHEN** a handler has the parameter `reach` of the type `int` with the value `64` and the test `$ev.sender in ${nearby.objects.scan($params.reach)}`
+- **THEN** the test holds for a message of an object 50 metres away, and not for one 70 metres away
+
+#### Scenario: A method after it
+- **WHEN** a handler has the test `$ev.sender in ${nearby.objects.scan(10).quick()}` and the list has not been looked up in the region
+- **THEN** the test does not hold at once, and the simulator is asked nothing
+
+#### Scenario: Without a distance
+- **WHEN** `handler near filter add $nearby.objects.scan().count() > 0` is run
+- **THEN** the command succeeds without braces, and the test is the one `$nearby.objects.count() > 0` gives
+
+#### Scenario: A float as the distance
+- **WHEN** a handler has the parameter `reach` of the type `float` and the test `${nearby.objects.scan($params.reach).count()} > 0`, and is enabled
+- **THEN** `enable` is answered with an error naming `float` and `int`
+
+#### Scenario: No distance at all
+- **WHEN** `handler near filter add '${nearby.objects.scan(0).count()}' > 0` or the same with `scan(2000)`, `scan(far)` or `scan(10, 20)` is run with `rslbot ctl`
+- **THEN** each is answered with an error saying that a distance is a whole number from 1 to 1024, `shout`, `chat` or `whisper`
+
+#### Scenario: Without braces
+- **WHEN** `handler near filter add '$nearby.objects.scan(10).count()' > 0` is run with `rslbot ctl`
+- **THEN** the command is answered with an error naming the value, and saying that a call with arguments is written in braces
+
+#### Scenario: After another list, and twice
+- **WHEN** `handler near filter add $friends.scan().count() > 0` or `handler near filter add '${nearby.objects.scan(10).scan(20).count()}' > 0` is run
+- **THEN** each is answered with an error saying that `scan()` follows `$nearby.objects`, once
+
+#### Scenario: A field after it
+- **WHEN** `handler near filter add '${nearby.objects.scan(10).name}' == Bench` is run with `rslbot ctl`
+- **THEN** the command is answered with an error saying that a list the bot keeps has no fields
+
+### Requirement: Placement and distance in a test
+`placement` and `distance` after an `Object` SHALL be lazy fields (see `bot-events`, "Placement and distance of an object"), read with `quick()`, `get()`, `must()` and `ready()` as every lazy field is, and with `get()` where none is written. A `placement` SHALL be compared with `==` and `!=` to `hud`, `worn`, `worn_by` or `in_world`, written out, and `enable` SHALL refuse another word. A `distance` SHALL be compared as a `float` is.
+
+#### Scenario: A HUD of the avatar's
+- **WHEN** `hud` for `im:object` has the test `$ev.sender.placement == hud`, and a HUD the bot's avatar wears sends it a message
+- **THEN** the test holds, and it does not hold for a message of a bench
+
+#### Scenario: Near enough
+- **WHEN** a handler for `im:object` has the test `$ev.sender.distance < 10`
+- **THEN** the test holds for a message of an object 5 metres from the avatar, and not for one 30 metres away
+
+#### Scenario: Not around
+- **WHEN** the handler has that test and an object in another region sends the avatar a message
+- **THEN** the test does not hold, and the operator log has the line of a failed lookup with the handler and `$ev.sender.distance`
+
+#### Scenario: As the event arrives
+- **WHEN** a handler has the test `$ev.sender.distance.quick() is null`
+- **THEN** the test holds for every message of an object, and the simulator is asked nothing
+
+#### Scenario: Must
+- **WHEN** a handler has the test `$ev.sender.placement.must() != worn_by` and the object is not around
+- **THEN** the event is turned away, with a line in the operator log
+
+#### Scenario: Ready on an element
+- **WHEN** a handler has the test `${nearby.objects.find(name, Bench).distance.ready()} == true` and a bench is in the list
+- **THEN** the test holds, and the distance is read without a lookup
+
+#### Scenario: A word that is no placement
+- **WHEN** a handler has the test `$ev.sender.placement == floating` and is enabled
+- **THEN** `enable` is answered with an error naming `floating`, and `hud`, `worn`, `worn_by` and `in_world`
+
+#### Scenario: The seat
+- **WHEN** the avatar sits on a bench and a handler has the test `$me.state.seat.placement == in_world`
+- **THEN** the test holds
+
+### Requirement: Writing the lists of what is nearby
+`$nearby.avatars` and `$nearby.objects` SHALL be written whole: `$nearby` alone, `$nearby` with another field, and a field after either SHALL be refused when the test or the command is added, with an error naming both. Neither SHALL be a value by itself: each stands on the right of `in` and `not in` and on the left of `is empty` and `is not empty`, `is null` does not ask it, and no pause key and no command takes it. `count()`, `find()` and `find_quick()` after it give values.
+
+#### Scenario: Nearby alone
+- **WHEN** `handler here filter add $ev.sender in $nearby` is run
+- **THEN** the command is answered with an error naming `$nearby.avatars` and `$nearby.objects`
+
+#### Scenario: Another field
+- **WHEN** `handler here filter add $ev.sender in $nearby.plants` is run
+- **THEN** the command is answered with an error saying that `$nearby` has the fields `avatars` and `objects` and no other
+
+#### Scenario: No field of the list
+- **WHEN** `handler here filter add $ev.sender.name in $nearby.avatars.name` or `handler here filter add $ev.sender.name in $nearby.objects.name` is run
+- **THEN** the command is answered with an error saying that a list the bot keeps has no fields
+
+#### Scenario: On the left
+- **WHEN** `handler here filter add $nearby.avatars contains $ev.sender` is run
+- **THEN** the command is answered with an error naming `$nearby.avatars` and saying that it stands on the right of `in` and `not in` only
+
+#### Scenario: Not asked for null
+- **WHEN** `handler here filter add $nearby.avatars is not null` or `handler here pause key $nearby.avatars.get()` is run
+- **THEN** the command is answered with an error naming `$nearby.avatars`
+
+#### Scenario: Shown as written
+- **WHEN** `here` has the test `$ev.sender in $nearby.avatars.must()` and `handler here show` is run
+- **THEN** the test is shown as it was written
+
+#### Scenario: Counted and searched
+- **WHEN** `handler here filter add $nearby.avatars.count() > 0` and `handler here filter add ${nearby.avatars.find(name, $ev.text)} is not null` are run
+- **THEN** both succeed
+
+#### Scenario: Nearby alone, in braces
+- **WHEN** `handler here filter add '${nearby.find(name, x)}' is not null` is run with `rslbot ctl`
+- **THEN** the command is answered with an error naming `$nearby.avatars` and `$nearby.objects`
+
+#### Scenario: The objects where a value is asked for
+- **WHEN** `handler here action touch $nearby.objects` or `handler here filter add $nearby.objects is not null` is run
+- **THEN** the command is answered with an error naming `$nearby.objects`
+
+#### Scenario: The objects counted and searched
+- **WHEN** `handler here filter add $nearby.objects.count() > 0` and `handler here filter add ${nearby.objects.find(name, $ev.text)} is not null` are run
+- **THEN** both succeed
