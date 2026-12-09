@@ -21,16 +21,17 @@ use russel_core::control::{
     Request, Response, VarForm,
 };
 use russel_core::events::{
-    self, AvatarState, Event, EventDef, Key, Lookup, Outcome, Place, Read, Record, StateChange, Step as PathStep, Type, Value,
+    self, AvatarState, Event, EventDef, Key, Lookup, Outcome, Place, Reach, Read, Record, StateChange, Step as PathStep, Type, Value,
 };
 use russel_core::handler::{Act, Job, Standing, View};
 use russel_core::perms;
 use russel_core::rt::{self, Task};
 use russel_core::startup;
 use russel_core::zones::{self, Zone};
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -100,10 +101,20 @@ fn list_side() -> String {
     )
 }
 
-/// What `$nearby` is followed by where it is not `.avatars`, as an error
-/// says it.
-const NEARBY_FIELDS: &str = "`$nearby` has the field `avatars` and no other: `$nearby.avatars` is the list of the avatars in the \
-     region";
+/// What `$nearby` is followed by where it is neither `.avatars` nor
+/// `.objects`, as an error says it.
+const NEARBY_FIELDS: &str = "`$nearby` has the fields `avatars` and `objects` and no other: `$nearby.avatars` is the list of \
+     the avatars in the region, and `$nearby.objects` that of the objects around the avatar";
+
+/// What the distance of a `scan()` is, as an error says it.
+const SCAN_DISTANCES: &str = "a distance is a whole number from 1 to 1024, `shout`, `chat` or `whisper`, or a `$` value that is \
+     an `int`, as `${nearby.objects.scan(64).count()}`";
+
+/// Where `scan()` stands, as an error says it.
+const SCAN_PLACE: &str = "`scan()` follows `$nearby.objects`, once, and comes before what is read of the list";
+
+/// The fields a search of `$nearby.objects` takes.
+const OBJECT_SEARCHES: [&str; 3] = ["uuid", "name", "placement"];
 
 /// An argument of a command as it is written: a word, or a value.
 #[derive(Debug, Clone, PartialEq)]
@@ -117,8 +128,8 @@ enum Word {
     Var { home: Home, name: String, path: Vec<PathStep> },
     /// `$me`, the bot's own avatar, and the path after it.
     Me(Vec<PathStep>),
-    /// `$friends`, `$groups` or `$nearby.avatars`, with the method it is
-    /// read with and what is read of it. `Word::read` gives none that is
+    /// `$friends`, `$groups`, `$nearby.avatars` or `$nearby.objects`,
+    /// with the method it is read with and what is read of it. `Word::read` gives none that is
     /// the list itself: a list is no value.
     Kept(ListRoot),
     /// A search after a value that is no list the bot keeps: written,
@@ -172,15 +183,34 @@ impl ListRoot {
     }
 
     fn read_rest(shown: &str, text: &str, list: Listed, rest: Option<&str>, braced: bool, side: bool) -> Result<ListRoot, String> {
+        let Some(rest) = rest else {
+            return Ok(ListRoot {
+                list,
+                method: None,
+                of: Of::List,
+            });
+        };
+        let mut steps = path_steps(rest);
+        // `scan()` directly after `$nearby.objects`, and nowhere else.
+        let mut list = list;
+        if list == Listed::Objects(Scan::Region) && is_scan(steps[0]) {
+            match read_call(shown, steps[0], braced)? {
+                Call::Scan(scan) => list = Listed::Objects(scan),
+                _ => return Err(format!("`{shown}`: {SCAN_PLACE}")),
+            }
+            steps.remove(0);
+        }
+        if steps.iter().any(|step| is_scan(step)) {
+            return Err(format!("`{shown}`: {SCAN_PLACE}"));
+        }
         let kept = |method: Option<ListMethod>, of: Of| ListRoot {
             list: list.clone(),
             method,
             of,
         };
-        let Some(rest) = rest else {
+        if steps.is_empty() {
             return Ok(kept(None, Of::List));
-        };
-        let steps = path_steps(rest);
+        }
         let (method, steps) = match ListMethod::read(steps[0]) {
             Some(method) => (Some(method), &steps[1..]),
             None => (None, &steps[..]),
@@ -199,6 +229,10 @@ impl ListRoot {
                     (_, Some(search)) => Ok(kept(method, Of::Find(search))),
                     (_, None) => Err(ListRoot::no_value(&list)),
                 },
+                (step, _, _) if named(step) => Err(format!(
+                    "`{text}`: a list the bot keeps has no fields; it takes {LIST_METHODS}, `ready()`, `count()`, \
+                     `find()` and `find_quick()`"
+                )),
                 _ => Err(ListRoot::no_value(&list)),
             };
         }
@@ -247,13 +281,17 @@ impl ListRoot {
             Of::Find(search) => return self.search(search, values, view, scope),
         };
         let must = self.method == Some(ListMethod::Must);
-        match self.list.state(self.method, values, view) {
+        let list = match self.list.reached(must, values, view, scope) {
+            Ok(list) => list,
+            Err(read) => return read,
+        };
+        match list.state(self.method, values, view) {
             ListState::Read => {}
             ListState::GivenUp if must => return Read::Must,
             ListState::GivenUp | ListState::NotWaited => return Read::Value(Value::Absent),
             ListState::Needs(lookup) => return Read::Needs { lookup, must },
         }
-        match self.list.count(view) {
+        match list.count(view) {
             Some(count) => Value::Int(count as i64).read(read, &outcome),
             None => Read::Value(Value::Absent),
         }
@@ -261,7 +299,8 @@ impl ListRoot {
 
     /// A search of the list, read in this order, each step stopping at
     /// the first thing it needs: VALUE, a lazy one as `get()` reads it,
-    /// and null where it is null; the list, as for a count; for `find()`
+    /// and null where it is null; the distance of a `scan()`, as for a
+    /// count; the list, as for a count; for `find()`
     /// on a lazy field of an avatar, the names of the list, once for the
     /// event, the search being made with what the bot has where they did
     /// not come; and the elements as the bot gives them now, the first
@@ -285,19 +324,29 @@ impl ListRoot {
             return Read::Value(Value::Absent);
         }
         let must = self.method == Some(ListMethod::Must);
-        match self.list.state(self.method, values, view) {
+        let list = match self.list.reached(must, values, view, scope) {
+            Ok(list) => list,
+            Err(read) => return read,
+        };
+        // `find_quick()` starts no object scan: without a method it reads
+        // the objects nearby as `quick()` does.
+        let method = match (list.as_ref(), search.quick, self.method) {
+            (Listed::Objects(_), true, None) => Some(ListMethod::Quick),
+            (_, _, method) => method,
+        };
+        match list.state(method, values, view) {
             ListState::Read => {}
             ListState::GivenUp if must => return Read::Must,
             ListState::GivenUp | ListState::NotWaited => return Read::Value(Value::Absent),
             ListState::Needs(lookup) => return Read::Needs { lookup, must },
         }
         let lazy = matches!(field.ty, Type::Lazy(_));
-        if let Some(lookup) = self.list.names_lookup().filter(|_| lazy && !search.quick) {
+        if let Some(lookup) = list.names_lookup().filter(|_| lazy && !search.quick) {
             if values.outcome(&lookup).is_none() {
                 return Read::Needs { lookup, must: false };
             }
         }
-        let Some(elements) = self.list.elements(view) else {
+        let Some(elements) = list.elements(view) else {
             return Read::Value(Value::Absent);
         };
         let matches = |element: &Value| match element {
@@ -313,6 +362,7 @@ impl ListRoot {
     /// The type of the value this stands for in a handler for `event`
     /// with these variables.
     fn ty(&self, event: &EventDef, scope: Scope) -> Result<Type, String> {
+        self.list.check_scan(event, scope)?;
         let element = self.list.element().unwrap_or(Type::Any);
         match &self.of {
             Of::Ready => Ok(Type::Bool),
@@ -323,6 +373,12 @@ impl ListRoot {
             }
             Of::Find(search) => {
                 let fields = element.fields();
+                if matches!(self.list, Listed::Objects(_)) && !OBJECT_SEARCHES.contains(&search.field.as_str()) {
+                    return Err(format!(
+                        "a search of `$nearby.objects` takes the field `uuid`, `name` or `placement`, and not `{}`",
+                        search.field
+                    ));
+                }
                 let Some(field) = fields.iter().find(|field| field.name == search.field) else {
                     let mut names: Vec<String> = fields.iter().map(|field| format!("`{}`", field.name)).collect();
                     let last = names.pop().unwrap_or_default();
@@ -369,7 +425,7 @@ impl ListRoot {
 
 impl fmt::Display for ListRoot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.side())?;
+        self.side().write_bare(f)?;
         match &self.of {
             Of::List => Ok(()),
             Of::Ready => f.write_str(".ready()"),
@@ -823,6 +879,9 @@ enum Kind {
     /// the grid is looked up by: the argument of a lookup of
     /// `$grid.avatars` or `$grid.groups`, which follows nothing else.
     Lookup,
+    /// A distance, written out or a `$` value: the argument of a `scan()`
+    /// of `$nearby.objects`, which may be left out.
+    Distance,
 }
 
 /// A row of the table of methods: a method's name, as written before its
@@ -836,7 +895,7 @@ struct Method {
 }
 
 /// The methods a value's path may name.
-const METHOD_TABLE: [Method; 12] = [
+const METHOD_TABLE: [Method; 13] = [
     Method { name: "quick", takes: &[] },
     Method { name: "get", takes: &[] },
     Method { name: "must", takes: &[] },
@@ -872,6 +931,10 @@ const METHOD_TABLE: [Method; 12] = [
         name: "lookup",
         takes: &[Kind::Lookup],
     },
+    Method {
+        name: "scan",
+        takes: &[Kind::Distance],
+    },
 ];
 
 /// Whether a step as it is written is a search: `find(...)` or
@@ -880,11 +943,75 @@ fn is_search(step: &str) -> bool {
     step.starts_with("find(") || step.starts_with("find_quick(")
 }
 
-/// What a call of a method of the table comes to: a step of a path, or a
-/// search with its field and its value.
+/// Whether a step as it is written is a `scan(...)`.
+fn is_scan(step: &str) -> bool {
+    step.starts_with("scan(")
+}
+
+/// What a call of a method of the table comes to: a step of a path, a
+/// search with its field and its value, or a `scan()` with its distance.
 enum Call {
     Step(PathStep),
     Search { quick: bool, field: String, value: Arg },
+    Scan(Scan),
+}
+
+/// The distance of `$nearby.objects`: none written, as far as the object
+/// scan in the region reaches, or that of a `scan()` after it.
+#[derive(Debug, Clone, PartialEq)]
+enum Scan {
+    /// No `scan()`.
+    Region,
+    /// `scan()` without a distance, which is the list without one.
+    Bare,
+    /// A distance written out, without its quotes, and the reach it is.
+    Written(String, Reach),
+    /// A `$` value, an `int`, read when the list is read.
+    Value(Box<Word>),
+    /// The reach a `$` value came to for an event.
+    Reached(Reach),
+}
+
+impl Scan {
+    /// Reads a distance written out, by the rule of `scan`'s `<distance>`
+    /// kept to whole numbers.
+    fn written(word: &str) -> Option<Scan> {
+        let metres = russel_core::scan::distance(word).ok()?;
+        (metres.fract() == 0.0).then(|| Scan::Written(word.to_string(), Reach::metres(metres as i64)))
+    }
+
+    /// The reach of the lookup of the list: that of the region where no
+    /// distance is given. A `$` value not yet read reaches nowhere.
+    fn reach(&self) -> Reach {
+        match self {
+            Scan::Region | Scan::Bare => Reach::REGION,
+            Scan::Written(_, reach) | Scan::Reached(reach) => *reach,
+            Scan::Value(_) => Reach::NONE,
+        }
+    }
+
+    /// Whether it has a distance, which is written in braces.
+    fn braced(&self) -> bool {
+        matches!(self, Scan::Written(..) | Scan::Value(_) | Scan::Reached(_))
+    }
+
+    /// Writes it from its `.` on, as it reads again.
+    fn write(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Scan::Region => Ok(()),
+            Scan::Bare => f.write_str(".scan()"),
+            Scan::Written(word, _) => write!(f, ".scan({word})"),
+            Scan::Value(word) => {
+                f.write_str(".scan(")?;
+                word.write_bare(f)?;
+                f.write_str(")")
+            }
+            Scan::Reached(reach) => match reach.within() {
+                events::Within::Metres(metres) => write!(f, ".scan({metres})"),
+                _ => f.write_str(".scan()"),
+            },
+        }
+    }
 }
 
 /// A search of a list: `find(FIELD, VALUE)`, or with `quick`
@@ -936,6 +1063,7 @@ fn read_path(shown: &str, steps: &[&str], braced: bool) -> Result<(Vec<PathStep>
     for (at, step) in steps.iter().enumerate() {
         match read_call(shown, step, braced)? {
             Call::Step(step) => path.push(step),
+            Call::Scan(_) => return Err(format!("`{shown}`: {SCAN_PLACE}")),
             Call::Search { quick, field, value } => {
                 let after: Result<Vec<PathStep>, String> = steps[at + 1..].iter().map(|step| read_step(shown, step, braced)).collect();
                 let search = Search {
@@ -973,6 +1101,19 @@ impl Method {
                 }
             }
             [Kind::Written(written)] => written,
+            [Kind::Distance] => {
+                return match args.as_slice() {
+                    [] => Ok(Call::Scan(Scan::Bare)),
+                    [Arg::Written(word)] => Scan::written(word)
+                        .map(Call::Scan)
+                        .ok_or_else(|| format!("`{shown}`: `{word}` is no distance: {SCAN_DISTANCES}")),
+                    [Arg::Value(word)] => Ok(Call::Scan(Scan::Value(Box::new(word.clone())))),
+                    _ => Err(format!(
+                        "`{shown}`: `scan()` takes one distance or none, and is given {}: {SCAN_DISTANCES}",
+                        args.len()
+                    )),
+                };
+            }
             // Read where `$grid` is (`GridRoot::read`).
             [Kind::Lookup] => {
                 return Err(format!(
@@ -1120,6 +1261,7 @@ fn read_step(shown: &str, step: &str, braced: bool) -> Result<PathStep, String> 
             "`{shown}`: `{}()` gives an element, which is no list, and a list is searched once",
             if quick { "find_quick" } else { "find" }
         )),
+        Call::Scan(_) => Err(format!("`{shown}`: {SCAN_PLACE}")),
     }
 }
 
@@ -1150,6 +1292,11 @@ fn read_call(shown: &str, step: &str, braced: bool) -> Result<Call, String> {
             events::METHOD_NAMES
         ));
     };
+    if matches!(method.takes, [Kind::Distance]) && !braced && !inner.trim().is_empty() {
+        return Err(format!(
+            "`{shown}`: a call with arguments is written in braces, as `${{nearby.objects.scan(64).count()}}`"
+        ));
+    }
     if method.takes.len() > 1 && !braced {
         return Err(format!(
             "`{shown}`: a call with arguments is written in braces, as `${{groups.find(name, \"Builders\")}}`: \
@@ -1454,18 +1601,19 @@ impl Word {
     fn reads(&self, home: Home, name: &str) -> bool {
         match self {
             Word::Var { home: at, name: named, .. } => *at == home && named == name,
-            Word::Kept(ListRoot { of: Of::Find(search), .. }) => search.reads(home, name),
+            Word::Kept(ListRoot { list, of, .. }) => list.reads(home, name) || matches!(of, Of::Find(search) if search.reads(home, name)),
             Word::Find { base, search } => base.reads(home, name) || search.reads(home, name),
             Word::Grid(root) => matches!(&root.arg, Arg::Value(word) if word.reads(home, name)),
             _ => false,
         }
     }
 
-    /// Whether it has a search or a lookup of the grid, which `show`
-    /// writes in braces.
+    /// Whether it has a search, a lookup of the grid or a `scan()` with a
+    /// distance, which `show` writes in braces.
     fn searches(&self) -> bool {
         match self {
             Word::Kept(ListRoot { of: Of::Find(_), .. }) | Word::Find { .. } => true,
+            Word::Kept(ListRoot { list, .. }) => list.braced(),
             Word::Grid(root) => root.braced(),
             _ => false,
         }
@@ -1514,7 +1662,13 @@ struct Values {
     groups_ready: bool,
     /// `$nearby.avatars.ready()`.
     nearby_ready: bool,
+    /// `$nearby.objects.ready()`.
+    objects_ready: bool,
     outcomes: Outcomes,
+    /// The lookups of a list whose kept outcome was dropped to ask again,
+    /// for a list the bot no longer gave: asked so once until the bot
+    /// gives the list.
+    again: Rc<RefCell<HashSet<Lookup>>>,
 }
 
 impl Values {
@@ -1524,12 +1678,31 @@ impl Values {
             Listed::Friends => self.online,
             Listed::Groups => self.groups_ready,
             Listed::Nearby => self.nearby_ready,
+            Listed::Objects(_) => self.objects_ready,
             Listed::Var { .. } => true,
         }
     }
 
     fn outcome(&self, lookup: &Lookup) -> Option<Outcome> {
         self.outcomes.borrow().get(lookup).cloned()
+    }
+
+    /// Drops the kept outcome of the lookup of a list the bot gives no
+    /// more, so that it is asked again: once, until the bot gives the list.
+    /// Says whether it was dropped.
+    fn ask_again(&self, lookup: Lookup) -> bool {
+        if !self.again.borrow_mut().insert(lookup) {
+            return false;
+        }
+        self.outcomes.borrow_mut().remove(&lookup);
+        true
+    }
+
+    /// The bot gives the list of `lookup`: it may be asked again later.
+    fn given(&self, lookup: Lookup) {
+        if !self.again.borrow().is_empty() {
+            self.again.borrow_mut().remove(&lookup);
+        }
     }
 
     /// Keeps what a lookup came to, for every later reading of the
@@ -1714,6 +1887,9 @@ enum Listed {
     Groups,
     /// `$nearby.avatars`: the other avatars in the avatar's region.
     Nearby,
+    /// `$nearby.objects`: the objects around the avatar, within the
+    /// distance of a `scan()` after it.
+    Objects(Scan),
 }
 
 /// The methods of a list the bot keeps on the right of `in` and `not
@@ -1768,6 +1944,7 @@ fn element_list(element: Type) -> Type {
     match element {
         Type::Avatar => Type::List(&Type::Avatar),
         Type::Group => Type::List(&Type::Group),
+        Type::Object => Type::List(&Type::Object),
         _ => Type::List(&Type::Any),
     }
 }
@@ -1780,8 +1957,9 @@ struct ListSide {
     method: Option<ListMethod>,
 }
 
-impl fmt::Display for ListSide {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl ListSide {
+    /// The side as it is written without braces.
+    fn write_bare(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.method {
             Some(method) => write!(f, "{}.{}", self.list, method.name()),
             None => write!(f, "{}", self.list),
@@ -1789,12 +1967,28 @@ impl fmt::Display for ListSide {
     }
 }
 
+/// A side is written as it reads again: in braces where the list has a
+/// `scan()` with a distance.
+impl fmt::Display for ListSide {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.list.braced() {
+            return self.write_bare(f);
+        }
+        let bare = match self.method {
+            Some(method) => format!("{}.{}", self.list, method.name()),
+            None => self.list.to_string(),
+        };
+        write!(f, "${{{}}}", bare.strip_prefix('$').unwrap_or(&bare))
+    }
+}
+
 impl Listed {
     /// The lists the bot keeps, in the order errors name them.
-    const KEPT: [Listed; 3] = [Listed::Friends, Listed::Groups, Listed::Nearby];
+    const KEPT: [Listed; 4] = [Listed::Friends, Listed::Groups, Listed::Nearby, Listed::Objects(Scan::Region)];
 
     /// The lists the bot keeps as an error names them, the last joined
-    /// by `last`: "`$friends`, `$groups` and `$nearby.avatars`".
+    /// by `last`: "`$friends`, `$groups`, `$nearby.avatars` and
+    /// `$nearby.objects`".
     fn names(last: &str) -> String {
         let names: Vec<String> = Listed::KEPT.iter().map(|list| format!("`{list}`")).collect();
         match names.split_last() {
@@ -1807,7 +2001,7 @@ impl Listed {
     /// Splits an argument into the list the bot keeps that it starts
     /// with and what follows that list's name after a `.`: `None` where
     /// it starts with none, and an error for `$nearby` with no field or
-    /// another one than `avatars`.
+    /// another one than `avatars` and `objects`.
     fn split(text: &str) -> Option<Result<(Listed, Option<&str>), String>> {
         for list in Listed::KEPT {
             let name = list.to_string();
@@ -1832,8 +2026,60 @@ impl Listed {
         match self {
             Listed::Friends | Listed::Nearby => Some(Type::Avatar),
             Listed::Groups => Some(Type::Group),
+            Listed::Objects(_) => Some(Type::Object),
             Listed::Var { .. } => None,
         }
+    }
+
+    /// Whether it is written in braces: with a `scan()` that has a
+    /// distance.
+    fn braced(&self) -> bool {
+        matches!(self, Listed::Objects(scan) if scan.braced())
+    }
+
+    /// Whether it is the variable `name` of `home`, or reads it for the
+    /// distance of a `scan()`.
+    fn reads(&self, home: Home, name: &str) -> bool {
+        match self {
+            Listed::Var { home: at, name: named } => *at == home && named == name,
+            Listed::Objects(Scan::Value(word)) => word.reads(home, name),
+            _ => false,
+        }
+    }
+
+    /// Checks the distance of a `scan()` that is a `$` value: an `int`.
+    fn check_scan(&self, event: &EventDef, scope: Scope) -> Result<(), String> {
+        let Listed::Objects(Scan::Value(word)) = self else {
+            return Ok(());
+        };
+        let ty = word.ty(event, scope)?;
+        match ty.fits(Type::Int) {
+            true => Ok(()),
+            false => Err(format!("`{word}` is {}, and the distance of `scan()` is an `int`", a_type(ty))),
+        }
+    }
+
+    /// The list as it is read for an event: with the distance of a
+    /// `scan()` that is a `$` value read first, a lazy one as `get()`
+    /// reads it. Where it is null the bot does not know the list: it is
+    /// absent, and `must()` cannot give it; where it is no distance the
+    /// lookup of the list fails.
+    fn reached(&self, must: bool, values: &Values, view: &dyn View, scope: Scope) -> Result<Cow<'_, Listed>, Read> {
+        let Listed::Objects(Scan::Value(word)) = self else {
+            return Ok(Cow::Borrowed(self));
+        };
+        let reach = match word.value_in(values, view, scope) {
+            Read::Value(value) if value.is_absent() => {
+                return Err(match must {
+                    true => Read::Must,
+                    false => Read::Value(Value::Absent),
+                })
+            }
+            Read::Value(Value::Int(metres)) => Reach::metres(metres),
+            Read::Value(_) => Reach::NONE,
+            other => return Err(other),
+        };
+        Ok(Cow::Owned(Listed::Objects(Scan::Reached(reach))))
     }
 
     /// The lookup of the names of every element of a list the bot keeps,
@@ -1842,7 +2088,7 @@ impl Listed {
         match self {
             Listed::Friends => Some(Lookup::FriendNames),
             Listed::Nearby => Some(Lookup::NearbyNames),
-            Listed::Groups | Listed::Var { .. } => None,
+            Listed::Groups | Listed::Objects(_) | Listed::Var { .. } => None,
         }
     }
 
@@ -1856,6 +2102,9 @@ impl Listed {
             Listed::Nearby => view
                 .nearby_avatars()
                 .map(|avatars| avatars.iter().map(events::Avatar::value).collect()),
+            Listed::Objects(scan) => view
+                .nearby_objects(scan.reach())
+                .map(|objects| objects.iter().map(events::Object::value).collect()),
             Listed::Var { .. } => None,
         }
     }
@@ -1867,6 +2116,7 @@ impl Listed {
             Listed::Friends => view.friend_count(),
             Listed::Groups => view.group_count(),
             Listed::Nearby => view.nearby_count(),
+            Listed::Objects(scan) => view.nearby_object_count(scan.reach()),
             Listed::Var { .. } => None,
         }
     }
@@ -1876,7 +2126,9 @@ impl Listed {
     /// failed for the event is not made again; a list the bot knows is
     /// read, whatever the method; `quick()` does not wait; and otherwise
     /// the list is looked up, unless it was for this event and the bot no
-    /// longer knows it since, as when the session ended. A variable is
+    /// longer knows it since, as when the session ended. The objects
+    /// nearby are looked up once more there, as after a teleport in the
+    /// action: their lookup found what holds for one stay. A variable is
     /// read.
     fn state(&self, method: Option<ListMethod>, values: &Values, view: &dyn View) -> ListState {
         let Some(lookup) = self.lookup() else {
@@ -1887,6 +2139,7 @@ impl Listed {
             return ListState::GivenUp;
         }
         if Handlers::kept_known(self, view) {
+            values.given(lookup);
             return ListState::Read;
         }
         if method == Some(ListMethod::Quick) {
@@ -1894,6 +2147,7 @@ impl Listed {
         }
         match outcome {
             None => ListState::Needs(lookup),
+            Some(_) if matches!(self, Listed::Objects(_)) && values.ask_again(lookup) => ListState::Needs(lookup),
             Some(_) => ListState::GivenUp,
         }
     }
@@ -1904,6 +2158,7 @@ impl Listed {
             Listed::Friends => Some(Lookup::Friends),
             Listed::Groups => Some(Lookup::Groups),
             Listed::Nearby => Some(Lookup::Nearby),
+            Listed::Objects(scan) => Some(Lookup::Objects(scan.reach())),
             Listed::Var { .. } => None,
         }
     }
@@ -1913,13 +2168,13 @@ impl Listed {
     /// as it would without them.
     fn read(text: &str) -> Result<ListSide, String> {
         match unbraced(text) {
-            None => Listed::read_bare(text),
-            Some(bare) => Listed::read_bare(&bare?),
+            None => Listed::read_bare(text, text, false),
+            Some(bare) => Listed::read_bare(text, &bare?, true),
         }
     }
 
-    fn read_bare(text: &str) -> Result<ListSide, String> {
-        match ListRoot::read(text, text, false, true) {
+    fn read_bare(shown: &str, text: &str, braced: bool) -> Result<ListSide, String> {
+        match ListRoot::read(shown, text, braced, true) {
             Some(kept) => Ok(kept?.side()),
             None => {
                 if VAR_HOMES
@@ -1972,6 +2227,10 @@ impl fmt::Display for Listed {
             Listed::Friends => f.write_str("$friends"),
             Listed::Groups => f.write_str("$groups"),
             Listed::Nearby => f.write_str("$nearby.avatars"),
+            Listed::Objects(scan) => {
+                f.write_str("$nearby.objects")?;
+                scan.write(f)
+            }
         }
     }
 }
@@ -2125,17 +2384,11 @@ impl Test {
     fn reads(&self, home: Home, name: &str) -> bool {
         let left = match &self.left {
             Left::Value(word) => word.reads(home, name),
-            Left::Kept(_) => false,
+            Left::Kept(side) => side.list.reads(home, name),
         };
         let right = match &self.right {
             Right::Word(word) => word.reads(home, name),
-            Right::List(side) => {
-                side.list
-                    == Listed::Var {
-                        home,
-                        name: name.to_string(),
-                    }
-            }
+            Right::List(side) => side.list.reads(home, name),
             Right::Is(_) => false,
         };
         left || right
@@ -4877,11 +5130,12 @@ impl Handlers {
             // is nothing to check. `Test::read` reads one only before
             // `is empty` and `is not empty`.
             Left::Kept(side) => {
+                side.list.check_scan(handler.event, self.scope_of(handler))?;
                 return Ok(Check {
                     left: Left::Kept(side.clone()),
                     op: test.op,
                     right: Against::Is(Is::Empty),
-                })
+                });
             }
             Left::Value(word) => word,
         };
@@ -5120,9 +5374,11 @@ impl Handlers {
     /// elements, of a union that has it as a member, or a list of such
     /// values.
     fn check_member(&self, handler: &Handler, word: &Word, left: Type, list: &Listed) -> Result<(), String> {
+        list.check_scan(handler.event, self.scope_of(handler))?;
         let holds = match list {
             Listed::Friends | Listed::Nearby => Type::Avatar,
             Listed::Groups => Type::Group,
+            Listed::Objects(_) => Type::Object,
             Listed::Var { home, name } => {
                 let var = self.scope_of(handler).var(*home, name)?;
                 match var.ty().element() {
@@ -5364,6 +5620,8 @@ impl Handlers {
                     Lookup::Names(_) | Lookup::Experience(_) | Lookup::Owner(_) => true,
                     Lookup::Group(_) | Lookup::Friends | Lookup::Groups | Lookup::Nearby => false,
                     Lookup::FriendNames | Lookup::NearbyNames | Lookup::Avatar(_) | Lookup::GroupNamed(_) => false,
+                    // Where the object is was never asked before it fired.
+                    Lookup::Objects(_) | Lookup::Object(_) => false,
                 };
                 if waited {
                     let why = "the request waited for it and it did not come".to_string();
@@ -5411,7 +5669,9 @@ impl Handlers {
             online: view.friend(uuid::Uuid::nil()).is_some(),
             groups_ready: view.member(uuid::Uuid::nil()).is_some(),
             nearby_ready: view.nearby(uuid::Uuid::nil()).is_some(),
+            objects_ready: view.near_object(uuid::Uuid::nil(), Reach::REGION).is_some(),
             outcomes,
+            again: Rc::default(),
         }
     }
 
@@ -5694,7 +5954,7 @@ impl Handlers {
     /// reads its elements no further than the answer to that is known.
     fn test_holds(&self, handler: &Handler, check: &Check, holds: bool, values: &Values, view: &dyn View) -> Got<Option<bool>> {
         let word = match &check.left {
-            Left::Kept(side) => return Handlers::kept_empty(side, check.op == FilterOp::Is, values, view),
+            Left::Kept(side) => return Handlers::kept_empty(side, check.op == FilterOp::Is, values, view, self.scope_of(handler)),
             Left::Value(word) => word,
         };
         let left = match Handlers::test_word(word, values, view, self.scope_of(handler)) {
@@ -5715,12 +5975,13 @@ impl Handlers {
                 if left.is_absent() {
                     return Got::Is(None);
                 }
-                if let Some(got) = Handlers::kept_list(side, values, view) {
-                    return got;
-                }
-                let within = check.op == FilterOp::In;
                 let scope = self.scope_of(handler);
-                return Handlers::is_member(&left, &word.to_string(), &side.list, scope, within, holds, values, view);
+                let list = match Handlers::kept_list(side, values, view, scope) {
+                    Ok(list) => list,
+                    Err(got) => return got,
+                };
+                let within = check.op == FilterOp::In;
+                return Handlers::is_member(&left, &word.to_string(), &list, scope, within, holds, values, view);
             }
             // The one test an absent value can pass, `is null`.
             Against::Is(is) => return Got::Is(is.holds(check.op == FilterOp::Is, &left)),
@@ -5785,6 +6046,7 @@ impl Handlers {
             Listed::Friends => view.friend(uuid::Uuid::nil()).is_some(),
             Listed::Groups => view.member(uuid::Uuid::nil()).is_some(),
             Listed::Nearby => view.nearby(uuid::Uuid::nil()).is_some(),
+            Listed::Objects(scan) => view.near_object(uuid::Uuid::nil(), scan.reach()).is_some(),
             Listed::Var { .. } => true,
         }
     }
@@ -5797,30 +6059,41 @@ impl Handlers {
     /// looked up, unless it was for this event and the bot no longer knows
     /// it since, as when the session ended. Where the test is not decided,
     /// `must()` turns the event away. A membership test and an empty test
-    /// share it.
-    fn kept_list(side: &ListSide, values: &Values, view: &dyn View) -> Option<Got<Option<bool>>> {
+    /// share it. The distance of a `scan()` is read first; the list to
+    /// read is given with it.
+    fn kept_list<'a>(side: &'a ListSide, values: &Values, view: &dyn View, scope: Scope) -> Result<Cow<'a, Listed>, Got<Option<bool>>> {
         let must = side.method == Some(ListMethod::Must);
-        match side.list.state(side.method, values, view) {
-            ListState::Read => None,
-            ListState::GivenUp if must => Some(Got::Must(side.to_string())),
-            ListState::GivenUp | ListState::NotWaited => Some(Got::Is(None)),
-            ListState::Needs(lookup) => Some(Got::Needs(Need {
+        let need = |lookup: Lookup, must: bool| {
+            Got::Needs(Need {
                 lookup,
                 word: side.to_string(),
                 must,
-            })),
+            })
+        };
+        let list = match side.list.reached(must, values, view, scope) {
+            Ok(list) => list,
+            Err(Read::Needs { lookup, must }) => return Err(need(lookup, must)),
+            Err(Read::Must) => return Err(Got::Must(side.to_string())),
+            Err(Read::Value(_)) => return Err(Got::Is(None)),
+        };
+        match list.state(side.method, values, view) {
+            ListState::Read => Ok(list),
+            ListState::GivenUp if must => Err(Got::Must(side.to_string())),
+            ListState::GivenUp | ListState::NotWaited => Err(Got::Is(None)),
+            ListState::Needs(lookup) => Err(need(lookup, must)),
         }
     }
 
     /// Whether a list the bot keeps holds nothing, or with `affirm` false
     /// whether it holds something: as `kept_list` says before the list is
     /// read, and where the bot knows the list, by how many it holds.
-    fn kept_empty(side: &ListSide, affirm: bool, values: &Values, view: &dyn View) -> Got<Option<bool>> {
-        if let Some(got) = Handlers::kept_list(side, values, view) {
-            return got;
-        }
+    fn kept_empty(side: &ListSide, affirm: bool, values: &Values, view: &dyn View, scope: Scope) -> Got<Option<bool>> {
+        let list = match Handlers::kept_list(side, values, view, scope) {
+            Ok(list) => list,
+            Err(got) => return got,
+        };
         // `Test::read` reads no variable as a list kept on the left.
-        let count = side.list.count(view);
+        let count = list.count(view);
         Got::Is(count.map(|count| (count == 0) == affirm))
     }
 
@@ -5855,6 +6128,11 @@ impl Handlers {
             Listed::Nearby => match uuid_of(Type::Avatar) {
                 Some(avatar) => view.nearby(avatar),
                 None => view.nearby(uuid::Uuid::nil()).map(|_| false),
+            },
+            // What is no object is no object nearby, likewise.
+            Listed::Objects(scan) => match uuid_of(Type::Object) {
+                Some(object) => view.near_object(object, scan.reach()),
+                None => view.near_object(uuid::Uuid::nil(), scan.reach()).map(|_| false),
             },
             Listed::Var { home, name } => {
                 let var = scope.var(*home, name).ok()?;

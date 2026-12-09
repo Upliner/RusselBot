@@ -6,6 +6,7 @@ use super::requests::builders;
 use super::*;
 use russel_core::events::{Found, Lookup};
 use russel_core::lookups::too_late;
+use russel_core::msglog::NAME_WAIT;
 use russel_protocol::names::Names;
 
 fn sam() -> Uuid {
@@ -296,7 +297,7 @@ fn names_that_do_not_come() {
     let mut rig = fetching();
     rig.fire(&johns("Jane Doe"));
     rig.later(5);
-    rig.looked_up(Lookup::NearbyNames, Err(too_late()));
+    rig.looked_up(Lookup::NearbyNames, Err(too_late(NAME_WAIT)));
     assert_eq!(rig.count(), 0);
     let failed = failures(&mut rig);
     assert_eq!(failed.len(), 1, "{failed:?}");
@@ -315,7 +316,7 @@ fn one_name_missing_another_found() {
     rig.sight.names = vec![janes_names()];
     rig.fire(&johns("Jane Doe"));
     rig.later(5);
-    rig.looked_up(Lookup::NearbyNames, Err(too_late()));
+    rig.looked_up(Lookup::NearbyNames, Err(too_late(NAME_WAIT)));
     assert_eq!(sent_to(&mut rig), [(jane().to_string(), "you are wanted".to_string())]);
 }
 

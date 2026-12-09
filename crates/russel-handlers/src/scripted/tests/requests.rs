@@ -354,7 +354,7 @@ fn a_list_stands_where_a_list_is_asked_for_and_nowhere_else() {
             let reason = rig.err(&format!("tp filter add $ev.sender {op} {right}"));
             assert!(
                 reason.contains("is a parameter or a global that is a list or a set")
-                    && reason.contains("`$friends`, `$groups` or `$nearby.avatars`"),
+                    && reason.contains("`$friends`, `$groups`, `$nearby.avatars` or `$nearby.objects`"),
                 "{op} {right}: {reason}"
             );
         }
@@ -719,9 +719,10 @@ fn a_name_the_bot_does_not_know_decides_nothing() {
     ]);
     // An object whose owner the bot knows by UUID and not by name, and
     // the lookup of the name fails.
-    rig.sight
-        .looked_up
-        .push((events::Lookup::Names(john()), Err(russel_core::lookups::too_late())));
+    rig.sight.looked_up.push((
+        events::Lookup::Names(john()),
+        Err(russel_core::lookups::too_late(russel_core::msglog::NAME_WAIT)),
+    ));
     rig.fire(&objects(Some(ball()), john(), false));
     assert_eq!(rig.count(), 0);
     assert_eq!(rig.asked, [events::Lookup::Names(john())]);

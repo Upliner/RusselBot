@@ -335,6 +335,15 @@ impl View for Counting {
     fn nearby_avatars(&self) -> Option<Vec<events::Avatar>> {
         self.sight.nearby_avatars()
     }
+    fn nearby_objects(&self, reach: events::Reach) -> Option<Vec<events::Object>> {
+        self.sight.nearby_objects(reach)
+    }
+    fn nearby_object_count(&self, reach: events::Reach) -> Option<usize> {
+        self.sight.nearby_object_count(reach)
+    }
+    fn near_object(&self, object: Uuid, reach: events::Reach) -> Option<bool> {
+        self.sight.near_object(object, reach)
+    }
     fn waits(&self, request: u64) -> bool {
         self.sight.waits(request)
     }
@@ -824,9 +833,10 @@ fn a_name_is_tested_as_text_through_its_field() {
     // display name, and its lookup fails.
     let mut rig = Rig::new();
     rig.seeing("im:avatar", &["$ev.sender.display_name not contains x"]);
-    rig.sight
-        .looked_up
-        .push((events::Lookup::Names(jane()), Err(russel_core::lookups::too_late())));
+    rig.sight.looked_up.push((
+        events::Lookup::Names(jane()),
+        Err(russel_core::lookups::too_late(russel_core::msglog::NAME_WAIT)),
+    ));
     assert!(!rig.sees(&janes("hi")));
     assert_eq!(rig.asked, [events::Lookup::Names(jane())]);
     assert_eq!(

@@ -31,6 +31,10 @@
 - **WHEN** a handler has the test `${nearby.objects.find_quick(name, Bench)} is not null` and the list has not been looked up in the region
 - **THEN** the test does not hold at once, and the simulator is asked nothing
 
+#### Scenario: As it is, waited for
+- **WHEN** the test is `${nearby.objects.get().find_quick(name, Bench)} is not null`, the list has not been looked up in the region, and a bench named `Bench` is around
+- **THEN** the lookup of the list is started, and the test holds once it is answered
+
 #### Scenario: Must
 - **WHEN** a handler has the test `$ev.sender in $nearby.objects.must()` and the avatar is teleported away while the list is waited for
 - **THEN** the event is turned away, with a line in the operator log
@@ -431,6 +435,56 @@ Between the brackets of a method in braces the arguments SHALL be separated by c
 #### Scenario: A list of the objects within a distance
 - **WHEN** `near` has the test `$ev.sender in ${nearby.objects.scan($params.reach).quick()}` and `handler near show` is run
 - **THEN** the test is shown as it was written
+
+### Requirement: Finding without a lookup
+`find_quick(FIELD, VALUE)` SHALL stand for what `find(FIELD, VALUE)` stands for, with one difference: it SHALL NOT have the bot look a lazy FIELD up. It compares that field where the bot has it, and an element whose field the bot does not have does not match. It SHALL be written, typed and refused as `find()` is, and SHALL read the list and VALUE as `find()` does, with one exception: directly after `$nearby.objects`, or after its `scan()`, it SHALL read the list as `quick()` does, and SHALL NOT start the lookup of the list, which starts the object scan of the region; written after `get()` or `must()` it waits for the list as `find()` does.
+
+#### Scenario: A name the bot has
+- **WHEN** Jane Doe is in the region, the bot has her names, and a handler for `im:avatar` has the test `${nearby.avatars.find_quick(name, $ev.text)} is not null`
+- **THEN** the test holds for the message `Jane Doe` as the event arrives
+
+#### Scenario: A name the bot does not have
+- **WHEN** the bot does not have Jane Doe's names and the same message arrives
+- **THEN** the test does not hold at once, the grid is asked nothing, and the operator log has no line
+
+#### Scenario: The list is still waited for
+- **WHEN** a handler has the test `${groups.find_quick(name, "Builders")} is not null`, a message arrives before the grid has listed the avatar's groups, and the list comes a second later with `Builders` in it
+- **THEN** the test holds once the list has come
+
+#### Scenario: Nothing waited for
+- **WHEN** a handler has the test `${nearby.avatars.quick().find_quick(name, $ev.text)} is null` and a message arrives after an arrival and before the simulator has listed the region's avatars
+- **THEN** the test holds at once, and nothing is waited for
+
+#### Scenario: A field that is not lazy
+- **WHEN** a handler has the tests `${friends.find(uuid, $ev.sender.uuid)} is not null` and `${friends.find_quick(uuid, $ev.sender.uuid)} is not null`
+- **THEN** the two hold for the same messages
+
+#### Scenario: The objects nearby not looked up for
+- **WHEN** a handler has the test `${nearby.objects.find_quick(name, "Radio box")} is null` and the list of the objects nearby has not been looked up in the region
+- **THEN** the test holds at once, no object scan is started, and the operator log has no line of one
+
+### Requirement: The bot's own avatar
+`$me` SHALL be the bot's own avatar, of the type `Avatar`: its `uuid` the one the login gave, its `name` the name the bot logs in with, and its `display_name` lazy, as every avatar's is. It SHALL have `state` and `online` beside them (see "The state of the bot's own avatar" and "Whether the bot's own avatar is online"). A test, a pause key and an action SHALL read it as it is when the event arrives. It SHALL be absent until a login has succeeded, and SHALL stay known when a session ends.
+
+#### Scenario: Who answers for the sender
+- **WHEN** `mine` for `request:script` has the test `$ev.sender.person == $me` and the action `accept $ev`, and a script in an object the bot's own avatar owns asks for permission to trigger animations
+- **THEN** the bot grants it, and the request of a script in Jane Doe's object is left waiting
+
+#### Scenario: A field of the avatar
+- **WHEN** a handler has the test `$ev.sender.uuid != $me.uuid`
+- **THEN** `enable` succeeds
+
+#### Scenario: A field of a later change
+- **WHEN** a handler has the test `$me.state.seat.distance < 5`, a field `add-nearby-objects` built, and is enabled
+- **THEN** `enable` succeeds
+
+#### Scenario: A field an object does not have
+- **WHEN** a handler has the test `$me.state.seat.description == x` and is enabled
+- **THEN** `enable` is answered with an error naming `description` and `Object`
+
+#### Scenario: Before the first login
+- **WHEN** an event arrives before any login has succeeded and a handler for it has the test `$ev.sender != $me`
+- **THEN** the test does not hold
 
 ## REMOVED Requirements
 

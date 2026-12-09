@@ -127,9 +127,11 @@ fn state_and_online_are_read_of_me_only() {
 
 #[test]
 fn a_path_from_me_reads_state_and_online_beside_the_avatars_fields() {
-    // Scenario "A field of a later change" of "The bot's own avatar".
-    let reason = refused("im:avatar", &["$me.state.seat.distance < 5"]);
-    assert!(reason.contains("`distance`") && reason.contains("`Object`"), "{reason}");
+    // Scenarios "A field an object does not have" and "A field of a later
+    // change" of "The bot's own avatar": `distance` is built now.
+    let reason = refused("im:avatar", &["$me.state.seat.description == x"]);
+    assert!(reason.contains("`description`") && reason.contains("`Object`"), "{reason}");
+    enabled("im:avatar", &["$me.state.seat.distance < 5"]);
     // Scenario "How an avatar sits" of "Enum types".
     enabled("im:avatar", &["$me.state.sitting == ground"]);
     let reason = refused("im:avatar", &["$me.state.sitting == standing"]);

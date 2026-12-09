@@ -511,6 +511,18 @@ pub trait Grid {
     fn take_up_session(&mut self, group: Uuid) -> bool;
 }
 
+/// The prims `query` reaches within `distance` metres, as the simulator
+/// has described them, with the properties of those it has not named
+/// asked for: what a `scan` lists, and what a lookup of the objects
+/// nearby a handler makes holds. Gives them, and how many are without
+/// properties.
+pub fn reach_objects<G: Grid + ?Sized>(grid: &mut G, query: &Query, distance: f32, now: Instant) -> (Vec<Sighting>, usize) {
+    let reachable: Vec<Sighting> = grid.sightings().into_iter().filter(|s| query.reachable(s, distance)).collect();
+    let unnamed: Vec<u32> = reachable.iter().filter(|s| s.properties.is_none()).map(|s| s.local_id).collect();
+    grid.ask_properties(&unnamed, now);
+    (reachable, unnamed.len())
+}
+
 /// What an object scan asked for, which its task and its looks share.
 struct ObjectScan {
     query: Query,
@@ -553,7 +565,7 @@ struct ProfileWait {
 /// How long a `scan` waits for the simulator before it lists what it knows.
 pub const SCAN_LIMIT: Duration = Duration::from_secs(30);
 /// How often the waiting scans are looked at.
-const SCAN_POLL: Duration = Duration::from_millis(250);
+pub const SCAN_POLL: Duration = Duration::from_millis(250);
 /// The most owners' names kept from one scan to the next.
 const MAX_OWNER_NAMES: usize = 10_000;
 
@@ -1600,12 +1612,9 @@ impl Commands {
             refuse(origin.tag(), "scan", reply, NOT_CONNECTED.to_string());
             return None;
         };
-        let sightings = grid.sightings();
         let settled = now >= grid.settled_at();
         let own = grid.own_id();
-        let reachable: Vec<&Sighting> = sightings.iter().filter(|s| scan.query.reachable(s, scan.distance)).collect();
-        let unnamed: Vec<u32> = reachable.iter().filter(|s| s.properties.is_none()).map(|s| s.local_id).collect();
-        grid.ask_properties(&unnamed, now);
+        let (reachable, unnamed) = reach_objects(grid, &scan.query, scan.distance, now);
         let limits = origin.limits(grid.restrictions());
         let hides = |owner: &Uuid| *owner != own && limits.hides(*owner);
         let mut nameless = 0;
@@ -1617,7 +1626,7 @@ impl Commands {
                 nameless += 1;
             }
         }
-        let complete = settled && unnamed.is_empty() && nameless == 0;
+        let complete = settled && unnamed == 0 && nameless == 0;
         if !complete && now < scan.deadline {
             return Some(next_turn(&mut self.scanning));
         }
@@ -1625,14 +1634,14 @@ impl Commands {
         let owned = reachable.iter().filter_map(|s| s.properties.as_ref()).map(scan::owner);
         hidden.extend(owned.filter(|(owner, group)| !group && hides(owner)).map(|(owner, _)| owner));
         let legacy = self.legacy_names();
-        let listed: Vec<Sighting> = reachable.into_iter().filter(|s| scan.query.matches(s, &legacy)).cloned().collect();
+        let listed: Vec<Sighting> = reachable.into_iter().filter(|s| scan.query.matches(s, &legacy)).collect();
         let count = listed.len();
         let short = match complete {
             true => String::new(),
             false => format!(
                 "; the simulator did not finish in {} s: {} without properties, {nameless} without an owner's name",
                 SCAN_LIMIT.as_secs(),
-                unnamed.len()
+                unnamed
             ),
         };
         let given = if scan.args.is_empty() {

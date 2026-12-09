@@ -2342,10 +2342,10 @@ These restrictions have an effect:
 | `addoutfit`, `addoutfit:KIND`, `remoutfit`, `remoutfit:KIND` | No clothing, or none of that kind, can be put on, or taken off |
 | `acceptpermission`, `denypermission` | A script's request to attach or to take controls is granted by itself, or dropped, whatever the `perms` rules say |
 | `showinv` | `inventory` is refused; items can still be named in other commands |
-| `shownames`, `shownames_sec`, `shownametags` | [`scan avatars`](#scanning-for-avatars) writes `?` for the UUID and names of the avatars they hide, and [`scan`](#scanning-for-objects) for such an owner; `scan -o` is refused, and so is `scan --of` naming an avatar they hide. While they hide an avatar in the region, a handler's [`$nearby.avatars`](#lists-the-bot-keeps) is unknown. `shownames:UUID` and `shownametags:UUID` are exceptions, each to its own restriction |
+| `shownames`, `shownames_sec`, `shownametags` | [`scan avatars`](#scanning-for-avatars) writes `?` for the UUID and names of the avatars they hide, and [`scan`](#scanning-for-objects) for such an owner; `scan -o` is refused, and so is `scan --of` naming an avatar they hide. While they hide an avatar in the region, a handler's [`$nearby.avatars`](#lists-the-bot-keeps) is unknown, and an element of `$nearby.objects` that avatar owns has no `owner`. `shownames:UUID` and `shownametags:UUID` are exceptions, each to its own restriction |
 | `shownearby` | `scan avatars` is refused, and a handler's `$nearby.avatars` is unknown |
 | `showminimap` | `scan avatars` writes `?` for every position |
-| `camdrawmax:DISTANCE`, `camdrawalphamax:ALPHA` | `scan` lists nothing farther than the smallest `camdrawmax`, unless the largest `camdrawalphamax` held is below 0.99 |
+| `camdrawmax:DISTANCE`, `camdrawalphamax:ALPHA` | `scan` lists nothing farther than the smallest `camdrawmax`, unless the largest `camdrawalphamax` held is below 0.99, and neither does a handler's `$nearby.objects`, whose `scan()` raises the object scan no further; an object beyond it has no `placement` or `distance` |
 | `permissive` | Every restriction counts only the exceptions of its own holder, as the `_sec` ones always do |
 
 A few notes on these. An exception counts whoever holds it, except against
@@ -3334,7 +3334,7 @@ line of chat.
 | Type | Fields |
 |---|---|
 | `Avatar` | `uuid`; `name`, the name as `First Last`, and `display_name`, both [lazy](#lazy-fields) |
-| `Object` | `uuid`, absent when the message does not say which object it was; `name`; `owner`, an `Avatar` or a `Group`, lazy: ready when the message names an owner, and otherwise asked of the simulator. Local chat does not say whether a group owns an object, so on a `chat` event the owner is always an `Avatar`: for a group's object, one with the group's UUID, which equals no avatar |
+| `Object` | `uuid`, absent when the message does not say which object it was; `name`; `owner`, an `Avatar` or a `Group`, lazy: ready when the message names an owner, and otherwise asked of the simulator. Local chat does not say whether a group owns an object, so on a `chat` event the owner is always an `Avatar`: for a group's object, one with the group's UUID, which equals no avatar. `placement`, a `Placement`, `hud`, `worn`, `worn_by` or `in_world`, and `distance`, a `float`, the metres from the avatar, both lazy: where the object is as the simulator has described it (see [Lazy fields](#lazy-fields)); an object without a UUID has neither |
 | `Group` | `uuid`; `name`, lazy |
 | `System` | `name` |
 | `Sender` | One of `Avatar`, `Object` and `System`: `kind` (`avatar`, `object` or `system`), `name`, lazy as an avatar's, `uuid`, and `person`, a `lazy<Avatar?>`: the sender itself, or the avatar that owns the object. A group's object and the grid have no `person`: it is null, and ready |
@@ -3359,7 +3359,7 @@ parameter and a global of one name are two variables. Nothing follows either but
 and `not in` and on the left of `in`, `contains` and `is empty`, and is
 no value for a command or a pause key; its `count()` is one. Any other word that starts with `$` and a letter,
 or with `${`, is refused. `$friends`,
-`$groups` and `$nearby.avatars` are no values but lists the bot keeps:
+`$groups`, `$nearby.avatars` and `$nearby.objects` are no values but lists the bot keeps:
 they stand on the right of `in` and `not in` and nowhere else, so
 `im $friends hello` is refused. What is read of one is a value:
 `$friends.ready()` a `bool`, `$friends.count()` an `int`, and
@@ -3592,6 +3592,7 @@ before, and otherwise looked up when a handler reads them.
 | `name` of a `Group` | By the group's profile |
 | `name` of an `Experience` | By the service that names experiences |
 | `owner` of an `Object` | By asking the simulator who owns the object; an object without a UUID has none |
+| `placement` and `distance` of an `Object` | By what the simulator has described of the object: the [object scan](#scanning-for-objects) of the region is started where it has not been, and the lookup fails once the surroundings have settled without the object. Ready on an element of [`$nearby.objects`](#lists-the-bot-keeps); an object without a UUID has neither |
 | `name` and `person` of a `Sender` | As the member's `name`, and as the object's `owner`; `person` is ready with null for a group's object and the grid |
 
 A [lookup of the grid](#the-avatars-of-the-grid),
@@ -3641,9 +3642,9 @@ refuses `$ev.text.get()` and a field after `ready()`, and `filter add`
 refuses a name before `()` that is no method: `` `$ev.sender.display_name.fetch()`: `fetch()` is
 no method; the methods are `quick()`, `get()`, `must()` and `ready()` of a
 lazy field, `lower()` of a text, `count()` of a list or a set, `find()`
-and `find_quick()` of a list the bot keeps, `by_name()`, `by_uuid()` and
-`lookup()` of `$grid.avatars`, `zone(ZONE)` of a `time`, and `into<T>()`
-of a value ``. `show` gives a path back as it was written.
+and `find_quick()` of a list the bot keeps, `scan()` of `$nearby.objects`,
+`by_name()`, `by_uuid()` and `lookup()` of `$grid.avatars` and
+`$grid.groups`, `zone(ZONE)` of a `time`, and `into<T>()` of a value ``. `show` gives a path back as it was written.
 
 This handler greets an avatar by its display name, waiting for the name
 where the bot has not looked the avatar up:
@@ -4003,10 +4004,11 @@ Lagoon`, and `high` answers only above a height of 100 metres.
 `in` and `not in` test a value against a list or a set: a
 [variable](#variables) that is one, a parameter of the handler written
 `$params.NAME`, a global written `$globals.NAME` or a parameter of the
-handler depended on written `$parent.params.NAME`, or one of the three
+handler depended on written `$parent.params.NAME`, or one of the four
 lists the bot keeps itself, `$friends` (the avatar's friends), `$groups`
-(the groups the avatar is in) and `$nearby.avatars` (the other avatars in
-the avatar's region). A bare name is refused there, naming both ways to
+(the groups the avatar is in), `$nearby.avatars` (the other avatars in
+the avatar's region) and `$nearby.objects` (the objects around the
+avatar). A bare name is refused there, naming both ways to
 write it.
 
 ```
@@ -4030,7 +4032,7 @@ handler help filter add $ev.text.lower() in $params.words
 
 | Left | Right | `in` holds when | `not in` holds when |
 |---|---|---|---|
-| A value of the type of the list's elements: an `Avatar` for a `set<Avatar>`, for `$friends` and for `$nearby.avatars`, a `Group` for `$groups`, `$ev.kind` for a `set<RequestKind>` | The list | The value equals one of its elements | It equals none of them |
+| A value of the type of the list's elements: an `Avatar` for a `set<Avatar>`, for `$friends` and for `$nearby.avatars`, a `Group` for `$groups`, an `Object` for `$nearby.objects`, `$ev.kind` for a `set<RequestKind>` | The list | The value equals one of its elements | It equals none of them |
 | A value that is one of several types, the list's type among them: a `Sender` (`$ev.sender` in a handler for `request`) or the owner of an object (`$ev.sender.owner`) | The list | The value is of the list's type and equals an element | It equals none: an object is in no list of avatars |
 | A list of values: `$ev.kinds`, `$ev.permissions`, `$ev.granted`, or a variable that is a list or a set | A list or a set of its type, such as a `set<RequestKind>` | Every one of them is in the list | None of them is in the list |
 
@@ -4048,7 +4050,7 @@ handler help filter add $ev.text.lower() in $params.words
   its elements. A list of values is read by these two operators, by
   `contains` and `not contains` and by `is empty` only: `$ev.kinds ==
   anim` is refused.
-* `$friends`, `$groups` and `$nearby.avatars` are compared by UUID, and
+* `$friends`, `$groups`, `$nearby.avatars` and `$nearby.objects` are compared by UUID, and
   read as they are when the test is read. `global` and `param` cannot
   make, change or show them.
 
@@ -4062,8 +4064,9 @@ the line of a lookup that failed:
 * The list is one the bot keeps, read with `quick()` while it is not
   ready: `$groups` from a login until the grid has listed the avatar's
   groups, `$nearby.avatars` from an arrival until the simulator has listed
-  the region's avatars and while RLV hides it, and all three while the
-  avatar is not connected. Read with `get()` or without a method, it is
+  the region's avatars and while RLV hides it, `$nearby.objects` until a
+  handler has looked it up in the region, and all four while the avatar is
+  not connected. Read with `get()` or without a method, it is
   undecided only where it did not come (see [Lists the bot
   keeps](#lists-the-bot-keeps)).
 * The list holds an avatar by name, the left side equals no element, and
@@ -4082,15 +4085,17 @@ the line of a lookup that failed:
 
 #### Lists the bot keeps
 
-`$friends`, `$groups` and `$nearby.avatars` are lazy, as a [lazy
-field](#lazy-fields) is: a list the bot has, can wait for, or cannot get.
+`$friends`, `$groups`, `$nearby.avatars` and `$nearby.objects` are lazy,
+as a [lazy field](#lazy-fields) is: a list the bot has, can wait for, or
+cannot get.
 `$friends` is ready whenever the avatar is connected, from the login on.
 `$groups` is ready once the grid has listed the avatar's groups since the
 login, which it does by itself a moment after it. `$nearby.avatars` is
 ready once the simulator has listed the avatars of the region the avatar
-is in (see below). None is ready while the avatar is not connected. The
-bot asks the grid nothing for any of them: `$groups` and
-`$nearby.avatars` wait for the list the grid sends.
+is in (see below), and `$nearby.objects` once a handler has looked it up
+in that region (see "The objects nearby" below). None is ready while the
+avatar is not connected. The bot asks the grid nothing for the first
+three: `$groups` and `$nearby.avatars` wait for the list the grid sends.
 
 On the right of `in` and `not in`, a list the bot keeps takes one of
 three methods:
@@ -4206,7 +4211,8 @@ handler fetch: lookup of `${nearby.avatars.find(name, $ev.text)}` failed: the gr
 
 `find_quick(FIELD, VALUE)` asks for no names: an element whose names the
 bot does not have does not match. It still waits for the list as `find()`
-does. A search by `uuid`, and one of `$groups`, whose names come with
+does, but for `$nearby.objects`, whose lookup starts the object scan:
+there it reads the list as `quick()` does (see "The objects nearby"). A search by `uuid`, and one of `$groups`, whose names come with
 the list, asks the grid for nothing either way. The comparison is letter
 for letter: `jane doe` finds no `Jane Doe`. Where several elements
 match, the first is the one with the lowest UUID, the same for as long as
@@ -4256,8 +4262,8 @@ one region: after the next arrival the list is waited for again, and
 during a teleport `$nearby.avatars.ready()` is `false`. The list is the
 simulator's of a moment ago: an avatar that sends a message as it
 arrives may not be in it yet, and the bot does not wait for the next
-list. `$nearby` has the field `avatars` and no other: `$nearby` alone
-and `$nearby.objects` are refused.
+list. `$nearby` has the fields `avatars` and `objects` and no other:
+`$nearby` alone and `$nearby.plants` are refused.
 
 While [RLV](#rlv) is on, the list is held to what limits a viewer's radar,
 and is hidden whole, never given in part: it is not ready while
@@ -4279,6 +4285,75 @@ after it, or has a test of its own that lets nothing through then:
 ```
 handler here filter add $nearby.avatars.ready() == true
 ```
+
+**The objects nearby.** `$nearby.objects` holds the objects the
+simulator has described around the avatar, within the distance of the
+[object scan](#scanning-for-objects) in the region: the root prims in the
+world that `scan` lists without a switch, and the root prims of what the
+bot's own avatar wears, its HUDs among them. Nothing another avatar
+wears, no child prim and no avatar is in it. An element is an `Object`
+with its `uuid`, the `name` the simulator gave (empty where it gave
+none), its `owner`, and its `placement` and `distance`, both ready. The
+elements are read nearest first, and in the order of their UUIDs where
+two are equally far. This handler touches the nearest box of a name:
+
+```
+handler tune event im:avatar
+handler tune action touch ${nearby.objects.find(name, "Radio box")}
+handler tune enable
+```
+
+and `$ev.sender in $nearby.objects` holds for a message of an object
+nearby. **A first read costs time.** The list is ready once a handler
+has looked it up since the avatar entered the region; that lookup starts
+the object scan of the region where none runs, asks the simulator for the
+names of the objects it lacks them for, and is answered once nothing new
+was described for 3 seconds and every object is named, or after 30
+seconds with what the bot has then, with a line in the log. A filter
+that reads the list first in a region waits so, between 3 and 30 seconds;
+it does not wait for the owners' names. After that the list is read at
+once, as the simulator describes the objects then, for as long as the
+avatar stays in the region; after an arrival it is looked up again, and
+during a teleport it is not ready. A lookup made without a session, or
+left by a teleport while it waits, has failed. Where a command of an
+action reads the list after a `tp`, it is looked up in the new region.
+To read what the bot has without starting anything, write `quick()` or
+`find_quick()`: `${nearby.objects.find_quick(name, Bench)} is not null`
+holds only where the list was looked up in the region, and starts no
+scan; `$nearby.objects.get().find_quick(...)` waits for the list as
+`find()` does. With
+[`scan_distance`](#config) the object scan runs from every arrival, and
+only the names are waited for.
+
+A search of the objects takes three fields: `uuid`, `name`, compared
+letter for letter with the whole name (`Radio` and `radio box` find no
+`Radio box`), and `placement`, one of the four words or a `$` value that
+is a `Placement`. `enable` refuses a search by `distance`, by `owner` and
+by `claimed_owner`. A name is the one the simulator gave in this stay: an
+object renamed since is found by its old name, as `scan` gives it.
+
+**Within a distance.** `scan(DISTANCE)` directly after `$nearby.objects`
+stands for the list within DISTANCE metres, and is read and followed as
+the list is: `${nearby.objects.scan(96).find(name, "Radio box")}`,
+`${nearby.objects.scan(chat).count()} > 0`, `$ev.sender in
+${nearby.objects.scan($params.reach).quick()}`. DISTANCE is a whole
+number from 1 to 1024, `shout`, `chat` or `whisper` (100, 20 and 10
+metres), or a `$` value that is an `int`; with a distance the value is
+written in braces. A distance further than the object scan reaches raises
+it, as `scan 96` does, once; a nearer one only shortens the list.
+`scan()` without a distance is the list. `scan()` after another list, a
+second `scan()`, and a field after it are refused.
+
+An object of an event has `placement` and `distance` too, looked up as
+[lazy fields](#lazy-fields): `$ev.sender.distance < 10` holds for a
+message of an object 5 metres away; for one the simulator has not
+described within the scan's distance, as in another region, the lookup
+fails and the test does not hold, with the line of the failed lookup.
+`$ev.sender.placement == hud` holds for a HUD of the bot's own avatar.
+Read so, they start the object scan of the region as a `touch` does;
+`$ev.sender.distance.quick()` is null on the object of an event, and
+starts nothing. RLV's `camdrawmax` cuts the list to what the avatar sees,
+and an owner `shownames` hides is left out of an element.
 
 #### The avatars of the grid
 

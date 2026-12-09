@@ -6,6 +6,7 @@ use super::requests::{answer, builders, dancers, jane_doe, tp};
 use super::*;
 use russel_core::events::{AvatarName, Found, GroupName, Lookup};
 use russel_core::lookups::too_late;
+use russel_core::msglog::NAME_WAIT;
 use russel_protocol::names::Names;
 
 fn sam() -> Uuid {
@@ -804,6 +805,8 @@ fn a_text_of_three_words_needs_no_lookup() {
         online: true,
         groups_ready: true,
         nearby_ready: true,
+        objects_ready: true,
+        again: Default::default(),
         outcomes: Rc::new(RefCell::new(HashMap::new())),
     };
     let sight = Sight::default();
@@ -847,11 +850,11 @@ fn no_answer() {
     );
     rig.fire(&johns("Sam Poe"));
     rig.later(5);
-    rig.looked_up(by_name("sam poe"), Err(too_late()));
+    rig.looked_up(by_name("sam poe"), Err(too_late(NAME_WAIT)));
     assert_eq!(rig.sent(), [pair("nobody", "no answer")]);
     let lines = failures(&mut rig);
     assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].ends_with(&too_late()), "{lines:?}");
+    assert!(lines[0].ends_with(&too_late(NAME_WAIT)), "{lines:?}");
 }
 
 #[test]
@@ -1548,6 +1551,8 @@ fn a_text_of_40_letters_needs_no_lookup() {
         online: true,
         groups_ready: true,
         nearby_ready: true,
+        objects_ready: true,
+        again: Default::default(),
         outcomes: Rc::new(RefCell::new(HashMap::new())),
     };
     let sight = Sight::default();
@@ -1591,11 +1596,11 @@ fn no_answer_for_a_group() {
     );
     rig.fire(&johns("Builders"));
     rig.later(5);
-    rig.looked_up(group_named("builders"), Err(too_late()));
+    rig.looked_up(group_named("builders"), Err(too_late(NAME_WAIT)));
     assert_eq!(rig.sent(), [pair("nobody", "no answer")]);
     let lines = failures(&mut rig);
     assert_eq!(lines.len(), 1, "{lines:?}");
-    assert!(lines[0].ends_with(&too_late()), "{lines:?}");
+    assert!(lines[0].ends_with(&too_late(NAME_WAIT)), "{lines:?}");
 }
 
 #[test]

@@ -5,6 +5,7 @@
 use super::*;
 use russel_core::events::{Found, FriendKind, Lookup, Owner, Read};
 use russel_core::lookups::too_late;
+use russel_core::msglog::NAME_WAIT;
 use russel_protocol::names::Names;
 
 fn ball() -> Uuid {
@@ -23,7 +24,7 @@ fn janes_names() -> (Lookup, Outcome) {
 }
 
 fn janes_failed() -> (Lookup, Outcome) {
-    (Lookup::Names(jane()), Err(too_late()))
+    (Lookup::Names(jane()), Err(too_late(NAME_WAIT)))
 }
 
 fn owned_by_jane() -> Found {
@@ -59,6 +60,8 @@ fn read(word: &str, event: &Event, outcomes: &[(Lookup, Outcome)]) -> Read {
         online: true,
         groups_ready: true,
         nearby_ready: true,
+        objects_ready: true,
+        again: Default::default(),
         outcomes: Rc::new(RefCell::new(outcomes.iter().cloned().collect())),
     };
     Word::read(word)
@@ -259,7 +262,7 @@ fn a_type_and_null_are_tested_after_the_lookup() {
     rig.fire(&janes("hi"));
     assert_eq!(rig.count(), 0);
     assert_eq!(rig.lookups(), [Lookup::Names(jane())]);
-    rig.looked_up(Lookup::Names(jane()), Err(too_late()));
+    rig.looked_up(Lookup::Names(jane()), Err(too_late(NAME_WAIT)));
     assert_eq!(rig.count(), 1);
     let mut rig = handling("im:avatar", &["$ev.sender.display_name is null"], "im jane.doe seen");
     rig.sight.looked_up.push(janes_names());
@@ -401,7 +404,7 @@ fn an_absent_value_in_a_firing_after_a_lookup_or_none() {
     // Scenario "Name not known".
     let mut rig = handling("im:avatar", &[], "im $ev.sender $ev.sender.display_name");
     rig.fire(&janes("hi"));
-    rig.looked_up(Lookup::Names(jane()), Err(too_late()));
+    rig.looked_up(Lookup::Names(jane()), Err(too_late(NAME_WAIT)));
     assert_eq!(rig.count(), 0);
     assert_eq!(
         rig.log(),
@@ -500,7 +503,7 @@ fn a_value_looked_up_once_is_read_again_without_a_wait() {
     );
     rig.fire(&janes("hi"));
     assert_eq!(rig.lookups(), [Lookup::Names(jane())]);
-    rig.looked_up(Lookup::Names(jane()), Err(too_late()));
+    rig.looked_up(Lookup::Names(jane()), Err(too_late(NAME_WAIT)));
     rig.sight.looked_up.clear();
     rig.carry_out();
     assert_eq!(rig.sent(), [pair("greet", "false")]);
@@ -640,7 +643,7 @@ fn a_failed_lookup_writes_a_line_for_get_and_none_for_quick() {
     // Scenario "A line for a failed lookup".
     let mut rig = handling("im:avatar", &["$ev.sender.display_name != JD"], "im jane.doe seen");
     rig.fire(&janes("hi"));
-    rig.looked_up(Lookup::Names(jane()), Err(too_late()));
+    rig.looked_up(Lookup::Names(jane()), Err(too_late(NAME_WAIT)));
     assert_eq!(rig.count(), 0);
     assert_eq!(
         rig.log(),
@@ -659,7 +662,7 @@ fn must_gives_the_firing_up_or_turns_the_event_away() {
     // Scenario "Must in an action".
     let mut rig = handling("im:avatar", &[], "\"\nsay hello\nim $ev.sender $ev.sender.display_name.must()\n\"");
     rig.fire(&janes("hi"));
-    rig.looked_up(Lookup::Names(jane()), Err(too_late()));
+    rig.looked_up(Lookup::Names(jane()), Err(too_late(NAME_WAIT)));
     assert_eq!(rig.spoken(), [("greet".to_string(), 0, 1, "hello".to_string())]);
     assert_eq!(rig.count(), 0);
     assert_eq!(
@@ -673,7 +676,7 @@ fn must_gives_the_firing_up_or_turns_the_event_away() {
     // Scenario "Must in a filter".
     let mut rig = handling("im:avatar", &["$ev.sender.display_name.must() != JD"], "im jane.doe seen");
     rig.fire(&janes("hi"));
-    rig.looked_up(Lookup::Names(jane()), Err(too_late()));
+    rig.looked_up(Lookup::Names(jane()), Err(too_late(NAME_WAIT)));
     assert_eq!(rig.count(), 0);
     assert_eq!(
         rig.log(),

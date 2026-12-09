@@ -91,8 +91,11 @@ handler's parameters and the globals, with one set of forms, the types
 change `add-variable-writes-and-parent` has let an action write a
 variable, with `this` and `parent` in place of a handler's name inside
 an action and `$parent.params.NAME` in a dependent handler (see
-"Variables" and "Dependent handlers"). Everything else here is design,
-for later changes.
+"Variables" and "Dependent handlers"). The change `add-nearby-objects`
+has built `$nearby.objects`, the objects around the avatar, as a fourth
+list the bot keeps with its `scan()`, and `placement` and `distance` of
+an `Object` as lazy fields (see "The objects nearby"). Everything else
+here is design, for later changes.
 
 Built:
 
@@ -2192,6 +2195,73 @@ Open, about Second Life (tried on OpenSim only):
   group through this search, and whether the operator wants a
   `group find`.
 
+### The objects nearby
+
+Built (`add-nearby-objects`); `openspec/specs/value-lists`,
+`openspec/specs/event-handlers`, `openspec/specs/bot-events`,
+`openspec/specs/bot-handlers`, `openspec/specs/avatar-commands`,
+`openspec/specs/area-scan` and `openspec/specs/rlv-restrictions` specify
+it, and `docs/objects.md`, "`$nearby`", says what the list holds.
+
+- **`$nearby.objects` is the fourth `Listed`, and `scan()` a part of its
+  root**: `Listed::Objects` holds the distance of a `scan()` (none, one
+  written out, or a `$` value), read only directly after
+  `$nearby.objects`; what follows is what follows the list. A distance
+  written out is read by the rule of `scan`'s `<distance>`, kept to whole
+  numbers, when the command is run; a `$` value is typed an `int` by
+  `enable` and read before the list. A search of the objects takes
+  `uuid`, `name` and `placement`.
+- **Two lookups, both `Copy`**: `Lookup::Objects(Reach)`, the list within
+  a reach (0 for the region's distance, 1 to 1024 metres, and one value
+  for a distance that is none), answered with `Found::Listed`; and
+  `Lookup::Object(Uuid)`, what the simulator has described of one object,
+  answered with `Found::Described`. `Value::object` gives every object
+  with a UUID `placement` and `distance` behind the second, as it gives
+  `owner` behind `Lookup::Owner`.
+- **A lookup has the time limit of its kind**: `Lookup::limit()` is 30
+  seconds (`SCAN_LIMIT`) for the list and 5 for every other. At its limit
+  the list is answered with what the bot has, not failed.
+- **The bot answers a list as a scan is answered**: the part of
+  `Commands::look_objects` that asks for the properties a list wants is a
+  function of its own (`commands::reach_objects`), with a `scan::Query`
+  that reaches the root prims in the world and those the bot's avatar
+  wears. The lookup cuts its reach to RLV's vision limit, starts and
+  raises the scan, and is looked at every 250 ms, where the commands'
+  scans are; it is answered once the surroundings have settled and no
+  object of the list wants properties. An object's lookup asks no
+  properties, and fails once the surroundings have settled without it.
+- **Known as far as a lookup listed, for one stay**: the bot notes how far
+  the lookups answered in the stay listed, and `View` gives the list
+  within that distance and not further, so that a further `scan()` is
+  looked up and raises the scan. The note and what the lookups found are
+  forgotten when the avatar leaves the region or the session ends, and a
+  lookup under way fails then.
+- **`find_quick()` starts no scan**: after `$nearby.objects` without a
+  method it reads the list as `quick()` does, since the lookup of that
+  list starts the object scan of the region; `get()` before it waits.
+- **Once for an event**: the outcome is kept with the event. Where the
+  `View` no longer gives the list and the event keeps its lookup as
+  found, as after a `tp` in the action, the kept outcome is dropped and
+  the list asked for once more, once until the bot gives it.
+
+Not taken:
+
+- `scan()` as a step of a path that gives a list value: a list is no
+  value yet, and a step cannot ask the bot.
+- The 5 seconds for the list too: a first scan is not settled before 3
+  seconds without anything new, and a region with many objects takes
+  longer, so the list would fail in exactly the regions it is wanted in.
+- The list ready once the scan has settled: with `scan_distance` it
+  settles with no object named, and `find_quick(name, ...)` would find
+  nothing.
+- `placement` and `distance` as plain fields, or filled as the event is
+  made: plain, they would be absent on every object of an event without a
+  scan in the region; filling them needs what the session knows wherever
+  an `events::Object` is made, and is left open.
+- What other avatars wear and child prims as elements: asking for the
+  properties of everything everyone wears is traffic no handler asked
+  for.
+
 ### Not taken
 
 - Keeping `list` as another name for `global`: two words for one thing,
@@ -2635,14 +2705,18 @@ Decided to wait for later changes:
   (`add-value-expressions`), and `into<Avatar>()` and `into<Group>()`,
   lookups of the grid's directory (`add-avatar-directory`,
   `add-group-directory`);
-- lazy fields of later events, such as `state` of another avatar and
-  `placement` and `distance` of an object, when an event carries them.
-  `lazy<T>` is built (`add-lazy-fields`), and so are the lists the bot
-  keeps as lazy values (`add-lazy-kept-lists`, `add-nearby-avatars`),
+- lazy fields of later events, such as `state` of another avatar, and
+  `placement` and `distance` of an object filled as an event is made, so
+  that `quick()` is of use on the object of an event; both are lazy
+  fields since `add-nearby-objects`. `lazy<T>` is built
+  (`add-lazy-fields`), and so are the lists the bot keeps as lazy values
+  (`add-lazy-kept-lists`, `add-nearby-avatars`, `add-nearby-objects`),
   with their counts and searches (`add-list-values-and-find`);
   `docs/objects.md`, "Open questions", lists what is still open, a cast
-  into an `Object` or an `Experience`, `$nearby.objects` and a longer or
-  a configured time limit among it,
+  into an `Object` or an `Experience`, `by_name()`, `by_uuid()` and
+  `lookup()` after `$nearby.objects`, what other avatars wear as a list
+  of its own or a switch of `scan()`, and a configured time limit among
+  it,
   a search of a list inside a record and of a variable, `filter()`, an
   element by its place, a search that turns the event away, a kept list
   as an argument, the friends that are online as a list and asking the

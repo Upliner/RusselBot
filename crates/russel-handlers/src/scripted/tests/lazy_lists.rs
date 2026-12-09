@@ -6,6 +6,7 @@ use super::requests::{answer, builders, dancers, jane_doe};
 use super::*;
 use russel_core::events::{Found, Lookup};
 use russel_core::lookups::too_late;
+use russel_core::msglog::NAME_WAIT;
 use russel_core::perms;
 use russel_protocol::names::Names;
 
@@ -19,7 +20,7 @@ fn groups_listed() -> (Lookup, Outcome) {
 }
 
 fn groups_failed() -> (Lookup, Outcome) {
-    (Lookup::Groups, Err(too_late()))
+    (Lookup::Groups, Err(too_late(NAME_WAIT)))
 }
 
 /// A rig whose bot has a session in which the grid has not listed the
@@ -97,7 +98,7 @@ fn what_stands_after_a_kept_list_is_refused_when_the_test_is_added() {
     let reason = rig.err("tp filter add $ev.sender in $params.trusted.get()");
     assert_eq!(
         reason,
-        "`$params.trusted.get()`: only `$friends`, `$groups` and `$nearby.avatars` take a method; a parameter \
+        "`$params.trusted.get()`: only `$friends`, `$groups`, `$nearby.avatars` and `$nearby.objects` take a method; a parameter \
          and a global are read as they are, and nothing follows them on the right of `in`"
     );
     // A field after a method, and a field of a list.
@@ -279,6 +280,8 @@ fn decide(event: &str, test: &str, fired: &Event, outcomes: &[(Lookup, Outcome)]
         online: true,
         groups_ready: groups.is_some(),
         nearby_ready: true,
+        objects_ready: true,
+        again: Default::default(),
         outcomes: Rc::new(RefCell::new(outcomes.iter().cloned().collect())),
     };
     rig.handlers.filter_holds(0, &values, &rig.sight)

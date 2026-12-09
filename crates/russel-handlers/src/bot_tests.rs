@@ -31,6 +31,7 @@ mod money;
 mod moved;
 mod movement;
 mod nearby;
+mod objects;
 #[path = "bot_tests/session.rs"]
 mod own_events;
 mod pace;

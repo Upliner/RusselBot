@@ -656,7 +656,7 @@ fn a_value_of_an_event_and_the_same_written_out_are_one_element() {
         (Type::Avatar, Value::avatar(jane(), "Jane Doe", Some(&names)), jane().to_string()),
         (
             Type::Object,
-            Value::object(Some(ball), "Dance Ball", Value::avatar(jane(), "Jane Doe", None), "Jane Doe"),
+            Value::object(Some(ball), "Dance Ball", Value::avatar(jane(), "Jane Doe", None), "Jane Doe", None),
             ball.to_string(),
         ),
         (Type::Group, Value::group(ball, "Builders"), ball.to_string()),

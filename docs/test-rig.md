@@ -4570,3 +4570,52 @@ with that name already exists`, `GroupsService.CreateGroup`; not tried
 on this run) and which the tests of `bot.rs` show with the line that says
 how many have the name. Nothing is saved; the simulator was stopped at
 the end of the run.
+
+## The objects nearby
+
+Run on 2026-12-09 after the objects around the avatar could be read
+(`add-nearby-objects`): `$nearby.objects` looked up by a handler, read with
+`find_quick()` and without a method, within a distance with `scan()`,
+counted and compared with `rslbot ctl scan`, and an object touched by what
+a search found; and `placement` and `distance` of an object that sends an
+instant message. The debug build was used on a simulator started fresh on
+a pipe. `rezprim.py name="Radio box" touch` rezzed two boxes in `Target`,
+`east=7` and `east=20` (3.5 and 16.1 metres from the bot, as `scan` later
+printed), and one in `Home`, `east=7`. `Rig Owner` was the second avatar
+through `listen.py 8 im=2 text=TEXT` (40 seconds for `where` and `far`; one
+run for each message); the answers are the helper's `autoresponse` lines.
+`ctl` is `rslbot ctl` on the run's own socket. The config is `login_url`,
+`user`, `password`, `region = "Target"`, `position = [128.0, 128.0,
+25.0]` and `socket = true`, without `scan_distance`, and a startup script
+that makes, each for `im:avatar` with the test `$ev.text == NAME`: `count`
+with the action `im $ev.sender ${nearby.objects.count().into<string>()}`;
+`quick` with `im $ev.sender ${nearby.objects.find_quick(name, "Radio
+box").distance.into<string>()}`; `where` with the same action with
+`find`; `far` with `im $ev.sender
+${nearby.objects.scan(96).count().into<string>()}`; and `touch` with
+`touch ${nearby.objects.find(name, "Radio box")}`. The bot wore one
+attachment, on `Chest`, all through the run. Times are UTC.
+
+| # | Inject | Expected | Result (2026-12-09, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 1017 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` and `cargo fmt --check`; `cargo clippy` and `cargo test` of `russel-bot` with `--no-default-features`; `openspec validate add-nearby-objects --strict` | All pass; the default build runs the tests of before and the new ones | Pass: 3731 tests and 1 ignored in the default build (3660 before the change, and 71 new: 26 in `bot.rs`, 8 in `events.rs`, 2 in `lookups.rs`, 1 in `scan.rs`, 27 in `scripted/tests/objects.rs`, 5 in `bot_tests/objects.rs`, and one each beside the gateway's and the console's own tests of a control line); 108 in `russel-bot` without the modules; no warning of `clippy`; the change is valid |
+| 1018 | The bot started with the startup script above | Every line carried out before the login | Pass: lines 1 to 20 answered at 17:46:42, before `logging in as Sit Bot`; `connected, in region "Target"` in the same second, and no line of an object scan. `count`'s action was echoed as `im $ev.sender $nearby.objects.count().into<string>()`, without braces, as a value without a search or an argument is shown |
+| 1019 | `quick` | Nothing sent, and no scan started | Pass: at 17:47:02 `handler quick: acting on im:avatar` and ``handler quick: gave up on im:avatar: `${nearby.objects.find_quick(name, "Radio box").distance.into<string>()}` is absent``; no `scanning for objects` line |
+| 1020 | `where` | The scan started; between 3 and 30 seconds later the distance of the nearer box | Pass: the message and `scanning for objects within 32 m` at 17:47:15, the answer `3.4975429` at 17:47:18, 3 seconds later; `scan` prints `3.5` for that box, `642a4972-...` |
+| 1021 | `quick` again | The same distance at once, without a scan | Pass: `3.4975429` at 17:48:01, the second of the message, no scan line |
+| 1022 | `count`; `ctl scan`; `ctl scan 96` | The lines of `scan` and the one attachment; `scan 96` one line more, the box in `Home` in neither | Pass: `16` at 17:48:11; `scan` listed 15 objects within 32 m, the two `Radio box` among them, and `scan 96` 16 within 96 m, `Far lamp` at 86.0 the one more (`scan distance raised to 96 m`, by the command); the box in `Home` was in neither |
+| 1023 | `far`; `count` | The lines of `scan 96` and the attachment; `count` the same after it | Pass: `17` at 17:48:30, in the second of the message, and `17` for `count` at 17:49:13. The scan reached 96 m already, from row 1022, so no line of a scan was made: the bot was restarted and `far` sent first. Then: `scanning for objects within 32 m` and `scan distance raised to 96 m` at 17:49:58, the second of the message, the answer `17` at 17:50:02, and `17` for `count` at 17:50:41 without a scan |
+| 1024 | `touch` | The nearer box touched | Pass: at 17:49:23 `control: touched 642a4972-d867-4839-99ef-26deab56bc19` and the box's `Touched.`, which the helper printed as `chat 1 Radio box: Touched.` |
+| 1025 | `ctl handler far show` | The scan in braces, as it was written | Pass: `im $ev.sender ${nearby.objects.scan(96).count().into<string>()}` |
+| 1026 | A second run: the handler `near` for `im:object` with the tests `$ev.sender.placement == in_world` and `$ev.sender.distance < 5.5` and the action `say near $ev.sender.distance.into<string>()`; `ctl say /78 im hello` and `ctl say /79 im hello`, which have `asker.py`'s two boxes, 5.1 and 6.1 metres away, send the bot an instant message | The first box passes both tests and the bot says how far it is; the second, beyond 5.5 metres, passes none | Pass: at 17:52:01 `im [object] Asker box <0100a463-...>: hello`, `handler near: acting on im:object` and `said on channel 0: near 5.0714025` in the second of the message; at 17:52:07 `Asker box 2 <301d2eab-...>` sent `hello` and no handler acted |
+
+Not covered on this rig: a HUD and something worn by the bot or by
+another avatar, which `rezprim.py` and `listen.py wear` do not make an
+object that speaks, and which the tests of `bot.rs` and
+`scripted/tests/objects.rs` show with `hud`, `worn` and `worn_by`; a
+region that does not settle within 30 seconds, which
+`a_simulator_that_does_not_finish` of `bot.rs` shows for the list (and
+`a_region_that_does_not_settle` for one object, after 5 seconds); and the vision limit of RLV, which `the_vision_limit_cuts_the_list`
+of `bot_tests/objects.rs` shows with `@camdrawmax:10=n`. The three `Radio
+box` were deleted on the console at the end of the first run (`delete
+object id`), and the simulator was stopped after each run.

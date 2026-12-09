@@ -205,6 +205,14 @@ sit = "00000000-0000-0000-0000-000000000000"
 # # handler fetch filter add ${nearby.avatars.find(name, $ev.text)} is not null
 # # handler fetch action im ${nearby.avatars.find(name, $ev.text)} "you are wanted"
 # # handler fetch enable
+# # The objects nearby, `$nearby.objects` (see "Lists the bot keeps" in
+# # the README): the message `radio` has the nearest box of that name
+# # touched. The first message in a region waits for the object scan,
+# # 3 to 30 seconds; the next ones are answered at once.
+# # handler radio event im:avatar
+# # handler radio filter add $ev.text == radio
+# # handler radio action touch ${nearby.objects.find(name, "Radio box")}
+# # handler radio enable
 # # A cast into an avatar, `into<Avatar>()` (see "The avatars of the
 # # grid" in the README): a friend's message names an avatar, which is
 # # sent a word; the grid is searched where the bot does not know the

@@ -53,6 +53,9 @@ pub struct Query {
     pub of: Option<Uuid>,
     /// Write each prim's position into its line.
     pub position: bool,
+    /// Also list the root prims of what this avatar wears: the bot's own,
+    /// for the list a handler reads as `$nearby.objects`.
+    pub worn_by: Option<Uuid>,
 }
 
 /// What a `scan` command is: a scan of the objects around the avatar, or
@@ -110,6 +113,15 @@ pub fn owner(properties: &Properties) -> (Uuid, bool) {
 }
 
 impl Query {
+    /// What `$nearby.objects` holds: the root prims in the world, and the
+    /// root prims of what `own`, the bot's own avatar, wears.
+    pub fn nearby(own: Uuid) -> Query {
+        Query {
+            worn_by: Some(own),
+            ..Query::default()
+        }
+    }
+
     /// Reads the arguments of `scan`: a distance and the filters, in any
     /// order.
     pub fn parse(args: &[String]) -> Result<Query, String> {
@@ -160,7 +172,10 @@ impl Query {
     pub fn reachable(&self, sighting: &Sighting, distance: f32) -> bool {
         let placed = match self.of {
             Some(of) => sighting.parent == Some(of),
-            None => (self.attachments || !sighting.attachment) && (self.children || !sighting.child),
+            None => {
+                let worn = self.worn_by.is_some() && sighting.parent == self.worn_by;
+                (self.attachments || !sighting.attachment || worn) && (self.children || !sighting.child)
+            }
         };
         sighting.distance <= distance && sighting.flags & self.flags == self.flags && placed
     }
@@ -564,6 +579,43 @@ mod tests {
         assert!(with(true, false).reachable(&hat, 10.0) && !with(true, false).reachable(&strap, 10.0));
         assert!(with(false, true).reachable(&cushion, 10.0) && !with(false, true).reachable(&strap, 10.0));
         assert!(with(true, true).reachable(&strap, 10.0));
+    }
+
+    #[test]
+    fn the_list_of_the_objects_nearby_reaches_the_roots_and_what_the_bot_wears() {
+        let own = id(0xB0);
+        let query = Query::nearby(own);
+        let bench = sighting(1, 5.0, None);
+        let worn = |n: u8, wearer: Uuid, child: bool| Sighting {
+            attachment: true,
+            child,
+            parent: Some(wearer),
+            ..sighting(n, 0.0, None)
+        };
+        // A HUD and a radio the bot's own avatar wears are at its place.
+        let (hud, radio) = (worn(2, own, false), worn(3, own, false));
+        assert!(query.reachable(&bench, 32.0) && query.reachable(&hud, 32.0) && query.reachable(&radio, 32.0));
+        // A hat another avatar wears, a child prim of a chair and of the
+        // bot's own radio, and an object beyond the distance are not.
+        let hat = Sighting {
+            distance: 2.0,
+            ..worn(4, jane(), false)
+        };
+        let cushion = Sighting {
+            child: true,
+            parent: Some(id(1)),
+            ..sighting(5, 2.0, None)
+        };
+        let knob = worn(6, id(3), true);
+        let far = sighting(7, 40.0, None);
+        for (what, missed) in [("hat", &hat), ("cushion", &cushion), ("knob", &knob), ("far", &far)] {
+            assert!(!query.reachable(missed, 32.0), "{what}");
+        }
+        assert!(query.reachable(&far, 40.0));
+        // Without the bot's own avatar a query reaches no attachment, as
+        // ever.
+        assert!(!Query::default().reachable(&hud, 32.0));
+        assert_eq!(Query::nearby(own).worn_by, Some(own));
     }
 
     #[test]

@@ -5,6 +5,7 @@
 use super::*;
 use russel_core::events::{Found, Lookup, MoveKind, Moved};
 use russel_core::lookups::too_late;
+use russel_core::msglog::NAME_WAIT;
 use russel_protocol::names::Names;
 use russel_protocol::surroundings::Location;
 
@@ -104,8 +105,8 @@ fn a_name_before_parentheses_is_one_of_the_five() {
         rig.err("greet filter add $ev.sender.display_name.fetch() == JD"),
         "`$ev.sender.display_name.fetch()`: `fetch()` is no method; the methods are `quick()`, `get()`, `must()` \
          and `ready()` of a lazy field, `lower()` of a text, `count()` of a list or a set, `find()` and `find_quick()` \
-         of a list the bot keeps, `by_name()`, `by_uuid()` and `lookup()` of `$grid.avatars` and `$grid.groups`, \
-         `zone(ZONE)` of a `time`, and `into<T>()` of a value"
+         of a list the bot keeps, `scan()` of `$nearby.objects`, `by_name()`, `by_uuid()` and `lookup()` of \
+         `$grid.avatars` and `$grid.groups`, `zone(ZONE)` of a `time`, and `into<T>()` of a value"
     );
     // `lower()` is one of them, in a test, a pause key and an action.
     rig.ok("greet filter add $ev.text.lower() == hi");
@@ -345,7 +346,7 @@ fn must_then_lower_gives_the_firing_up() {
         &["greet action im $ev.sender $ev.sender.display_name.must().lower()", "greet enable"],
     );
     rig.fire(&janes("hi"));
-    rig.looked_up(Lookup::Names(jane()), Err(too_late()));
+    rig.looked_up(Lookup::Names(jane()), Err(too_late(NAME_WAIT)));
     assert_eq!(rig.count(), 0);
     assert_eq!(
         rig.log(),

@@ -779,6 +779,8 @@ fn a_cast_into_an_avatar_is_the_lookup_of_its_value() {
         online: true,
         groups_ready: true,
         nearby_ready: true,
+        objects_ready: true,
+        again: Default::default(),
         outcomes: Rc::new(RefCell::new(HashMap::new())),
     };
     let sight = Sight::default();
@@ -1028,6 +1030,8 @@ fn a_cast_into_a_group_is_the_lookup_of_its_value() {
         online: true,
         groups_ready: true,
         nearby_ready: true,
+        objects_ready: true,
+        again: Default::default(),
         outcomes: Rc::new(RefCell::new(HashMap::new())),
     };
     let sight = Sight::default();

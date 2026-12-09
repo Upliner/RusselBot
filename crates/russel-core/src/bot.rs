@@ -141,6 +141,9 @@ pub struct Bot {
     group_searches: Vec<GroupSearch>,
     /// How many searches for groups the bot has made, for their queries.
     group_queries: u128,
+    /// What the lookups of the objects nearby have made of the stay in
+    /// the region, and those under way.
+    objects: ObjectsHere,
     /// What the grid told the bot in this session of the owners of
     /// objects and the names of groups and experiences: later events are
     /// ready with it.
@@ -563,6 +566,7 @@ impl Bot {
             name_searches: Vec::new(),
             group_searches: Vec::new(),
             group_queries: 0,
+            objects: ObjectsHere::default(),
             told: events::Told::default(),
             handlers: Set::new(handlers),
             #[cfg(any(test, feature = "testing"))]
@@ -814,6 +818,7 @@ impl Bot {
         // the grid told of owners and names was of this session.
         self.wanted.fail_all("the session was lost", Instant::now());
         self.wanted.forget_lists();
+        self.objects_gone("the session was lost", Instant::now());
         self.name_searches.clear();
         self.group_searches.clear();
         self.told = events::Told::default();
@@ -1761,6 +1766,9 @@ impl Bot {
         // A lookup that ran out of time has failed, for whoever waits, a
         // search for groups that has gone quiet has found nothing, and one
         // of the avatars nearby may be answered by now.
+        // A list of the objects nearby is answered at its time limit with
+        // what the bot knows, before the limit fails it.
+        self.settle_objects(now);
         self.wanted.due(now);
         self.settle_group_searches(now);
         self.settle_nearby(now);
@@ -1873,6 +1881,13 @@ impl Bot {
             self.wanted.answer(lookup, Err("there is no session".to_string()), now);
             return;
         }
+        // The objects nearby and an object by its UUID are the object
+        // scan's: `settle_objects` answers them.
+        match lookup {
+            Lookup::Objects(reach) => return self.ask_objects(reach, now),
+            Lookup::Object(object) => return self.ask_object(object, now),
+            _ => {}
+        }
         let known = match lookup {
             Lookup::Names(id) => {
                 let names = self.recorder.known(id, now).or_else(|| self.commands.names_of(id));
@@ -1928,6 +1943,8 @@ impl Bot {
                     return;
                 }
             },
+            // Answered above.
+            Lookup::Objects(_) | Lookup::Object(_) => None,
         };
         if let Some(found) = known {
             self.wanted.answer(lookup, Ok(found), now);
@@ -1958,6 +1975,8 @@ impl Bot {
             // answered above.
             Lookup::Friends | Lookup::Groups | Lookup::Nearby => Ok(()),
             Lookup::FriendNames | Lookup::NearbyNames => Ok(()),
+            // Asked above.
+            Lookup::Objects(_) | Lookup::Object(_) => Ok(()),
             // The search a command makes, joined where one is under way;
             // `avatars_found` answers the lookup.
             Lookup::Avatar(name) => {
@@ -1991,6 +2010,233 @@ impl Bot {
         if let Err(why) = asked {
             self.wanted.answer(lookup, Err(why), now);
         }
+    }
+
+    /// The lookup of the objects nearby within `reach`
+    /// (`Lookup::Objects`): starts the object scan of the region, raises
+    /// its distance where the reach is further, no further than the
+    /// avatar sees, and looks at once. It fails at once for a reach that
+    /// is no distance, and while the avatar is in no region or on its way
+    /// out of one.
+    fn ask_objects(&mut self, reach: events::Reach, now: Instant) {
+        use events::{Lookup, Within};
+        let lookup = Lookup::Objects(reach);
+        let metres = match reach.within() {
+            Within::Nowhere => {
+                self.wanted.answer(lookup, Err(events::NO_REACH.to_string()), now);
+                return;
+            }
+            Within::Region => None,
+            Within::Metres(metres) => Some(f32::from(metres)),
+        };
+        let reached = on_simulator!(self, |commands, grid| {
+            let _ = commands;
+            grid.map_or(Err(session::NOT_CONNECTED.to_string()), |grid| reach_for_list(grid, metres, now))
+        });
+        match reached {
+            Ok((region, listed)) => {
+                self.objects.region = Some(self.objects.region.map_or(region, |known| known.max(region)));
+                let asked = metres.unwrap_or(region);
+                self.objects.lists.push((reach, listed, asked, now + lookup.limit()));
+                self.objects.poll = Some(now);
+                self.settle_objects(now);
+            }
+            Err(why) => {
+                self.wanted.answer(lookup, Err(why), now);
+            }
+        }
+    }
+
+    /// The lookup of what the simulator has described of `object`
+    /// (`Lookup::Object`): answered at once where it has described the
+    /// object within the vision limit; otherwise the object scan is
+    /// started, where it has not, and `settle_objects` looks for the
+    /// object. No properties are asked for it.
+    fn ask_object(&mut self, object: Uuid, now: Instant) {
+        use events::{Found, Lookup};
+        let lookup = Lookup::Object(object);
+        let looked = on_simulator!(self, |commands, grid| {
+            let _ = commands;
+            grid.map_or(Err(session::NOT_CONNECTED.to_string()), |grid| {
+                grid.present()?;
+                match described(grid, object) {
+                    Some(found) => Ok(Some(found)),
+                    None => grid.reach(None, now).map(|_| None),
+                }
+            })
+        });
+        match looked {
+            Ok(Some(found)) => {
+                self.wanted.answer(lookup, Ok(Found::Described(found)), now);
+            }
+            Ok(None) => {
+                self.objects.seeking.push(object);
+                self.objects.poll = Some(now);
+                self.settle_objects(now);
+            }
+            Err(why) => {
+                self.wanted.answer(lookup, Err(why), now);
+            }
+        }
+    }
+
+    /// Looks at the lookups of the objects nearby and of an object under
+    /// way, when it is time to, as a `scan` command is looked at: a list
+    /// is answered once the surroundings have settled and every object of
+    /// it has its properties, or at its time limit with what the bot
+    /// knows, with a line in the operator log; an object once the
+    /// simulator has described it, and it fails once the surroundings
+    /// have settled without it. True when any was answered or failed.
+    fn settle_objects(&mut self, now: Instant) -> bool {
+        use events::{Found, Lookup};
+        // Those that failed meanwhile are no longer looked at.
+        let wanted = &self.wanted;
+        self.objects.lists.retain(|(reach, ..)| wanted.waits(&Lookup::Objects(*reach)));
+        self.objects.seeking.retain(|object| wanted.waits(&Lookup::Object(*object)));
+        if self.objects.lists.is_empty() && self.objects.seeking.is_empty() {
+            self.objects.poll = None;
+            return false;
+        }
+        let late = self.objects.lists.iter().any(|(.., deadline)| now >= *deadline);
+        if !late && self.objects.poll.is_some_and(|poll| now < poll) {
+            return false;
+        }
+        let lists: Vec<f32> = self.objects.lists.iter().map(|(_, metres, ..)| *metres).collect();
+        let seeking = self.objects.seeking.clone();
+        let seen = on_simulator!(self, |commands, grid| {
+            let _ = commands;
+            grid.map(|grid| look_at_objects(grid, &lists, &seeking, now))
+        });
+        // Without a session `drop_session` has failed them.
+        let Some(seen) = seen else {
+            return false;
+        };
+        let mut changed = false;
+        for ((reach, metres, asked, deadline), (complete, unnamed)) in std::mem::take(&mut self.objects.lists).into_iter().zip(seen.lists) {
+            if !complete && now < deadline {
+                self.objects.lists.push((reach, metres, asked, deadline));
+                continue;
+            }
+            if !complete {
+                operator_line(&format!(
+                    "handlers: the objects nearby within {metres} m listed with what is known: the simulator did not \
+                     finish in {} s: {unnamed} without properties",
+                    commands::SCAN_LIMIT.as_secs()
+                ));
+            }
+            self.objects.reached = Some(self.objects.reached.map_or(asked, |reached| reached.max(asked)));
+            changed |= self.wanted.answer(Lookup::Objects(reach), Ok(Found::Listed), now);
+        }
+        for (object, thing) in std::mem::take(&mut self.objects.seeking).into_iter().zip(seen.things) {
+            let lookup = Lookup::Object(object);
+            match thing {
+                Some(found) => changed |= self.wanted.answer(lookup, Ok(Found::Described(found)), now),
+                None if seen.settled => changed |= self.wanted.answer(lookup, Err(NOT_AROUND.to_string()), now),
+                None => self.objects.seeking.push(object),
+            }
+        }
+        let waiting = !self.objects.lists.is_empty() || !self.objects.seeking.is_empty();
+        self.objects.poll = waiting.then(|| now + commands::SCAN_POLL);
+        changed
+    }
+
+    /// The avatar left its region, entered another, or the session ended:
+    /// the lookups of the objects nearby and of an object under way fail
+    /// with `why`, and what they found is forgotten with the stay.
+    fn objects_gone(&mut self, why: &str, now: Instant) {
+        self.wanted.fail_objects(why, now);
+        self.wanted.forget_objects();
+        self.objects = ObjectsHere::default();
+    }
+
+    /// The objects nearby within `reach` as the `View` gives them, nearest
+    /// first and by UUID where two are equally far: none where the list
+    /// was not looked up in this stay, the avatar is in no region or on
+    /// its way out of it, and for a reach that is no distance.
+    fn objects_nearby(&self, reach: events::Reach) -> Option<Vec<events::Object>> {
+        use events::Within;
+        let region = self.objects.region?;
+        let metres = match reach.within() {
+            Within::Region => region,
+            Within::Metres(metres) => f32::from(metres),
+            Within::Nowhere => return None,
+        };
+        // Known as far as a lookup in this stay has listed, and no further:
+        // a list further than that is looked up, which raises the scan.
+        if self.objects.reached.is_none_or(|reached| metres > reached) {
+            return None;
+        }
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(grid) = &self.grid {
+            // A session is not present during a teleport; the stand-in
+            // knows of none.
+            grid.present().ok().filter(|_| !self.commands.teleporting())?;
+            let kept = self.rlv.in_force().filter(|kept| kept.count() > 0).or(grid.restrictions());
+            return Some(self.list_objects(grid.sightings(), &|object| grid.thing(object), grid.own_id(), kept, metres));
+        }
+        let session = self.session.as_ref()?;
+        session.present().ok()?;
+        let own = self.own_id()?;
+        Some(self.list_objects(
+            session.sightings(),
+            &|object| session.thing(object),
+            own,
+            self.rlv.in_force(),
+            metres,
+        ))
+    }
+
+    /// The elements of `$nearby.objects` among `sightings`: what the list
+    /// reaches within `metres`, no further than the avatar sees, each with
+    /// its name and its owner as the simulator gave them and what is
+    /// described of it. An owner the restrictions hide from the object
+    /// scan is left out; the bot's own avatar and a group never are.
+    fn list_objects(
+        &self,
+        sightings: Vec<scan::Sighting>,
+        thing: &dyn Fn(Uuid) -> session::Thing,
+        own: Uuid,
+        kept: Option<&Restrictions>,
+        metres: f32,
+    ) -> Vec<events::Object> {
+        use events::{Described, Owner, Placement as Placed};
+        let limits = Limits::new(kept, None);
+        let distance = limits.vision().map_or(metres, |vision| metres.min(vision));
+        let query = scan::Query::nearby(own);
+        let mut listed: Vec<scan::Sighting> = sightings.into_iter().filter(|s| query.reachable(s, distance)).collect();
+        listed.sort_by(|a, b| a.distance.total_cmp(&b.distance).then(a.object.cmp(&b.object)));
+        let now = Instant::now();
+        let owner = |properties: &udp::messages::Properties| {
+            let (id, group) = scan::owner(properties);
+            match group {
+                true => Some(Owner::Group(self.group_with_name(id).unwrap_or_else(|| events::Group::new(id, "")))),
+                false if id != own && limits.hides(id) => None,
+                false => Some(Owner::Avatar(events::Avatar::new(id, "", self.names_known(id, now).as_ref()))),
+            }
+        };
+        let element = |sighting: scan::Sighting| {
+            let placement = match sighting.attachment {
+                false => Placed::InWorld,
+                true => match thing(sighting.object).placement {
+                    session::Placement::Hud => Placed::Hud,
+                    _ => Placed::Worn,
+                },
+            };
+            events::Object {
+                uuid: Some(sighting.object),
+                name: sighting
+                    .properties
+                    .as_ref()
+                    .map_or_else(String::new, |properties| properties.name.clone()),
+                owner: sighting.properties.as_ref().and_then(owner),
+                claimed_owner: None,
+                described: Some(Described {
+                    placement,
+                    distance: sighting.distance,
+                }),
+            }
+        };
+        listed.into_iter().map(element).collect()
     }
 
     /// The names the bot has for an avatar: those the grid gave lately,
@@ -2558,6 +2804,8 @@ impl Bot {
                 // A stay begins: the first list of it fires nothing, even
                 // one heard in this same pass.
                 self.around = None;
+                // What the lookups of objects found was of the region before.
+                self.objects_gone("the avatar left the region", now);
                 self.reconciler.region_entered(now);
                 let held = self.placement.location.as_ref();
                 match held.map(|held| reconciler::same_region(&held.region, &name)) {
@@ -2719,6 +2967,7 @@ impl Bot {
                 self.rlv.region_left(&worn);
                 // The avatars of the region left fire no `avatar:left`.
                 self.around = None;
+                self.objects_gone("the avatar left the region", now);
                 let time = wall_clock();
                 let left = events::RegionChange {
                     time,
@@ -3100,6 +3349,7 @@ impl Bot {
                 .map(|last| last + GROUP_SEARCH_SETTLE),
             self.handlers.deadline(),
             self.script_mail.earliest(),
+            self.objects.poll,
         ];
         deadlines.into_iter().flatten().min()
     }
@@ -3291,6 +3541,41 @@ fn own_verdict(
     }
 }
 
+/// What the lookups of the objects nearby have made of one stay in a
+/// region: forgotten when the avatar leaves it or the session ends.
+#[derive(Debug, Default)]
+struct ObjectsHere {
+    /// How far the lookups of a list answered since the avatar entered
+    /// the region were asked to list, the furthest of them: the `View`
+    /// gives the list within that distance, and not where none was
+    /// answered.
+    reached: Option<f32>,
+    /// How far the object scan in the region reaches, as the lookups
+    /// found it: what `$nearby.objects` holds without a distance.
+    region: Option<f32>,
+    /// The lookups of a list under way: their reach, the metres they
+    /// list within, no further than the avatar sees, the metres they were
+    /// asked for, and when they are answered with what is known.
+    lists: Vec<(events::Reach, f32, f32, Instant)>,
+    /// The lookups of an object under way.
+    seeking: Vec<Uuid>,
+    /// When those under way are looked at next.
+    poll: Option<Instant>,
+}
+
+/// What a look at the objects around the avatar found, for the lookups
+/// under way.
+struct ObjectsSeen {
+    /// For each lookup of a list: whether it is complete, and how many of
+    /// its objects are without properties.
+    lists: Vec<(bool, usize)>,
+    /// For each lookup of an object: what the simulator has described of
+    /// it within the vision limit.
+    things: Vec<Option<events::Described>>,
+    /// The surroundings have settled.
+    settled: bool,
+}
+
 /// What the bot knows of the avatars in the avatar's region.
 #[derive(Debug, Clone, PartialEq)]
 enum Nearby {
@@ -3320,6 +3605,56 @@ impl Nearby {
         }
         Nearby::Known(avatars.into_iter().map(|seen| seen.id).collect())
     }
+}
+
+/// Why the lookup of an object failed that the simulator did not describe.
+const NOT_AROUND: &str = "the simulator has described no such object within the distance of the object scan";
+
+/// What the simulator has described of `object`, as far as the avatar
+/// sees: none for one it has not described, and for one beyond the
+/// vision limit.
+fn described<G: Grid + ?Sized>(grid: &G, object: Uuid) -> Option<events::Described> {
+    let thing = grid.thing(object);
+    let placement = events::Placement::of(&thing.placement)?;
+    let distance = thing.distance?;
+    let vision = Limits::new(grid.restrictions(), None).vision();
+    vision
+        .is_none_or(|vision| distance <= vision)
+        .then_some(events::Described { placement, distance })
+}
+
+/// Makes ready for a lookup of the objects nearby within `metres`, or as
+/// far as the object scan in the region reaches: starts the scan, and
+/// raises its distance where `metres` is further, to no further than the
+/// avatar sees. Gives how far the scan in the region reaches then, and
+/// how far the lookup lists.
+fn reach_for_list<G: Grid + ?Sized>(grid: &mut G, metres: Option<f32>, now: Instant) -> Result<(f32, f32), String> {
+    grid.present()?;
+    let vision = Limits::new(grid.restrictions(), None).vision();
+    let mut region = grid.reach(None, now)?;
+    let wanted = metres.unwrap_or(region);
+    let wanted = vision.map_or(wanted, |vision| wanted.min(vision));
+    if wanted > region {
+        region = grid.reach(Some(wanted), now)?;
+    }
+    Ok((region, wanted))
+}
+
+/// A look at the objects around the avatar for the lookups under way:
+/// the lists within these distances, whose properties are asked for, and
+/// these objects.
+fn look_at_objects<G: Grid + ?Sized>(grid: &mut G, lists: &[f32], seeking: &[Uuid], now: Instant) -> ObjectsSeen {
+    let settled = now >= grid.settled_at();
+    let query = scan::Query::nearby(grid.own_id());
+    let lists = lists
+        .iter()
+        .map(|metres| {
+            let (_, unnamed) = commands::reach_objects(grid, &query, *metres, now);
+            (settled && unnamed == 0, unnamed)
+        })
+        .collect();
+    let things = seeking.iter().map(|object| described(grid, *object)).collect();
+    ObjectsSeen { lists, things, settled }
 }
 
 /// Why the lookup of the avatars nearby failed under this restriction.
@@ -3496,6 +3831,19 @@ impl handler::View for Bot {
             Nearby::Known(avatars) => Some(self.avatars_named(avatars)),
             Nearby::Unknown | Nearby::Hidden(_) => None,
         }
+    }
+
+    fn nearby_objects(&self, reach: events::Reach) -> Option<Vec<events::Object>> {
+        self.objects_nearby(reach)
+    }
+
+    fn nearby_object_count(&self, reach: events::Reach) -> Option<usize> {
+        self.objects_nearby(reach).map(|objects| objects.len())
+    }
+
+    fn near_object(&self, object: Uuid, reach: events::Reach) -> Option<bool> {
+        self.objects_nearby(reach)
+            .map(|objects| objects.iter().any(|near| near.uuid == Some(object)))
     }
 
     fn waits(&self, request: u64) -> bool {
@@ -10446,10 +10794,10 @@ mod tests {
         assert_eq!(got.seen().looked_up, [None]);
         pass(&mut bot, now + msglog::NAME_WAIT);
         assert!(got.nexts() > 0);
-        assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late()))]);
+        assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late(msglog::NAME_WAIT)))]);
         // An answer after that is the message log's alone.
         bot.names_resolved(vec![(jane_id(), janes_names())], vec![], now + msglog::NAME_WAIT);
-        assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late()))]);
+        assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late(msglog::NAME_WAIT)))]);
     }
 
     #[test]
@@ -10685,7 +11033,7 @@ mod tests {
         assert_eq!(got.seen().looked_up, [None]);
         pass(&mut bot, now + msglog::NAME_WAIT);
         assert!(got.nexts() > 0);
-        assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late()))]);
+        assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late(msglog::NAME_WAIT)))]);
         assert_eq!(asked(&mut bot), [], "nothing was asked of the grid");
     }
 
@@ -10952,10 +11300,10 @@ mod tests {
         pass(&mut bot, now + msglog::NAME_WAIT - Duration::from_millis(1));
         assert_eq!(got.seen().looked_up, [None]);
         pass(&mut bot, now + msglog::NAME_WAIT);
-        assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late()))]);
+        assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late(msglog::NAME_WAIT)))]);
         // An answer after that changes nothing for it.
         bot.avatars_found(query, &[(sam_id(), "Sam Poe".to_string())], now + msglog::NAME_WAIT);
-        assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late()))]);
+        assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late(msglog::NAME_WAIT)))]);
     }
 
     #[test]
@@ -11298,7 +11646,7 @@ mod tests {
             pass(&mut bot, now + msglog::NAME_WAIT - Duration::from_millis(1));
             assert_eq!(got.seen().looked_up, [None]);
             pass(&mut bot, now + msglog::NAME_WAIT);
-            assert_eq!(failed(&got), lookups::too_late());
+            assert_eq!(failed(&got), lookups::too_late(msglog::NAME_WAIT));
         }
 
         #[test]
@@ -11309,10 +11657,10 @@ mod tests {
             let (mut bot, got) = looking_up(named("builders"), now);
             let query = one_search(&mut bot);
             pass(&mut bot, now + msglog::NAME_WAIT);
-            assert_eq!(failed(&got), lookups::too_late());
+            assert_eq!(failed(&got), lookups::too_late(msglog::NAME_WAIT));
             assert!(bot.group_searches.is_empty());
             bot.groups_found(query, &both(), now + msglog::NAME_WAIT);
-            assert_eq!(failed(&got), lookups::too_late());
+            assert_eq!(failed(&got), lookups::too_late(msglog::NAME_WAIT));
             assert!(bot.told.groups.is_empty(), "an answer nobody waits for is dropped");
         }
 
@@ -11633,7 +11981,7 @@ mod tests {
             assert_eq!(got.seen().looked_up, [None]);
             pass(&mut bot, now + msglog::NAME_WAIT);
             assert!(got.nexts() > 0);
-            assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late()))]);
+            assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late(msglog::NAME_WAIT)))]);
             assert_eq!(asked(&mut bot), [], "nothing was asked of the simulator");
         }
 
@@ -12203,7 +12551,7 @@ mod tests {
             );
             pass(&mut bot, now + msglog::NAME_WAIT);
             assert!(got.nexts() > 0);
-            assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late()))]);
+            assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late(msglog::NAME_WAIT)))]);
             // The name that came is one the bot has.
             assert_eq!(got.seen().friend_list, Some(vec![unnamed(sam_id()), jane_named()]));
         }
@@ -12283,6 +12631,662 @@ mod tests {
             bot.drop_session();
             pass(&mut bot, now);
             assert_eq!(got.seen().looked_up, [Some(Err("the session was lost".to_string()))]);
+        }
+    }
+
+    mod objects {
+        use super::*;
+        use crate::commands::testing::Call;
+        use crate::config::testing::rlv_on;
+        use crate::events::{Described, Owner, Placement as Placed, Reach};
+        use crate::handler::testing::Recording;
+        use russel_protocol::session::{Placement as Told, Thing};
+        use udp::messages::Properties;
+
+        fn prim(n: u8) -> Uuid {
+            Uuid::from_bytes([0x50 + n; 16])
+        }
+
+        fn club() -> Uuid {
+            Uuid::from_bytes([0x6c; 16])
+        }
+
+        /// The bot's own avatar on the stand-in.
+        fn own() -> Uuid {
+            commands::testing::FakeGrid::default().own
+        }
+
+        /// Jane Doe's prim `n` in the world, this far from the avatar,
+        /// named where `name` is given.
+        fn seen(n: u8, distance: f32, name: Option<&str>) -> scan::Sighting {
+            owned(n, distance, name, jane_id())
+        }
+
+        fn owned(n: u8, distance: f32, name: Option<&str>, owner: Uuid) -> scan::Sighting {
+            scan::Sighting {
+                object: prim(n),
+                local_id: u32::from(n),
+                distance,
+                position: [0.0; 3],
+                flags: 0,
+                attachment: false,
+                child: false,
+                parent: None,
+                properties: name.map(|name| Properties {
+                    object: prim(n),
+                    owner,
+                    group: Uuid::nil(),
+                    name: name.to_string(),
+                    description: String::new(),
+                }),
+            }
+        }
+
+        /// Prim `n` worn by `wearer`, at its place.
+        fn worn(n: u8, wearer: Uuid, distance: f32, name: &str) -> scan::Sighting {
+            scan::Sighting {
+                attachment: true,
+                parent: Some(wearer),
+                ..owned(n, distance, Some(name), wearer)
+            }
+        }
+
+        /// A bot with RLV on, on a stand-in simulator that has described
+        /// these prims, and a recording handler that asks for the objects
+        /// nearby within these reaches whenever the bot calls it.
+        fn around(sightings: Vec<scan::Sighting>, reaches: &[Reach]) -> (Bot, Recording) {
+            let (mut bot, got) = recorded_by(rlv_on(), &["im:avatar", "im:object"]);
+            bot.grid_mut().sightings = sightings;
+            got.ask_objects(reaches, &[]);
+            pass(&mut bot, Instant::now());
+            asked(&mut bot);
+            commands::take_log();
+            (bot, got)
+        }
+
+        /// The handler has the bot make `lookup` at `now`, and asks what
+        /// has come of it from then on.
+        fn look_up(bot: &mut Bot, got: &Recording, lookup: Lookup, now: Instant) {
+            got.look_up(lookup);
+            got.ask_lookups(&[lookup]);
+            pass(bot, now);
+        }
+
+        fn list(reach: Reach) -> Lookup {
+            Lookup::Objects(reach)
+        }
+
+        /// The names of the objects the handler was given within its
+        /// first reach.
+        fn names(got: &Recording) -> Option<Vec<String>> {
+            let objects = got.seen().objects[0].clone()?;
+            Some(objects.into_iter().map(|object| object.name).collect())
+        }
+
+        fn listed() -> Option<events::Outcome> {
+            Some(Ok(Found::Listed))
+        }
+
+        fn in_world(distance: f32) -> Described {
+            Described {
+                placement: Placed::InWorld,
+                distance,
+            }
+        }
+
+        // ------------------------------------------------- when known
+
+        #[test]
+        fn before_anything_looked_the_list_up() {
+            // Scenario "Before anything looked the list up" of "When the
+            // objects nearby are known": the scan runs, as with
+            // `scan_distance`, and the simulator has named a bench.
+            let (mut bot, got) = around(vec![seen(1, 3.0, Some("Bench"))], &[Reach::REGION]);
+            bot.grid_mut().reach = 64.0;
+            pass(&mut bot, Instant::now());
+            assert_eq!(got.seen().objects, [None]);
+            assert_eq!(asked(&mut bot), [], "reading the list asks nothing");
+        }
+
+        #[test]
+        fn the_objects_nearby_looked_up_for_a_handler() {
+            // Scenario "The objects nearby looked up for a handler" of
+            // "Looking a value up", "The first lookup in a region" of "The
+            // lookup of the objects nearby", and "A handler's lookup starts
+            // the scan" of "Object scan".
+            let now = Instant::now();
+            let (mut bot, got) = around(vec![seen(1, 5.0, None)], &[Reach::REGION]);
+            bot.grid_mut().settled_at = Some(now + session::SCAN_QUIET);
+            look_up(&mut bot, &got, list(Reach::REGION), now);
+            assert_eq!(got.seen().looked_up, [None], "still asking");
+            assert_eq!(asked(&mut bot), [Call::Reach(None), Call::Properties(vec![1])]);
+            assert_eq!(bot.next_deadline(), Some(now + commands::SCAN_POLL));
+            // The simulator names the bench; the surroundings have not
+            // settled.
+            bot.grid_mut().sightings = vec![seen(1, 5.0, Some("Bench"))];
+            pass(&mut bot, now + Duration::from_secs(1));
+            assert_eq!(got.seen().looked_up, [None]);
+            assert_eq!(got.seen().objects, [None]);
+            got.nexts();
+            pass(&mut bot, now + session::SCAN_QUIET);
+            assert!(got.nexts() > 0, "the handler is asked for its next step");
+            assert_eq!(got.seen().looked_up, [listed()]);
+            let bench = events::Object {
+                uuid: Some(prim(1)),
+                name: "Bench".to_string(),
+                owner: Some(Owner::Avatar(events::Avatar::new(jane_id(), "", None))),
+                claimed_owner: None,
+                described: Some(in_world(5.0)),
+            };
+            assert_eq!(got.seen().objects, [Some(vec![bench])]);
+            assert_eq!(asked(&mut bot), [], "the properties were asked once");
+            assert_eq!(bot.objects.poll, None);
+        }
+
+        #[test]
+        fn after_a_lookup_the_list_is_known_for_the_stay() {
+            // Scenarios "After a lookup" and "An object rezzed since" of
+            // "When the objects nearby are known", and "A second lookup".
+            let now = Instant::now();
+            let (mut bot, got) = around(vec![seen(1, 3.0, Some("Bench"))], &[Reach::REGION]);
+            look_up(&mut bot, &got, list(Reach::REGION), now);
+            assert_eq!(got.seen().looked_up, [listed()], "settled and named: at once");
+            asked(&mut bot);
+            // A box is rezzed: the list holds it, without a name.
+            bot.grid_mut().sightings.push(seen(2, 5.0, None));
+            pass(&mut bot, now + Duration::from_secs(60));
+            assert_eq!(names(&got), Some(vec!["Bench".to_string(), String::new()]));
+            assert_eq!(asked(&mut bot), [], "nothing is asked of the box for it");
+            // A lookup a minute later is answered at once, the box named.
+            bot.grid_mut().sightings[1] = seen(2, 5.0, Some("Box"));
+            look_up(&mut bot, &got, list(Reach::REGION), now + Duration::from_secs(60));
+            assert_eq!(got.seen().looked_up, [listed()]);
+            assert_eq!(asked(&mut bot), [Call::Reach(None)], "no properties are asked");
+        }
+
+        #[test]
+        fn a_simulator_that_does_not_finish() {
+            // Scenario "A simulator that does not finish".
+            let now = Instant::now();
+            let (mut bot, got) = around(vec![seen(1, 3.0, Some("Bench")), seen(2, 5.0, None)], &[Reach::REGION]);
+            look_up(&mut bot, &got, list(Reach::REGION), now);
+            pass(&mut bot, now + commands::SCAN_LIMIT - Duration::from_millis(1));
+            assert_eq!(got.seen().looked_up, [None]);
+            assert_eq!(commands::take_log(), Vec::<String>::new());
+            pass(&mut bot, now + commands::SCAN_LIMIT);
+            assert_eq!(got.seen().looked_up, [listed()], "answered, not failed");
+            assert_eq!(names(&got), Some(vec!["Bench".to_string(), String::new()]));
+            assert_eq!(
+                commands::take_log(),
+                [
+                    "handlers: the objects nearby within 32 m listed with what is known: the simulator did not finish in \
+                  30 s: 1 without properties"
+                ]
+            );
+        }
+
+        #[test]
+        fn the_owners_names_are_not_waited_for() {
+            // Scenario "Not for the owners' names".
+            let now = Instant::now();
+            let (mut bot, got) = around(vec![seen(1, 3.0, Some("Bench"))], &[Reach::REGION]);
+            look_up(&mut bot, &got, list(Reach::REGION), now);
+            assert_eq!(got.seen().looked_up, [listed()]);
+            assert_eq!(name_lookups(&mut bot), Vec::<Uuid>::new());
+            let objects = got.seen().objects[0].clone().unwrap();
+            assert_eq!(objects[0].owner, Some(Owner::Avatar(events::Avatar::new(jane_id(), "", None))));
+        }
+
+        // ---------------------------------------------------- failures
+
+        #[test]
+        fn teleported_away_while_waiting() {
+            // Scenario "Teleported away while waiting", and "The next
+            // region" as far as the bot goes.
+            let now = Instant::now();
+            let (mut bot, got) = around(vec![seen(1, 3.0, None)], &[Reach::REGION]);
+            look_up(&mut bot, &got, list(Reach::REGION), now);
+            hear(&mut bot, SessionEvent::RegionLeft { worn: Vec::new() });
+            pass(&mut bot, now);
+            assert_eq!(got.seen().looked_up, [Some(Err("the avatar left the region".to_string()))]);
+            assert_eq!(bot.objects.poll, None, "nothing is looked at any more");
+            // In the next region the list is looked up anew, and holds that
+            // region's objects only.
+            hear(&mut bot, SessionEvent::RegionEntered("Other".to_string()));
+            bot.grid_mut().sightings = vec![seen(7, 2.0, Some("Bell"))];
+            asked(&mut bot);
+            look_up(&mut bot, &got, list(Reach::REGION), now + Duration::from_secs(1));
+            assert_eq!(got.seen().looked_up, [listed()]);
+            assert_eq!(names(&got), Some(vec!["Bell".to_string()]));
+        }
+
+        #[test]
+        fn what_was_found_holds_for_one_stay() {
+            let now = Instant::now();
+            let (mut bot, got) = around(vec![seen(1, 3.0, Some("Bench"))], &[Reach::REGION]);
+            look_up(&mut bot, &got, list(Reach::REGION), now);
+            assert_eq!(names(&got), Some(vec!["Bench".to_string()]));
+            hear(&mut bot, SessionEvent::RegionLeft { worn: Vec::new() });
+            hear(&mut bot, SessionEvent::RegionEntered("Other".to_string()));
+            pass(&mut bot, now);
+            assert_eq!(got.seen().objects, [None], "not known in the next region");
+            assert_eq!(got.seen().looked_up, [None], "what was found is forgotten");
+        }
+
+        #[test]
+        fn a_teleport_under_way_hides_the_list() {
+            // Scenario "On the way to another region", as far as the bot
+            // goes.
+            let now = Instant::now();
+            let (mut bot, got) = around(vec![seen(1, 3.0, Some("Bench"))], &[Reach::REGION]);
+            look_up(&mut bot, &got, list(Reach::REGION), now);
+            let _answer = send(&mut bot, "tp\t128\t128\t25\tHome");
+            pass(&mut bot, now);
+            assert_eq!(got.seen().objects, [None]);
+        }
+
+        #[test]
+        fn without_a_session_the_lookup_fails_at_once() {
+            // Scenario "No session".
+            let now = Instant::now();
+            let (mut bot, got) = around(vec![seen(1, 3.0, Some("Bench"))], &[Reach::REGION]);
+            bot.grid_mut().offline = true;
+            look_up(&mut bot, &got, list(Reach::REGION), now);
+            assert_eq!(got.seen().looked_up, [Some(Err("there is no session".to_string()))]);
+            assert_eq!(asked(&mut bot), []);
+        }
+
+        #[test]
+        fn a_lookup_under_way_fails_when_the_session_is_lost() {
+            let now = Instant::now();
+            let (mut bot, got) = around(vec![seen(1, 3.0, None)], &[Reach::REGION]);
+            look_up(&mut bot, &got, list(Reach::REGION), now);
+            bot.drop_session();
+            pass(&mut bot, now);
+            assert_eq!(got.seen().looked_up, [Some(Err("the session was lost".to_string()))]);
+        }
+
+        // ------------------------------------------- within a distance
+
+        #[test]
+        fn further_than_the_object_scan_reaches() {
+            // Scenarios "Further than the object scan reaches" and "The
+            // same distance again" of "The objects within a distance".
+            let now = Instant::now();
+            let sign = seen(2, 80.0, Some("Sign"));
+            let (mut bot, got) = around(vec![seen(1, 3.0, Some("Bench")), sign], &[Reach::metres(96), Reach::REGION]);
+            look_up(&mut bot, &got, list(Reach::metres(96)), now);
+            assert_eq!(asked(&mut bot), [Call::Reach(None), Call::Reach(Some(96.0))], "raised once");
+            assert_eq!(got.seen().looked_up, [listed()]);
+            let counts: Vec<Option<usize>> = got.seen().objects.iter().map(|objects| objects.as_ref().map(Vec::len)).collect();
+            assert_eq!(counts, [Some(2), Some(2)], "the list holds the sign until the avatar leaves");
+            // Read for another event, it is answered at once.
+            look_up(&mut bot, &got, list(Reach::metres(96)), now + Duration::from_secs(60));
+            assert_eq!(got.seen().looked_up, [listed()]);
+            assert_eq!(asked(&mut bot), [Call::Reach(None)]);
+        }
+
+        #[test]
+        fn a_list_is_known_as_far_as_a_lookup_listed() {
+            // Scenario "Further than the object scan reaches" of "The
+            // objects within a distance", after the list was looked up: the
+            // list within 96 metres is not known from the region's, and its
+            // own lookup raises the scan; a nearer one is.
+            let now = Instant::now();
+            let reaches = [Reach::REGION, Reach::metres(10), Reach::metres(96)];
+            let (mut bot, got) = around(vec![seen(1, 3.0, Some("Bench")), seen(2, 80.0, Some("Sign"))], &reaches);
+            look_up(&mut bot, &got, list(Reach::REGION), now);
+            let counts = |got: &Recording| -> Vec<Option<usize>> {
+                got.seen().objects.iter().map(|objects| objects.as_ref().map(Vec::len)).collect()
+            };
+            assert_eq!(counts(&got), [Some(1), Some(1), None]);
+            asked(&mut bot);
+            look_up(&mut bot, &got, list(Reach::metres(96)), now);
+            assert_eq!(asked(&mut bot), [Call::Reach(None), Call::Reach(Some(96.0))]);
+            assert_eq!(counts(&got), [Some(2), Some(1), Some(2)]);
+        }
+
+        #[test]
+        fn shorter_than_the_object_scan_reaches() {
+            // Scenario "Shorter than the object scan reaches", and "A
+            // handler's list" of "What a scan asks for": properties are
+            // asked for the root prims within the distance and what the
+            // bot's own avatar wears, and for no other.
+            let now = Instant::now();
+            let hud = worn(3, own(), 0.0, "Hud");
+            let hat = scan::Sighting {
+                properties: None,
+                ..worn(4, jane_id(), 2.0, "Hat")
+            };
+            let cushion = scan::Sighting {
+                child: true,
+                parent: Some(prim(1)),
+                ..seen(5, 4.0, None)
+            };
+            let hud = scan::Sighting { properties: None, ..hud };
+            let sightings = vec![seen(1, 5.0, None), seen(2, 30.0, None), hud, hat, cushion];
+            let (mut bot, got) = around(sightings, &[Reach::metres(10)]);
+            bot.grid_mut().reach = 256.0;
+            look_up(&mut bot, &got, list(Reach::metres(10)), now);
+            assert_eq!(asked(&mut bot), [Call::Reach(None), Call::Properties(vec![1, 3])]);
+            assert_eq!(bot.grid_mut().reach, 256.0, "the object scan reaches as far as before");
+        }
+
+        #[test]
+        fn a_reach_that_is_no_distance_fails_at_once() {
+            // Scenario "No distance".
+            let now = Instant::now();
+            let (mut bot, got) = around(vec![seen(1, 3.0, Some("Bench"))], &[Reach::NONE]);
+            look_up(&mut bot, &got, list(Reach::NONE), now);
+            assert_eq!(got.seen().looked_up, [Some(Err(events::NO_REACH.to_string()))]);
+            assert_eq!(asked(&mut bot), [], "nothing is asked of the simulator");
+            assert_eq!(got.seen().objects, [None]);
+        }
+
+        // ------------------------------------------ one object by UUID
+
+        fn thing(placement: Told, distance: f32) -> Thing {
+            Thing {
+                placement,
+                prims: Vec::new(),
+                distance: Some(distance),
+            }
+        }
+
+        fn object(n: u8) -> Lookup {
+            Lookup::Object(prim(n))
+        }
+
+        fn described(placement: Placed, distance: f32) -> Option<events::Outcome> {
+            Some(Ok(Found::Described(Described { placement, distance })))
+        }
+
+        #[test]
+        fn an_object_described_already_is_told_at_once() {
+            // Scenario "Described already" of "The lookup of an object",
+            // and "An object looked up by its UUID for a handler".
+            let now = Instant::now();
+            let (mut bot, got) = around(Vec::new(), &[]);
+            bot.grid_mut().things = vec![(prim(1), thing(Told::InWorld, 5.0))];
+            look_up(&mut bot, &got, object(1), now);
+            assert_eq!(got.seen().looked_up, [described(Placed::InWorld, 5.0)]);
+            assert_eq!(asked(&mut bot), [], "nothing is asked of the simulator");
+        }
+
+        #[test]
+        fn the_first_read_of_an_object_in_a_region() {
+            // Scenarios "The first read in a region" and "No properties
+            // asked".
+            let now = Instant::now();
+            let (mut bot, got) = around(Vec::new(), &[]);
+            bot.grid_mut().settled_at = Some(now + session::SCAN_QUIET);
+            look_up(&mut bot, &got, object(1), now);
+            assert_eq!(got.seen().looked_up, [None]);
+            assert_eq!(asked(&mut bot), [Call::Reach(None)], "the scan is started");
+            bot.grid_mut().things = vec![(prim(1), thing(Told::InWorld, 5.0))];
+            pass(&mut bot, now + Duration::from_secs(1));
+            assert_eq!(got.seen().looked_up, [described(Placed::InWorld, 5.0)]);
+            assert_eq!(asked(&mut bot), [], "no properties are asked");
+        }
+
+        #[test]
+        fn an_object_that_is_not_around() {
+            // Scenario "An object that is not around" of "The lookup of an
+            // object" and of "Looking a value up", and "Asked again for a
+            // later event".
+            let now = Instant::now();
+            let (mut bot, got) = around(Vec::new(), &[]);
+            bot.grid_mut().settled_at = Some(now + session::SCAN_QUIET);
+            look_up(&mut bot, &got, object(1), now);
+            pass(&mut bot, now + session::SCAN_QUIET - Duration::from_millis(1));
+            assert_eq!(got.seen().looked_up, [None]);
+            got.nexts();
+            // At the next look, every `SCAN_POLL`.
+            pass(&mut bot, now + session::SCAN_QUIET - Duration::from_millis(1) + commands::SCAN_POLL);
+            assert!(got.nexts() > 0);
+            assert_eq!(got.seen().looked_up, [Some(Err(NOT_AROUND.to_string()))]);
+            // The object comes within reach before the next message.
+            bot.grid_mut().things = vec![(prim(1), thing(Told::InWorld, 8.0))];
+            look_up(&mut bot, &got, object(1), now + Duration::from_secs(10));
+            assert_eq!(got.seen().looked_up, [described(Placed::InWorld, 8.0)]);
+        }
+
+        #[test]
+        fn a_region_that_does_not_settle() {
+            // Scenario "A region that does not settle".
+            let now = Instant::now();
+            let (mut bot, got) = around(Vec::new(), &[]);
+            bot.grid_mut().settled_at = Some(now + Duration::from_secs(60));
+            look_up(&mut bot, &got, object(1), now);
+            pass(&mut bot, now + msglog::NAME_WAIT - Duration::from_millis(1));
+            assert_eq!(got.seen().looked_up, [None]);
+            pass(&mut bot, now + msglog::NAME_WAIT);
+            assert_eq!(got.seen().looked_up, [Some(Err(lookups::too_late(msglog::NAME_WAIT)))]);
+        }
+
+        #[test]
+        fn where_each_object_is() {
+            // Scenarios of "Placement and distance of an object", as far as
+            // the bot gives them: in the world, a HUD and something worn,
+            // worn by another, and a child prim at its root's distance.
+            let now = Instant::now();
+            let (mut bot, got) = around(Vec::new(), &[]);
+            bot.grid_mut().things = vec![
+                (prim(1), thing(Told::InWorld, 3.24)),
+                (prim(2), thing(Told::Hud, 0.0)),
+                (prim(3), thing(Told::Worn, 0.0)),
+                (prim(4), thing(Told::WornBy(jane_id()), 4.0)),
+                (prim(5), thing(Told::InWorld, 2.5)),
+            ];
+            let lookups: Vec<Lookup> = (1..=5).map(object).collect();
+            for lookup in &lookups {
+                got.look_up(*lookup);
+            }
+            got.ask_lookups(&lookups);
+            pass(&mut bot, now);
+            assert_eq!(
+                got.seen().looked_up,
+                [
+                    described(Placed::InWorld, 3.24),
+                    described(Placed::Hud, 0.0),
+                    described(Placed::Worn, 0.0),
+                    described(Placed::WornBy, 4.0),
+                    described(Placed::InWorld, 2.5),
+                ]
+            );
+            assert_eq!(asked(&mut bot), []);
+        }
+
+        // ------------------------------------------------- the elements
+
+        /// `around`, with the list looked up.
+        fn listed_around(sightings: Vec<scan::Sighting>, reaches: &[Reach]) -> (Bot, Recording) {
+            let (mut bot, got) = around(sightings, reaches);
+            look_up(&mut bot, &got, list(Reach::REGION), Instant::now());
+            assert_eq!(got.seen().looked_up, [listed()]);
+            asked(&mut bot);
+            (bot, got)
+        }
+
+        #[test]
+        fn the_objects_around_the_avatar() {
+            // Scenarios "Objects around the avatar" and "Further than the
+            // object scan reaches" of "The objects nearby".
+            let sightings = vec![
+                seen(2, 10.0, Some("Lamp")),
+                seen(1, 3.0, Some("Bench")),
+                seen(3, 40.0, Some("Sign")),
+            ];
+            let (_, got) = listed_around(sightings, &[Reach::REGION]);
+            assert_eq!(names(&got), Some(vec!["Bench".to_string(), "Lamp".to_string()]));
+        }
+
+        #[test]
+        fn what_the_avatar_wears_and_what_others_wear() {
+            // Scenarios "What the bot's avatar wears" and "What another
+            // avatar wears, and parts".
+            let chair = seen(1, 2.0, Some("Chair"));
+            let cushion = scan::Sighting {
+                child: true,
+                parent: Some(prim(1)),
+                ..seen(2, 2.0, Some("Cushion"))
+            };
+            let sightings = vec![
+                chair,
+                cushion,
+                worn(3, own(), 0.0, "Radio"),
+                worn(4, own(), 0.0, "Hud"),
+                worn(5, jane_id(), 1.0, "Hat"),
+            ];
+            let (mut bot, got) = around(sightings, &[Reach::REGION]);
+            bot.grid_mut().things = vec![(prim(4), thing(Told::Hud, 0.0)), (prim(3), thing(Told::Worn, 0.0))];
+            look_up(&mut bot, &got, list(Reach::REGION), Instant::now());
+            let objects = got.seen().objects[0].clone().unwrap();
+            let seen: Vec<(String, Option<Described>)> = objects.into_iter().map(|object| (object.name, object.described)).collect();
+            let at = |placement| Some(Described { placement, distance: 0.0 });
+            assert_eq!(
+                seen,
+                [
+                    ("Radio".to_string(), at(Placed::Worn)),
+                    ("Hud".to_string(), at(Placed::Hud)),
+                    ("Chair".to_string(), Some(in_world(2.0))),
+                ]
+            );
+        }
+
+        #[test]
+        fn the_nearest_first_and_after_the_avatar_moved() {
+            // Scenarios "The nearest of two" and "After the avatar moved"
+            // of "The elements of the objects nearby", and "Two objects of
+            // one name" of "The order of a kept list": the further has the
+            // lower UUID.
+            let (mut bot, got) = listed_around(
+                vec![seen(1, 12.0, Some("Radio box")), seen(2, 4.0, Some("Radio box"))],
+                &[Reach::REGION],
+            );
+            let uuids = |got: &Recording| -> Vec<Option<Uuid>> {
+                got.seen().objects[0].clone().unwrap().iter().map(|object| object.uuid).collect()
+            };
+            assert_eq!(uuids(&got), [Some(prim(2)), Some(prim(1))]);
+            bot.grid_mut().sightings = vec![seen(1, 3.0, Some("Radio box")), seen(2, 9.0, Some("Radio box"))];
+            pass(&mut bot, Instant::now());
+            assert_eq!(uuids(&got), [Some(prim(1)), Some(prim(2))]);
+            let distance = got.seen().objects[0].clone().unwrap()[0]
+                .described
+                .map(|described| described.distance);
+            assert_eq!(distance, Some(3.0));
+            // Two equally far are in the order of their UUIDs.
+            bot.grid_mut().sightings = vec![seen(2, 5.0, Some("Radio box")), seen(1, 5.0, Some("Radio box"))];
+            pass(&mut bot, Instant::now());
+            assert_eq!(uuids(&got), [Some(prim(1)), Some(prim(2))]);
+        }
+
+        #[test]
+        fn the_owner_of_an_element() {
+            // Scenarios "The owner" and "A group's object".
+            let sign = scan::Sighting {
+                properties: Some(Properties {
+                    object: prim(2),
+                    owner: Uuid::nil(),
+                    group: club(),
+                    name: "Sign".to_string(),
+                    description: String::new(),
+                }),
+                ..seen(2, 6.0, None)
+            };
+            let (_, got) = listed_around(vec![seen(1, 3.0, Some("Bench")), sign], &[Reach::REGION]);
+            let owners: Vec<Option<Owner>> = got.seen().objects[0]
+                .clone()
+                .unwrap()
+                .into_iter()
+                .map(|object| object.owner)
+                .collect();
+            assert_eq!(
+                owners,
+                [
+                    Some(Owner::Avatar(events::Avatar::new(jane_id(), "", None))),
+                    Some(Owner::Group(events::Group::new(club(), ""))),
+                ]
+            );
+        }
+
+        // ---------------------------------------------------------- RLV
+
+        #[test]
+        fn a_list_cut_to_what_the_avatar_sees() {
+            // Scenarios "A list cut to what the avatar sees" and "An object
+            // beyond the limit" of "The objects nearby as a list".
+            let now = Instant::now();
+            let (mut bot, got) = around(vec![seen(1, 5.0, Some("Bench")), seen(2, 20.0, Some("Lamp"))], &[Reach::metres(64)]);
+            says(&mut bot, &collar(), "@camdrawmax:10=n");
+            pass(&mut bot, now);
+            asked(&mut bot);
+            look_up(&mut bot, &got, list(Reach::metres(64)), now);
+            assert_eq!(asked(&mut bot), [Call::Reach(None)], "no further for it");
+            assert_eq!(names(&got), Some(vec!["Bench".to_string()]));
+            // The lamp is described, beyond the limit.
+            bot.grid_mut().things = vec![(prim(2), thing(Told::InWorld, 20.0)), (prim(1), thing(Told::InWorld, 5.0))];
+            look_up(&mut bot, &got, object(2), now);
+            assert_eq!(got.seen().looked_up, [Some(Err(NOT_AROUND.to_string()))]);
+            look_up(&mut bot, &got, object(1), now);
+            assert_eq!(got.seen().looked_up, [described(Placed::InWorld, 5.0)]);
+        }
+
+        #[test]
+        fn a_hidden_owner_and_those_never_hidden() {
+            // Scenarios "A hidden owner", "The bot's own and a group's" and
+            // "RLV off".
+            let sign = scan::Sighting {
+                properties: Some(Properties {
+                    object: prim(2),
+                    owner: club(),
+                    group: club(),
+                    name: "Sign".to_string(),
+                    description: String::new(),
+                }),
+                ..seen(2, 6.0, None)
+            };
+            let sightings = vec![owned(1, 3.0, Some("Bench"), john_id()), sign, worn(3, own(), 0.0, "Radio")];
+            let (mut bot, got) = listed_around(sightings, &[Reach::REGION]);
+            says(&mut bot, &collar(), "@shownames=n");
+            pass(&mut bot, Instant::now());
+            let objects = got.seen().objects[0].clone().unwrap();
+            let owners: Vec<(String, Option<Uuid>)> = objects
+                .iter()
+                .map(|object| {
+                    let owner = object.owner.as_ref().map(|owner| match owner {
+                        Owner::Avatar(avatar) => avatar.uuid,
+                        Owner::Group(group) => group.uuid,
+                    });
+                    (object.name.clone(), owner)
+                })
+                .collect();
+            assert_eq!(
+                owners,
+                [
+                    ("Radio".to_string(), Some(own())),
+                    ("Bench".to_string(), None),
+                    ("Sign".to_string(), Some(club())),
+                ]
+            );
+            assert_eq!(objects[1].described, Some(in_world(3.0)), "the rest as without");
+            ok(&mut bot, "rlv\tmode\toff");
+            pass(&mut bot, Instant::now());
+            let objects = got.seen().objects[0].clone().unwrap();
+            assert!(matches!(&objects[1].owner, Some(Owner::Avatar(avatar)) if avatar.uuid == john_id()));
+        }
+
+        #[test]
+        fn a_handler_that_reads_nothing_of_objects_sends_nothing() {
+            // Scenario "A handler that reads nothing of objects" of "Object
+            // scan": reading the list as it is asks nothing.
+            let (mut bot, got) = around(vec![seen(1, 3.0, Some("Bench"))], &[Reach::REGION, Reach::metres(96)]);
+            got.ask_objects(&[Reach::REGION], &[prim(1)]);
+            pass(&mut bot, Instant::now());
+            assert_eq!(got.seen().near_objects, [None]);
+            assert_eq!(asked(&mut bot), []);
+            look_up(&mut bot, &got, list(Reach::REGION), Instant::now());
+            assert_eq!(got.seen().near_objects, [Some(true)]);
         }
     }
 }

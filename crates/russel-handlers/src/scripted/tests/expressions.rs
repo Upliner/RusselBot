@@ -961,6 +961,18 @@ impl View for Asking {
         self.asked.borrow_mut().push("nearby");
         self.sight.nearby_avatars()
     }
+    fn nearby_objects(&self, reach: events::Reach) -> Option<Vec<events::Object>> {
+        self.asked.borrow_mut().push("objects");
+        self.sight.nearby_objects(reach)
+    }
+    fn nearby_object_count(&self, reach: events::Reach) -> Option<usize> {
+        self.asked.borrow_mut().push("objects");
+        self.sight.nearby_object_count(reach)
+    }
+    fn near_object(&self, object: Uuid, reach: events::Reach) -> Option<bool> {
+        self.asked.borrow_mut().push("objects");
+        self.sight.near_object(object, reach)
+    }
     fn waits(&self, request: u64) -> bool {
         self.sight.waits(request)
     }

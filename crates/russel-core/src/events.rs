@@ -90,6 +90,8 @@ pub enum Type {
     Vector,
     /// `object`, `ground` or `none`: how the avatar sits.
     Sitting,
+    /// `hud`, `worn`, `worn_by` or `in_world`: where an object is.
+    Placement,
     /// Where the bot's avatar is and how it sits.
     AvatarState,
     /// A place in a region: the region's name, and metres east, north
@@ -167,11 +169,13 @@ const fn narrowed_may(name: &'static str, ty: Type, of: Type) -> Field {
 const LAZY_STRING: Type = Type::Lazy(&Type::String);
 
 const AVATAR: [Field; 3] = [has("uuid", Type::Uuid), may("name", LAZY_STRING), may("display_name", LAZY_STRING)];
-const OBJECT: [Field; 4] = [
+const OBJECT: [Field; 6] = [
     may("uuid", Type::Uuid),
     has("name", Type::String),
     may("owner", Type::Lazy(&Type::Owner)),
     may("claimed_owner", Type::String),
+    may("placement", Type::Lazy(&Type::Placement)),
+    may("distance", Type::Lazy(&Type::Float)),
 ];
 const GROUP: [Field; 2] = [has("uuid", Type::Uuid), may("name", LAZY_STRING)];
 const SYSTEM: [Field; 1] = [has("name", Type::String)];
@@ -316,7 +320,7 @@ pub fn show_path(path: &[Step]) -> String {
 /// The methods in words, as an error lists them: those of a lazy value,
 /// that of a text and that of a list.
 pub const METHOD_NAMES: &str = "`quick()`, `get()`, `must()` and `ready()` of a lazy field, `lower()` of a text, `count()` of a \
-     list or a set, `find()` and `find_quick()` of a list the bot keeps, `by_name()`, `by_uuid()` and `lookup()` of \
+     list or a set, `find()` and `find_quick()` of a list the bot keeps, `scan()` of `$nearby.objects`, `by_name()`, `by_uuid()` and `lookup()` of \
      `$grid.avatars` and `$grid.groups`, `zone(ZONE)` of a `time`, and `into<T>()` of a value";
 
 /// The casts: a value of the first type as one of the second.
@@ -394,6 +398,8 @@ const DIALOG_KINDS: [&str; 2] = ["buttons", "text"];
 const SENT_BY: [&str; 4] = ["operator", "handler", "rlv", "bot"];
 /// The names of `Sitting`, as `SitKind::name` gives them.
 const SITTING: [&str; 3] = ["object", "ground", "none"];
+/// The names of `Placement`, as `Placement::name` gives them.
+const PLACEMENTS: [&str; 4] = ["hud", "worn", "worn_by", "in_world"];
 /// The names of `PlacementMode`, as `PlacementMode::name` gives them.
 const PLACEMENT_MODES: [&str; 2] = ["holding", "manual"];
 /// The names of `HeldSit`, one for each kind of `persist::SitState`.
@@ -465,6 +471,7 @@ impl Type {
             Type::Dialog => "Dialog",
             Type::Vector => "Vector",
             Type::Sitting => "Sitting",
+            Type::Placement => "Placement",
             Type::AvatarState => "AvatarState",
             Type::Location => "Location",
             Type::PlacementMode => "PlacementMode",
@@ -477,6 +484,8 @@ impl Type {
             Type::Lazy(Type::String) => "lazy<string>",
             Type::Lazy(Type::Avatar) => "lazy<Avatar?>",
             Type::Lazy(Type::Owner) => "lazy<Avatar | Group>",
+            Type::Lazy(Type::Placement) => "lazy<Placement>",
+            Type::Lazy(Type::Float) => "lazy<float>",
             Type::Lazy(_) => "lazy",
         }
     }
@@ -541,6 +550,7 @@ impl Type {
             Type::TransactionKind => Some(transaction_kinds()),
             Type::DialogKind => Some(&DIALOG_KINDS),
             Type::Sitting => Some(&SITTING),
+            Type::Placement => Some(&PLACEMENTS),
             Type::PlacementMode => Some(&PLACEMENT_MODES),
             Type::HeldSit => Some(&HELD_SIT),
             Type::Weekday => Some(&WEEKDAYS),
@@ -1501,6 +1511,14 @@ pub enum Lookup {
     /// group's where it is empty, and the lookup fails at once then. By a
     /// UUID a group is looked up as `Group`, the lookup of its name.
     GroupNamed(GroupName),
+    /// `$nearby.objects` within a reach: the bot has had the simulator
+    /// describe the objects around the avatar, and name those of the
+    /// list, since the avatar entered the region. What it finds is
+    /// `Found::Listed`.
+    Objects(Reach),
+    /// What the simulator has described of an object, by its UUID: its
+    /// placement and its distance (`Found::Described`).
+    Object(Uuid),
 }
 
 impl Lookup {
@@ -1509,11 +1527,82 @@ impl Lookup {
     pub fn is_list(&self) -> bool {
         match self {
             Lookup::Friends | Lookup::Groups | Lookup::Nearby | Lookup::FriendNames | Lookup::NearbyNames => true,
+            Lookup::Objects(_) => true,
             Lookup::Names(_) | Lookup::Group(_) | Lookup::Experience(_) | Lookup::Owner(_) => false,
-            Lookup::Avatar(_) | Lookup::GroupNamed(_) => false,
+            Lookup::Avatar(_) | Lookup::GroupNamed(_) | Lookup::Object(_) => false,
+        }
+    }
+
+    /// How long the bot has to answer it: `commands::SCAN_LIMIT` for the
+    /// objects nearby, which wait for the simulator to describe the
+    /// region, and `msglog::NAME_WAIT` for every other.
+    pub fn limit(&self) -> Duration {
+        match self {
+            Lookup::Objects(_) => commands::SCAN_LIMIT,
+            _ => crate::msglog::NAME_WAIT,
+        }
+    }
+
+    /// Whether it is a lookup of what the simulator has described around
+    /// the avatar, which holds for one stay in a region.
+    pub fn is_of_objects(&self) -> bool {
+        matches!(self, Lookup::Objects(_) | Lookup::Object(_))
+    }
+}
+
+/// The furthest a list of the objects nearby reaches, in metres.
+pub const MAX_REACH: u16 = 1024;
+
+/// How far a lookup of the objects nearby reaches, held in two bytes so
+/// that a `Lookup` stays `Copy`: `0` for the distance of the object scan
+/// in the region, 1 to `MAX_REACH` for metres, and one value beyond for
+/// a distance that is none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Reach(u16);
+
+/// What a `Reach` reads as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Within {
+    /// As far as the object scan in the region reaches.
+    Region,
+    /// So many metres, from 1 to `MAX_REACH`.
+    Metres(u16),
+    /// No distance: the lookup fails at once.
+    Nowhere,
+}
+
+impl Reach {
+    /// The distance of the object scan in the region.
+    pub const REGION: Reach = Reach(0);
+
+    /// A distance that is none.
+    pub const NONE: Reach = Reach(MAX_REACH + 1);
+
+    /// The reach these two bytes hold: past `MAX_REACH` none.
+    pub fn of(raw: u16) -> Reach {
+        Reach(raw.min(MAX_REACH + 1))
+    }
+
+    /// A distance in whole metres: none where it is not from 1 to
+    /// `MAX_REACH`.
+    pub fn metres(metres: i64) -> Reach {
+        match u16::try_from(metres) {
+            Ok(metres @ 1..=MAX_REACH) => Reach(metres),
+            _ => Reach::NONE,
+        }
+    }
+
+    pub fn within(self) -> Within {
+        match self.0 {
+            0 => Within::Region,
+            metres @ 1..=MAX_REACH => Within::Metres(metres),
+            _ => Within::Nowhere,
         }
     }
 }
+
+/// Why a lookup of the objects nearby with a distance that is none fails.
+pub const NO_REACH: &str = "a distance is a whole number of metres from 1 to 1024";
 
 /// The longest full name of an avatar, in bytes: a first and a last name
 /// of 31 bytes each, with the blank between them.
@@ -1669,6 +1758,8 @@ pub enum Found {
     Avatar(Avatar),
     /// The group a name is: its UUID and its name as the grid spells it.
     Group(Group),
+    /// What the simulator has described of an object.
+    Described(Described),
 }
 
 /// What a lookup came to: what it found, or why it failed.
@@ -1686,6 +1777,10 @@ pub enum Pick {
     Owner,
     /// The owner of an object where it is an avatar.
     Person,
+    /// Where an object is.
+    Placement,
+    /// How far an object is from the avatar.
+    Distance,
 }
 
 impl Pick {
@@ -1705,6 +1800,8 @@ impl Found {
             (Found::Name(name), Pick::Name) => text_or_absent(name),
             (Found::Owner(owner), Pick::Owner) => owner.value(),
             (Found::Owner(Owner::Avatar(avatar)), Pick::Person) => avatar.value(),
+            (Found::Described(described), Pick::Placement) => described.placement.value(),
+            (Found::Described(described), Pick::Distance) => Value::Float(described.distance),
             // A list is no field's value, nor an avatar or a group found
             // by name.
             (Found::Listed | Found::Avatar(_) | Found::Group(_), _) => Value::Absent,
@@ -1816,18 +1913,33 @@ impl Value {
 
     /// An object. `owner` is an avatar or a group, or absent while the
     /// grid has not said who owns the object; it is looked up by the
-    /// object's UUID, and an object without one has no lookup.
-    pub fn object(uuid: Option<Uuid>, name: &str, owner: Value, claimed_owner: &str) -> Value {
-        let owner = Value::lazy(owner, uuid.map(Lookup::Owner), Pick::Owner);
-        Value::Record(Record {
-            ty: Type::Object,
-            fields: vec![
-                ("uuid", uuid.map_or(Value::Absent, Value::Uuid)),
-                ("name", Value::Text(name.to_string())),
-                ("owner", owner),
-                ("claimed_owner", text_or_absent(claimed_owner)),
-            ],
-        })
+    /// object's UUID, and an object without one has no lookup. An object
+    /// with a UUID has its `placement` and its `distance`, ready where
+    /// `described` gives them and looked up by the UUID otherwise; one
+    /// without has neither. An object that carries what is described is
+    /// an element of the objects nearby: its owner is as the simulator
+    /// gave it, and null where it gave none or the restrictions hide it.
+    pub fn object(uuid: Option<Uuid>, name: &str, owner: Value, claimed_owner: &str, described: Option<Described>) -> Value {
+        let owner = match (described, owner) {
+            (Some(_), Value::Absent) => Value::lazy_null(Pick::Owner),
+            (_, owner) => Value::lazy(owner, uuid.map(Lookup::Owner), Pick::Owner),
+        };
+        let mut fields = vec![
+            ("uuid", uuid.map_or(Value::Absent, Value::Uuid)),
+            ("name", Value::Text(name.to_string())),
+            ("owner", owner),
+            ("claimed_owner", text_or_absent(claimed_owner)),
+        ];
+        if let Some(uuid) = uuid {
+            let lookup = Some(Lookup::Object(uuid));
+            let (placement, distance) = match described {
+                Some(described) => (described.placement.value(), Value::Float(described.distance)),
+                None => (Value::Absent, Value::Absent),
+            };
+            fields.push(("placement", Value::lazy(placement, lookup, Pick::Placement)));
+            fields.push(("distance", Value::lazy(distance, lookup, Pick::Distance)));
+        }
+        Value::Record(Record { ty: Type::Object, fields })
     }
 
     /// A lazy value, ready with `ready`, or with nothing where it is
@@ -2287,6 +2399,7 @@ pub fn read(ty: Type, word: &str) -> Result<Value, String> {
         | Type::TransactionKind
         | Type::DialogKind
         | Type::Sitting
+        | Type::Placement
         | Type::PlacementMode
         | Type::HeldSit
         | Type::Weekday => {
@@ -2306,7 +2419,7 @@ pub fn read(ty: Type, word: &str) -> Result<Value, String> {
                 .ok_or_else(|| not("a UUID or a name (`First Last`, `first.last` or one word)")),
         },
         Type::Object => match Uuid::parse_str(word) {
-            Ok(uuid) => Ok(Value::object(Some(uuid), "", Value::Absent, "")),
+            Ok(uuid) => Ok(Value::object(Some(uuid), "", Value::Absent, "", None)),
             Err(_) => Err(not("an object is written as its UUID")),
         },
         Type::Group => match Uuid::parse_str(word) {
@@ -2484,14 +2597,68 @@ pub struct Object {
     /// Absent while the grid has not said who owns the object.
     pub owner: Option<Owner>,
     pub claimed_owner: Option<String>,
+    /// Where the object is and how far, as the simulator has described
+    /// it: only the `View` gives it, for an element of the objects
+    /// nearby. Absent on the object of an event, whose `placement` and
+    /// `distance` are looked up.
+    pub described: Option<Described>,
 }
 
 impl Object {
-    fn value(&self) -> Value {
+    pub fn value(&self) -> Value {
         let owner = self.owner.as_ref().map_or(Value::Absent, Owner::value);
         let claimed = self.claimed_owner.as_deref().unwrap_or_default();
-        Value::object(self.uuid, &self.name, owner, claimed)
+        Value::object(self.uuid, &self.name, owner, claimed, self.described)
     }
+}
+
+/// Where an object is: the enum `Placement` of a filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// On the HUD of the bot's avatar.
+    Hud,
+    /// Worn by the bot's avatar elsewhere.
+    Worn,
+    /// Worn by another avatar.
+    WornBy,
+    /// In the region.
+    InWorld,
+}
+
+impl Placement {
+    pub fn name(self) -> &'static str {
+        match self {
+            Placement::Hud => "hud",
+            Placement::Worn => "worn",
+            Placement::WornBy => "worn_by",
+            Placement::InWorld => "in_world",
+        }
+    }
+
+    /// The placement the session tells: none for an object it has not
+    /// described.
+    pub fn of(placement: &russel_protocol::session::Placement) -> Option<Placement> {
+        use russel_protocol::session::Placement as Told;
+        match placement {
+            Told::Hud => Some(Placement::Hud),
+            Told::Worn => Some(Placement::Worn),
+            Told::WornBy(_) => Some(Placement::WornBy),
+            Told::InWorld => Some(Placement::InWorld),
+            Told::Unknown => None,
+        }
+    }
+
+    fn value(self) -> Value {
+        Value::Enum(Type::Placement, self.name())
+    }
+}
+
+/// What the simulator has described of an object: where it is, and how
+/// far from the avatar in metres, as `scan` measures it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Described {
+    pub placement: Placement,
+    pub distance: f32,
 }
 
 /// The grid itself, or a service of it.
@@ -2767,6 +2934,7 @@ pub fn avatar_state(
         name: seat_name.to_string(),
         owner: None,
         claimed_owner: None,
+        described: None,
     };
     let (sitting, seat) = match sitting {
         Sitting::Object(prim) => (SitKind::Object, Some(seat(Some(prim)))),
@@ -3649,6 +3817,7 @@ fn sender(source: &Source, known: &dyn Fn(Uuid) -> Option<Names>) -> Sender {
                 name: name.clone(),
                 owner,
                 claimed_owner: None,
+                described: None,
             })
         }
         Source::System { name } => Sender::System(System { name: name.clone() }),
@@ -3760,6 +3929,7 @@ pub fn request(request: &perms::Request, granted: &[perms::Kind], known: &dyn Fn
                 name: name.clone(),
                 owner,
                 claimed_owner,
+                described: None,
             }))
         }
     };
@@ -3835,6 +4005,7 @@ pub fn money(transaction: &Transaction, by: Option<SentBy>, known: &dyn Fn(Uuid)
         name: transaction.object_name.clone(),
         owner: party.clone(),
         claimed_owner: None,
+        described: None,
     });
     let amount = u32::try_from(transaction.amount).unwrap_or(u32::MAX).min(MAX_AMOUNT);
     Event::Money(Money {
@@ -3875,6 +4046,7 @@ pub fn dialog_shown(dialog: &dialogs::Dialog, known: &dyn Fn(Uuid) -> Option<Nam
             name: dialog.object_name.clone(),
             owner,
             claimed_owner: known_text(named),
+            described: None,
         },
         text: dialog.text.clone(),
         channel: dialog.channel,
@@ -4944,8 +5116,10 @@ mod tests {
         assert_eq!(state("seat.owner"), Ok(Type::Owner));
         let error = state("position.w").unwrap_err();
         assert!(error.contains("`w`") && error.contains("`Vector`"), "{error}");
-        let error = state("seat.distance").unwrap_err();
-        assert!(error.contains("`distance`") && error.contains("`Object`"), "{error}");
+        assert_eq!(state("seat.placement"), Ok(Type::Placement));
+        assert_eq!(state("seat.distance"), Ok(Type::Float));
+        let error = state("seat.description").unwrap_err();
+        assert!(error.contains("`description`") && error.contains("`Object`"), "{error}");
         assert_eq!(read(Type::Sitting, "ground"), Ok(Value::Enum(Type::Sitting, "ground")));
         let error = read(Type::Sitting, "standing").unwrap_err();
         for name in ["`standing`", "`Sitting`", "`object`", "`ground`", "`none`"] {
@@ -5117,7 +5291,7 @@ mod tests {
         assert_eq!(value("raw.z"), Value::Float(0.75));
         // The seat is an `Object` as any other: its owner is not ready,
         // and is looked up by the seat's UUID.
-        assert_eq!(value("seat"), Value::object(Some(prim()), "Bench", Value::Absent, ""));
+        assert_eq!(value("seat"), Value::object(Some(prim()), "Bench", Value::Absent, "", None));
         assert_eq!(
             reading(&state, "seat.owner"),
             Read::Needs {
@@ -5126,7 +5300,7 @@ mod tests {
             }
         );
         assert_eq!(reading(&state, "seat.owner.quick()"), Read::Value(Value::Absent));
-        assert_eq!(state.pending(), [Lookup::Owner(prim())]);
+        assert_eq!(state.pending(), [Lookup::Owner(prim()), Lookup::Object(prim())]);
         assert_eq!(key(&value("seat")), Some(Key::Uuid(prim())));
         // A seat the simulator has not placed gives no position, and no
         // height either.
@@ -8102,7 +8276,7 @@ mod tests {
     }
 
     #[test]
-    fn the_seven_lazy_fields_are_lazy_with_their_type() {
+    fn the_nine_lazy_fields_are_lazy_with_their_type() {
         let lazy_string = Type::Lazy(&Type::String);
         assert_eq!(declared("im:avatar", "sender.name"), Ok(lazy_string));
         assert_eq!(declared("im:avatar", "sender.display_name"), Ok(lazy_string));
@@ -8114,6 +8288,10 @@ mod tests {
         assert_eq!(Type::Lazy(&Type::Owner).name(), "lazy<Avatar | Group>");
         assert_eq!(lazy_string.name(), "lazy<string>");
         assert_eq!(Type::Lazy(&Type::Avatar).name(), "lazy<Avatar?>");
+        assert_eq!(declared("im:object", "sender.placement"), Ok(Type::Lazy(&Type::Placement)));
+        assert_eq!(declared("im:object", "sender.distance"), Ok(Type::Lazy(&Type::Float)));
+        assert_eq!(Type::Lazy(&Type::Placement).name(), "lazy<Placement>");
+        assert_eq!(Type::Lazy(&Type::Float).name(), "lazy<float>");
     }
 
     #[test]
@@ -8138,6 +8316,8 @@ mod tests {
                 "Avatar.name",
                 "Avatar.display_name",
                 "Object.owner",
+                "Object.placement",
+                "Object.distance",
                 "Group.name",
                 "Experience.name"
             ]
@@ -9095,5 +9275,179 @@ mod tests {
         assert!(outcomes.contains_key(&other));
         // What it finds is no field's value.
         assert_eq!(Found::Group(builders).pick(Pick::Name), Value::Absent);
+    }
+
+    // ------------------------------------------ placement and distance
+
+    fn bench() -> Uuid {
+        Uuid::from_bytes([0xbe; 16])
+    }
+
+    fn in_world(distance: f32) -> Described {
+        Described {
+            placement: Placement::InWorld,
+            distance,
+        }
+    }
+
+    #[test]
+    fn placement_and_distance_of_an_object_of_an_event_are_looked_up() {
+        // An object of an event carries nothing described: both fields are
+        // not ready, and are looked up by its UUID.
+        let event = objects(Some(bench()), jane(), false);
+        assert_eq!(at(&event, "sender.placement.quick()"), Value::Absent);
+        assert_eq!(at(&event, "sender.distance.quick()"), Value::Absent);
+        assert_eq!(at(&event, "sender.distance.ready()"), Value::Bool(false));
+        for field in ["sender.placement", "sender.distance", "sender.placement.get()"] {
+            assert_eq!(
+                read_at(&event, field, &[]),
+                Read::Needs {
+                    lookup: Lookup::Object(bench()),
+                    must: false
+                },
+                "{field}"
+            );
+        }
+        assert_eq!(
+            read_at(&event, "sender.distance.must()", &[]),
+            Read::Needs {
+                lookup: Lookup::Object(bench()),
+                must: true
+            }
+        );
+        let pending = Value::Record(event.record()).pending();
+        assert!(pending.contains(&Lookup::Object(bench())), "{pending:?}");
+        // What the lookup found gives both.
+        let found = [(Lookup::Object(bench()), Ok(Found::Described(in_world(3.25))))];
+        assert_eq!(
+            read_at(&event, "sender.placement", &found),
+            Read::Value(Value::Enum(Type::Placement, "in_world"))
+        );
+        assert_eq!(read_at(&event, "sender.distance", &found), Read::Value(Value::Float(3.25)));
+        // A failed one gives neither, and `must()` turns the event away.
+        let failed = [(Lookup::Object(bench()), Err("not around".to_string()))];
+        assert_eq!(read_at(&event, "sender.placement", &failed), Read::Value(Value::Absent));
+        assert_eq!(read_at(&event, "sender.distance", &failed), Read::Value(Value::Absent));
+        assert_eq!(read_at(&event, "sender.distance.must()", &failed), Read::Must);
+    }
+
+    #[test]
+    fn an_object_that_carries_what_is_described_has_both_ready() {
+        let hud = Described {
+            placement: Placement::Hud,
+            distance: 0.0,
+        };
+        let object = Value::object(Some(bench()), "Radio", Value::Absent, "", Some(hud));
+        assert_eq!(reading(&object, "placement"), Read::Value(Value::Enum(Type::Placement, "hud")));
+        assert_eq!(reading(&object, "distance"), Read::Value(Value::Float(0.0)));
+        assert_eq!(reading(&object, "distance.ready()"), Read::Value(Value::Bool(true)));
+        // Its owner is as the simulator gave it: none, and not looked up.
+        assert_eq!(object.pending(), []);
+        assert_eq!(reading(&object, "owner"), Read::Value(Value::Absent));
+        assert_eq!(reading(&object, "owner.ready()"), Read::Value(Value::Bool(true)));
+        let carried = Object {
+            uuid: Some(bench()),
+            name: "Bench".to_string(),
+            owner: None,
+            claimed_owner: None,
+            described: Some(in_world(12.5)),
+        };
+        assert_eq!(carried.value().at(&path("distance")), Value::Float(12.5));
+        assert_eq!(carried.value().at(&path("placement")), Value::Enum(Type::Placement, "in_world"));
+        // Each placement of the session but the unknown one is a word.
+        use russel_protocol::session::Placement as Told;
+        let told = [Told::Hud, Told::Worn, Told::WornBy(jane()), Told::InWorld, Told::Unknown];
+        let words: Vec<Option<&str>> = told.iter().map(|told| Placement::of(told).map(Placement::name)).collect();
+        assert_eq!(words, [Some("hud"), Some("worn"), Some("worn_by"), Some("in_world"), None]);
+    }
+
+    #[test]
+    fn an_object_without_a_uuid_has_neither_field() {
+        // Scenario "An object that does not say which it is".
+        let event = objects(None, jane(), false);
+        assert_eq!(read_at(&event, "sender.placement", &[]), Read::Value(Value::Absent));
+        assert_eq!(read_at(&event, "sender.distance", &[]), Read::Value(Value::Absent));
+        let pending = Value::Record(event.record()).pending();
+        assert!(!pending.iter().any(|lookup| matches!(lookup, Lookup::Object(_))), "{pending:?}");
+        // The fields are still the type's: `enable` takes them.
+        assert_eq!(ty("im:object", "sender.placement"), Ok(Type::Placement));
+        assert_eq!(ty("im:object", "sender.distance"), Ok(Type::Float));
+    }
+
+    #[test]
+    fn a_placement_is_one_of_four_words() {
+        for word in ["hud", "worn", "worn_by", "in_world"] {
+            assert_eq!(read(Type::Placement, word), Ok(Value::Enum(Type::Placement, word)));
+        }
+        let error = read(Type::Placement, "floating").unwrap_err();
+        for name in ["`floating`", "`Placement`", "`hud`", "`worn`", "`worn_by`", "`in_world`"] {
+            assert!(error.contains(name), "{name}: {error}");
+        }
+        assert!(Type::Placement.comparable() && !Type::Placement.ordered());
+        let hud = Value::Enum(Type::Placement, "hud");
+        assert_eq!(equal(&hud, &read(Type::Placement, "hud").unwrap()), Some(true));
+        assert_eq!(equal(&hud, &read(Type::Placement, "worn").unwrap()), Some(false));
+        assert_eq!(key(&hud), Some(Key::Enum("hud")));
+    }
+
+    #[test]
+    fn a_reach_is_the_regions_a_distance_or_none() {
+        assert_eq!(Reach::of(0).within(), Within::Region);
+        assert_eq!(Reach::of(1).within(), Within::Metres(1));
+        assert_eq!(Reach::of(1024).within(), Within::Metres(1024));
+        assert_eq!(Reach::of(1025).within(), Within::Nowhere);
+        assert_eq!(Reach::of(u16::MAX), Reach::NONE);
+        assert_eq!(Reach::REGION, Reach::of(0));
+        // Written out, a distance is from 1 to 1024 metres: 0 is none.
+        assert_eq!(Reach::metres(64).within(), Within::Metres(64));
+        for metres in [0, -5, 1025, 70_000] {
+            assert_eq!(Reach::metres(metres), Reach::NONE, "{metres}");
+        }
+        assert!(Lookup::Objects(Reach::REGION).is_list() && Lookup::Objects(Reach::metres(10)).is_list());
+        assert!(!Lookup::Object(bench()).is_list());
+        assert!(Lookup::Object(bench()).is_of_objects() && Lookup::Objects(Reach::REGION).is_of_objects());
+        assert!(!Lookup::Nearby.is_of_objects() && !Lookup::Owner(bench()).is_of_objects());
+    }
+
+    #[test]
+    fn two_lookups_of_one_reach_are_equal_and_hash_alike() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let hash = |lookup: &Lookup| {
+            let mut hasher = DefaultHasher::new();
+            lookup.hash(&mut hasher);
+            hasher.finish()
+        };
+        let one = Lookup::Objects(Reach::metres(96));
+        let other = Lookup::Objects(Reach::of(96));
+        assert_eq!(one, other);
+        assert_eq!(hash(&one), hash(&other));
+        assert_ne!(one, Lookup::Objects(Reach::metres(97)));
+        assert_ne!(Lookup::Objects(Reach::REGION), Lookup::Objects(Reach::NONE));
+        assert_eq!(Lookup::Object(bench()), Lookup::Object(bench()));
+        assert_eq!(hash(&Lookup::Object(bench())), hash(&Lookup::Object(bench())));
+    }
+
+    #[test]
+    fn the_list_has_the_time_of_a_scan_and_every_other_lookup_five_seconds() {
+        assert_eq!(Lookup::Objects(Reach::REGION).limit(), commands::SCAN_LIMIT);
+        assert_eq!(Lookup::Objects(Reach::metres(10)).limit(), Duration::from_secs(30));
+        for lookup in [
+            Lookup::Object(bench()),
+            Lookup::Nearby,
+            Lookup::Names(jane()),
+            Lookup::Owner(bench()),
+        ] {
+            assert_eq!(lookup.limit(), Duration::from_secs(5), "{lookup:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_described_is_no_other_fields_value() {
+        let described = Found::Described(in_world(4.0));
+        assert_eq!(described.pick(Pick::Placement), Value::Enum(Type::Placement, "in_world"));
+        assert_eq!(described.pick(Pick::Distance), Value::Float(4.0));
+        assert_eq!(described.pick(Pick::Owner), Value::Absent);
+        assert_eq!(Found::Listed.pick(Pick::Distance), Value::Absent);
     }
 }

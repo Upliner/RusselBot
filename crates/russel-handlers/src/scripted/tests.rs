@@ -355,6 +355,7 @@ mod money;
 mod moved;
 mod movement;
 mod nearby;
+mod objects;
 mod outcomes;
 mod pace;
 mod pay;

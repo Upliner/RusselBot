@@ -38,6 +38,10 @@ knows, and `$me.state` and `$me.online`. The change
 `PlacementMode` and `HeldSit` as types a filter knows, as the `moved` and
 `placement` events carry them. The change `add-nearby-avatars` has
 built `$nearby.avatars` as a third list the bot keeps (see "`$nearby`").
+The change `add-nearby-objects` has built `$nearby.objects` as the
+fourth, with its `scan()`, and `placement` and `distance` of an `Object`
+as lazy fields, with the enum `Placement` (see "`$nearby`" and "Lazy
+fields").
 The change `replace-lists-with-variables` has made the lists variables,
 kept as a handler's parameters or as globals, with `set<T>` beside
 `list<T>`, `$globals` among the roots, and no `any` (see "Lists"). The
@@ -192,8 +196,10 @@ command; the other enums; a cast into an `Object` or an `Experience`
 text, `into()` with its type left out, and a cast after a word written
 out; `$nearby` as a root, `$nearby.objects` and `$nearby.avatars` as a
 value; `state` and `online` of an
-`Avatar` other than `$me`, an element of `$nearby.avatars` among them; `placement` and
-`distance` of an `Object`, with the enum `Placement`; a `Location` as an
+`Avatar` other than `$me`, an element of `$nearby.avatars` among them;
+`by_name()`, `by_uuid()` and `lookup()` after `$nearby.objects`, what
+other avatars wear as its elements, and `placement` and `distance`
+filled as an event is made (see "`$nearby`"); a `Location` as an
 argument of a command but the place of a `tp`, and a `Location` written
 out; the held placement as a type; a `Dialog` written
 out, by its number or otherwise.
@@ -235,7 +241,7 @@ checked.
 | Enum | Names | Type of | In the code |
 |---|---|---|---|
 | `EntityKind` | `avatar`, `object`, `group`, `system` | The `kind` of a union such as `Sender` | `session::Source`, `perms::Owner` |
-| `Placement` | `hud`, `worn`, `worn_by`, `in_world` | `Object.placement` | `session::Placement` |
+| `Placement` | `hud`, `worn`, `worn_by`, `in_world` | `Object.placement`, a lazy field | `session::Placement`, whose `Unknown` is no name: an object not described has no placement |
 | `ItemType` | `notecard`, `object`, `folder`, ... | `Item.type` | `inventory::type_name` |
 | `RequestKind` | `tp`, `tprequest`, `friend`, `inventory`, `group`, `anim`, `attach`, `controls`, `camera`, `experience`, `multiple` | `Request.kind`, and the elements of `kinds` and `permissions` | `perms::Kind`, which has no `multiple` |
 | `DialogKind` | `buttons`, `text` | `Dialog.kind` | `dialogs::Kind` |
@@ -325,6 +331,8 @@ The lazy fields, each with the lookup that stands behind it:
 | `Group.name` | `lazy<string>` | The group's profile (`ask_group_profile`). Ready at once for the avatar's own groups and where the message names the group |
 | `Experience.name` | `lazy<string>` | The service that names experiences. Ready on a `request:experience` event, which waits for it |
 | `Object.owner` | `lazy<Avatar \| Group>` | The simulator's answer to who owns an object (`request_object_owner`). Ready where the message carries the owner and on a `request` event, which waits for it |
+| `Object.placement` | `lazy<Placement>` | What the simulator has described of the object (`Lookup::Object`, `Session::thing`): the object scan of the region is started where none runs, and the lookup fails once the surroundings have settled without the object, or after 5 seconds. Ready on an element of `$nearby.objects`; an object without a UUID has neither field |
+| `Object.distance` | `lazy<float>` | The same lookup, which gives both: the metres from the avatar, as `scan` gives them |
 | `Sender.name` | `lazy<string>` | As the member's: an avatar's is lazy, an object's and the grid's are there |
 | `Sender.person` | `lazy<Avatar?>` | Follows `Object.owner` for an object; ready at once for an avatar, and ready with null for `system` and for an object a group owns |
 
@@ -339,9 +347,10 @@ field alone it reads it as `get()` does, so
 `ready()`.
 
 The lists the bot keeps, `$friends` and `$groups`, are lazy too, built by
-`add-lazy-kept-lists`, and so is `$nearby.avatars`, built by
-`add-nearby-avatars` as a lazy list from the start: see "Lists the bot
-keeps" and "`$nearby`". They are no fields, and take three of the
+`add-lazy-kept-lists`, and so are `$nearby.avatars`, built by
+`add-nearby-avatars` as a lazy list from the start, and `$nearby.objects`,
+built by `add-nearby-objects`: see "Lists the bot keeps" and
+"`$nearby`". They are no fields, and take three of the
 methods, on the right of `in` and `not in`.
 
 A lookup of the grid's directory, `${grid.avatars.by_name($ev.text)}`,
@@ -353,9 +362,18 @@ search by name, or the names of an avatar by its UUID. So are
 a `lazy<Group>` is (`add-group-directory`): their lookup is the search of
 the directory for groups by name, or the name of a group by its UUID.
 
-Not lazy, and to be looked at when each is built: `placement` and
-`distance` of an `Object` and `state` of another `Avatar`, which are
-there once the simulator has described the object or the avatar. A
+`placement` and `distance` of an `Object` are lazy (built by
+`add-nearby-objects`), where they were to be plain fields "there once the
+simulator has described the object": without a scan in the region the
+simulator has described nothing, so a plain field would be absent on every
+object of an event until the operator ran `scan` or configured
+`scan_distance`. Lazy, a read starts the scan as a `touch` does, and
+`quick()` reads what is there without starting it. Filling them as an
+event is made, so that `quick()` is of use on the object of an event, is
+left open.
+
+Not lazy, and to be looked at when it is built: `state` of another
+`Avatar`, which is there once the simulator has described the avatar. A
 field that is absent
 because the grid's message leaves it out, such as `uuid` of an `Object`
 or of an `Item`, is no lazy field: no lookup gives it.
@@ -707,6 +725,7 @@ in its region.
 | `$friends` | `Avatar` | The avatar's friends: those the login named, as the grid's notices have changed them since | `friends::Friends` (`is_friend`) |
 | `$groups` | `Group` | The groups the avatar is in, as the grid last listed them | `groups::Groups` (`get`, `known`) |
 | `$nearby.avatars` | `Avatar` | The other avatars in the avatar's region, as the simulator last told (see "`$nearby`") | `Session::avatars`, `Session::avatars_known` |
+| `$nearby.objects` | `Object` | The objects around the avatar, as the simulator has described them, once looked up in the region (see "`$nearby`") | `Session::sightings`, `Session::thing` |
 
 ```
 handler friends_tp filter add $ev.sender in $friends
@@ -821,7 +840,7 @@ Decided: `$nearby` is what is around the avatar.
 | Field | Type | Holds | In the code |
 |---|---|---|---|
 | `$nearby.avatars` | `list<Avatar>` | Every other avatar in the region, as the simulator last told: those its list of the region names and those it has described, however far away | `surroundings::Seen`, which `scan avatars` reads (`Session::avatars`) |
-| `$nearby.objects` | | Reserved: the objects the simulator has described. Not designed | `surroundings::Sighting` |
+| `$nearby.objects` | `list<Object>` | The root prims in the world within the distance of the object scan, and the root prims of what the bot's own avatar wears, nearest first | `surroundings::Sighting`, which `scan` reads (`Session::sightings`) |
 
 Built by `add-nearby-avatars`: `$nearby.avatars` is a list the bot keeps
 (see "Lists the bot keeps"), of the type `Avatar`, and not yet a field of
@@ -830,7 +849,7 @@ a root. It stands on the right of `in` and `not in` and on the left of
 `must()`, and `$nearby.avatars.ready()` is a `bool`. Since
 `add-list-values-and-find` `$nearby.avatars.count()` is an `int`, and
 `${nearby.avatars.find(name, $ev.text)}` the first avatar in the region
-of that name, in the order of their UUIDs (see "Lists the bot keeps"). `$nearby` alone, `$nearby.objects` and a field after `avatars`
+of that name, in the order of their UUIDs (see "Lists the bot keeps"). `$nearby` alone, another field and a field after `avatars`
 are refused when a test is added. The bot's own avatar is not in it. It
 becomes a field of the type `list<Avatar>` once a list can be a value;
 the spelling stays.
@@ -857,6 +876,47 @@ The restrictions are every holder's, as for what the bot does by itself:
 `rlv mode override` exempts nothing of the list. `showminimap` does not
 change it. Its lookup fails at once under RLV, with the restriction in
 the line.
+
+Built by `add-nearby-objects`: `$nearby.objects` is the fourth list the
+bot keeps, of the type `Object`, read as `$nearby.avatars` is, with
+`count()`, `find()` and `find_quick()`. It holds the root prims in the
+world within the distance of the object scan in the region, which `scan`
+lists without a switch, and the root prims of what the bot's own avatar
+wears; nothing another avatar wears (asking for the properties of
+everything everyone wears is traffic no handler asked for) and no child
+prim. An element carries its name and owner as the simulator gave them in
+the stay, and its `placement` and `distance`, ready. The elements are
+read nearest first, by UUID where two are equally far.
+
+Its lookup (`Lookup::Objects`) starts the object scan of the region where
+none runs and asks the simulator for the properties of the objects of the
+list it lacks, as a `scan` without arguments does, and is answered once
+the surroundings have settled and every object is named, or at its limit
+of 30 seconds (`commands::SCAN_LIMIT`, where every other lookup has 5)
+with what the bot has then and a line in the log. It is ready once a
+lookup was answered in the stay, as far as that lookup listed, not when
+the scan has settled: with `scan_distance` the scan settles by itself
+with no object named, and a list ready then would give `find_quick(name,
+...)` nothing to find. What it found is forgotten when the avatar leaves
+the region or the session ends, and a lookup under way fails then. An
+event keeps the outcome of its lookup; where the bot no longer gives the
+list, as after a `tp` in the action, the kept outcome is dropped and the
+list asked for once more.
+
+`scan(DISTANCE)` after it is the list within DISTANCE metres
+(`Lookup::Objects` with a `Reach` of 1 to 1024 metres; 0 is the region's
+distance), a part of the root and not a step of a path, since a list is no
+value and a step cannot ask the bot. A distance further than the scan
+reaches raises it; a nearer one only shortens the list. A `$` value as the
+distance is an `int`, read before the list; a null one gives a list the
+bot does not know, and one out of range a lookup that fails at once. RLV's
+`camdrawmax` cuts the list, and an owner that `shownames` hides is left
+out of an element, the bot's own avatar and a group never.
+
+Not built yet, and the next change: `by_name()`, `by_uuid()` and
+`lookup()` after `$nearby.objects`, and `into<Object>()`. Open: what other
+avatars wear, as a list of its own or a switch of `scan()`; `placement`
+and `distance` filled as an event is made.
 
 The events `avatar:arrived` and `avatar:left` (`add-avatar-arrival-events`)
 are read off this list: an avatar has arrived when the list has come to
@@ -1066,8 +1126,8 @@ A scripted object: a prim or linkset in the region, or an attachment.
 | `name` | `string` | |
 | `owner` | `lazy<Avatar \| Group>` | Present only when the simulator has said who owns the object. Local chat does not say whether a group owns it: on a `chat` event the owner is an `Avatar` of the UUID the simulator gives, a group's among them |
 | `claimed_owner` | `string?` | The owner's name as the request itself gives it, when the simulator has not confirmed it. For the log; it matches nothing |
-| `placement` | `Placement?` | `hud`, `worn`, `worn_by`, `in_world`; absent when the simulator has not described the object |
-| `distance` | `float?` | Metres from the avatar, when the simulator has described the object |
+| `placement` | `lazy<Placement>` | `hud`, `worn`, `worn_by`, `in_world`, as the simulator has described the object (see "Lazy fields"); ready on an element of `$nearby.objects`, and absent with an object without a `uuid` |
+| `distance` | `lazy<float>` | Metres from the avatar, likewise |
 
 In the code: `session::Source::Object` (`id`, `name`, `owner`),
 `perms::Sender::Object` with `perms::Owner` (`Avatar`, `Group`,
@@ -1328,8 +1388,9 @@ variables that are saved wait. The casts that need no lookup are built
 `into<Experience>()`, a `time` and a `Location` as text, and `into()`
 with its type left out wait, and so do a search of the directory that
 gives a list, whether Second Life answers the search for groups as
-OpenSim does, and, for the lazy values, a longer or a configured
-time limit than the 5 seconds of every lookup, a lazy parameter, a list
+OpenSim does, and, for the lazy values, a configured time limit (the
+list of the objects nearby has 30 seconds, `add-nearby-objects`, and
+every other lookup 5), a lazy parameter, a list
 the bot keeps as a value of its own, the friends that are online as a
 list, and asking the grid for the avatar's groups again where the list
 did not come. The count of a list the bot keeps, its elements and the
@@ -1338,7 +1399,10 @@ searches `find()` and `find_quick()` are built
 search of a list inside a record and of a variable, `filter()` that
 gives every element that matches, an element by its place, a search
 that turns the event away where it finds nothing, and a kept list as an
-argument of a command. `is empty` on
+argument of a command. `$nearby.objects` is built (`add-nearby-objects`);
+`by_name()`, `by_uuid()` and `lookup()` after it, what other avatars wear
+as a list of its own or a switch of `scan()`, and `placement` and
+`distance` filled as an event is made wait. `is empty` on
 a variable is
 built (`replace-lists-with-variables`). A zone as a value, a `time` and a
 `localtime` written out and a moment as text wait too (see

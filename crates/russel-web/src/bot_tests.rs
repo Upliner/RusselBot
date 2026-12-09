@@ -367,6 +367,37 @@ fn a_search_is_shown_in_braces_by_the_console_and_the_socket() {
 }
 
 #[test]
+fn a_scan_is_shown_in_braces_by_the_console_and_the_socket() {
+    let mut rig = Rig::new(true);
+    let mut twin = bot_with(full(), russel_handlers::all(&full()));
+    assert_eq!(
+        rig.console("handler radio event im:avatar"),
+        by_socket(&mut twin, "handler\tradio\tevent\tim:avatar")
+    );
+    // `rslbot ctl handler radio action touch '${nearby.objects.scan( "64" ).find(name, "Radio box")}'`
+    let ctl = by_socket(
+        &mut twin,
+        "handler\tradio\taction\ttouch\t${nearby.objects.scan( \"64\" ).find(name, \"Radio box\")}",
+    );
+    assert!(ctl.starts_with("ok\t"), "{ctl}");
+    assert_eq!(
+        rig.console("handler radio action touch ${nearby.objects.scan( \"64\" ).find(name, \"Radio box\")}"),
+        ctl
+    );
+    // `rslbot ctl handler radio filter add '$nearby.objects' is not empty`
+    let ctl = by_socket(&mut twin, "handler\tradio\tfilter\tadd\t$nearby.objects\tis\tnot\tempty");
+    assert!(ctl.starts_with("ok\t"), "{ctl}");
+    assert_eq!(rig.console("handler radio filter add $nearby.objects is not empty"), ctl);
+    let shown = rig.console("handler radio show");
+    assert!(
+        shown.contains("touch ${nearby.objects.scan(64).find(name, \"Radio box\")}"),
+        "{shown}"
+    );
+    assert!(shown.contains("\\n  1. $nearby.objects is not empty\\n"), "{shown}");
+    assert_eq!(shown, by_socket(&mut twin, "handler\tradio\tshow"));
+}
+
+#[test]
 fn a_lookup_and_a_cast_are_shown_as_written_by_the_console_and_the_socket() {
     let mut rig = Rig::new(true);
     let mut twin = bot_with(full(), russel_handlers::all(&full()));

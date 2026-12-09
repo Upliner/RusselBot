@@ -8,7 +8,7 @@
 
 use crate::commands::Origin;
 use crate::control::{Request, Response};
-use crate::events::{Avatar, AvatarState, Event, Group, Lookup, Outcome};
+use crate::events::{Avatar, AvatarState, Event, Group, Lookup, Object, Outcome, Reach};
 use crate::rlv::Who;
 use russel_protocol::surroundings::Location;
 use std::sync::mpsc::Sender;
@@ -139,6 +139,21 @@ pub trait View {
     /// order of their UUIDs, each with the names the bot has for it.
     /// `None` exactly where `nearby_count` is.
     fn nearby_avatars(&self) -> Option<Vec<Avatar>>;
+    /// The objects around the bot's avatar within `reach`
+    /// (`$nearby.objects`), nearest first and in the order of their UUIDs
+    /// where two are equally far, each with its name, its owner and what
+    /// the simulator has described of it. `None` while the bot does not
+    /// know them: there is no session, the avatar is not in a region or
+    /// on its way out of it, the list has not been looked up
+    /// (`Lookup::Objects`) since the avatar entered the region, or the
+    /// reach is no distance.
+    fn nearby_objects(&self, reach: Reach) -> Option<Vec<Object>>;
+    /// How many objects `nearby_objects` gives. `None` exactly where it
+    /// gives none.
+    fn nearby_object_count(&self, reach: Reach) -> Option<usize>;
+    /// Whether the object of this UUID is among those `nearby_objects`
+    /// gives. `None` exactly where it gives none.
+    fn near_object(&self, object: Uuid, reach: Reach) -> Option<bool>;
     /// Whether the request of this number still waits.
     fn waits(&self, request: u64) -> bool;
     /// Whether the dialog of this number still waits.
@@ -356,6 +371,11 @@ pub mod testing {
         /// about, as far as the bot has it without asking.
         pub groups_named: Vec<Option<Group>>,
         pub groups_of: Vec<Option<Group>>,
+        /// The objects nearby within each reach the test has it ask
+        /// about, and whether each object it asks about is among them
+        /// within the first reach.
+        pub objects: Vec<Option<Vec<Object>>>,
+        pub near_objects: Vec<Option<bool>>,
     }
 
     #[derive(Default)]
@@ -395,6 +415,10 @@ pub mod testing {
         /// The names and the UUIDs it asks the bot for the groups of.
         group_names: Vec<String>,
         group_ids: Vec<Uuid>,
+        /// The reaches of the objects nearby it asks the bot for, and the
+        /// objects it asks whether they are among the first.
+        reaches: Vec<Reach>,
+        near_objects: Vec<Uuid>,
         seen: Option<Seen>,
         /// How often it was asked for its next step.
         nexts: usize,
@@ -423,6 +447,16 @@ pub mod testing {
             assert_eq!(friend_list.as_ref().map(Vec::len), friend_count, "the friends");
             assert_eq!(group_list.as_ref().map(Vec::len), group_count, "the groups");
             assert_eq!(nearby_list.as_ref().map(Vec::len), nearby_count, "the avatars nearby");
+            // The objects nearby likewise, within each reach.
+            let objects: Vec<Option<Vec<Object>>> = self.reaches.iter().map(|reach| view.nearby_objects(*reach)).collect();
+            for (reach, listed) in self.reaches.iter().zip(&objects) {
+                let count = view.nearby_object_count(*reach);
+                assert_eq!(listed.as_ref().map(Vec::len), count, "the objects nearby within {reach:?}");
+            }
+            let first = self.reaches.first().copied().unwrap_or(Reach::REGION);
+            let near_objects: Vec<Option<bool>> = self.near_objects.iter().map(|object| view.near_object(*object, first)).collect();
+            let known = view.nearby_object_count(first).is_some();
+            assert!(near_objects.iter().all(|near| near.is_some() == known), "{near_objects:?}");
             self.seen = Some(Seen {
                 state: view.state().cloned(),
                 follows: view.follows(),
@@ -445,6 +479,8 @@ pub mod testing {
                 avatars_of: self.ids.iter().map(|id| view.avatar_of(*id)).collect(),
                 groups_named: self.group_names.iter().map(|name| view.group_named(name)).collect(),
                 groups_of: self.group_ids.iter().map(|id| view.group_of(*id)).collect(),
+                objects,
+                near_objects,
             });
         }
     }
@@ -543,6 +579,15 @@ pub mod testing {
         /// whether these avatars are in the region.
         pub fn ask_nearby(&self, avatars: &[Uuid]) {
             self.0.borrow_mut().nearby = avatars.to_vec();
+        }
+
+        /// Whenever the bot calls the handler from now on, it asks for
+        /// the objects nearby within these reaches, and whether these
+        /// objects are among them within the first.
+        pub fn ask_objects(&self, reaches: &[Reach], objects: &[Uuid]) {
+            let mut tape = self.0.borrow_mut();
+            tape.reaches = reaches.to_vec();
+            tape.near_objects = objects.to_vec();
         }
 
         /// Whenever the bot calls the handler from now on, it asks
@@ -674,6 +719,11 @@ pub mod testing {
         /// The avatars in the region; `None` where the bot does not know
         /// them.
         pub nearby: Option<Vec<Uuid>>,
+        /// The objects nearby, each with what is described of it; `None`
+        /// where the bot does not know them. Without a distance the list
+        /// is as far as `objects_reach`, 32 metres where it is 0.
+        pub objects: Option<Vec<Object>>,
+        pub objects_reach: f32,
         /// The names the bot has for avatars, which the friends and the
         /// avatars nearby are given with; one that is not here has none.
         pub names: Vec<(Uuid, russel_protocol::names::Names)>,
@@ -783,6 +833,29 @@ pub mod testing {
 
         fn nearby_avatars(&self) -> Option<Vec<Avatar>> {
             self.nearby.as_ref().map(|nearby| self.avatars(nearby))
+        }
+
+        fn nearby_objects(&self, reach: Reach) -> Option<Vec<Object>> {
+            let metres = match reach.within() {
+                crate::events::Within::Region if self.objects_reach > 0.0 => self.objects_reach,
+                crate::events::Within::Region => 32.0,
+                crate::events::Within::Metres(metres) => f32::from(metres),
+                crate::events::Within::Nowhere => return None,
+            };
+            let within = |object: &&Object| object.described.is_some_and(|described| described.distance <= metres);
+            let mut objects: Vec<Object> = self.objects.as_ref()?.iter().filter(within).cloned().collect();
+            let distance = |object: &Object| object.described.map_or(f32::MAX, |described| described.distance);
+            objects.sort_by(|a, b| distance(a).total_cmp(&distance(b)).then(a.uuid.cmp(&b.uuid)));
+            Some(objects)
+        }
+
+        fn nearby_object_count(&self, reach: Reach) -> Option<usize> {
+            self.nearby_objects(reach).map(|objects| objects.len())
+        }
+
+        fn near_object(&self, object: Uuid, reach: Reach) -> Option<bool> {
+            self.nearby_objects(reach)
+                .map(|objects| objects.iter().any(|near| near.uuid == Some(object)))
         }
 
         fn waits(&self, request: u64) -> bool {

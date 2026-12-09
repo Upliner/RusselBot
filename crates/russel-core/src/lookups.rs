@@ -1,7 +1,8 @@
 //! The lookups the bot makes for its handlers: the values behind lazy
 //! fields (`events::Lookup`), each asked of the grid once however many
-//! handlers wait for it, and each answered, or failed, within
-//! `msglog::NAME_WAIT`. The bot feeds the answers in from what it takes
+//! handlers wait for it, and each answered, or failed, within the
+//! limit of its kind (`Lookup::limit`): `msglog::NAME_WAIT`, and
+//! `commands::SCAN_LIMIT` for the objects nearby. The bot feeds the answers in from what it takes
 //! in anyway: the names of the message log, a group's profile, the name
 //! of an experience, the owner of an object, and the list of the
 //! avatar's groups.
@@ -10,7 +11,7 @@ use crate::autoreply::format_duration;
 use crate::events::{Lookup, Outcome};
 use crate::msglog::NAME_WAIT;
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Where a lookup stands.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,9 +29,9 @@ pub struct Table {
     entries: HashMap<Lookup, Entry>,
 }
 
-/// Why a lookup that was not answered in time failed.
-pub fn too_late() -> String {
-    format!("the grid did not answer within {}", format_duration(NAME_WAIT))
+/// Why a lookup that was not answered within `limit` failed.
+pub fn too_late(limit: Duration) -> String {
+    format!("the grid did not answer within {}", format_duration(limit))
 }
 
 impl Table {
@@ -41,7 +42,7 @@ impl Table {
         match self.entries.get(&lookup) {
             Some(Entry::Asking(_)) | Some(Entry::Done(Ok(_), _)) => false,
             Some(Entry::Done(Err(_), _)) | None => {
-                self.entries.insert(lookup, Entry::Asking(now + NAME_WAIT));
+                self.entries.insert(lookup, Entry::Asking(now + lookup.limit()));
                 true
             }
         }
@@ -93,6 +94,26 @@ impl Table {
             .retain(|lookup, entry| !(lookup.is_list() && matches!(entry, Entry::Done(Ok(_), _))));
     }
 
+    /// The avatar left the region, or the session ended: what the
+    /// lookups of the objects nearby and of an object found is of that
+    /// region, and is forgotten. Call it after failing those under way,
+    /// as `forget_lists`.
+    pub fn forget_objects(&mut self) {
+        self.entries
+            .retain(|lookup, entry| !(lookup.is_of_objects() && matches!(entry, Entry::Done(Ok(_), _))));
+    }
+
+    /// Every lookup of the objects nearby or of an object that is under
+    /// way fails with `why`, as when the avatar leaves the region. True
+    /// when any did.
+    pub fn fail_objects(&mut self, why: &str, now: Instant) -> bool {
+        let asking: Vec<Lookup> = self.asking().filter(Lookup::is_of_objects).collect();
+        for lookup in &asking {
+            self.entries.insert(*lookup, Entry::Done(Err(why.to_string()), now));
+        }
+        !asking.is_empty()
+    }
+
     /// Whether `lookup` is under way.
     pub fn waits(&self, lookup: &Lookup) -> bool {
         matches!(self.entries.get(lookup), Some(Entry::Asking(_)))
@@ -127,7 +148,7 @@ impl Table {
             .filter_map(|(lookup, entry)| matches!(entry, Entry::Asking(due) if now >= *due).then_some(*lookup))
             .collect();
         for lookup in &late {
-            self.entries.insert(*lookup, Entry::Done(Err(too_late()), now));
+            self.entries.insert(*lookup, Entry::Done(Err(too_late(lookup.limit())), now));
         }
         !late.is_empty()
     }
@@ -145,7 +166,8 @@ impl Table {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::events::Found;
+    use crate::commands::SCAN_LIMIT;
+    use crate::events::{Described, Found, Placement, Reach};
     use std::time::Duration;
     use uuid::Uuid;
 
@@ -179,8 +201,8 @@ mod tests {
         table.ask(jane(), now);
         assert!(!table.due(now + NAME_WAIT - Duration::from_millis(1)));
         assert!(table.due(now + NAME_WAIT));
-        assert_eq!(table.outcome(&jane()), Some(Err(too_late())));
-        assert_eq!(too_late(), "the grid did not answer within 5s");
+        assert_eq!(table.outcome(&jane()), Some(Err(too_late(NAME_WAIT))));
+        assert_eq!(too_late(NAME_WAIT), "the grid did not answer within 5s");
         // An answer after that changes nothing, and asking again asks.
         assert!(!table.answer(jane(), named(), now + NAME_WAIT));
         assert!(table.ask(jane(), now + NAME_WAIT));
@@ -255,8 +277,68 @@ mod tests {
         // failed for those that waited.
         table.forget_found(&Lookup::Nearby);
         assert!(table.waits(&Lookup::Nearby));
-        table.answer(Lookup::Nearby, Err(too_late()), now);
+        table.answer(Lookup::Nearby, Err(too_late(NAME_WAIT)), now);
         table.forget_found(&Lookup::Nearby);
-        assert_eq!(table.outcome(&Lookup::Nearby), Some(Err(too_late())));
+        assert_eq!(table.outcome(&Lookup::Nearby), Some(Err(too_late(NAME_WAIT))));
+    }
+
+    fn objects() -> Lookup {
+        Lookup::Objects(Reach::REGION)
+    }
+
+    fn bench() -> Lookup {
+        Lookup::Object(Uuid::from_bytes([0xbe; 16]))
+    }
+
+    fn described() -> Outcome {
+        Ok(Found::Described(Described {
+            placement: Placement::InWorld,
+            distance: 5.0,
+        }))
+    }
+
+    #[test]
+    fn the_list_of_objects_is_due_after_thirty_seconds() {
+        let now = Instant::now();
+        let mut table = Table::default();
+        table.ask(objects(), now);
+        table.ask(bench(), now);
+        table.ask(jane(), now);
+        assert_eq!(table.next_deadline(), Some(now + NAME_WAIT));
+        // After 5 seconds every other lookup has failed, and the list waits.
+        assert!(table.due(now + NAME_WAIT));
+        assert_eq!(table.outcome(&bench()), Some(Err(too_late(NAME_WAIT))));
+        assert_eq!(table.outcome(&jane()), Some(Err(too_late(NAME_WAIT))));
+        assert!(table.waits(&objects()));
+        assert_eq!(table.next_deadline(), Some(now + SCAN_LIMIT));
+        assert!(!table.due(now + SCAN_LIMIT - Duration::from_millis(1)));
+        assert!(table.due(now + SCAN_LIMIT));
+        assert_eq!(table.outcome(&objects()), Some(Err(too_late(SCAN_LIMIT))));
+        assert_eq!(too_late(SCAN_LIMIT), "the grid did not answer within 30s");
+    }
+
+    #[test]
+    fn the_lookups_of_objects_are_forgotten_and_the_names_of_avatars_are_not() {
+        let now = Instant::now();
+        let mut table = Table::default();
+        for lookup in [objects(), bench(), jane()] {
+            table.ask(lookup, now);
+        }
+        table.answer(objects(), Ok(Found::Listed), now);
+        table.answer(bench(), described(), now);
+        table.answer(jane(), named(), now);
+        let far = Lookup::Objects(Reach::metres(96));
+        table.ask(far, now);
+        // The avatar leaves the region: the lookup under way fails, and
+        // what the others found is forgotten.
+        assert!(table.fail_objects("the avatar left the region", now));
+        assert!(!table.fail_objects("the avatar left the region", now));
+        table.forget_objects();
+        assert_eq!(table.outcome(&far), Some(Err("the avatar left the region".to_string())));
+        assert_eq!(table.outcome(&objects()), None);
+        assert_eq!(table.outcome(&bench()), None);
+        assert!(table.ask(objects(), now) && table.ask(bench(), now), "asked for again");
+        assert_eq!(table.outcome(&jane()), Some(named()));
+        assert!(!table.ask(jane(), now));
     }
 }

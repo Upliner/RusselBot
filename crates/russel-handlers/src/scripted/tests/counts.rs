@@ -6,6 +6,7 @@ use super::requests::{jane_doe, script, tp, ANIM, ATTACH, CONTROLS};
 use super::*;
 use russel_core::events::{Found, Lookup};
 use russel_core::lookups::too_late;
+use russel_core::msglog::NAME_WAIT;
 
 /// Camera tracking, a fourth kind of permission beside these three.
 const CAMERA: i32 = 0x400;
@@ -548,7 +549,7 @@ fn a_count_of_a_list_that_does_not_come() {
     ]);
     rig.fire(&janes("hi"));
     rig.later(5);
-    rig.looked_up(Lookup::Groups, Err(too_late()));
+    rig.looked_up(Lookup::Groups, Err(too_late(NAME_WAIT)));
     assert_eq!(rig.count(), 0);
     assert_eq!(
         failures(&mut rig),
@@ -567,7 +568,7 @@ fn must_turns_the_event_away_where_the_count_does_not_come() {
         "clubs enable",
     ]);
     rig.fire(&janes("hi"));
-    rig.looked_up(Lookup::Groups, Err(too_late()));
+    rig.looked_up(Lookup::Groups, Err(too_late(NAME_WAIT)));
     assert_eq!(rig.count(), 0);
     assert_eq!(
         failures(&mut rig),

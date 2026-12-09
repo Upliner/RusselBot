@@ -6,6 +6,7 @@ use super::*;
 use russel_core::commands::SAY;
 use russel_core::events::{Found, Lookup, NearbyKind};
 use russel_core::lookups::too_late;
+use russel_core::msglog::NAME_WAIT;
 use russel_protocol::names::Names;
 
 fn ann() -> Uuid {
@@ -151,7 +152,7 @@ fn by_name() {
     rig.sight.looked_up.clear();
     rig.fire(&arrives(john()));
     assert_eq!(rig.lookups(), [Lookup::Names(john())]);
-    rig.looked_up(Lookup::Names(john()), Err(too_late()));
+    rig.looked_up(Lookup::Names(john()), Err(too_late(NAME_WAIT)));
     assert_eq!(rig.spoken(), []);
     let log = rig.log();
     assert!(

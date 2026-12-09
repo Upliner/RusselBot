@@ -5,6 +5,7 @@
 use super::*;
 use russel_core::events::{Found, Lookup};
 use russel_core::lookups::too_late;
+use russel_core::msglog::NAME_WAIT;
 use russel_protocol::names::Names;
 
 fn listed() -> (Lookup, Outcome) {
@@ -12,7 +13,7 @@ fn listed() -> (Lookup, Outcome) {
 }
 
 fn not_listed() -> (Lookup, Outcome) {
-    (Lookup::Nearby, Err(too_late()))
+    (Lookup::Nearby, Err(too_late(NAME_WAIT)))
 }
 
 fn johns(text: &str) -> Event {
@@ -59,22 +60,22 @@ fn failed(rig: &mut Rig) -> Vec<String> {
 
 #[test]
 fn nearby_is_written_whole() {
-    // Scenarios of "Writing the avatars nearby".
+    // Scenarios of "Writing the lists of what is nearby".
     let mut rig = Rig::new();
     rig.ok("here event im:avatar");
     // "Nearby alone".
     let reason = rig.err("here filter add $ev.sender in $nearby");
     assert_eq!(
         reason,
-        "`$nearby`: `$nearby` has the field `avatars` and no other: `$nearby.avatars` is the list of the avatars \
-         in the region"
+        "`$nearby`: `$nearby` has the fields `avatars` and `objects` and no other: `$nearby.avatars` is the list \
+         of the avatars in the region, and `$nearby.objects` that of the objects around the avatar"
     );
-    // "Objects are not built".
-    let reason = rig.err("here filter add $ev.sender in $nearby.objects");
+    // "Another field".
+    let reason = rig.err("here filter add $ev.sender in $nearby.plants");
     assert_eq!(
         reason,
-        "`$nearby.objects`: `$nearby` has the field `avatars` and no other: `$nearby.avatars` is the list of the \
-         avatars in the region"
+        "`$nearby.plants`: `$nearby` has the fields `avatars` and `objects` and no other: `$nearby.avatars` is the \
+         list of the avatars in the region, and `$nearby.objects` that of the objects around the avatar"
     );
     // "No field of the list".
     let reason = rig.err("here filter add $ev.sender.name in $nearby.avatars.name");
@@ -138,13 +139,14 @@ fn the_lists_the_bot_keeps_are_named_in_the_errors() {
     assert_eq!(
         reason,
         "`$ev.kinds` is no list: the right of `in` and `not in` is a parameter or a global that is a list or a \
-         set, `$params.NAME`, `$parent.params.NAME` or `$globals.NAME`, `$friends`, `$groups` or `$nearby.avatars`"
+         set, `$params.NAME`, `$parent.params.NAME` or `$globals.NAME`, `$friends`, `$groups`, `$nearby.avatars` or \
+         `$nearby.objects`"
     );
     let reason = rig.err("tp filter add $ev.sender in $params.trusted.get()");
     assert_eq!(
         reason,
-        "`$params.trusted.get()`: only `$friends`, `$groups` and `$nearby.avatars` take a method; a parameter \
-         and a global are read as they are, and nothing follows them on the right of `in`"
+        "`$params.trusted.get()`: only `$friends`, `$groups`, `$nearby.avatars` and `$nearby.objects` take a \
+         method; a parameter and a global are read as they are, and nothing follows them on the right of `in`"
     );
 }
 
@@ -232,6 +234,8 @@ fn decide(event: &str, test: &str, fired: &Event, outcomes: &[(Lookup, Outcome)]
         online: true,
         groups_ready: true,
         nearby_ready: nearby.is_some(),
+        objects_ready: true,
+        again: Default::default(),
         outcomes: Rc::new(RefCell::new(outcomes.iter().cloned().collect())),
     };
     rig.handlers.filter_holds(0, &values, &rig.sight)
