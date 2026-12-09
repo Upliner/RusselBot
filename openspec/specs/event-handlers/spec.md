@@ -102,7 +102,7 @@ The `handler` command SHALL be carried out whether or not the bot is in a region
 - **THEN** the new handler has no parameter
 
 ### Requirement: Values in a command
-In a filter test, a pause key and an action, an argument that is `$ev`, `$ev.` with a path of fields, `$params.` with a parameter's name, `$globals.` with a global variable's name, `$parent.params.` with a parameter's name, or `$me`, alone or with a path of fields, SHALL stand for that value. A field of a path that is lazy MAY be followed by a method (see "Methods of a lazy value"), and a value that is a `string`, a parameter, a global and a parameter of the handler depended on among them, by `lower()` (see "Text in lower case"), and a value that is a `time` by `zone(ZONE)` and a field of the `localtime` it gives (see "A time in a zone"). "A variable as a value" says what a parameter and a global stand for, "The parameters of the handler depended on" what `$parent.params.NAME` reads, and "Membership tests" where one that is a list or a set stands. On the right of `in` and `not in`, `$friends`, `$groups` and `$nearby.avatars` SHALL stand for the lists the bot keeps (see `value-lists`), alone or with a method, and `$friends.ready()`, `$groups.ready()` and `$nearby.avatars.ready()` SHALL stand for a `bool` wherever a value may stand (see "Methods of a list the bot keeps", "Whether a kept list is ready" and "Writing the avatars nearby"). An argument that starts with `$` and a letter and is none of these SHALL be an error. A value SHALL be put in as one argument, with its type, and SHALL NOT be read again as text: not split into arguments, and not read for a channel, an option or a name.
+In a filter test, a pause key and an action, an argument that is `$ev`, `$ev.` with a path of fields, `$params.` with a parameter's name, `$globals.` with a global variable's name, `$parent.params.` with a parameter's name, or `$me`, alone or with a path of fields, SHALL stand for that value. A field of a path that is lazy MAY be followed by a method (see "Methods of a lazy value"), and a value that is a `string`, a parameter, a global and a parameter of the handler depended on among them, by `lower()` (see "Text in lower case"), a list of values, a variable that is a list or a set among them, by `count()` (see "The count of a list"), and a value that is a `time` by `zone(ZONE)` and a field of the `localtime` it gives (see "A time in a zone"). "A variable as a value" says what a parameter and a global stand for, "The parameters of the handler depended on" what `$parent.params.NAME` reads, and "Membership tests" where one that is a list or a set stands. On the right of `in` and `not in`, `$friends`, `$groups` and `$nearby.avatars` SHALL stand for the lists the bot keeps (see `value-lists`), alone or with a method, and `$friends.ready()`, `$groups.ready()` and `$nearby.avatars.ready()` SHALL stand for a `bool` wherever a value may stand (see "Methods of a list the bot keeps", "Whether a kept list is ready" and "Writing the avatars nearby"). An argument that starts with `$` and a letter and is none of these SHALL be an error. A value SHALL be put in as one argument, with its type, and SHALL NOT be read again as text: not split into arguments, and not read for a channel, an option or a name.
 
 #### Scenario: Text with spaces
 - **WHEN** the parameter `message` is `back in an hour` and the action `im $ev.sender $params.message` is carried out
@@ -159,6 +159,10 @@ In a filter test, a pause key and an action, an argument that is `$ev`, `$ev.` w
 #### Scenario: A root that is none
 - **WHEN** `handler greet action im $ev.sender $parent.message` or `handler greet action im $ev.sender $this.params.message` is run
 - **THEN** the command is answered with an error naming the value, and saying that a value is `$ev`, `$params.PARAM`, `$globals.NAME`, `$parent.params.PARAM` or `$me`
+
+#### Scenario: The count of a set
+- **WHEN** `handler greet filter add $params.seen.count() < 20` is run, `greet` has the parameter `seen` of the type `set<Avatar>`, and `greet` is enabled
+- **THEN** both succeed
 
 ### Requirement: Types of values in a command
 A value's type SHALL be the type the command's argument asks for, or a member of it. A value of the type `any` SHALL fit no argument that asks for a type. A handler whose values do not fit SHALL be refused by `enable` (see "Enabling a handler").
@@ -367,7 +371,7 @@ In a `handler` command of an action, `this` in place of a handler's name SHALL s
 
 #### Scenario: A field after it
 - **WHEN** `handler greet:again filter add $parent.params.boss.name == Jane` is run
-- **THEN** the command is answered with an error saying that nothing follows a parameter but `lower()`
+- **THEN** the command is answered with an error saying that nothing follows a parameter but `lower()` and `count()`
 
 ### Requirement: Pause helper
 `handler A pause on EVENT KEY...` SHALL make a dependent handler for EVENT, enabled, whose action is `handler parent pause start KEY...`, so that an event other than `A`'s own starts `A`'s pause. It SHALL name the handler `A:pause`, or `A:pause2`, `A:pause3` and so on when that name is taken, and say the name in its answer. What it made SHALL be a handler like any other.
@@ -556,7 +560,7 @@ An action SHALL use only `im` (see `message-send`); `say`, `shout` and `whisper`
 - **THEN** the command is answered with an error saying that an action reaches its own family only
 
 ### Requirement: The values an action writes
-A VALUE SHALL be a written word or a `$` value. For a list or a set of T each SHALL be one value of T, or a `$` value that is a list of T, every value of which is taken. A `string` SHALL take words and `string` values, joined with single spaces; a `Vector` three numbers or one `Vector` value; any other variable one value. `enable` SHALL refuse a variable that does not exist, a VALUE that does not fit, and `add`, `remove` and `clear` on what is neither a list nor a set.
+A VALUE SHALL be a written word or a `$` value. For a list or a set of T each SHALL be one value of T, or a `$` value that is a list of T, every value of which is taken. A `string` SHALL take words and `string` values, joined with single spaces; a `Vector` three numbers or one `Vector` value; any other variable one value. `enable` SHALL refuse a variable that does not exist, a VALUE that does not fit, `clear` on what is neither a list nor a set, and `add` and `remove` on such a variable that is no number either (see "Counting in an action").
 
 #### Scenario: The avatar of an event
 - **WHEN** `greet` for `im:avatar` has the parameter `seen` of the type `set<Avatar>` and the action `handler this param seen add $ev.sender`, and `handler greet enable` is run
@@ -609,6 +613,57 @@ A VALUE SHALL be a written word or a `$` value. For a list or a set of T each SH
 #### Scenario: A set emptied by an action
 - **WHEN** `greet:reset` for `im:avatar` has the test `$ev.text == "forget"` and the action `handler greet param seen clear`, and such a message arrives
 - **THEN** the parameter `seen` of `greet` holds nothing
+
+#### Scenario: A value added to a number
+- **WHEN** `tips` for `money:received` has the action `global tips add $ev.amount`, the global `tips` has the type `amount` and a value, and `handler tips enable` is run
+- **THEN** the command succeeds
+
+#### Scenario: A number cleared
+- **WHEN** `greet` has the parameter `n` of the type `int` and the action `handler this param n clear`, and `handler greet enable` is run
+- **THEN** the command is answered with an error saying that `clear` is for a list and a set, and naming `handler greet param n set`
+
+### Requirement: Counting in an action
+`add VALUE` and `remove VALUE` on a variable of the type `int`, `float` or `amount` SHALL be commands of an action as they are on a list (see "Writing a variable in an action"), with one VALUE: a number written out, or a `$` value of the variable's type. A firing SHALL count as the operator's command does (see `variables`, "Counting on a number"). `enable` SHALL refuse several VALUEs, one that does not fit, and a number that has no value.
+
+#### Scenario: The first three
+- **WHEN** `greet` for `im:avatar` has the parameter `n` of the type `int` with the value `0`, the test `$params.n < 3` and the commands `im $ev.sender hello` and `handler this param n add 1`, and four messages arrive a minute apart
+- **THEN** the first three are answered, the fourth is not, and `n` is `3`
+
+#### Scenario: What was paid
+- **WHEN** `tips` for `money:received` has the action `global tips add $ev.amount`, the global `tips` of the type `amount` has the value L$0, and the avatar is paid L$100 and then L$250
+- **THEN** the value of `tips` is L$350
+
+#### Scenario: Counted down to nothing
+- **WHEN** `gift` for `im:avatar` has the parameter `left` of the type `int` with the value `2`, the test `$params.left > 0` and the commands `im $ev.sender "here you are"` and `handler this param left remove 1`, and three messages arrive a minute apart
+- **THEN** two are answered, and `left` is `0`
+
+#### Scenario: Counted for the handler depended on
+- **WHEN** `greet:seen` for `sent:im` has the action `handler parent param n add 1`, `n` of `greet` is `1`, and the operator sends an instant message
+- **THEN** `n` of `greet` is `2`
+
+#### Scenario: A value of another type
+- **WHEN** `tips` for `money:received` has the action `global paid add $ev.amount`, the global `paid` has the type `int` and a value, and `handler tips enable` is run
+- **THEN** the command is answered with an error naming `amount` and `int`
+
+#### Scenario: A word that is no number
+- **WHEN** `greet` has the action `handler this param n add many`, `n` is an `int` with a value, and `handler greet enable` is run
+- **THEN** the command is answered with an error naming `many` and `int`
+
+#### Scenario: Two steps in one command
+- **WHEN** `greet` has the action `handler this param n add 1 $ev.text`, and `handler greet enable` is run
+- **THEN** the command is answered with an error saying that an `int` is counted on by one value
+
+#### Scenario: A counter that was never set
+- **WHEN** `greet` has the parameter `n` of the type `int` with no value and the action `handler this param n add 1`, reads `n` nowhere, and `handler greet enable` is run
+- **THEN** the command is answered with an error naming `n` and `handler greet param n set`
+
+#### Scenario: More taken than there is
+- **WHEN** `spend` for `money:received` has the commands `global budget remove $ev.amount` and `im jane.doe thanks`, the global `budget` of the type `amount` is L$100, and the avatar is paid L$250
+- **THEN** the first command is refused, the action ends there with its line in the operator log, `budget` is still L$100, and no message is sent
+
+#### Scenario: Refused under try
+- **WHEN** the first command of `spend` is `try global budget remove $ev.amount`, and the avatar is paid L$250
+- **THEN** `budget` is still L$100 and the message is sent
 
 ### Requirement: What a written value is kept as
 An `Avatar`, an `Object`, a `Group` and an `Experience` that an action writes from an event SHALL be kept by its UUID, as one written as that UUID is, and a value read from a variable as that variable keeps it. A value that has no UUID SHALL have the command refused. A lazy value SHALL be read as in any command (see "A lazy value read without a method"), and an absent one SHALL give the firing up (see "An absent value in a firing").
@@ -722,7 +777,7 @@ When the pause key or a command of an action reads an absent value, the firing S
 - **THEN** no lookup is waited for, no instant message goes out, and the operator log names `greet` and the value
 
 ### Requirement: Enabling a handler
-`handler NAME enable` SHALL be answered with an error, and leave the handler disabled, unless: the handler has an action; a handler for `timer` has a pace; every field its tests, pause key and action name exists on its event; every parameter, its own or of the handler it depends on, and every global they read exists and, where it is neither a list nor a set, has a value; every variable its action writes exists; every test and every command of the action fits its types, the values an action writes among them (see "The values an action writes"); and, for every enabled handler of its family, the values of each `pause start` fit the pause key of the handler it names. A parameter the handler does not read, one it only writes among them, SHALL NOT be asked for a value. `enable` on an enabled handler SHALL succeed and say that nothing changed.
+`handler NAME enable` SHALL be answered with an error, and leave the handler disabled, unless: the handler has an action; a handler for `timer` has a pace; every field its tests, pause key and action name exists on its event; every parameter, its own or of the handler it depends on, and every global they read exists and, where it is neither a list nor a set, has a value; every variable its action writes exists, and a number it counts on with `add` or `remove` has a value; every test and every command of the action fits its types, the values an action writes among them (see "The values an action writes"); and, for every enabled handler of its family, the values of each `pause start` fit the pause key of the handler it names. A parameter the handler does not read SHALL NOT be asked for a value, one it only writes among them, but for a number it counts on. `enable` on an enabled handler SHALL succeed and say that nothing changed.
 
 #### Scenario: Parameter without a value
 - **WHEN** `greet` has the parameter `message` with no value and the action `im $ev.sender $params.message`, and `handler greet enable` is run
@@ -767,6 +822,14 @@ When the pause key or a command of an action reads an absent value, the firing S
 #### Scenario: A value of the handler depended on that is missing
 - **WHEN** `greet` has the parameter `message` with no value, `greet:again` has the action `im $ev.sender $parent.params.message`, and `handler greet:again enable` is run
 - **THEN** the command is answered with an error naming `message` and `handler greet param message set`
+
+#### Scenario: A number that is counted on
+- **WHEN** `greet` has the parameter `n` of the type `int` with no value and the action `handler this param n add 1`, and `handler greet enable` is run
+- **THEN** the command is answered with an error naming `n` and `handler greet param n set`, and after `handler greet param n set 0` it succeeds
+
+#### Scenario: A number that is only set
+- **WHEN** `tally` has the parameter `n` of the type `int` with no value and the action `handler this param n set $globals.guests.count()`, and `handler tally enable` is run
+- **THEN** the command succeeds
 
 ### Requirement: Changing a handler
 The forms `event`, `action`, `filter add`, `filter expression`, `filter remove`, `filter clear`, `pause key` and `pause on` SHALL be answered with an error for an enabled handler, the error naming `disable`. The forms `pause period`, `rate period`, `rate limit` and `rate pace`, and every form of `param`, SHALL work on an enabled handler and apply at once, but for a `param PARAM delete` and a `param PARAM type` that `variables`, "A variable an enabled handler reads", refuses.
@@ -3324,7 +3387,7 @@ An `rslbot` built without the feature `timezones` (see `workspace-crates`) SHALL
 - **THEN** the command is refused as any command of the script that is refused is, and the handler has no such test
 
 ### Requirement: A variable as a value
-`$params.NAME`, `$globals.NAME` and `$parent.params.NAME` SHALL stand for the value of a variable that is neither a list nor a set, with the variable's type, wherever a value of that type may stand. Nothing SHALL follow the name but `lower()` after a `string`. A variable that is a list or a set SHALL be no value for a command or a pause key, and `enable` SHALL refuse it there.
+`$params.NAME`, `$globals.NAME` and `$parent.params.NAME` SHALL stand for the value of a variable that is neither a list nor a set, with the variable's type, wherever a value of that type may stand. Nothing SHALL follow the name but `lower()` after a `string` and `count()` after a list or a set. A variable that is a list or a set SHALL be no value for a command or a pause key, and `enable` SHALL refuse it there; its count is one (see "The count of a list").
 
 #### Scenario: A number two handlers share
 - **WHEN** the global `floor` of the type `amount` is L$100, and `thanks` and `big` for `money:received` each have a test on `$ev.amount` against `$globals.floor`
@@ -3336,11 +3399,89 @@ An `rslbot` built without the feature `timezones` (see `workspace-crates`) SHALL
 
 #### Scenario: A field after a variable
 - **WHEN** `handler club filter add $params.spot.x > 100` is run
-- **THEN** the command is answered with an error saying that nothing follows a parameter or a global but `lower()`
+- **THEN** the command is answered with an error saying that nothing follows a parameter or a global but `lower()` and `count()`
 
 #### Scenario: A set where a value is asked for
 - **WHEN** `tp` has the parameter `trusted` of the type `set<Avatar>` and the action `im $params.trusted hello`, and `handler tp enable` is run
 - **THEN** the command is answered with an error naming `set<Avatar>` and `Avatar`
+
+#### Scenario: A set by its count
+- **WHEN** `tp` has the parameter `trusted` of the type `set<Avatar>` and the pause key `$params.trusted.count()`, and `handler tp enable` is run
+- **THEN** the command succeeds, where the set itself as the key is refused
+
+### Requirement: The count of a list
+`count()` SHALL stand for how many values a list holds, as an `int`, a value counted as often as it is held: after a variable that is a list or a set, as `$params.NAME.count()`, `$globals.NAME.count()` and `$parent.params.NAME.count()`, and after a list of values in a path of `$ev` or `$me`. It SHALL stand wherever an `int` may: on either side of a test, in a pause key and as a value of a command. A list that holds nothing SHALL count `0`; the count of an absent list SHALL be absent.
+
+#### Scenario: Until twenty have written
+- **WHEN** `greet` for `im:avatar` has the parameter `seen` of the type `set<Avatar>`, the tests `$ev.sender not in $params.seen` and `$params.seen.count() < 20`, and the commands `im $ev.sender hello` and `handler this param seen add $ev.sender`
+- **THEN** the twentieth avatar to write is greeted and the twenty-first is not
+
+#### Scenario: Many permissions at once
+- **WHEN** `greedy` for `request:script` has the test `$ev.permissions.count() > 2` and the action `decline $ev`, and a script asks for four permissions in one request
+- **THEN** the request is declined, and one that asks for two is left waiting
+
+#### Scenario: Held twice by a list
+- **WHEN** the global `words` of the type `list<string>` holds `yes`, `no` and `yes`
+- **THEN** the test `$globals.words.count() == 3` holds
+
+#### Scenario: A set that holds nothing
+- **WHEN** the parameter `seen` of the type `set<Avatar>` holds nothing
+- **THEN** `$params.seen.count() == 0` holds, as `$params.seen is empty` does, and `handler greet enable` asks `seen` for no value
+
+#### Scenario: A count on the right
+- **WHEN** `door` has the parameter `room` of the type `int` with the value `5`, the global `guests` of the type `set<Avatar>` holds five avatars, and `door` has the test `$params.room > $globals.guests.count()`
+- **THEN** `enable` succeeds and the test does not hold; it holds once one of the five is removed
+
+#### Scenario: Of the handler depended on
+- **WHEN** `greet:full` for `im:avatar` has the test `$parent.params.seen.count() >= 20` and the action `im $ev.sender "come back tomorrow"`, and the set `seen` of `greet` holds twenty avatars
+- **THEN** the test holds
+
+#### Scenario: Kept in a number
+- **WHEN** `tally` for `im:avatar` has the parameter `n` of the type `int` and the action `handler this param n set $globals.guests.count()`, and the set `guests` holds five avatars
+- **THEN** after a firing `n` is `5`, and `enable` asked `n` for no value
+
+#### Scenario: A list an event may lack
+- **WHEN** a handler for `request` has the test `$ev.permissions.count() >= 0`, and Jane Doe offers the avatar a teleport
+- **THEN** the test does not hold, since a teleport offer has no `permissions`
+
+#### Scenario: In a message
+- **WHEN** a handler for `im:avatar` has the action `im $ev.sender $params.seen.count()` and is enabled
+- **THEN** `enable` is answered with an error naming `int` and `string`, as for any number in a text
+
+### Requirement: What count() may follow
+`count()` after anything but a list of values SHALL be refused by `enable`, with an error that names the type and says that `count()` is for a list and a set: a text, a number, a record and a variable that is neither a list nor a set among them. Nothing SHALL follow `count()`. After a list the bot keeps (`$friends`, `$groups` and `$nearby.avatars`) it SHALL be refused when it is written, as every method but those of such a list is.
+
+#### Scenario: The length of a text
+- **WHEN** a handler for `im` has the test `$ev.text.count() > 100` and is enabled
+- **THEN** `enable` is answered with an error naming `string`, and saying that `count()` is for a list and a set
+
+#### Scenario: A variable that is no list
+- **WHEN** `greet` has the parameter `message` of the type `string` and the test `$params.message.count() > 0`, and `handler greet enable` is run
+- **THEN** the command is answered with an error naming `message` and `string`
+
+#### Scenario: A record
+- **WHEN** a handler for `im:avatar` has the test `$ev.sender.count() == 1` and is enabled
+- **THEN** `enable` is answered with an error naming `Avatar`
+
+#### Scenario: After count in a path
+- **WHEN** a handler for `request:script` has the test `$ev.permissions.count().lower() == 2` and is enabled
+- **THEN** `enable` is answered with an error saying that nothing follows `count()`
+
+#### Scenario: After count of a variable
+- **WHEN** `handler greet filter add $params.seen.count().x > 1` is run
+- **THEN** the command is answered with an error saying that nothing follows `count()`
+
+#### Scenario: After lower
+- **WHEN** a handler has the test `$ev.text.lower().count() > 3` and is enabled
+- **THEN** `enable` is answered with an error saying that nothing follows `lower()`
+
+#### Scenario: A list the bot keeps
+- **WHEN** `handler greet filter add $friends.count() > 10` is run
+- **THEN** the command is answered with an error saying that `$friends` is a list the bot keeps and no value
+
+#### Scenario: A method that is none
+- **WHEN** `handler greet filter add $ev.permissions.size() > 2` is run
+- **THEN** the command is answered with an error that lists the methods, `count()` among them
 
 ### Requirement: An avatar kept in a variable
 A variable of the type `Avatar` SHALL be compared as the avatar it was written as is: by its UUID, or by its name as "An avatar compared by name" says. A command that asks for an avatar SHALL be handed that UUID, or that name as it is handed a name written out. `enable` SHALL refuse it as a value of a pause key and of `pause start`, since an avatar kept by name has no UUID to tell pauses by.
