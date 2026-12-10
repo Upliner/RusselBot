@@ -55,6 +55,8 @@ const PACED: &str = "state";
 /// The event a handler is handed by its pace alone: one each time its
 /// pace has passed. Such a handler has no pace until one is set.
 const TIMED: &str = "timer";
+/// The event a handler enabled after it fired is handed at its enabling.
+const RESTORED: &str = "attachments_restored";
 
 /// The handler the `autoreply` command sets up and steers.
 const AUTOREPLY: &str = "autoreply";
@@ -3368,6 +3370,10 @@ struct Handler {
     /// The state as the bot last told it, with the time of that event,
     /// where it differs from `seen` and was not handed over yet.
     owed: Option<(Option<AvatarState>, u64)>,
+    /// For a handler for `attachments_restored`: it was enabled, and is
+    /// owed the event of this login if that fired before. Cleared when
+    /// it is handed that event, by its enabling or by its firing.
+    restored_owed: bool,
 }
 
 impl Handler {
@@ -3396,6 +3402,7 @@ impl Handler {
             seen: None,
             handed: None,
             owed: None,
+            restored_owed: false,
         }
     }
 
@@ -5688,6 +5695,10 @@ impl Handlers {
         handler.limited = false;
         handler.rate = None;
         handler.forget_state();
+        // The event of this login, if it fired before, is handed to it
+        // when the handlers are next asked for a step, with the bot to
+        // look at.
+        handler.restored_owed = events::covers(handler.event.name, RESTORED);
         Ok(format!("handler {}: enabled", handler.name))
     }
 
@@ -5828,6 +5839,13 @@ impl Handlers {
         // by its pace alone (`hand_tick`).
         if let Event::Timer { .. } = event {
             return;
+        }
+        // A handler enabled before it fired gets it here, and is owed it
+        // no more.
+        if let Event::AttachmentsRestored(_) = event {
+            for handler in &mut self.list {
+                handler.restored_owed = false;
+            }
         }
         let record = event.record();
         let outcomes = Outcomes::default();
@@ -6014,6 +6032,27 @@ impl Handlers {
         };
         self.hand(index, fired, view);
         true
+    }
+
+    /// Hands the handler at `index` the `attachments_restored` event of
+    /// this login, if it is owed it since it was enabled, acts, and the
+    /// event fired before. Owed once: nothing is handed where it has not
+    /// fired yet, and the firing hands it then.
+    fn hand_restored(&mut self, index: usize, view: &dyn View) {
+        if !std::mem::take(&mut self.list[index].restored_owed) || !self.active(index) {
+            return;
+        }
+        let Some(restored) = view.attachments_restored() else {
+            return;
+        };
+        let event = Event::AttachmentsRestored(restored.clone());
+        let fired = Fired {
+            name: RESTORED,
+            values: Handlers::values(event.record(), Outcomes::default(), view),
+            request: None,
+            dialog: None,
+        };
+        self.hand(index, fired, view);
     }
 
     /// The moment a `timer` event carries: the wall clock's, or in a test
@@ -6440,6 +6479,9 @@ impl Handlers {
             return Some(Act::Lookup(lookup));
         }
         for index in 0..self.list.len() {
+            // A handler for `attachments_restored` enabled after it fired
+            // is handed the event of this login once.
+            self.hand_restored(index, view);
             // A handler for `state` that was owed an event is handed it
             // before it goes on, and again when its firing ended here; so
             // is one for `timer` whose pace has passed.

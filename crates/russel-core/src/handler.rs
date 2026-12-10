@@ -199,6 +199,9 @@ pub trait View {
     /// it, an accepted offer or RLV began, until it has arrived or failed.
     /// The bot ends every one within 60 seconds, or with the session.
     fn teleporting(&self) -> bool;
+    /// The `attachments_restored` event of this login, once it fired;
+    /// none before, and none without a session.
+    fn attachments_restored(&self) -> Option<&crate::events::AttachmentsRestored>;
 }
 
 /// A handler of the bot.
@@ -783,6 +786,8 @@ pub mod testing {
         pub resolved: Vec<Avatar>,
         /// A teleport is under way.
         pub teleporting: bool,
+        /// The `attachments_restored` event of this login.
+        pub restored: Option<crate::events::AttachmentsRestored>,
     }
 
     impl Sight {
@@ -967,6 +972,10 @@ pub mod testing {
 
         fn teleporting(&self) -> bool {
             self.teleporting
+        }
+
+        fn attachments_restored(&self) -> Option<&crate::events::AttachmentsRestored> {
+            self.restored.as_ref()
         }
     }
 }

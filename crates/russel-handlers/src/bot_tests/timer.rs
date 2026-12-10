@@ -44,6 +44,9 @@ pub(super) fn quiet() -> Config {
 pub(super) fn in_target(script: &str) -> Bot {
     let mut bot = handling(quiet(), script);
     arrive(&mut bot, "Target");
+    // The main loop's turn after the arrival: the Current Outfit folder,
+    // which the stand-in does not keep, is not waited for.
+    attachments_due(&mut bot, Instant::now());
     asked(&mut bot);
     bot.take_handler_lines();
     bot

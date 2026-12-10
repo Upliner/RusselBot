@@ -496,6 +496,31 @@ Not covered on this rig: names that never come (a simulator that answers
 ObjectSelect always sends them here; unit tests cover it), the session lost
 or the region changed while a touch waits, and Second Life.
 
+### Attachments restored
+
+Run on 2026-12-10 with the debug build against OpenSim feccd9cc53, with
+a config of the account alone (no place, no seat) and `socket = true`.
+The avatar wore `Bot gear/Radio` on HUD Center and `RLV gear/Relay` on the
+chest. The startup script's head made and enabled `restored` for
+`attachments_restored`, with the filter `$ev.compared == false` and the
+action `say $"restored ${ev.missing.count()}"`, and `hud` for it with the
+action `touch <radio item> --prim "Volume up" --face 3`; its rest said
+`ready`. The rig has no outfit service (item 105), so the bot has no
+folder to compare and the event comes with `compared` false.
+
+| # | Inject | Expected | Result (2026-12-10, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 1069 | Start the bot | `restored 0` said 20 s after the region entry, once; `hud` clicks `Volume up` then, and not before | Pass: in `Target` at 01:08:36, both attachments shown in that second, `restored` and `hud` acting at 01:08:56; `touched <uuid of Volume up>`, which said `Volume up.` |
+| 1070 | 12 s later: `ctl handler late event attachments_restored`, `... action say $"late ${ev.missing.count()}"`, `... enable`; 2 s later `disable` and `enable` again | `late 0` said at each enabling, and `restored` and `hud` act no more | Pass: `late 0` at 01:09:08 and 01:09:10, nothing else acting |
+| 1071 | `ctl handler late disable`, `... filter add '$ev.compared' == true`, `... enable` | The event goes through the filter at the enabling: nothing said | Pass |
+| 1072 | `ctl tp 128 128 25 Home`, then 28 s | No handler acts: the event is once per login | Pass: `arrived in Home`, both attachments shown again, nothing acting until the bot was stopped |
+
+Not covered on this rig: the event with `compared` true, which needs the
+Current Outfit folder of a grid with the outfit service (unit and bot
+tests cover the folder read at the region entry, the event before 20 s,
+a restored object, one given up on, and one refused under RLV), and a
+new login after a lost session.
+
 ## Optional region, seat and start
 
 These configs leave out `region`/`position` or the seat. `listen.py` prints

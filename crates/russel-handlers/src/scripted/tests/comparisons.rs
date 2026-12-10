@@ -296,6 +296,9 @@ impl View for Counting {
     fn teleporting(&self) -> bool {
         self.sight.teleporting()
     }
+    fn attachments_restored(&self) -> Option<&events::AttachmentsRestored> {
+        self.sight.attachments_restored()
+    }
     fn state(&self) -> Option<&events::AvatarState> {
         self.sight.state()
     }

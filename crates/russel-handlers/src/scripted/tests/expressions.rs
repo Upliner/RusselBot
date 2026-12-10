@@ -1008,6 +1008,9 @@ impl View for Asking {
     fn teleporting(&self) -> bool {
         self.sight.teleporting()
     }
+    fn attachments_restored(&self) -> Option<&events::AttachmentsRestored> {
+        self.sight.attachments_restored()
+    }
 }
 
 /// A rig with the list `boxes` of the type `Object`, which holds the

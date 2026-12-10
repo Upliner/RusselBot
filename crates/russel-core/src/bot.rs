@@ -140,6 +140,9 @@ pub struct Bot {
     /// `attachment:detached` since: what the avatar wears, from region to
     /// region, for as long as the session lasts.
     worn: BTreeSet<Uuid>,
+    /// The `attachments_restored` event of this session's login, once it
+    /// fired: a handler enabled after it is handed it.
+    outfit_event: Option<events::AttachmentsRestored>,
     /// The avatar's state as the handlers are shown it while the bot
     /// calls them: as it is at that moment, and none while the avatar is
     /// on its way out of its region.
@@ -583,6 +586,7 @@ impl Bot {
             logging_in: true,
             seated: false,
             worn: BTreeSet::new(),
+            outfit_event: None,
             sight: None,
             balance_asked: false,
             me: None,
@@ -854,16 +858,40 @@ impl Bot {
         self.logging_in = true;
         self.seated = false;
         self.worn.clear();
+        self.outfit_event = None;
         self.rlv.forget_waiting();
         // The objects of the next session are other objects.
         self.rlv.session_ended();
     }
 
-    /// Reads the Current Outfit folder when it is time to compare it with
-    /// what is attached (see `Commands::entered_region`).
+    /// Reads the Current Outfit folder and compares it with what is
+    /// attached when it is time for each (see `Commands::entered_region`),
+    /// and fires `attachments_restored` once the outfit is complete.
     fn restore_attachments(&mut self, now: Instant) {
-        let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
-        self.commands.restore_due(live.as_mut(), now);
+        on_simulator!(self, |commands, grid| commands.restore_due(grid, now));
+        self.fire_outfit(now);
+    }
+
+    /// Whether the outfit has come to be complete, after something that
+    /// can complete it, and the event if it has.
+    fn check_outfit(&mut self, now: Instant) {
+        on_simulator!(self, |commands, grid| commands.outfit_check(grid, now));
+        self.fire_outfit(now);
+    }
+
+    /// Fires `attachments_restored` when the commands found the outfit
+    /// complete, and keeps it for the handlers enabled after it.
+    fn fire_outfit(&mut self, now: Instant) {
+        let Some(complete) = self.commands.take_outfit_complete() else {
+            return;
+        };
+        let restored = events::AttachmentsRestored {
+            time: wall_clock(),
+            missing: complete.missing,
+            compared: complete.compared,
+        };
+        self.outfit_event = Some(restored.clone());
+        self.fire_own(events::Event::AttachmentsRestored(restored), now);
     }
 
     /// Decides the requests that waited too long for the grid to say who
@@ -3279,6 +3307,8 @@ impl Bot {
                 if self.worn.insert(item) {
                     self.fire_attachment(events::AttachmentKind::Attached, item, point, now);
                 }
+                // After the event of the object that completed the outfit.
+                self.check_outfit(now);
             }
             SessionEvent::Detached { item, point } => {
                 let mut live = live(&mut self.session, &self.lookups, &self.inventory, &self.rlv);
@@ -3289,7 +3319,11 @@ impl Bot {
                     self.fire_attachment(events::AttachmentKind::Detached, item, point, now);
                 }
             }
-            SessionEvent::AttachFailed(item) => self.commands.attach_failed(item),
+            SessionEvent::AttachFailed(item) => {
+                self.commands.attach_failed(item);
+                // A restore given up on can end it.
+                self.check_outfit(now);
+            }
             SessionEvent::DetachFailed(item) => self.commands.detach_failed(item),
             SessionEvent::Chat(message) => self.chat_heard(message, now),
             SessionEvent::InstantMessage(message) => self.im_received(message, now),
@@ -3711,6 +3745,8 @@ impl Bot {
             (Event::Net(NetEvent::Inventory { id, result, .. }), _) => {
                 on_simulator!(self, |commands, grid| commands.inventory_answer(id, result, grid, now));
                 self.take_arrivals(now);
+                // The Current Outfit folder's answer can complete it.
+                self.fire_outfit(now);
             }
             // Left over from a session that is already gone.
             (_, None) => {}
@@ -4235,6 +4271,10 @@ impl handler::View for Bot {
 
     fn teleporting(&self) -> bool {
         self.commands.teleporting()
+    }
+
+    fn attachments_restored(&self) -> Option<&events::AttachmentsRestored> {
+        self.outfit_event.as_ref()
     }
 }
 
@@ -10677,6 +10717,7 @@ mod tests {
                         SitChangeKind::Failed { reason } => format!("{name} {reason}"),
                     },
                     Fired::Attachment(change) => format!("{name} {} {}", change.item, change.point),
+                    Fired::AttachmentsRestored(restored) => format!("{name} {} {:?}", restored.compared, restored.missing),
                     Fired::Friend(change) => {
                         let names = change.avatar.name.as_deref().unwrap_or("-");
                         format!("{name} {} {names}", change.avatar.uuid)
@@ -11026,6 +11067,61 @@ mod tests {
             };
             assert!(text.starts_with("detached \"Radio\""), "{text}");
             assert_eq!(told(&got), [format!("attachment:detached {} 5", radio().id)]);
+        }
+
+        fn worn_object(item: Uuid, name: &str) -> inventory::Item {
+            inventory::Item {
+                id: item,
+                name: name.to_string(),
+                asset_type: inventory::ASSET_OBJECT,
+                inv_type: inventory::ASSET_OBJECT,
+                ..inventory::Item::default()
+            }
+        }
+
+        #[test]
+        fn the_outfit_is_restored_once_the_last_object_of_the_folder_shows() {
+            // Scenario "The simulator brings everything" of "When the
+            // outfit is complete".
+            let (mut bot, got) = recorded_by(full(), &["attachment:attached", "attachments_restored"]);
+            bot.grid_mut().outfit = true;
+            let entered = Instant::now();
+            hear_at(&mut bot, SessionEvent::RegionEntered("Target".to_string()), entered);
+            // The folder is read at once.
+            testing::attachments_due(&mut bot, entered);
+            let jobs = std::mem::take(&mut bot.grid_mut().jobs);
+            let [(job, _, inventory::What::OutfitObjects)] = &jobs[..] else {
+                panic!("expected the Current Outfit folder asked for, got {jobs:?}")
+            };
+            let listed = vec![worn_object(collar(), "Collar"), worn_object(hud(), "HUD")];
+            testing::inventory_answered(&mut bot, *job, Ok(inventory::Outcome::Items(listed)));
+            assert_eq!(told(&got), [] as [String; 0]);
+            assert_eq!(handler::View::attachments_restored(&bot), None);
+            for (item, point, after) in [(collar(), 39, 2), (hud(), 35, 4)] {
+                bot.grid_mut().attached.push((item, point));
+                hear_at(
+                    &mut bot,
+                    SessionEvent::Attached { item, point },
+                    entered + Duration::from_secs(after),
+                );
+            }
+            assert_eq!(
+                told(&got),
+                [
+                    format!("attachment:attached {} 39", collar()),
+                    format!("attachment:attached {} 35", hud()),
+                    "attachments_restored true []".to_string(),
+                ]
+            );
+            let kept = handler::View::attachments_restored(&bot).expect("kept for the handlers");
+            assert!(kept.compared && kept.missing.is_empty());
+            // Not again at the comparison, which asks for nothing.
+            testing::attachments_due(&mut bot, entered + commands::RESTORE_DELAY);
+            assert_eq!(told(&got), [] as [String; 0]);
+            assert_eq!(asked(&mut bot), []);
+            // Forgotten with the session.
+            lost(&mut bot, "kicked");
+            assert_eq!(handler::View::attachments_restored(&bot), None);
         }
 
         // -------------------------------------------------------- friends

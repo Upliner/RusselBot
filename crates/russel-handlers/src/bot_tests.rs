@@ -37,6 +37,7 @@ mod own_events;
 mod pace;
 mod pay;
 mod requests;
+mod restored;
 mod state;
 mod templates;
 mod timer;

@@ -782,17 +782,43 @@ const RESTORE_RETRY: Duration = Duration::from_secs(1);
 /// The most attaches remembered as given up on.
 const MAX_GAVE_UP: usize = 64;
 
-/// How far the restoring of attachments has got since the login.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Restore {
+/// How far the reading of the Current Outfit folder has got since the
+/// login.
+#[derive(Debug, Clone, PartialEq)]
+enum OutfitRead {
     /// No region has been entered yet.
     Idle,
-    /// Compare the Current Outfit folder with the avatar at this time.
+    /// Read the folder at this time, once the simulator is ready.
     Due(Instant),
     /// The folder is being read, by the job with this id.
     Reading(u64),
+    /// The objects the folder lists, in its order.
+    Listed(Vec<Item>),
+    /// The folder says nothing in this login: switched off, not kept on
+    /// this grid, or not read.
+    Unlisted,
+}
+
+/// How far the comparison of the folder with the avatar has got since
+/// the login.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Compare {
+    /// No region has been entered yet.
+    Idle,
+    /// Compare at this time, once the folder is known.
+    Due(Instant),
     /// Compared; nothing more until the next login.
-    Done,
+    Compared,
+}
+
+/// The avatar wears what it is going to wear after the login: what
+/// `attachments_restored` tells.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OutfitComplete {
+    /// The items the folder lists that are not on the avatar, in its order.
+    pub missing: Vec<Uuid>,
+    /// Whether the folder was compared with the avatar at all.
+    pub compared: bool,
 }
 
 /// Carries out commands. Lives as long as the bot, across sessions.
@@ -927,7 +953,12 @@ pub struct Commands {
     detaching: Vec<Detaching>,
     /// The config option `restore_attachments`.
     restore_on: bool,
-    restore: Restore,
+    outfit: OutfitRead,
+    compare: Compare,
+    /// The outfit was found complete in this login, and is not again.
+    outfit_told: bool,
+    /// That, for the bot to fire, until it takes it.
+    outfit_complete: Option<OutfitComplete>,
     /// Objects the simulator was asked to attach because the Current
     /// Outfit folder lists them, and has not shown yet. Nobody waits.
     restoring: Vec<Item>,
@@ -1060,7 +1091,10 @@ impl Commands {
             attaching: Vec::new(),
             detaching: Vec::new(),
             restore_on: true,
-            restore: Restore::Idle,
+            outfit: OutfitRead::Idle,
+            compare: Compare::Idle,
+            outfit_told: false,
+            outfit_complete: None,
             restoring: Vec::new(),
             gave_up: Vec::new(),
             money: pay::Money::default(),
@@ -2301,8 +2335,8 @@ impl Commands {
     }
 
     fn inventory_answered<G: Grid>(&mut self, id: u64, result: Result<Outcome, Failed>, grid: Option<&mut G>, now: Instant) {
-        if self.restore == Restore::Reading(id) {
-            self.restore_missing(result, grid, now);
+        if self.outfit == OutfitRead::Reading(id) {
+            self.outfit_listed(result, grid, now);
             return;
         }
         if let Some(what) = self.notes.remove(&id) {
@@ -2541,54 +2575,101 @@ impl Commands {
     /// The avatar has entered a region. Until the Current Outfit folder
     /// has been compared with the avatar once since the login, that is
     /// due `RESTORE_DELAY` from now: the new simulator has yet to show
-    /// what is attached, also when the folder is being read already.
+    /// what is attached. The folder itself is read at the first entry
+    /// after the login, so that the bot can tell when the simulator has
+    /// shown all it lists.
     pub fn entered_region(&mut self, now: Instant) {
-        if self.restore_on && self.restore != Restore::Done {
-            self.restore = Restore::Due(now + RESTORE_DELAY);
+        if self.compare != Compare::Compared {
+            self.compare = Compare::Due(now + RESTORE_DELAY);
+        }
+        if self.outfit == OutfitRead::Idle {
+            self.outfit = match self.restore_on {
+                true => OutfitRead::Due(now),
+                false => OutfitRead::Unlisted,
+            };
         }
     }
 
-    /// Asks for the Current Outfit folder when the time has come. For the
-    /// main loop, beside `tick`.
-    pub fn restore_due<G: Grid>(&mut self, grid: Option<&mut G>, now: Instant) {
-        let Restore::Due(at) = self.restore else {
-            return;
-        };
-        if now < at {
-            return;
+    /// Reads the Current Outfit folder, and compares it with the avatar,
+    /// when the time has come for each. For the main loop, beside `tick`.
+    pub fn restore_due<G: Grid>(&mut self, mut grid: Option<&mut G>, now: Instant) {
+        if let OutfitRead::Due(at) = self.outfit {
+            if now >= at {
+                self.read_outfit(grid.as_deref_mut(), now);
+            }
         }
+        if let Compare::Due(at) = self.compare {
+            if now >= at {
+                self.compare_outfit(grid.as_deref_mut(), now);
+            }
+        }
+        self.outfit_check(grid, now);
+    }
+
+    /// Asks for the Current Outfit folder's objects.
+    fn read_outfit<G: Grid>(&mut self, grid: Option<&mut G>, now: Instant) {
         let Some(grid) = grid.filter(|grid| grid.ready()) else {
-            // Between regions: the next region entry sets the time anew.
-            self.restore = Restore::Due(now + RESTORE_RETRY);
+            // Between regions, or the simulator has not said yet what it
+            // offers.
+            self.outfit = OutfitRead::Due(now + RESTORE_RETRY);
             return;
         };
-        self.restore = Restore::Done;
         if !grid.outfit_service() {
             // The folder is not kept here, so it says nothing.
+            self.outfit = OutfitRead::Unlisted;
             return;
         }
         self.job_ids += 1;
         match grid.inventory(self.job_ids, now + inventory::LIMIT, What::OutfitObjects) {
-            Ok(()) => self.restore = Restore::Reading(self.job_ids),
-            Err(reason) => self.tell(format!("attachments not restored: {reason}")),
+            Ok(()) => self.outfit = OutfitRead::Reading(self.job_ids),
+            Err(reason) => {
+                self.outfit = OutfitRead::Unlisted;
+                self.tell(format!("attachments not restored: {reason}"));
+            }
         }
     }
 
-    /// The Current Outfit folder's objects are known: asks the simulator
-    /// for those that are not on the avatar.
-    fn restore_missing<G: Grid>(&mut self, result: Result<Outcome, Failed>, grid: Option<&mut G>, now: Instant) {
-        self.restore = Restore::Done;
-        let listed = match result {
-            Ok(Outcome::Items(listed)) => listed,
-            Ok(_) => return,
-            Err(Failed::Reason(reason)) => return self.tell(format!("attachments not restored: {reason}")),
-            Err(Failed::TimedOut) => return self.tell("attachments not restored: the grid did not answer in time".to_string()),
+    /// The Current Outfit folder's objects are known, or the folder
+    /// could not be read. The comparison is made now where it is due.
+    fn outfit_listed<G: Grid>(&mut self, result: Result<Outcome, Failed>, mut grid: Option<&mut G>, now: Instant) {
+        self.outfit = match result {
+            Ok(Outcome::Items(listed)) => OutfitRead::Listed(listed),
+            Ok(_) => OutfitRead::Unlisted,
+            Err(Failed::Reason(reason)) => {
+                self.tell(format!("attachments not restored: {reason}"));
+                OutfitRead::Unlisted
+            }
+            Err(Failed::TimedOut) => {
+                self.tell("attachments not restored: the grid did not answer in time".to_string());
+                OutfitRead::Unlisted
+            }
+        };
+        if let Compare::Due(at) = self.compare {
+            if now >= at {
+                self.compare_outfit(grid.as_deref_mut(), now);
+            }
+        }
+        self.outfit_check(grid, now);
+    }
+
+    /// Compares the folder with the avatar, once it is known: asks the
+    /// simulator for the objects it lists that are not on the avatar.
+    fn compare_outfit<G: Grid>(&mut self, grid: Option<&mut G>, now: Instant) {
+        let listed = match &self.outfit {
+            OutfitRead::Listed(listed) => listed.clone(),
+            OutfitRead::Unlisted => {
+                self.compare = Compare::Compared;
+                return;
+            }
+            // Compared when the folder's answer comes.
+            OutfitRead::Idle | OutfitRead::Due(_) | OutfitRead::Reading(_) => return,
         };
         let Some(grid) = grid.filter(|grid| grid.ready()) else {
-            // Left the region meanwhile: what is attached is not known.
-            self.restore = Restore::Due(now + RESTORE_RETRY);
+            // Between regions: what is attached is not known.
+            self.compare = Compare::Due(now + RESTORE_RETRY);
             return;
         };
+        self.compare = Compare::Compared;
         let attached = grid.attached();
         let missing: Vec<Item> = listed
             .iter()
@@ -2624,10 +2705,66 @@ impl Commands {
         }
     }
 
+    /// Whether the avatar now wears what it is going to wear after the
+    /// login: every object the folder lists is shown, or the restore of
+    /// the missing ones has ended, or, without the folder, the time to
+    /// compare has come. Once per login; the bot takes it with
+    /// `take_outfit_complete`.
+    pub fn outfit_check<G: Grid>(&mut self, grid: Option<&mut G>, _now: Instant) {
+        if self.outfit_told {
+            return;
+        }
+        let complete = match &self.outfit {
+            OutfitRead::Listed(listed) => {
+                let Some(grid) = grid.filter(|grid| grid.ready()) else {
+                    return;
+                };
+                let attached = grid.attached();
+                // An object a command attaches is not shown until it is.
+                let shown = |item: &Item| {
+                    attached.iter().any(|(on, _)| *on == item.id) && !self.attaching.iter().any(|attach| attach.item.id == item.id)
+                };
+                let missing: Vec<Uuid> = listed.iter().filter(|item| !shown(item)).map(|item| item.id).collect();
+                let waited = |item: &Item| {
+                    self.restoring.iter().any(|restoring| restoring.id == item.id)
+                        || self.attaching.iter().any(|attach| attach.item.id == item.id)
+                };
+                let ended = self.compare == Compare::Compared && !listed.iter().any(waited);
+                match missing.is_empty() || ended {
+                    true => OutfitComplete { missing, compared: true },
+                    false => return,
+                }
+            }
+            OutfitRead::Unlisted if self.compare == Compare::Compared => OutfitComplete {
+                missing: Vec::new(),
+                compared: false,
+            },
+            _ => return,
+        };
+        match (complete.compared, complete.missing.len()) {
+            (false, _) => crate::debug!("attachments: the time to compare has come, without the Current Outfit folder"),
+            (true, 0) => crate::info!("attachments: everything the Current Outfit folder lists is on the avatar"),
+            (true, count) => crate::info!("attachments: {count} objects the Current Outfit folder lists are not on the avatar"),
+        }
+        self.outfit_told = true;
+        self.outfit_complete = Some(complete);
+    }
+
+    /// The outfit found complete since the last call, for the bot to fire
+    /// `attachments_restored`.
+    pub fn take_outfit_complete(&mut self) -> Option<OutfitComplete> {
+        self.outfit_complete.take()
+    }
+
     /// The avatar is on another simulator: what was asked of the old
     /// one's inventory service will not be used.
     pub fn simulator_changed(&mut self) {
         self.fail_jobs("the avatar changed simulator while the inventory was being read");
+        // The answer of the old one is dropped: the folder is read again
+        // at the next region entry.
+        if let OutfitRead::Reading(_) = self.outfit {
+            self.outfit = OutfitRead::Idle;
+        }
         // The objects a scan waited for stayed behind too.
         self.fail_scans("the avatar left the region");
         // The scripts that asked for permissions stayed behind.
@@ -2999,8 +3136,12 @@ impl Commands {
             let _ = detach.end.send(Gone::Lost);
         }
         self.drive(None, None);
-        // The next login compares anew, and owes this one's attaches nothing.
-        self.restore = Restore::Idle;
+        // The next login reads and compares anew, owes this one's attaches
+        // nothing, and finds its own outfit complete.
+        self.outfit = OutfitRead::Idle;
+        self.compare = Compare::Idle;
+        self.outfit_told = false;
+        self.outfit_complete = None;
         self.restoring.clear();
         self.gave_up.clear();
         // Nothing that waited can be answered through another session.
@@ -3017,10 +3158,16 @@ impl Commands {
         let jobs = self.jobs.values().map(|wait| wait.deadline + JOB_GRACE);
         let undecided = self.undecided.iter().map(|waiting| waiting.deadline);
         let attaches = self.attach_waits.iter().map(|wait| wait.deadline);
-        let restore = match self.restore {
-            Restore::Due(at) => Some(at),
+        let read = match self.outfit {
+            OutfitRead::Due(at) => Some(at),
             _ => None,
         };
+        let compare = match self.compare {
+            // A folder that is not known yet is compared when it is.
+            Compare::Due(at) if matches!(self.outfit, OutfitRead::Listed(_) | OutfitRead::Unlisted) => Some(at),
+            _ => None,
+        };
+        let restore = read.into_iter().chain(compare).min();
         let scans = self.scan_poll;
         let money = self.money_deadline();
         let groups = self.groups_deadline();
@@ -8136,15 +8283,24 @@ mod tests {
 
     impl Rig {
         /// A login on a grid that keeps the Current Outfit folder: the
-        /// region is entered and the time to compare has come. Returns
-        /// the id of the job that reads the folder.
+        /// region is entered, which has the folder read, and the time to
+        /// compare has come while the folder is read. Returns the id of
+        /// the job that reads it: its answer is compared at once.
         fn compare(&mut self) -> u64 {
+            let id = self.read();
+            self.now += RESTORE_DELAY;
+            self.due();
+            assert_eq!(self.calls(), [], "compared before the folder came");
+            assert_eq!(self.commands.next_deadline(), None);
+            id
+        }
+
+        /// A login on a grid that keeps the Current Outfit folder: the
+        /// region is entered and the folder is asked for at once. Returns
+        /// the id of the job that reads it.
+        fn read(&mut self) -> u64 {
             self.grid.outfit = true;
             self.commands.entered_region(self.now);
-            self.due();
-            assert_eq!(self.grid.jobs.len(), 0, "asked before the simulator had its time");
-            assert_eq!(self.commands.next_deadline(), Some(self.now + RESTORE_DELAY));
-            self.now += RESTORE_DELAY;
             self.due();
             let (id, what) = self.job();
             assert_eq!(what, What::OutfitObjects);
@@ -8221,13 +8377,19 @@ mod tests {
         rig.grid.outfit = true;
         rig.commands.set_restore(false);
         rig.commands.entered_region(rig.now);
-        assert_eq!(rig.commands.next_deadline(), None);
+        rig.due();
+        assert_eq!(rig.grid.jobs.len(), 0);
+        // The time to compare is still waited for: it tells that the
+        // outfit is complete.
+        assert_eq!(rig.commands.next_deadline(), Some(rig.now + RESTORE_DELAY));
         rig.now += RESTORE_DELAY;
         rig.due();
         assert_eq!(rig.grid.jobs.len(), 0);
+        assert_eq!(rig.commands.next_deadline(), None);
         // A grid that does not keep the folder, as OpenSimulator.
         let mut rig = Rig::new();
         rig.commands.entered_region(rig.now);
+        rig.due();
         rig.now += RESTORE_DELAY;
         rig.due();
         assert_eq!(rig.grid.jobs.len(), 0);
@@ -8294,51 +8456,76 @@ mod tests {
 
     #[test]
     fn the_comparison_waits_for_a_region_that_has_shown_its_attachments() {
-        // Between regions when the time comes.
+        // Between regions when the folder is to be read: read once the
+        // avatar is in the next one.
         let mut rig = Rig::new();
         rig.grid.outfit = true;
-        rig.commands.entered_region(rig.now);
-        rig.now += RESTORE_DELAY;
         rig.grid.offline = true;
+        rig.commands.entered_region(rig.now);
         rig.due();
         assert_eq!(rig.grid.jobs.len(), 0);
         assert_eq!(rig.commands.next_deadline(), Some(rig.now + RESTORE_RETRY));
-        // The new region gets its twenty seconds too: its simulator has
-        // not shown anything yet.
         rig.grid.offline = false;
         rig.commands.entered_region(rig.now);
+        let entered = rig.now;
         rig.now += RESTORE_RETRY;
         rig.due();
-        assert_eq!(rig.grid.jobs.len(), 0);
-        rig.now += RESTORE_DELAY;
-        rig.due();
         let (id, _) = rig.job();
-        // The same when the region changes while the folder is read: the
-        // answer is not compared with an avatar nobody has described.
+        rig.listed(id, &[radio()]);
+        // The new region gets its twenty seconds: its simulator has not
+        // shown anything yet.
+        assert_eq!(rig.calls(), []);
+        assert_eq!(rig.commands.next_deadline(), Some(entered + RESTORE_DELAY));
+        rig.now = entered + RESTORE_DELAY;
+        rig.due();
+        assert_eq!(rig.calls(), [Call::Attach(radio(), 0)]);
+
+        // Teleported before the comparison: the folder read at the login
+        // is not read again, and is compared twenty seconds after the
+        // new region was entered.
+        let mut rig = Rig::new();
+        let id = rig.read();
+        rig.listed(id, &[radio()]);
+        rig.now += Duration::from_secs(10);
         rig.commands.simulator_changed();
         rig.commands.entered_region(rig.now);
-        rig.listed(id, &[radio()]);
-        assert_eq!(rig.calls(), []);
-        rig.now += RESTORE_DELAY;
+        let entered = rig.now;
+        rig.now += Duration::from_secs(10);
         rig.due();
-        let (id, _) = rig.job();
-        // And when the avatar leaves just as the answer comes.
-        rig.grid.offline = true;
-        rig.listed(id, &[radio()]);
         assert_eq!(rig.calls(), []);
+        rig.now = entered + RESTORE_DELAY;
+        rig.due();
+        assert_eq!(rig.grid.jobs.len(), 0);
+        assert_eq!(rig.calls(), [Call::Attach(radio(), 0)]);
+
+        // The region changes while the folder is read: the old
+        // simulator's answer is dropped, and it is read again in the new.
+        let mut rig = Rig::new();
+        rig.read();
+        rig.commands.simulator_changed();
+        assert_eq!(rig.commands.next_deadline(), None);
+        rig.commands.entered_region(rig.now);
+        rig.due();
+        let (id, what) = rig.job();
+        assert_eq!(what, What::OutfitObjects);
+        // And when the avatar leaves just as the time to compare comes.
+        rig.listed(id, &[radio()]);
+        rig.now += RESTORE_DELAY;
+        rig.grid.offline = true;
+        rig.due();
+        assert_eq!(rig.calls(), []);
+        assert_eq!(rig.commands.next_deadline(), Some(rig.now + RESTORE_RETRY));
         rig.grid.offline = false;
         rig.commands.entered_region(rig.now);
         rig.now += RESTORE_DELAY;
         rig.due();
-        let (id, _) = rig.job();
-        rig.listed(id, &[radio()]);
         assert_eq!(rig.calls(), [Call::Attach(radio(), 0)]);
+
         // A simulator that has not said yet what it offers is waited for.
         let mut rig = Rig::new();
         rig.grid.outfit = true;
         rig.grid.settling = true;
         rig.commands.entered_region(rig.now);
-        rig.now += RESTORE_DELAY;
         rig.due();
         assert_eq!(rig.grid.jobs.len(), 0);
         rig.grid.settling = false;
@@ -8400,6 +8587,150 @@ mod tests {
         rig.due();
         let told = rig.told();
         assert!(told.len() == 1 && told[0].starts_with("attachments not restored: "), "{told:?}");
+        assert_eq!(rig.commands.next_deadline(), None);
+    }
+
+    impl Rig {
+        /// What `attachments_restored` is to tell, since the last look,
+        /// after the main loop's turn of the restore.
+        fn outfit(&mut self) -> Option<OutfitComplete> {
+            self.due();
+            self.commands.take_outfit_complete()
+        }
+    }
+
+    fn complete(missing: &[&Item], compared: bool) -> Option<OutfitComplete> {
+        let missing = missing.iter().map(|item| item.id).collect();
+        Some(OutfitComplete { missing, compared })
+    }
+
+    #[test]
+    fn the_outfit_is_complete_as_soon_as_the_simulator_shows_what_the_folder_lists() {
+        // Scenarios "The folder is read at the login" of `avatar-outfit`,
+        // and "The simulator brings everything" and "Nothing listed" of
+        // `bot-events`.
+        let mut rig = Rig::new();
+        let id = rig.read();
+        rig.listed(id, &[radio(), hat()]);
+        assert_eq!(rig.outfit(), None);
+        rig.now += Duration::from_secs(2);
+        assert!(!rig.sim_attached(&hat(), 2));
+        assert_eq!(rig.outfit(), None);
+        rig.now += Duration::from_secs(2);
+        assert!(!rig.sim_attached(&radio(), 5));
+        assert_eq!(rig.outfit(), complete(&[], true));
+        // Once: not again at the comparison, which asks for nothing.
+        rig.now += RESTORE_DELAY;
+        assert_eq!(rig.outfit(), None);
+        assert_eq!(rig.calls(), []);
+        // Shown before the folder came: complete with its answer.
+        let mut rig = Rig::new();
+        rig.grid.attached = vec![(hat().id, 2)];
+        let id = rig.read();
+        rig.listed(id, &[hat()]);
+        assert_eq!(rig.commands.take_outfit_complete(), complete(&[], true));
+        // A folder that lists no object.
+        let mut rig = Rig::new();
+        let id = rig.read();
+        rig.listed(id, &[]);
+        assert_eq!(rig.commands.take_outfit_complete(), complete(&[], true));
+        // An object a command attaches counts once it is shown.
+        let mut rig = Rig::new();
+        let id = rig.read();
+        let request = rig.attach("Objects/Radio", None);
+        let _answer = rig.with_item(request, &radio());
+        rig.grid.attached.push((radio().id, 5));
+        rig.listed(id, &[radio()]);
+        assert_eq!(rig.outfit(), None);
+        rig.grid.attached.clear();
+        assert!(rig.sim_attached(&radio(), 5));
+        assert_eq!(rig.outfit(), complete(&[], true));
+    }
+
+    #[test]
+    fn the_outfit_is_complete_when_the_restore_has_ended() {
+        // Scenario "A dropped object is restored".
+        let mut rig = Rig::new();
+        rig.grid.attached = vec![(hat().id, 2)];
+        let id = rig.compare();
+        rig.listed(id, &[radio(), hat()]);
+        assert_eq!(rig.calls(), [Call::Attach(radio(), 0)]);
+        assert_eq!(rig.outfit(), None);
+        assert!(rig.sim_attached(&radio(), 5));
+        assert_eq!(rig.outfit(), complete(&[], true));
+        // Scenario "A restore that does not come": named, in the order
+        // of the folder.
+        let mut rig = Rig::new();
+        let id = rig.compare();
+        rig.listed(id, &[watch(), radio(), hat()]);
+        assert_eq!(rig.calls().len(), 3);
+        assert!(rig.sim_attached(&radio(), 5));
+        rig.commands.attach_failed(hat().id);
+        assert_eq!(rig.outfit(), None);
+        rig.commands.attach_failed(watch().id);
+        assert_eq!(rig.outfit(), complete(&[&watch(), &hat()], true));
+        // Scenario "A late arrival": an attachment like any other.
+        rig.sim_attached(&hat(), 2);
+        assert_eq!(rig.outfit(), None);
+    }
+
+    #[test]
+    fn without_the_folder_the_outfit_is_complete_when_the_time_to_compare_comes() {
+        // Scenarios "Without the outfit service" and "Switched off".
+        for (outfit, on) in [(false, true), (true, false)] {
+            let mut rig = Rig::new();
+            rig.grid.outfit = outfit;
+            rig.commands.set_restore(on);
+            rig.commands.entered_region(rig.now);
+            assert_eq!(rig.outfit(), None);
+            rig.now += RESTORE_DELAY - Duration::from_millis(1);
+            assert_eq!(rig.outfit(), None);
+            rig.now += Duration::from_millis(1);
+            assert_eq!(rig.outfit(), complete(&[], false));
+            assert_eq!(rig.grid.jobs.len(), 0);
+        }
+        // A change of region starts the twenty seconds anew.
+        let mut rig = Rig::new();
+        rig.commands.entered_region(rig.now);
+        rig.now += Duration::from_secs(10);
+        rig.commands.entered_region(rig.now);
+        rig.now += Duration::from_secs(10);
+        assert_eq!(rig.outfit(), None);
+        rig.now += Duration::from_secs(10);
+        assert_eq!(rig.outfit(), complete(&[], false));
+        // A folder that cannot be read says nothing either.
+        let mut rig = Rig::new();
+        let id = rig.read();
+        rig.answer(id, Err(Failed::TimedOut));
+        rig.told();
+        assert_eq!(rig.outfit(), None);
+        rig.now += RESTORE_DELAY;
+        assert_eq!(rig.outfit(), complete(&[], false));
+    }
+
+    #[test]
+    fn the_outfit_is_told_once_per_login() {
+        // Scenarios "A teleport after it fired" and "Each login has its
+        // own".
+        let mut rig = Rig::new();
+        let id = rig.read();
+        rig.listed(id, &[]);
+        assert_eq!(rig.commands.take_outfit_complete(), complete(&[], true));
+        rig.commands.simulator_changed();
+        rig.commands.entered_region(rig.now);
+        rig.now += RESTORE_DELAY;
+        assert_eq!(rig.outfit(), None);
+        rig.commands.session_lost();
+        let id = rig.read();
+        rig.listed(id, &[]);
+        assert_eq!(rig.commands.take_outfit_complete(), complete(&[], true));
+        // A session lost before the outfit was complete tells nothing of
+        // that login.
+        rig.commands.session_lost();
+        let id = rig.read();
+        rig.listed(id, &[radio()]);
+        rig.commands.session_lost();
+        assert_eq!(rig.outfit(), None);
         assert_eq!(rig.commands.next_deadline(), None);
     }
 
@@ -9266,7 +9597,18 @@ mod tests {
         assert!(
             left_out[0].contains("\"Badge\"") && left_out[0].contains("addattach:chest, held by the operator"),
             "{told:?}"
-        );
+        ); // Scenario "A restore that is refused": missing once the other
+           // one has come.
+        assert_eq!(rig.outfit(), None);
+        assert!(rig.sim_attached(&watch(), 5));
+        assert_eq!(rig.outfit(), complete(&[&chest_badge], true));
+        // And at the comparison where nothing else was asked for.
+        let mut rig = Rig::new();
+        rig.hold_as(Who::Operator, "", "addattach:chest");
+        let id = rig.compare();
+        rig.listed(id, std::slice::from_ref(&chest_badge));
+        assert_eq!(rig.calls(), []);
+        assert_eq!(rig.commands.take_outfit_complete(), complete(&[&chest_badge], true));
     }
 
     // ------------------------------------- offers and requests under RLV

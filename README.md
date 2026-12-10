@@ -1561,8 +1561,15 @@ item that is not worn is refused once the 10 seconds are up; any other
 UUID the bot does not know is refused as before, as soon as the inventory
 has said it is no object of it. An attachment the simulator dropped comes
 back later than that, 20 seconds after the login (see
-[Attachments](#attachments)): a script that relies on it needs a `sleep`
-before the touch.
+[Attachments](#attachments)). Rather than a `sleep` before the touch, a
+handler for `attachments_restored` made in the startup script's head
+touches it once the outfit is complete:
+
+```
+handler hud event attachments_restored
+handler hud action touch <item uuid> --prim Play
+handler hud enable
+```
 
 A click says where it lands, as a viewer's does: which face of the prim,
 and the point on that face. Scripts can ask for both
@@ -2157,10 +2164,11 @@ take a moment.
 On Second Life an attachment that was there at one login can be missing at
 the next: seen each time after another object had been attached to the same
 point and detached again (see [Status](#status)). A viewer makes up for
-that at every login, and so does the bot. Once after each login, when the
-avatar has been in a region for 20 seconds, it reads the Current Outfit
-folder and asks the simulator to attach every object the folder lists that
-is not on the avatar, to the point it was last on. It takes nothing off,
+that at every login, and so does the bot. It reads the Current Outfit
+folder as soon as the avatar is in a region after a login, and once the
+avatar has been in a region for 20 seconds, it asks the simulator to attach
+every object the folder lists that is not on the avatar, to the point it
+was last on. It takes nothing off,
 whether the folder lists it or not, and it does this once: not again after
 a teleport, and not a second time for an object the simulator does not
 bring within 30 seconds. The log says what it asked for and what came of
@@ -2183,6 +2191,26 @@ whether the option is on or off.
 
 Until that moment, and until a restored object has arrived, the bot treats
 an attachment the simulator does not show as not attached.
+
+The event `attachments_restored` says when the outfit is complete, once
+per login, so a script need not guess how long that takes. It fires as
+soon as the simulator shows every object the folder lists, which is often
+well before the 20 seconds, or else once the restore has ended: each
+object it asked for has come, or been given up on after 30 seconds, or was
+refused under RLV. `missing` lists the objects of the folder that are not
+on the avatar then, in the folder's order, and `compared` is `true`.
+Without the folder (no outfit service, as on the local OpenSimulator, the
+folder could not be read, or `restore_attachments = false`) the bot cannot
+tell, and it fires 20 seconds after the region entry with `missing` empty
+and `compared` `false`. A teleport or a crossing fires it no more; the next
+login does. An object that comes after it fired is an
+`attachment:attached` like any other.
+
+A handler enabled after it fired, such as with `rslbot ctl handler NAME
+enable` later in the session, is handed the event of this login once at
+its enabling, through its filter as any event; enabled again, it is handed
+it again. One enabled before it fired, in the startup script's head for
+instance, is handed it when it fires.
 
 None of these commands moves the avatar or changes whether the bot is
 holding its place.
@@ -3378,6 +3406,7 @@ rslbot ctl handler greet show
 | `teleport:arrived`, `teleport:failed` | A teleport inside the region finished; a teleport failed |
 | `sit:seated`, `sit:stood`, `sit:failed` | The simulator confirmed a sit on an object; the avatar, seated before, stood up; a sit the bot asked for failed |
 | `attachment:attached`, `attachment:detached` | An item came on the avatar; an item went from it |
+| `attachments_restored` | The outfit is complete after a login, with `missing` and `compared`; once per login, and to a handler enabled after it at its enabling. See [Attachments](#attachments) |
 | `friend:begun`, `friend:ended`, `friend:online`, `friend:offline` | An avatar accepted the avatar's offer of friendship; a friend ended the friendship; a friend came online; a friend went offline |
 | `avatar:arrived`, `avatar:left` | Another avatar came into the region the avatar is in; another avatar left it. See [Avatars that come and go](#avatars-that-come-and-go) |
 | `alert` | The simulator sent a text for the avatar's user to read, such as that the region restarts |

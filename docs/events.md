@@ -171,9 +171,10 @@ Built:
   `region:left`; `teleport:arrived`, and `teleport:failed`, with
   `reason`; `sit:seated`, with `object` and `requested`, `sit:stood`, and
   `sit:failed`, with `reason`; `attachment:attached` and
-  `attachment:detached`, with `item` and `point`; `friend:begun`,
-  `friend:ended`, `friend:online` and `friend:offline`, with `avatar`;
-  and `alert`, with `text`. The families `session`, `region`,
+  `attachment:detached`, with `item` and `point`; `attachments_restored`,
+  with `missing` and `compared`; `friend:begun`, `friend:ended`,
+  `friend:online` and `friend:offline`, with `avatar`; and `alert`, with
+  `text`. The families `session`, `region`,
   `teleport`, `sit`, `attachment` and `friend` stand for them, and a
   handler made for one reads a field that only some of its events carry
   as an optional one. None carries `by`.
@@ -866,6 +867,7 @@ the events were built, in the same order. None is handed to a module.
 | `sit:failed` | A sit the bot asked for failed | `reason: string` | built (`SitFailed`), for every handler |
 | `attachment:attached` | An item of the inventory shows on the avatar that the bot did not know to be on it | `item: uuid`, `point: int` | built (`Attached`), for every handler |
 | `attachment:detached` | An item the bot knew to be on the avatar is gone from it | `item: uuid`, `point: int` | built (`Detached`), for every handler |
+| `attachments_restored` | The outfit is complete after a login: the simulator shows all the Current Outfit folder lists, or the restore has ended; without the folder, 20 s after the region entry | `missing: list<uuid>`, `compared: bool` | built (`Commands::outfit_check`), once per login, for every handler, and to a handler enabled after it at its enabling |
 | `friend:begun` | An avatar accepted the avatar's offer of friendship | `avatar: Avatar` | built (`FriendshipBegun`), for every handler |
 | `friend:ended` | A friend ended the friendship | `avatar: Avatar` | built (`FriendshipEnded`), for every handler |
 | `friend:online` | A notice of the simulator made a friend count as online | `avatar: Avatar` | built (`FriendOnline`, from `Friends::online`), for every handler |
@@ -927,6 +929,20 @@ Decided, and built:
   is not connected; its `im` is refused with a line in the operator log.
   Nor can one for `region:left`, which fires while the avatar is between
   two regions (seen on the rig: `say` refused as not connected).
+- **The outfit is complete once per login.** The bot reads the Current
+  Outfit folder at the first region entry after a login and checks after
+  each attachment, each restore given up on and each loop pass whether
+  every object it lists shows on the avatar; `attachments_restored` fires
+  then, or once the restore 20 s after the entry has ended (each object
+  asked for came, was given up on after 30 s, or was refused under RLV),
+  with what is still not shown in `missing`. Without the folder it fires
+  20 s after the entry with `compared: false`: a viewer's own guess is no
+  better. It is no member of `attachment`, so a handler for that family
+  written before it is not handed it, and an action's `attach` does not
+  hold it back. A handler enabled after it fired in this login is handed
+  the bot's copy at the handlers' next step, once per enabling, through
+  its filter, pause and rate limit; the copy is forgotten with the
+  session.
 - **Whatever caused them.** The simulator, another avatar, the operator,
   a forced RLV command, a handler's command or a step the bot takes by
   itself: each of these events says what the simulator confirmed, and

@@ -362,6 +362,7 @@ mod outcomes;
 mod pace;
 mod pay;
 mod requests;
+mod restored;
 mod session;
 mod state;
 mod templates;

@@ -1014,6 +1014,13 @@ const ATTACHMENT: [Field; 4] = [
     has("point", Type::Int),
 ];
 
+const ATTACHMENTS_RESTORED: [Field; 4] = [
+    has("type", Type::String),
+    has("time", Type::Time),
+    has("missing", Type::List(&Type::Uuid)),
+    has("compared", Type::Bool),
+];
+
 /// Every `friend` event has the friend.
 const FRIEND: [Field; 3] = [has("type", Type::String), has("time", Type::Time), has("avatar", Type::Avatar)];
 
@@ -1037,7 +1044,7 @@ const TIMER: [Field; 2] = [has("type", Type::String), has("time", Type::Time)];
 
 /// Every name a handler can be made for with the `handler` command: the
 /// events, and the families that stand for the events below them.
-static EVENTS: [EventDef; 72] = [
+static EVENTS: [EventDef; 73] = [
     plain("im", &IM),
     plain("im:avatar", &IM_AVATAR),
     plain("im:object", &IM_OBJECT),
@@ -1100,6 +1107,7 @@ static EVENTS: [EventDef; 72] = [
     plain("attachment", &ATTACHMENT),
     plain("attachment:attached", &ATTACHMENT),
     plain("attachment:detached", &ATTACHMENT),
+    plain("attachments_restored", &ATTACHMENTS_RESTORED),
     plain("friend", &FRIEND),
     plain("friend:begun", &FRIEND),
     plain("friend:ended", &FRIEND),
@@ -3150,6 +3158,18 @@ pub struct AttachmentChange {
     pub point: u8,
 }
 
+/// The avatar wears what it is going to wear after a login:
+/// `attachments_restored`. No member of the `attachment` family.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AttachmentsRestored {
+    pub time: u64,
+    /// The items the Current Outfit folder lists that were not on the
+    /// avatar when it fired, in the order of the folder.
+    pub missing: Vec<Uuid>,
+    /// Whether the folder was compared with the avatar at all.
+    pub compared: bool,
+}
+
 /// What happened to a friendship, or to a friend's status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FriendKind {
@@ -3586,6 +3606,7 @@ pub enum Event {
     Region(RegionChange),
     Sit(SitChange),
     Attachment(AttachmentChange),
+    AttachmentsRestored(AttachmentsRestored),
     Friend(FriendChange),
     Nearby(NearbyChange),
     Alert(Alert),
@@ -3674,6 +3695,7 @@ impl Event {
                 AttachmentKind::Attached => "attachment:attached",
                 AttachmentKind::Detached => "attachment:detached",
             },
+            Event::AttachmentsRestored(_) => "attachments_restored",
             Event::Friend(change) => match change.kind {
                 FriendKind::Begun => "friend:begun",
                 FriendKind::Ended => "friend:ended",
@@ -3711,6 +3733,7 @@ impl Event {
             Event::Region(change) => change.time,
             Event::Sit(change) => change.time,
             Event::Attachment(change) => change.time,
+            Event::AttachmentsRestored(restored) => restored.time,
             Event::Friend(change) => change.time,
             Event::Nearby(change) => change.time,
             Event::Alert(alert) => alert.time,
@@ -3806,6 +3829,10 @@ impl Event {
                 SitChangeKind::Failed { reason } => vec![("reason", Value::Text(reason.clone()))],
             },
             Event::Attachment(change) => vec![("item", Value::Uuid(change.item)), ("point", Value::Int(i64::from(change.point)))],
+            Event::AttachmentsRestored(restored) => vec![
+                ("missing", Value::List(restored.missing.iter().copied().map(Value::Uuid).collect())),
+                ("compared", Value::Bool(restored.compared)),
+            ],
             Event::Friend(change) => vec![("avatar", change.avatar.value())],
             Event::Nearby(change) => vec![("avatar", change.avatar.value())],
             Event::Alert(alert) => vec![("text", Value::Text(alert.text.clone()))],
@@ -5395,7 +5422,7 @@ mod tests {
     fn the_state_event_is_in_the_table() {
         let def = super::event("state").expect("the state event");
         assert_eq!(def.ty, Type::Event);
-        assert_eq!(EVENTS.len(), 72);
+        assert_eq!(EVENTS.len(), 73);
         assert!(event_names().contains("`state`"));
         // A name of its own and no family: `state:position` names nothing.
         for name in ["state:position", "state:", "states"] {
@@ -5602,7 +5629,7 @@ mod tests {
             assert_eq!(super::event(name).map(|event| event.ty), Some(Type::Event), "{name}");
             assert!(listed.contains(&format!("`{name}`")), "{name}: {listed}");
         }
-        assert_eq!(EVENTS.len(), 72);
+        assert_eq!(EVENTS.len(), 73);
         // Scenarios "State is not for the handler command" and "Movements
         // are not for the handler command": neither names an event.
         for name in ["state:position", "moved:walk", "moved:", "move", "placements"] {
@@ -5792,6 +5819,31 @@ mod tests {
         assert_eq!(at(&placed, "type"), text("placed"));
         assert_eq!(at(&placed, "time"), Value::Time(1_700_000_000));
         assert_eq!(at(&placed, "sender"), Value::Absent);
+    }
+
+    #[test]
+    fn attachments_restored_carries_what_is_missing_and_whether_it_was_compared() {
+        // Requirement "Attachments restored event" of `bot-events`.
+        let (hat, hud) = (Uuid::from_u128(0x4a7), Uuid::from_u128(0x40d));
+        let restored = Event::AttachmentsRestored(AttachmentsRestored {
+            time: 1_700_000_000,
+            missing: vec![hat, hud],
+            compared: true,
+        });
+        assert_eq!(restored.name(), "attachments_restored");
+        assert_eq!(restored.time(), 1_700_000_000);
+        let def = super::event("attachments_restored").expect("an event of the table");
+        assert_eq!(def.resolve(&path("missing")), Ok(Type::List(&Type::Uuid)));
+        assert_eq!(def.resolve(&path("compared")), Ok(Type::Bool));
+        assert!(def.resolve(&path("by")).is_err());
+        assert_eq!(at(&restored, "type"), text("attachments_restored"));
+        assert_eq!(at(&restored, "missing"), Value::List(vec![Value::Uuid(hat), Value::Uuid(hud)]));
+        assert_eq!(at(&restored, "compared"), Value::Bool(true));
+        // A name of its own: no family covers it, and it covers nothing.
+        assert!(covers("attachments_restored", "attachments_restored"));
+        assert!(!covers("attachment", "attachments_restored"));
+        assert!(!covers("attachments_restored", "attachment:attached"));
+        assert!(super::event("attachments_restored:done").is_none());
     }
 
     // ------------------------------------------------------- requests
@@ -7932,7 +7984,7 @@ mod tests {
     // ---------------------------------------- the avatar's own events
 
     /// The events of `add-session-events`, families first.
-    const OWN_EVENTS: [&str; 22] = [
+    const OWN_EVENTS: [&str; 23] = [
         "teleport",
         "teleport:arrived",
         "teleport:failed",
@@ -7949,6 +8001,7 @@ mod tests {
         "attachment",
         "attachment:attached",
         "attachment:detached",
+        "attachments_restored",
         "friend",
         "friend:begun",
         "friend:ended",
@@ -7972,7 +8025,7 @@ mod tests {
             assert!(listed.contains(&format!("`{name}`")), "{name}: {listed}");
             assert_eq!(super::event(name).map(|event| event.ty), Some(Type::Event), "{name}");
         }
-        assert_eq!(EVENTS.len(), 72);
+        assert_eq!(EVENTS.len(), 73);
         // Scenarios "Not an event yet" and "State is not for the handler
         // command".
         for name in [
@@ -8198,7 +8251,7 @@ mod tests {
             assert_eq!(super::event(name).map(|event| event.ty), Some(Type::Event), "{name}");
             assert!(listed.contains(&format!("`{name}`")), "{name}: {listed}");
         }
-        assert_eq!(EVENTS.len(), 72);
+        assert_eq!(EVENTS.len(), 73);
         // Scenario "No other event of an avatar".
         for name in ["avatar:near", "avatar:", "avatars", "avatar:arrive", "nearby:arrived"] {
             assert!(super::event(name).is_none(), "{name}");
@@ -8283,7 +8336,7 @@ mod tests {
         let listed = event_names();
         assert_eq!(super::event("timer").map(|event| event.ty), Some(Type::Event));
         assert!(listed.contains("`timer`"), "{listed}");
-        assert_eq!(EVENTS.len(), 72);
+        assert_eq!(EVENTS.len(), 73);
         assert_eq!(EVENTS.last().map(|event| event.name), Some("timer"));
         // Scenario "Nothing below a timer".
         for name in ["timer:hour", "timer:", "timers", "time"] {

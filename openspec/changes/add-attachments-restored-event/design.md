@@ -45,7 +45,7 @@ It is no member of the `attachment` family on purpose: a handler for `attachment
 
 ### Handed at enabling
 
-`Handlers::command` takes the `view` that `Handler::command` already receives. `enable(index, view)` (and the short form that makes and enables) end, when the handler's event covers `attachments_restored` and `view.attachments_restored()` is `Some(event)`, by handing that event to the handler alone, the way `hand_tick` hands a `timer`: `Fired` from the event's record and `self.hand(index, fired, view)`, so the filter, pause and rate limit apply. Enabling in the startup script's head happens before any login, when the view has no event, and hands nothing.
+`enable` (and the short form that makes and enables) marks a handler whose event covers `attachments_restored` as owed the event of this login. `Handlers::command` keeps its signature: the command has no view to look at, and the bot asks the handlers for a step (`act`, with itself as the view) right after it answers the command. At that step, before `hand_due` and `hand_tick`, a handler that is owed it and acts is handed `view.attachments_restored()` when that is `Some(event)`, alone, the way `hand_tick` hands a `timer`: `Fired` from the event's record and `self.hand(index, fired, view)`, so the filter, pause and rate limit apply. The mark is cleared at that step whether or not there was an event, and the firing of the event clears it on every handler, so a handler enabled just before the event fires is handed it once. Enabling in the startup script's head happens before any login, when the view has no event, and hands nothing.
 
 ### Timing, and `touch`
 
