@@ -459,7 +459,7 @@ When a firing would be one more than the limit within a period, the bot SHALL NO
 - **THEN** `greet:pause` is disabled and `greet` goes on acting
 
 ### Requirement: Action
-`handler NAME action COMMAND...` SHALL set what the handler does. With several arguments they SHALL be the words of one command. With one argument it SHALL be read as the startup script is read (see `startup-script`, "Script lines" and "Arguments of a command"): one command per line. The word `try` in front of a command SHALL mark it as one whose refusal does not stop the action. The word `spawn` in front of a command SHALL mark it as one whose answer the action does not wait for (see "Spawn in an action"); a command with both marks SHALL have `try` first.
+`handler NAME action COMMAND...` SHALL set what the handler does. With several arguments they SHALL be the words of one command. With one argument it SHALL be read as the startup script is read (see `startup-script`, "Script lines" and "Arguments of a command"): one command per line, a block among them (see `handler-bodies`). With no argument, and with the one argument `-`, the body SHALL be asked for or read as `handler-bodies` says. The word `try` in front of a command SHALL mark it as one whose refusal does not stop the action. The word `spawn` in front of a command SHALL mark it as one whose answer the action does not wait for (see "Spawn in an action"); a command with both marks SHALL have `try` first.
 
 #### Scenario: One command
 - **WHEN** `handler greet action im $ev.sender $params.message` is run
@@ -477,8 +477,12 @@ When a firing would be one more than the limit within a period, the bot SHALL NO
 - **WHEN** `handler club action spawn try tp 128 128 25 Club` is run
 - **THEN** the command is answered with an error saying that `try` comes first
 
+#### Scenario: A block as the one argument
+- **WHEN** `handler test action` is run with one argument of the lines `handler timer1 action`, `say tick` and `end`
+- **THEN** the action of `test` is the one command that sets the action of `timer1` to `say tick`
+
 ### Requirement: Commands an action may use
-An action SHALL use only `im` (see `message-send`); `say`, `shout` and `whisper` (see "Chat in an action"); `group chat` (see "Group chat in an action"); `accept` and `decline` with a request (see "Answering a request"); `pay` (see "Pay in an action"); `dialog answer` and `dialog ignore` with a dialog (see "Answering a dialog"); `tp`, `sit`, `stand` and `home` (see "Movement in an action"); `tplm`, `requesttp` and `sendtp` (see "Teleports with others in an action"); `touch` (see "Touch in an action"); `addfriend` and `group invite` (see "Offers in an action"); `attach`, `wear`, `detach`, `anim` and `sound` (see "The inventory in an action"); `ding` (see "Ding in an action"); `sleep` (see "Sleep in an action"); the forms `pause start` and `pause reset` of `handler`, and `param PARAM` with `set`, `add`, `remove` or `clear`, on a handler of its own family, by its name or as `this` or `parent` (see "This and parent in an action" and "Writing a variable in an action"); and `global NAME` with `set`, `add`, `remove` or `clear`. Any other command, any other form of `group` or of `dialog`, `handler` on another family, any other form of `handler` and any other form of `global` SHALL be answered with an error when the action is set. A handler for a `sent` event whose action uses `im`, `say`, `shout`, `whisper` or `group chat` SHALL be refused by `enable`, since what it sent would fire it, or another handler for a `sent` event, again. A handler for a `money` event other than `money:received`, the family `money` among them, whose action uses `pay` SHALL be refused by `enable`, since its payment would fire it, or another such handler, again. A handler for a `dialog_closed` event whose action uses `dialog answer` or `dialog ignore` SHALL be refused by `enable`, since the dialog it tells of is closed. A handler for a `moved` event, the family `moved` among them, whose action uses `tp`, `tplm`, `requesttp`, `sit`, `stand` or `home` SHALL be refused by `enable`, since its movement would fire it, or another handler for a `moved` event, again.
+An action SHALL use only `im` (see `message-send`); `say`, `shout` and `whisper` (see "Chat in an action"); `group chat` (see "Group chat in an action"); `accept` and `decline` with a request (see "Answering a request"); `pay` (see "Pay in an action"); `dialog answer` and `dialog ignore` with a dialog (see "Answering a dialog"); `tp`, `sit`, `stand` and `home` (see "Movement in an action"); `tplm`, `requesttp` and `sendtp` (see "Teleports with others in an action"); `touch` (see "Touch in an action"); `addfriend` and `group invite` (see "Offers in an action"); `attach`, `wear`, `detach`, `anim` and `sound` (see "The inventory in an action"); `ding` (see "Ding in an action"); `sleep` (see "Sleep in an action"); every form of `handler` that changes a handler, on any handler, by its name or as `this` or `parent` (see "This and parent in an action", "Writing a variable in an action" and "Changing handlers in an action"), a block among them (see `handler-bodies`); and `global NAME` with `set`, `add`, `remove` or `clear`. Any other command, any other form of `group` or of `dialog`, `handler list`, the forms `show` and `param` of `handler` with nothing after `param`, `param PARAM show`, and any other form of `global` SHALL be answered with an error when the action is set. A handler for a `sent` event whose action uses `im`, `say`, `shout`, `whisper` or `group chat` SHALL be refused by `enable`, since what it sent would fire it, or another handler for a `sent` event, again. A handler for a `money` event other than `money:received`, the family `money` among them, whose action uses `pay` SHALL be refused by `enable`, since its payment would fire it, or another such handler, again. A handler for a `dialog_closed` event whose action uses `dialog answer` or `dialog ignore` SHALL be refused by `enable`, since the dialog it tells of is closed. A handler for a `moved` event, the family `moved` among them, whose action uses `tp`, `tplm`, `requesttp`, `sit`, `stand` or `home` SHALL be refused by `enable`, since its movement would fire it, or another handler for a `moved` event, again.
 
 #### Scenario: Not for an action
 - **WHEN** `handler greet action quit` is run
@@ -486,7 +490,11 @@ An action SHALL use only `im` (see `message-send`); `say`, `shout` and `whisper`
 
 #### Scenario: Another family
 - **WHEN** `handler greet action handler other pause reset` is run
-- **THEN** the command is answered with an error saying that an action reaches its own family only
+- **THEN** the action is accepted, and a firing of `greet` forgets the pauses of `other`
+
+#### Scenario: A form that only answers
+- **WHEN** `handler greet action handler other show` or `handler greet action handler list` is run
+- **THEN** the command is answered with an error naming the form and saying that an action changes handlers and does not show them
 
 #### Scenario: Its own family
 - **WHEN** `handler greet:seen action handler greet pause start $ev.to` is run
@@ -577,7 +585,7 @@ An action SHALL use only `im` (see `message-send`); `say`, `shout` and `whisper`
 - **THEN** the command is answered with an error naming the forms of `global` an action may use
 
 ### Requirement: Writing a variable in an action
-`handler TARGET param PARAM FORM` and `global NAME FORM` SHALL be commands of an action where FORM is `set VALUE...`, `add VALUE...`, `remove VALUE...` or `clear`. TARGET SHALL be a handler of the action's own family, by its name or as `this` or `parent`. A firing SHALL change the variable as the same command of the operator does (see `variables`). `type`, `delete` and `show` SHALL be refused when the action is set.
+`handler TARGET param PARAM FORM` and `global NAME FORM` SHALL be commands of an action where FORM is `set VALUE...`, `add VALUE...`, `remove VALUE...` or `clear`. TARGET SHALL be any handler, by its name or as `this` or `parent`. A firing SHALL change the variable as the same command of the operator does (see `variables`). `handler TARGET param PARAM type` and `delete` SHALL be commands of an action as "Changing handlers in an action" says. `show`, and `type`, `delete` and `show` of `global`, SHALL be refused when the action is set.
 
 #### Scenario: Greeted once
 - **WHEN** `greet` for `im:avatar` has the parameter `seen` of the type `set<Avatar>`, the test `$ev.sender not in $params.seen` and the commands `im $ev.sender hello` and `handler this param seen add $ev.sender`, and Jane Doe sends the avatar two messages a minute apart
@@ -600,12 +608,16 @@ An action SHALL use only `im` (see `message-send`); `say`, `shout` and `whisper`
 - **THEN** the set holds her no longer
 
 #### Scenario: A form that is the operator's
-- **WHEN** `handler greet action handler this param seen delete` or `handler greet action global last type string` is run
+- **WHEN** `handler greet action handler this param seen show` or `handler greet action global last type string` is run
 - **THEN** the command is answered with an error naming `set`, `add`, `remove` and `clear`, and the action is unchanged
 
 #### Scenario: A parameter of another family
-- **WHEN** `handler greet action handler other param seen clear` is run
-- **THEN** the command is answered with an error saying that an action reaches its own family only
+- **WHEN** `other` has the parameter `seen` of the type `set<Avatar>` holding Jane Doe, and `greet` with the action `handler other param seen clear` fires
+- **THEN** `seen` of `other` holds nothing
+
+#### Scenario: A parameter of another family that is not there
+- **WHEN** `other` has no parameter `seen`, and `greet` with the action `handler other param seen clear` fires
+- **THEN** the command is refused as the operator's would be, the action has failed, and the operator log names `greet` and `seen`
 
 ### Requirement: The values an action writes
 A VALUE SHALL be a written word or a `$` value. For a list or a set of T each SHALL be one value of T, or a `$` value that is a list of T, every value of which is taken. A `string` SHALL take words and `string` values, joined with single spaces; a `Vector` three numbers or one `Vector` value; any other variable one value. `enable` SHALL refuse a variable that does not exist, a VALUE that does not fit, `clear` on what is neither a list nor a set, and `add` and `remove` on such a variable that is no number either (see "Counting in an action").
@@ -825,7 +837,7 @@ When the pause key or a command of an action reads an absent value, the firing S
 - **THEN** no lookup is waited for, no instant message goes out, and the operator log names `greet` and the value
 
 ### Requirement: Enabling a handler
-`handler NAME enable` SHALL be answered with an error, and leave the handler disabled, unless: the handler has an action; a handler for `timer` has a pace; every field its tests, pause key and action name exists on its event; every parameter, its own or of the handler it depends on, and every global they read exists and, where it is neither a list nor a set, has a value; every variable its action writes exists, and a number it counts on with `add` or `remove` has a value; every test and every command of the action fits its types, the values an action writes among them (see "The values an action writes"); and, for every enabled handler of its family, the values of each `pause start` fit the pause key of the handler it names. A parameter the handler does not read SHALL NOT be asked for a value, one it only writes among them, but for a number it counts on. `enable` on an enabled handler SHALL succeed and say that nothing changed.
+`handler NAME enable` SHALL be answered with an error, and leave the handler disabled, unless: the handler has an action; a handler for `timer` has a pace; every field its tests, pause key and action name exists on its event; every parameter, its own or of the handler it depends on, and every global they read exists and, where it is neither a list nor a set, has a value; every global its action writes and every parameter it writes of a handler of its family exists, and a number it counts on with `add` or `remove` has a value; every test and every command of the action fits its types, the values an action writes among them (see "The values an action writes"); and, for every enabled handler of its family, the values of each `pause start` fit the pause key of the handler it names. A command of the action on a handler outside its family SHALL be checked when the firing carries it out, not by `enable` (see "Changing handlers in an action"), and the lines of a block in it SHALL be checked against their handler's event when that handler is enabled. A parameter the handler does not read SHALL NOT be asked for a value, one it only writes among them, but for a number it counts on. `enable` on an enabled handler SHALL succeed and say that nothing changed.
 
 #### Scenario: Parameter without a value
 - **WHEN** `greet` has the parameter `message` with no value and the action `im $ev.sender $params.message`, and `handler greet enable` is run
@@ -878,6 +890,14 @@ When the pause key or a command of an action reads an absent value, the firing S
 #### Scenario: A number that is only set
 - **WHEN** `tally` has the parameter `n` of the type `int` with no value and the action `handler this param n set $globals.guests.count()`, and `handler tally enable` is run
 - **THEN** the command succeeds
+
+#### Scenario: A parameter of another handler that is not there yet
+- **WHEN** `test` has the action `handler timer1 event timer`, `handler timer1 param n type int` and `handler timer1 param n set 0`, there is no handler `timer1`, and `handler test enable` is run
+- **THEN** the command succeeds, and a firing of `test` makes `timer1` with the parameter `n` of the value 0
+
+#### Scenario: A block checked against its own event
+- **WHEN** `test` for `im` has a block for `timer1` with the line `im $ev.sender hi`, and `handler test enable` is run
+- **THEN** the command succeeds, and the `handler timer1 enable` after a firing has set that action of the handler for `timer` is refused, naming `$ev.sender`
 
 ### Requirement: Changing a handler
 The forms `event`, `action`, `filter add`, `filter expression`, `filter remove`, `filter clear`, `pause key` and `pause on` SHALL be answered with an error for an enabled handler, the error naming `disable`. The forms `pause period`, `rate period`, `rate limit` and `rate pace`, and every form of `param`, SHALL work on an enabled handler and apply at once, but for a `param PARAM delete` and a `param PARAM type` that `variables`, "A variable an enabled handler reads", refuses.
@@ -5034,3 +5054,29 @@ A handler for `attachments_restored` that is enabled after the event fired in th
 #### Scenario: A new login
 - **WHEN** the session is lost after `attachments_restored` fired, and `late` is enabled before the new login's event has fired
 - **THEN** `late` is handed nothing at its enabling, and is handed the new login's event when it fires
+
+### Requirement: Changing handlers in an action
+A form of `handler` that changes a handler SHALL, in an action, be carried out as the operator's same command, with the same checks and answers, but as the handler's. Its words SHALL be taken as written and read when the firing carries it out, with no value of the firing put in, except for the keys of `pause start` and the values of a `param` write. A refusal SHALL end the action unless the command is marked with `try`.
+
+#### Scenario: A handler made by an action
+- **WHEN** `test` for `im` has the filter test `$ev.text == "start"` and the action of the example in `handler-bodies`, "Nested blocks", and an avatar sends the bot `start`
+- **THEN** the avatar says `starting timer`, `timer1` is made for `timer` with the pace `1m` and the three commands, and is enabled, and every minute it says `tick tock` and, a second later, `tock tick`
+
+#### Scenario: A second firing of the same action
+- **WHEN** `timer1` is enabled and `test` fires again
+- **THEN** `handler timer1 event timer` is refused, since `timer1` is enabled, the action of `test` has failed, and `timer1` goes on as before
+
+#### Scenario: Words taken as written
+- **WHEN** `test` for `im` has the action `handler other filter add $ev.text == hello`
+- **THEN** a firing of `test` gives `other` the test `$ev.text == hello`, read on the events of `other`, and not the text of the message `test` fired on
+
+#### Scenario: A handler that deletes itself
+- **WHEN** `once` has the action `say bye` and `handler this delete`, and fires
+- **THEN** the avatar says `bye`, and there is no handler `once` after it
+
+### Requirement: The changes an action makes appear in the operator log
+Every change a command of an action makes to a handler SHALL be written to the operator log on a line starting with `handler` and the name of the handler whose action it is, followed by the command's answer.
+
+#### Scenario: Enabled by an action
+- **WHEN** a firing of `test` enables `timer1`
+- **THEN** the operator log has a line that starts with `handler test` and gives the answer of `handler timer1 enable`

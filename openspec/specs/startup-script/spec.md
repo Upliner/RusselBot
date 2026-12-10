@@ -26,7 +26,7 @@ The startup script SHALL be the text of the config key `startup`, or the content
 - **THEN** the bot carries out no command by itself
 
 ### Requirement: Script lines
-The script SHALL be read as commands, one per line. A line end inside double quotes SHALL belong to the argument it is in, and the command goes on in the next line. A carriage return in front of a line feed SHALL be ignored. A blank line, and a line whose first character after spaces and tabs is `#`, SHALL be skipped, unless it is inside double quotes. A script without commands is valid and carries out nothing.
+The script SHALL be read as commands, one per line. A line end inside double quotes SHALL belong to the argument it is in, and the command goes on in the next line. A carriage return in front of a line feed SHALL be ignored. A blank line, and a line whose first character after spaces and tabs is `#`, SHALL be skipped, unless it is inside double quotes. A line that opens a block (see `handler-bodies`) SHALL be one command with every line up to the `end` that closes it, and SHALL count for the line it opens on; the lines of the block SHALL NOT be read as commands of the script. The line `handler NAME action -` SHALL be refused, naming the line. A script without commands is valid and carries out nothing.
 
 #### Scenario: Comments and blank lines
 - **WHEN** the script is a `# settings` line, the line `rlv mode on`, an empty line and the line `persist`
@@ -43,6 +43,18 @@ The script SHALL be read as commands, one per line. A line end inside double quo
 #### Scenario: Only comments
 - **WHEN** the script holds nothing but `#` lines
 - **THEN** the bot starts and carries out no command by itself
+
+#### Scenario: A block in the script
+- **WHEN** the script has `handler test event im` on line 1, the block `handler test action` on line 2 with the line `say hi` and `end` on line 4, and `handler test enable` on line 5
+- **THEN** the script has three commands, the second of which sets the action of `test` to `say hi`
+
+#### Scenario: A comment inside a block
+- **WHEN** a block of the script holds the line `# tell them` before `say hi`
+- **THEN** the action has the one command `say hi`
+
+#### Scenario: The body read from elsewhere
+- **WHEN** the script has the line `handler test action -`
+- **THEN** the bot rejects its config, naming the line and saying that the body follows the opening line in a script
 
 ### Requirement: Arguments of a command
 Each command SHALL be split into its name and arguments at spaces and tabs. A part between double quotes SHALL be one argument and keep its spaces and line ends; inside it `\"` SHALL stand for a double quote and `\\` for a backslash. An argument that starts with `${` SHALL go on to the first `}` after it that is not between double quotes, and to the next space or tab after that, and SHALL be kept as it is written: with its spaces and tabs, its double quotes and its backslashes. An argument that starts with `$"` SHALL go on to the double quote that closes it, with `\"` and `\\` inside as in any part between double quotes, and to the next space or tab after that, and SHALL be kept as it is written likewise. A `${` with no such `}` after it in the command, one between double quotes and one that does not start an argument SHALL be text as any other. The arguments SHALL then be passed on as `rslbot ctl` passes on its own, so that the words of a message are joined with single spaces.
