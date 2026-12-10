@@ -7,7 +7,7 @@ Defines the events the bot hands to event handlers: their names and how the name
 ## Requirements
 
 ### Requirement: Event names
-An event's name SHALL be a path of words joined with `:`, from its family to its most specific type. The events of this capability are `im:avatar`, `im:object`, `im:system`, `chat:whisper`, `chat:say`, `chat:shout`, `chat:debug`, `chat:region`, `chat:owner`, `chat:direct`, `group:chat`, `group:notice`, `sent:im`, `sent:chat`, `sent:group`, `state`, `moved:tp`, `moved:sit`, `moved:stand`, `teleport:arrived`, `teleport:failed`, `placement`, `placed`, `request:tp`, `request:tprequest`, `request:friend`, `request:inventory`, `request:group`, `request:script`, `request:experience`, `money:received`, `money:spent`, `money:paid`, `money:failed`, `money:unconfirmed`, `dialog:buttons`, `dialog:text`, `dialog_closed:answered`, `dialog_closed:ignored`, `session:login`, `session:lost`, `region:entered`, `region:left`, `sit:seated`, `sit:stood`, `sit:failed`, `attachment:attached`, `attachment:detached`, `friend:begun`, `friend:ended`, `friend:online`, `friend:offline`, `avatar:arrived`, `avatar:left`, `alert` and `timer`. A name that is the beginning of others, `im`, `chat`, `group`, `sent`, `moved`, `teleport`, `request`, `money`, `dialog`, `dialog_closed`, `session`, `region`, `sit`, `attachment`, `friend` or `avatar`, SHALL stand for every event whose name starts with it and a `:`. No other name SHALL be an event. The `handler` command (see `event-handlers`) SHALL accept `im`, `chat`, `group`, `sent`, `moved`, `request`, `money`, `dialog`, `dialog_closed`, `teleport`, `session`, `region`, `sit`, `attachment`, `friend`, `avatar` and the names they stand for, and `state`, `placement`, `placed`, `alert` and `timer`. A handler made with it for `state` SHALL be handed the `state` events at its pace (see `event-handlers`, "The pace of a handler for state"), and one made for `timer` SHALL be handed `timer` events by its pace alone (see `event-handlers`, "Handlers for a timer").
+An event's name SHALL be a path of words joined with `:`, from its family to its most specific type. The events of this capability are `im:avatar`, `im:object`, `im:system`, `chat:whisper`, `chat:say`, `chat:shout`, `chat:debug`, `chat:region`, `chat:owner`, `chat:direct`, `group:chat`, `group:notice`, `sent:im`, `sent:chat`, `sent:group`, `state`, `moved:tp`, `moved:sit`, `moved:stand`, `teleport:arrived`, `teleport:failed`, `placement`, `placed`, `request:tp`, `request:tprequest`, `request:friend`, `request:inventory`, `request:group`, `request:script`, `request:experience`, `money:received`, `money:spent`, `money:paid`, `money:failed`, `money:unconfirmed`, `dialog:buttons`, `dialog:text`, `dialog_closed:answered`, `dialog_closed:ignored`, `session:login`, `session:lost`, `region:entered`, `region:left`, `sit:seated`, `sit:stood`, `sit:failed`, `attachment:attached`, `attachment:detached`, `friend:begun`, `friend:ended`, `friend:online`, `friend:offline`, `avatar:arrived`, `avatar:left`, `alert`, `attachments_restored` and `timer`. A name that is the beginning of others, `im`, `chat`, `group`, `sent`, `moved`, `teleport`, `request`, `money`, `dialog`, `dialog_closed`, `session`, `region`, `sit`, `attachment`, `friend` or `avatar`, SHALL stand for every event whose name starts with it and a `:`. No other name SHALL be an event. The `handler` command (see `event-handlers`) SHALL accept `im`, `chat`, `group`, `sent`, `moved`, `request`, `money`, `dialog`, `dialog_closed`, `teleport`, `session`, `region`, `sit`, `attachment`, `friend`, `avatar` and the names they stand for, and `state`, `placement`, `placed`, `alert`, `attachments_restored` and `timer`. A handler made with it for `state` SHALL be handed the `state` events at its pace (see `event-handlers`, "The pace of a handler for state"), and one made for `timer` SHALL be handed `timer` events by its pace alone (see `event-handlers`, "Handlers for a timer").
 
 #### Scenario: A family
 - **WHEN** a handler is made for the event `im`
@@ -88,6 +88,14 @@ An event's name SHALL be a path of words joined with `:`, from its family to its
 #### Scenario: Nothing below a timer
 - **WHEN** `rslbot ctl handler x event timer:hour` is run, which names no event
 - **THEN** the command exits with status 1 with a text that lists the events, `timer` among them
+
+#### Scenario: Attachments restored is for the handler command
+- **WHEN** `rslbot ctl handler hud event attachments_restored` is run
+- **THEN** the command exits with status 0 and the handler `hud` is made for `attachments_restored`
+
+#### Scenario: Nothing below attachments restored
+- **WHEN** `rslbot ctl handler x event attachments_restored:done` is run, which names no event
+- **THEN** the command exits with status 1 with a text that lists the events, `attachments_restored` among them
 
 ### Requirement: What every event carries
 Every event SHALL carry `type`, a `string` that holds its full name, and `time`, a `time`: the moment the bot learned of what happened.
@@ -1956,3 +1964,62 @@ A lookup by a name SHALL have failed when the list within its distance is comple
 #### Scenario: The next region
 - **WHEN** `Bell` was found in one region and the avatar has arrived in another that has a `Bell` of its own
 - **THEN** a lookup there finds the bell of that region
+
+### Requirement: Attachments restored event
+The bot SHALL fire `attachments_restored` once per login, when the avatar wears what it is going to wear after that login. It SHALL carry `missing`, a `list<uuid>`: the inventory items of the objects the Current Outfit folder lists that the simulator does not show on the avatar when the event fires, in the order of the folder; and `compared`, a `bool`: whether the folder was compared with the avatar. It SHALL carry no `by`.
+
+#### Scenario: The fields
+- **WHEN** a handler for `attachments_restored` has the test `$ev.compared == true` and the action `say $"missing ${ev.missing.count()}"`
+- **THEN** `enable` accepts it, and a test on `$ev.by` is refused by `enable`
+
+### Requirement: When the outfit is complete
+Where the bot reads the Current Outfit folder after the login (see `avatar-outfit`, "Restoring attachments after a login"), `attachments_restored` SHALL fire with `compared` true as soon as every object the folder lists is shown on the avatar, whether the simulator brought it or the bot restored it; an object whose attach a command asked for and the simulator has not shown yet SHALL NOT count as shown. It SHALL fire after the `attachment:attached` event of the object that completed the outfit.
+
+#### Scenario: The simulator brings everything
+- **WHEN** the Current Outfit folder lists a collar and a HUD, and the simulator shows both on the avatar 4 seconds after the login
+- **THEN** one `attachments_restored` event fires right after the HUD's `attachment:attached`, with `missing` empty and `compared` true, without waiting for 20 seconds in the region
+
+#### Scenario: A dropped object is restored
+- **WHEN** the folder lists a collar and a HUD, the simulator shows only the collar, and the bot restores the HUD 20 seconds after the region was entered
+- **THEN** no `attachments_restored` event fires before the HUD shows, and one fires right after its `attachment:attached`, with `missing` empty
+
+#### Scenario: Nothing listed
+- **WHEN** the folder lists no object
+- **THEN** one `attachments_restored` event fires as soon as the folder has been read, with `missing` empty
+
+### Requirement: An outfit that stays incomplete
+Where the folder was read and an object it lists is still not shown when the bot compares the folder with the avatar, `attachments_restored` SHALL fire once each object the bot then asked the simulator to attach has been shown or has not been shown within 30 seconds, and at once where the bot asked for none because each request was refused. `missing` SHALL name what is still not shown then.
+
+#### Scenario: A restore that does not come
+- **WHEN** the bot asked the simulator to attach the HUD and the simulator has not shown it within 30 seconds
+- **THEN** one `attachments_restored` event fires then, whose `missing` holds the HUD's item
+
+#### Scenario: A restore that is refused
+- **WHEN** the HUD is missing at the comparison and RLV refuses the bot's attach of it
+- **THEN** one `attachments_restored` event fires at the comparison, whose `missing` holds the HUD's item
+
+### Requirement: An outfit without the folder
+Where the bot compares nothing, with `restore_attachments = false`, on a grid without the outfit service, or because the folder could not be read, `attachments_restored` SHALL fire with `compared` false and `missing` empty the first time the avatar has been in one region for 20 seconds after the login. A change of region before that SHALL start the 20 seconds anew.
+
+#### Scenario: Without the outfit service
+- **WHEN** the bot logs in to a grid without the outfit service
+- **THEN** one `attachments_restored` event fires 20 seconds after the avatar entered the region, with `compared` false and `missing` empty
+
+#### Scenario: Switched off
+- **WHEN** the config has `restore_attachments = false`
+- **THEN** the bot asks the grid nothing about the folder, and `attachments_restored` fires 20 seconds after the region was entered, with `compared` false
+
+### Requirement: Once per login
+`attachments_restored` SHALL NOT fire again in the same login: not after a teleport or a crossing, and not when an object named in `missing` arrives later. A session that ends before the event fired SHALL fire none for that login, and the next login SHALL fire its own. It SHALL NOT be held back from the scripted handlers while an `attach`, `wear` or `detach` of an action waits for its answer.
+
+#### Scenario: A teleport after it fired
+- **WHEN** `attachments_restored` has fired and the avatar teleports to another region, where the simulator shows the collar and the HUD again
+- **THEN** no further `attachments_restored` event fires in this login
+
+#### Scenario: A late arrival
+- **WHEN** the event fired with the HUD in `missing`, and the simulator shows the HUD a minute later
+- **THEN** `attachment:attached` fires for the HUD and no further `attachments_restored`
+
+#### Scenario: Each login has its own
+- **WHEN** the session is lost after `attachments_restored` fired, and the bot logs in again
+- **THEN** one more `attachments_restored` event fires for the new login

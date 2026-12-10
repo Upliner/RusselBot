@@ -179,11 +179,11 @@ Where the simulator offers the outfit service, the bot SHALL add a link to an it
 - **THEN** the Current Outfit folder gets a link to `Radio`, and the log has a line saying `Radio` was attached late
 
 ### Requirement: Restoring attachments after a login
-While the config option `restore_attachments` is on, which it is unless the config says otherwise, the bot SHALL make sure after every login that the objects listed in the avatar's Current Outfit folder are attached. Once per login, the first time the avatar has been in one region for 20 seconds after that login, the bot SHALL read the links in the Current Outfit folder and SHALL ask the simulator to attach every object a link points to that the simulator does not show on the avatar at that moment: each to the point the inventory records for it, without taking anything off. A change of region before the comparison is made SHALL start the 20 seconds anew, since the new simulator has yet to show what is attached.
+While the config option `restore_attachments` is on, which it is unless the config says otherwise, the bot SHALL make sure after every login that the objects listed in the avatar's Current Outfit folder are attached. Once per login, when the avatar first enters a region after that login, the bot SHALL read the links in the Current Outfit folder, so that it can tell when the simulator has shown every object they point to (see `bot-events`, "Attachments restored event"). The first time the avatar has been in one region for 20 seconds after that login, the bot SHALL compare the folder with the avatar and SHALL ask the simulator to attach every object a link points to that the simulator does not show on the avatar at that moment: each to the point the inventory records for it, without taking anything off. A change of region before the comparison is made SHALL start the 20 seconds anew, since the new simulator has yet to show what is attached; it SHALL NOT read the folder again.
 
 The bot SHALL do this only where the simulator offers the outfit service; elsewhere, and with `restore_attachments = false`, it SHALL do nothing of it and ask the grid nothing. It SHALL NOT take off anything, whether the folder lists it or not. It SHALL leave alone links to anything but objects and links whose item the inventory does not have. It SHALL NOT add a link for an object it attaches this way. It SHALL NOT repeat the comparison in the same login: not after a teleport, and not when an object it asked for does not arrive.
 
-The bot SHALL write to its operator log one line for every object it asks the simulator to attach this way, naming the item, one line when the simulator shows it on the avatar, naming the point, and one line when the simulator has not shown it within 30 seconds. When the folder cannot be read it SHALL write one line with the reason and try again only after the next login. A restore SHALL NOT delay the bot's simulator traffic, SHALL NOT change the bot's placement mode, and SHALL NOT keep a command given meanwhile from being carried out.
+The bot SHALL write to its operator log one line for every object it asks the simulator to attach this way, naming the item, one line when the simulator shows it on the avatar, naming the point, and one line when the simulator has not shown it within 30 seconds. When the folder cannot be read it SHALL write one line with the reason, restore nothing in this login, and try again only after the next login. A restore SHALL NOT delay the bot's simulator traffic, SHALL NOT change the bot's placement mode, and SHALL NOT keep a command given meanwhile from being carried out.
 
 #### Scenario: An attachment the simulator dropped
 - **WHEN** the Current Outfit folder has links to `Radio` and `Hat`, the simulator shows only `Hat` on the avatar after a login, and 20 seconds have passed since the avatar entered the region
@@ -226,12 +226,16 @@ The bot SHALL write to its operator log one line for every object it asks the si
 - **THEN** the bot compares the folder with the avatar again
 
 #### Scenario: Teleported before the comparison
-- **WHEN** the avatar teleports to another region ten seconds after the login
-- **THEN** the bot reads the Current Outfit folder 20 seconds after it has entered that region, and not before
+- **WHEN** the avatar teleports to another region ten seconds after the login, after the folder was read
+- **THEN** the bot does not read the folder again, and compares it with the avatar and restores what is missing 20 seconds after it has entered that region, and not before
 
 #### Scenario: Command during the wait
 - **WHEN** `rslbot ctl attach Objects/Radio` is run ten seconds after the login and `Radio` is one of the objects the simulator did not bring
 - **THEN** the command attaches `Radio` and is answered as usual, and the later comparison does not ask for `Radio` again
+
+#### Scenario: The folder is read at the login
+- **WHEN** the bot logs in where the simulator offers the outfit service and `restore_attachments` is on
+- **THEN** the bot asks the grid for the Current Outfit folder when the avatar enters the region, and asks the simulator to attach nothing before 20 seconds have passed there
 
 ### Requirement: Outfit commands appear in the operator log
 The bot SHALL write a line to its operator log for every command of this capability it carries out, saying what was asked, for every one it refuses, with the reason, and for the outcome of every attach, detach and change of clothing. It SHALL also log every attachment that appears on or disappears from the avatar without a command of the bot, naming the inventory item's UUID and the point.
