@@ -14,8 +14,9 @@ use super::queue::{Outgoing, WaitQueue};
 use super::stanza::{self, Condition, Shown, Stanza, NS_DISCO_INFO, NS_PING};
 use super::stream::Element;
 use super::XmppConfig;
+use russel_core::body::{LineChecker, StepCheck};
 use russel_core::config::Secret;
-use russel_core::control::{request_line, GroupRequest, ImType, Request, Response, XmppRequest};
+use russel_core::control::{request_line, GroupRequest, HandlerForm, HandlerRequest, ImType, Request, Response, XmppRequest};
 use russel_core::dialogs::{Closing, Dialog};
 use russel_core::grouplog::GroupMessage;
 use russel_core::module::{Asked, Change, Module, Port, View};
@@ -39,6 +40,8 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(2);
 
 const FORBIDDEN: &str = "only the owners of this bot may use it";
 const OBJECTS_CANNOT: &str = "objects cannot receive instant messages";
+/// How long a body an owner writes waits for their next message.
+const IDLE_LIMIT: Duration = Duration::from_secs(10 * 60);
 
 fn epoch_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -73,6 +76,35 @@ pub struct Pending {
 pub struct Answer {
     pending: Pending,
     response: Response,
+    after: After,
+}
+
+/// What an answer does besides going to the owner.
+#[derive(Debug, Clone, PartialEq)]
+enum After {
+    Nothing,
+    /// The `show` that tells whether the handler of `handler NAME action`
+    /// exists: its success opens the body, its answer is not shown.
+    Open {
+        handler: String,
+        whole: bool,
+    },
+}
+
+/// The body of a handler an owner writes over XMPP.
+enum Writing {
+    /// A line at a time, each checked as it comes.
+    Lines(LineChecker),
+    /// In the next message, whole.
+    Whole(String),
+}
+
+/// An owner's body, with the number of the message that last came for it.
+struct Body {
+    writing: Writing,
+    serial: u64,
+    /// Where the word that it was given up goes.
+    pending: Pending,
 }
 
 /// An owner's request for the bot, to be carried out as the control
@@ -82,12 +114,15 @@ pub struct Command {
     pub request: Request,
     pub reply: Sender<Response>,
     pub waiting: Waiting,
+    /// The gateway's own: it is not logged.
+    pub own: bool,
 }
 
 /// Where the answer to a request handed to the bot is awaited.
 pub struct Waiting {
     answer: Receiver<Response>,
     pending: Pending,
+    after: After,
 }
 
 /// The stanza error condition for the error text of `im`, `say` or
@@ -157,12 +192,20 @@ pub struct Gateway {
     /// The request the main loop was handed last, until it says that it
     /// has been carried out.
     handed: Option<Waiting>,
+    /// The check of a line of a body.
+    check: StepCheck,
+    /// The bodies the owners write, by bare address.
+    bodies: std::collections::HashMap<String, Body>,
+    /// The number of the last message of a body.
+    serial: u64,
+    /// How long a body waits for its owner's next message.
+    idle_limit: Duration,
 }
 
 impl Gateway {
     /// The gateway as the bot starts, not connected yet: `xmpp` commands
     /// of the startup script set its channels before `connect`.
-    pub fn new(config: &XmppConfig, events: Port) -> Gateway {
+    pub fn new(config: &XmppConfig, events: Port, check: StepCheck) -> Gateway {
         Gateway {
             domain: config.component.clone(),
             owners: config.owners.clone(),
@@ -181,6 +224,10 @@ impl Gateway {
             stopped: false,
             stop: None,
             handed: None,
+            check,
+            bodies: std::collections::HashMap::new(),
+            serial: 0,
+            idle_limit: IDLE_LIMIT,
         }
     }
 
@@ -204,7 +251,7 @@ impl Gateway {
 
     #[cfg(test)]
     pub fn start_with(config: &XmppConfig, events: Port, settings: Settings) -> Gateway {
-        let mut gateway = Gateway::new(config, events);
+        let mut gateway = Gateway::new(config, events, testing::checks());
         gateway.connect_with(settings);
         gateway
     }
@@ -483,8 +530,20 @@ impl Gateway {
                     None
                 }
             }
-            XmppEvent::Answer(Answer { pending, response }) => {
-                self.answer(&pending, response);
+            XmppEvent::Answer(Answer { pending, response, after }) => {
+                self.answer_after(&pending, response, after);
+                None
+            }
+            XmppEvent::Idle { owner, serial } => {
+                if self.bodies.get(&owner).is_some_and(|body| body.serial == serial) {
+                    let body = self.bodies.remove(&owner).expect("the body is there");
+                    let minutes = self.idle_limit.as_secs() / 60;
+                    let text = format!(
+                        "the body of `{}` was given up after {minutes} minutes with no message; nothing was set",
+                        body.handler()
+                    );
+                    self.answer(&body.pending, Response::Ok(Some(text)));
+                }
                 None
             }
         }
@@ -617,7 +676,10 @@ impl Gateway {
             let reason = format!("the `{name}` channel is switched off; `xmpp enable {name}` switches it on");
             return self.refuse_with(&pending, Condition::ServiceUnavailable, &reason);
         }
+        let mut after = After::Nothing;
+        let mut own = false;
         let request = match contact {
+            Contact::Control if self.bodies.contains_key(&bare(&pending.owner)) => self.body_message(&body, &pending)?,
             Contact::Control => {
                 let args = match russel_core::control::split(&body) {
                     Ok(args) => args,
@@ -629,14 +691,25 @@ impl Gateway {
                         self.answer(&pending, Response::Ok(Some(russel_core::control::help())));
                         return None;
                     }
-                    _ => {}
-                }
-                match Request::decode(request_line(&args).as_bytes()) {
-                    Ok(request) => request,
-                    Err(reason) => {
-                        russel_core::info!("xmpp: bad command from {}: {reason}", pending.owner);
-                        return self.refuse(&pending, reason);
+                    // The body is asked for once the bot has the handler.
+                    ["handler", name, "action", ref dash @ ..] if dash.is_empty() || dash == ["-"] => {
+                        after = After::Open {
+                            handler: name.to_string(),
+                            whole: !dash.is_empty(),
+                        };
+                        own = true;
+                        Request::Handler(HandlerRequest::On {
+                            name: name.to_string(),
+                            form: HandlerForm::Show,
+                        })
                     }
+                    _ => match Request::decode(request_line(&args).as_bytes()) {
+                        Ok(request) => request,
+                        Err(reason) => {
+                            russel_core::info!("xmpp: bad command from {}: {reason}", pending.owner);
+                            return self.refuse(&pending, reason);
+                        }
+                    },
                 }
             }
             Contact::Local => Request::Say(body),
@@ -672,8 +745,77 @@ impl Gateway {
         Some(Command {
             request,
             reply,
-            waiting: Waiting { answer, pending },
+            waiting: Waiting { answer, pending, after },
+            own,
         })
+    }
+
+    /// A message of an owner who writes a body: the command that sets it,
+    /// when the message ends it, or else `None`, the message answered.
+    fn body_message(&mut self, text: &str, pending: &Pending) -> Option<Request> {
+        let owner = bare(&pending.owner);
+        let mut body = self.bodies.remove(&owner).expect("the owner writes a body");
+        let handler = body.handler().to_string();
+        let set = |body: String| {
+            Request::Handler(HandlerRequest::On {
+                name: handler.clone(),
+                form: HandlerForm::Action(vec![body]),
+            })
+        };
+        if text.trim() == "cancel" {
+            let given_up = format!("the body of `{handler}` was given up; nothing was set");
+            self.answer(pending, Response::Ok(Some(given_up)));
+            return None;
+        }
+        let checker = match &mut body.writing {
+            Writing::Whole(_) => return Some(set(text.to_string())),
+            Writing::Lines(checker) => checker,
+        };
+        let fed = checker.feed_all(text);
+        if checker.done() {
+            return Some(set(checker.body()));
+        }
+        let prompt = checker.prompt();
+        let answer = match fed {
+            Ok(_) => Response::Ok(Some(prompt)),
+            Err((_, reason)) => Response::Error(format!("{reason}\n{prompt}")),
+        };
+        self.keep_body(owner, body.writing, pending.clone());
+        self.answer(pending, answer);
+        None
+    }
+
+    /// Keeps an owner's body, and arms the wait for their next message.
+    fn keep_body(&mut self, owner: String, writing: Writing, pending: Pending) {
+        self.serial += 1;
+        let serial = self.serial;
+        let (events, limit, armed) = (self.events.clone(), self.idle_limit, owner.clone());
+        thread::spawn(move || {
+            thread::sleep(limit);
+            events.send(XmppEvent::Idle { owner: armed, serial });
+        });
+        self.bodies.insert(owner, Body { writing, serial, pending });
+    }
+
+    /// The answer to a request, and what it does besides.
+    fn answer_after(&mut self, pending: &Pending, response: Response, after: After) {
+        match (after, response) {
+            (After::Open { handler, whole }, Response::Ok(_)) => {
+                let (writing, text) = match whole {
+                    true => (
+                        Writing::Whole(handler.clone()),
+                        format!("send the body of `{handler}` as the next message; `cancel` gives it up"),
+                    ),
+                    false => (
+                        Writing::Lines(LineChecker::new(&handler, self.check.clone())),
+                        "write the handler body\n>".to_string(),
+                    ),
+                };
+                self.keep_body(bare(&pending.owner), writing, pending.clone());
+                self.answer(pending, Response::Ok(Some(text)));
+            }
+            (_, response) => self.answer(pending, response),
+        }
     }
 
     fn refuse(&mut self, pending: &Pending, reason: String) -> Option<Command> {
@@ -699,9 +841,9 @@ impl Gateway {
     /// The request of `command` has been handed to the bot: its answer goes
     /// to the owner now if there is one, or else once it comes.
     pub fn waited(&mut self, waiting: Waiting) {
-        let Waiting { answer, pending } = waiting;
+        let Waiting { answer, pending, after } = waiting;
         match answer.try_recv() {
-            Ok(response) => self.answer(&pending, response),
+            Ok(response) => self.answer_after(&pending, response, after),
             Err(mpsc::TryRecvError::Disconnected) => self.answer(&pending, Response::Error("the bot did not answer".to_string())),
             Err(mpsc::TryRecvError::Empty) => {
                 let (events, waiting) = (self.events.clone(), self.waiting.clone());
@@ -711,7 +853,7 @@ impl Gateway {
                         .recv_timeout(ANSWER_LIMIT)
                         .unwrap_or_else(|_| Response::Error("the bot did not answer".to_string()));
                     waiting.fetch_sub(1, Ordering::SeqCst);
-                    events.send(XmppEvent::Answer(Answer { pending, response }));
+                    events.send(XmppEvent::Answer(Answer { pending, response, after }));
                 });
             }
         }
@@ -765,9 +907,40 @@ impl Gateway {
         }
     }
 
+    /// How long a body waits for its owner's next message, shortened.
+    #[cfg(test)]
+    pub fn set_idle_limit(&mut self, limit: Duration) {
+        self.idle_limit = limit;
+    }
+
     #[cfg(test)]
     pub fn waiting(&self) -> usize {
         self.waiting.load(Ordering::SeqCst)
+    }
+}
+
+impl Body {
+    fn handler(&self) -> &str {
+        match &self.writing {
+            Writing::Lines(checker) => checker.handler(),
+            Writing::Whole(handler) => handler,
+        }
+    }
+}
+
+/// The bare address of a full one, in lower case.
+fn bare(address: &str) -> String {
+    address.split_once('/').map_or(address, |(bare, _)| bare).to_lowercase()
+}
+
+#[cfg(test)]
+pub(crate) mod testing {
+    use russel_core::body::StepCheck;
+    use std::sync::Arc;
+
+    /// The check of a line of a body that the bot makes.
+    pub fn checks() -> StepCheck {
+        Arc::new(russel_handlers::scripted::check_step)
     }
 }
 
@@ -817,12 +990,17 @@ impl Module for Gateway {
             return None;
         };
         let state = presence::state(view.region(), view.stopping());
-        let Command { request, reply, waiting } = self.handle(*event, &state)?;
+        let Command {
+            request,
+            reply,
+            waiting,
+            own,
+        } = self.handle(*event, &state)?;
         self.handed = Some(waiting);
         Some(Asked {
             request,
             reply,
-            own: false,
+            own,
             // What the request did to a dialog is reported at once.
             at_once: true,
         })
@@ -897,7 +1075,7 @@ mod tests {
             first_delay: Duration::from_millis(50),
             ..Settings::default()
         };
-        let mut gateway = Gateway::new(&config, Port::new(events, Interface::Xmpp));
+        let mut gateway = Gateway::new(&config, Port::new(events, Interface::Xmpp), testing::checks());
         set(&mut gateway);
         gateway.connect_with(settings);
         fake.accept();
@@ -1186,7 +1364,7 @@ mod tests {
             secret: Secret::new(SECRET),
             owners: vec![OWNER.into()],
         };
-        let mut gateway = Gateway::new(&config, Port::new(events, Interface::Xmpp));
+        let mut gateway = Gateway::new(&config, Port::new(events, Interface::Xmpp), testing::checks());
         gateway.switch(false, &[Channel::Dialogs]);
         // Group channels switched on.
         let switched = gateway.switch(true, &[Channel::Groups]);
@@ -1870,7 +2048,7 @@ mod tests {
             owners: vec![OWNER.into()],
         };
         let (events, incoming) = mpsc::channel();
-        let mut gateway = Gateway::new(&config, Port::new(events, Interface::Xmpp));
+        let mut gateway = Gateway::new(&config, Port::new(events, Interface::Xmpp), testing::checks());
         let mut fake = fake;
         // Not connected before it is started.
         assert!(gateway.stop.is_none());

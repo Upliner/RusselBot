@@ -58,6 +58,17 @@ up. The change `add-lazy-kept-lists` has made the lists the bot keeps,
 `$friends` and `$groups`, lazy values: a test on one waits for the list
 where it is not ready, with `quick()`, `get()` and `must()` after the
 list, and `$friends.ready()` and `$groups.ready()` as `bool` values.
+The change `add-handler-body-blocks` has built blocks: the lines after
+`handler NAME action` up to `end`, nested to any depth, in the startup
+script and in a body, written a line at a time with `rslbot ctl`, the
+web console and XMPP, or whole with `handler NAME action -`; and every
+form of `handler` that changes a handler as a command of an action, on
+any handler (`event`, `action` with a block among them, `filter`,
+`rate`, `pause`, `param PARAM` with `type` and `delete` as well as the
+four writes, `enable`, `disable` and `delete`), carried out as the
+operator's command with its words as written. `handler list`, `show`,
+`param` alone and `param PARAM show` only answer, and stay the
+operator's.
 The change `add-me-state` has built `$me.state` and `$me.online`, read
 as the event arrived as `$me` is, with the types the `state` event needs
 in the table of types: the scalar `float` with its order, `Vector`, the
@@ -1727,7 +1738,9 @@ handler autoreply:pause enable
   change its settings (`pause period`, `rate`), its parameters' types or
   its structure (see "Filters"), and `pause on`, may not.
 - **An action runs `handler` commands on its own family only.** This takes
-  the place of refusing `handler` in every action (question 3).
+  the place of refusing `handler` in every action (question 3). Since
+  `add-handler-body-blocks` an action runs every changing form of
+  `handler` on any handler.
 - **The helper expands once.** What it made is a handler like any other: it
   can be shown, filtered, disabled and deleted. The first is named
   `A:pause`, a second one for another event `A:pause2`, and the command's

@@ -13,8 +13,9 @@ mod hub;
 
 use auth::{Auth, Login};
 use http::{Bad, Method, Route};
+use russel_core::body::{LineChecker, StepCheck};
 use russel_core::config::Secret;
-use russel_core::control::{self, Request, Response};
+use russel_core::control::{self, HandlerForm, HandlerRequest, Request, Response};
 use russel_core::grouplog::GroupMessage;
 use russel_core::module::{Asked, Change, Module, Port, View};
 use russel_core::msglog::Record;
@@ -89,6 +90,8 @@ struct Shared {
     /// The sounds directory, when there is one.
     sounds: Option<std::path::PathBuf>,
     limits: Limits,
+    /// The check of a line of a body written on the console.
+    check: StepCheck,
     #[cfg(test)]
     logged: std::sync::Mutex<Vec<String>>,
 }
@@ -148,15 +151,15 @@ pub fn start_line(address: SocketAddr, password: bool) -> String {
 
 /// Starts listening on the address of `config`. Commands and pages
 /// arrive on `events` as `WebEvent`s.
-pub fn listen(config: &WebConfig, events: Port) -> Result<Server, String> {
+pub fn listen(config: &WebConfig, events: Port, check: StepCheck) -> Result<Server, String> {
     let limits = Limits {
         request: http::REQUEST_LIMIT,
         keepalive: KEEPALIVE_EVERY,
     };
-    listen_with(config, events, limits)
+    listen_with(config, events, limits, check)
 }
 
-fn listen_with(config: &WebConfig, events: Port, limits: Limits) -> Result<Server, String> {
+fn listen_with(config: &WebConfig, events: Port, limits: Limits, check: StepCheck) -> Result<Server, String> {
     let listener = TcpListener::bind(config.listen).map_err(|e| format!("cannot listen on {}: {e}", config.listen))?;
     let address = listener
         .local_addr()
@@ -171,6 +174,7 @@ fn listen_with(config: &WebConfig, events: Port, limits: Limits) -> Result<Serve
         tags: [tag(PAGE), tag(SCRIPT), tag(STYLE)],
         sounds: config.sounds.clone(),
         limits,
+        check,
         #[cfg(test)]
         logged: std::sync::Mutex::new(Vec::new()),
     });
@@ -204,9 +208,10 @@ impl Web {
     /// Starts listening on the address of `config`, keeping for the
     /// pages what is recorded from `started` on, in seconds since the
     /// epoch. With `money`, the web interface may pay: the pages are
-    /// sent the transactions, beginning with these.
-    pub fn start(config: &WebConfig, events: Port, started: u64, money: Option<&[Transaction]>) -> Result<Web, String> {
-        Ok(Web::with(listen(config, events)?, started, money))
+    /// sent the transactions, beginning with these. `check` checks a line
+    /// of a body written on the console.
+    pub fn start(config: &WebConfig, events: Port, started: u64, money: Option<&[Transaction]>, check: StepCheck) -> Result<Web, String> {
+        Ok(Web::with(listen(config, events, check)?, started, money))
     }
 
     fn with(server: Server, started: u64, money: Option<&[Transaction]>) -> Web {
@@ -439,7 +444,7 @@ fn handle(request: &http::Request, peer: &str, shared: &Arc<Shared>) -> Outcome 
             answer(http::Response::empty(204).with("Set-Cookie", shared.auth.clear_cookie()))
         }
         _ if !allowed => answer(http::Response::text(401, "log in first\n")),
-        Route::Command | Route::Console => answer(command(route, request, shared)),
+        Route::Command | Route::Console | Route::ConsoleBody => answer(command(route, request, shared)),
         Route::Sound => answer(sound(request, shared)),
         Route::Events => Outcome::Stream {
             last: request.header("last-event-id").or(request.parameter("last")).map(str::to_string),
@@ -527,11 +532,102 @@ fn console(line: &str, shared: &Shared) -> Result<Request, Response> {
     })
 }
 
+/// The forms of a console line that begin a body: the handler, and
+/// whether the body comes whole in a field.
+fn body_form(line: &str) -> Option<(String, bool)> {
+    let args = control::split(line).ok()?;
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["handler", name, "action"] => Some((name.to_string(), false)),
+        ["handler", name, "action", "-"] => Some((name.to_string(), true)),
+        _ => None,
+    }
+}
+
+/// A console line that begins a body: when the bot has the handler, the
+/// answer `body`, the handler and `lines` or `whole`, which the page
+/// takes as the word to ask for the body. The bot is asked with the
+/// page's own `show`, which is not logged.
+fn begin_body(name: &str, whole: bool, shared: &Shared) -> String {
+    let show = Request::Handler(HandlerRequest::On {
+        name: name.to_string(),
+        form: HandlerForm::Show,
+    });
+    match carry(show, true, shared) {
+        Response::Ok(_) => control::line_of(&["body", name, if whole { "whole" } else { "lines" }]),
+        refused => refused.encode(),
+    }
+}
+
+/// A line of a body written on the console. The page sends the handler,
+/// the lines taken so far and the new line, and they are checked again
+/// from the first, so that nothing is kept here between lines. A line
+/// that is refused is answered `refused` and the reason; one that is
+/// taken, `more` and how many blocks are open; the line that closes the
+/// body sets the action, and is answered with that command's answer.
+fn body_line(text: &str, shared: &Shared) -> String {
+    let fields = control::fields_of(text);
+    let [name, taken @ .., line] = &fields[..] else {
+        return Response::Error("a line of a body comes with its handler".to_string()).encode();
+    };
+    let mut checker = LineChecker::new(name, shared.check.clone());
+    for (number, taken) in taken.iter().enumerate() {
+        if let Err(reason) = checker.feed(taken) {
+            return control::line_of(&["refused", &format!("line {} of the body: {reason}", number + 1)]);
+        }
+    }
+    if checker.done() {
+        return control::line_of(&["refused", "the body is complete"]);
+    }
+    if let Err(reason) = checker.feed(line) {
+        return control::line_of(&["refused", &reason]);
+    }
+    if !checker.done() {
+        return control::line_of(&["more", &checker.depth().to_string()]);
+    }
+    let set = Request::Handler(HandlerRequest::On {
+        name: name.to_string(),
+        form: HandlerForm::Action(vec![checker.body()]),
+    });
+    carry(set, false, shared).encode()
+}
+
+/// Hands a command to the main loop and waits for its answer.
+fn carry(command: Request, own: bool, shared: &Shared) -> Response {
+    if shared.waiting.fetch_add(1, Ordering::SeqCst) >= MAX_WAITING {
+        shared.waiting.fetch_sub(1, Ordering::SeqCst);
+        return Response::Error(format!("the bot is busy: {MAX_WAITING} commands wait for their answers; try again"));
+    }
+    let (reply, answered) = mpsc::channel();
+    let event = WebEvent::Command {
+        request: command,
+        reply,
+        own,
+    };
+    let response = match shared.events.send(event) {
+        true => answered
+            .recv_timeout(ANSWER_LIMIT)
+            .unwrap_or_else(|_| Response::Error("the bot did not answer".to_string())),
+        false => Response::Error("the bot is shutting down".to_string()),
+    };
+    shared.waiting.fetch_sub(1, Ordering::SeqCst);
+    response
+}
+
 /// Carries out a command of the page and gives its answer, as the line
 /// the control socket would write.
 fn command(route: Route, request: &http::Request, shared: &Arc<Shared>) -> http::Response {
     let answer = |response: Response| http::Response::text(200, response.encode());
-    let decoded = match (route, std::str::from_utf8(&request.body)) {
+    let text = std::str::from_utf8(&request.body);
+    match (route, text) {
+        (Route::ConsoleBody, Ok(text)) => return http::Response::text(200, body_line(text, shared)),
+        (Route::Console, Ok(line)) => {
+            if let Some((name, whole)) = body_form(line) {
+                return http::Response::text(200, begin_body(&name, whole, shared));
+            }
+        }
+        _ => {}
+    }
+    let decoded = match (route, text) {
         (_, Err(_)) => Err(Response::Error("the command is not valid UTF-8".to_string())),
         (Route::Console, Ok(line)) => console(line, shared),
         (_, Ok(line)) => Request::decode(line.as_bytes()).map_err(|reason| {
@@ -552,25 +648,7 @@ fn command(route: Route, request: &http::Request, shared: &Arc<Shared>) -> http:
         shared.log(format!("web: bad command: {reason}"));
         return answer(Response::Error(reason));
     }
-    if shared.waiting.fetch_add(1, Ordering::SeqCst) >= MAX_WAITING {
-        shared.waiting.fetch_sub(1, Ordering::SeqCst);
-        let reason = format!("the bot is busy: {MAX_WAITING} commands wait for their answers; try again");
-        return answer(Response::Error(reason));
-    }
-    let (reply, answered) = mpsc::channel();
-    let event = WebEvent::Command {
-        request: command,
-        reply,
-        own,
-    };
-    let response = match shared.events.send(event) {
-        true => answered
-            .recv_timeout(ANSWER_LIMIT)
-            .unwrap_or_else(|_| Response::Error("the bot did not answer".to_string())),
-        false => Response::Error("the bot is shutting down".to_string()),
-    };
-    shared.waiting.fetch_sub(1, Ordering::SeqCst);
-    answer(response)
+    answer(carry(command, own, shared))
 }
 
 /// Serves a page's event stream until the page is gone, its session has

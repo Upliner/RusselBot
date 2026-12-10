@@ -335,6 +335,7 @@ impl Rig {
 
 mod arrivals;
 mod autoaccept;
+mod blocks;
 mod braces;
 mod casts;
 mod chat;
@@ -1331,23 +1332,38 @@ fn an_action_uses_im_and_two_forms_of_handler() {
     let reason = rig.err("greet action quit");
     assert!(reason.contains("`quit`") && reason.contains("`im`"), "{reason}");
     assert!(reason.contains("`say`, `shout` and `whisper`"), "{reason}");
-    assert!(reason.contains("pause start") && reason.contains("pause reset"), "{reason}");
+    assert!(reason.contains("every form of `handler NAME` that changes a handler"), "{reason}");
     for command in ["quit", "rlv cmd @clear", "autoreply off", "dance"] {
         assert!(rig.err(&format!("greet action {command}")).contains("is no command for an action"));
     }
-    let reason = rig.err("greet action handler other pause reset");
-    assert!(reason.contains("its own family only") && reason.contains("`other`"), "{reason}");
-    assert!(rig
-        .err("greet:seen action handler other pause reset")
-        .contains("its own family only"));
-    // Its own family, from either side.
+    // Scenario "Another family": any handler, as its own family is.
+    rig.ok("greet action handler other pause reset");
+    rig.ok("greet:seen action handler other pause reset");
     rig.ok("greet:seen action handler greet pause start $ev.to");
     rig.ok("greet action handler greet:seen pause reset");
     rig.ok("greet action handler greet pause reset");
-    for form in ["enable", "disable", "delete", "pause period 1h", "pause on sent:im", "pause"] {
-        let reason = rig.err(&format!("greet action handler greet {form}"));
-        assert!(reason.contains("`pause start KEY...` and `pause reset`"), "{form}: {reason}");
+    // Every form that changes a handler, its words as written.
+    for form in [
+        "enable",
+        "disable",
+        "delete",
+        "pause period 1h",
+        "pause on sent:im",
+        "rate pace 1m",
+        "param n type int",
+    ] {
+        let answer = rig.ok(&format!("greet action handler other {form}"));
+        assert_eq!(answer, format!("handler greet: action: handler other {form}"));
     }
+    // Scenario "A form that only answers".
+    for form in ["handler other show", "handler list", "handler other param"] {
+        let reason = rig.err(&format!("greet action {form}"));
+        assert!(reason.contains(&format!("`{form}` only answers")), "{form}: {reason}");
+        assert!(reason.contains("does not show them"), "{form}: {reason}");
+    }
+    let reason = rig.err("greet action handler greet pause");
+    assert!(reason.contains("`handler NAME pause` takes"), "{reason}");
+    rig.ok("greet action im $ev.sender hello");
     // An `im` has an avatar and a message, and a type that is one.
     for command in ["im", "im $ev.sender", "im --type regular $ev.sender", "try"] {
         assert!(rig.run(&format!("greet action {command}")).is_err(), "{command}");

@@ -85,7 +85,6 @@ fn a_form_that_is_the_operators_is_refused() {
     let mut rig = Rig::new();
     rig.set(&["greet event im:avatar", "greet action im $ev.sender hello"]);
     for command in [
-        "handler this param seen delete",
         "global last type string",
         "handler this param seen show",
         "global last show",
@@ -110,12 +109,12 @@ fn a_form_that_is_the_operators_is_refused() {
 }
 
 #[test]
-fn a_parameter_of_another_family_is_refused() {
-    // Scenario "A parameter of another family".
+fn a_parameter_of_another_family_is_taken_and_parent_needs_one() {
+    // An action reaches any handler now; `parent` still needs a handler
+    // to depend on.
     let mut rig = Rig::new();
     rig.set(&["greet event im:avatar", "other event im"]);
-    let reason = rig.err("greet action handler other param seen clear");
-    assert!(reason.contains("an action reaches its own family only"), "{reason}");
+    rig.ok("greet action handler other param seen clear");
     let reason = rig.err("greet action handler parent param seen clear");
     assert!(reason.contains("`greet` depends on no handler"), "{reason}");
 }
@@ -133,7 +132,7 @@ fn the_globals_listed_by_an_action_are_refused() {
     );
     // A command that is no action's names the writes among the others.
     let reason = rig.err("greet action quit");
-    assert!(reason.contains("`global NAME` with the same four forms"), "{reason}");
+    assert!(reason.contains("`global NAME` with `set`, `add`, `remove` or `clear`"), "{reason}");
 }
 
 #[test]

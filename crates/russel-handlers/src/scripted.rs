@@ -14,6 +14,7 @@ mod template;
 mod vars;
 
 use russel_core::autoreply::{self, format_duration, parse_duration};
+use russel_core::body;
 use russel_core::bot::wall_clock;
 use russel_core::commands::{self, Origin, Prefix};
 use russel_core::config::Config;
@@ -68,13 +69,14 @@ const MAX_NAME: usize = 32;
 const ACTION_COMMANDS: &str = "an action may use `im`, `say`, `shout` and `whisper`, `group chat` and `group invite`, \
      `pay`, `tp`, `tplm`, `sit`, `stand` and `home`, `requesttp`, `sendtp` and `addfriend`, `touch`, `attach`, `wear`, \
      `detach`, `anim play`, `anim stop` and `sound`, `ding`, `sleep`, `accept $ev` and `decline $ev` in a handler for a request, \
-     `dialog answer $ev LABEL [INDEX]` and `dialog ignore $ev` in a handler for a dialog, `handler NAME pause start`, \
-     `handler NAME pause reset` and `handler NAME param PARAM` with `set`, `add`, `remove` or `clear` on its own family, \
-     NAME a handler's name, `this` or `parent`, and `global NAME` with the same four forms";
+     `dialog answer $ev LABEL [INDEX]` and `dialog ignore $ev` in a handler for a dialog, every form of `handler NAME` \
+     that changes a handler, on any handler, NAME a handler's name, `this` or `parent`, a block that opens with \
+     `handler NAME action` and closes with `end` among them, and `global NAME` with `set`, `add`, `remove` or `clear`";
 
 /// The forms of a variable an action may use, as an error lists them.
 const WRITE_FORMS: &str = "an action may use the forms `set VALUE...`, `add VALUE...`, `remove VALUE...` and `clear` of \
-     `handler NAME param PARAM` and of `global NAME`; `type`, `delete` and `show` are the operator's";
+     `handler NAME param PARAM` and of `global NAME`, and `type` and `delete` of `handler NAME param PARAM`; `show`, and \
+     `type` and `delete` of `global NAME`, are the operator's";
 
 /// The form of `touch` in an action, as an error shows it.
 const TOUCH_FORM: &str = "`touch` in an action is `touch OBJECT [--prim NAME] [--face N] [--at U,V]`, with OBJECT a UUID or a value \
@@ -2949,6 +2951,23 @@ enum Command {
     /// `sleep DURATION`: a duration written out, read when the action was
     /// set, or a value that is a `duration`.
     Sleep(Word),
+    /// A form of `handler` that changes a handler, other than those that
+    /// read values of the firing and the action: carried out as the
+    /// operator's, with its words taken as they were written.
+    Handler {
+        handler: Target,
+        form: HandlerForm,
+        /// The words after the handler, as they were written.
+        words: Vec<String>,
+    },
+    /// `handler TARGET action BODY`, a block among them, or `handler
+    /// TARGET action COMMAND...`: the words after `action` as they were
+    /// written, and the action they make, read when this action was set.
+    Block {
+        handler: Target,
+        words: Vec<String>,
+        steps: Vec<Step>,
+    },
 }
 
 impl Command {
@@ -2978,7 +2997,12 @@ impl Command {
             }
             Command::PauseStart { keys, .. } => words.extend(keys),
             Command::Write { form, .. } => words.extend(form.words()),
-            Command::PauseReset { .. } | Command::Stand | Command::Home | Command::Sit(Seat::Ground(_)) => {}
+            Command::PauseReset { .. }
+            | Command::Stand
+            | Command::Home
+            | Command::Sit(Seat::Ground(_))
+            | Command::Handler { .. }
+            | Command::Block { .. } => {}
             Command::Accept(word)
             | Command::Decline(word)
             | Command::DialogIgnore(word)
@@ -3055,8 +3079,8 @@ enum Target {
 
 impl Target {
     /// Reads the word after `handler` in the action of the handler
-    /// `own`: a handler of its own family, by name, as `this`, or, where
-    /// it depends on one, as `parent`.
+    /// `own`: any handler, by name, as `this`, or, where it depends on
+    /// one, as `parent`.
     fn read(word: &str, own: &str) -> Result<Target, String> {
         match word {
             THIS => Ok(Target::This),
@@ -3065,12 +3089,17 @@ impl Target {
                  stands in the action of a handler named `A:B`, for `A`"
             )),
             PARENT => Ok(Target::Parent),
-            named if base(named) != base(own) => Err(format!(
-                "an action reaches its own family only: `{}` and the handlers that depend on it, not `{named}`",
-                base(own)
-            )),
-            named => Ok(Target::Named(named.to_string())),
+            named => {
+                check_name(named)?;
+                Ok(Target::Named(named.to_string()))
+            }
         }
+    }
+
+    /// Whether the handler it is in the action of `own` is of the family
+    /// of `own`.
+    fn in_family(&self, own: &str) -> bool {
+        base(self.of(own)) == base(own)
     }
 
     /// The name of the handler it is in the action of the handler `own`.
@@ -3163,6 +3192,16 @@ enum PayWord {
     Object(Word),
 }
 
+/// A word of a command as it was written, put back in double quotes
+/// where it has to be to be read again as one word.
+fn written(word: &str) -> String {
+    let plain = !word.is_empty() && !word.contains([' ', '\t', '\n', '\r', '"', '\\']) && !word.starts_with('#');
+    if plain || word.starts_with("${") || word.starts_with("$\"") {
+        return word.to_string();
+    }
+    format!("\"{}\"", word.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
 /// One command of an action, with whether its refusal ends the action
 /// and whether its answer is waited for.
 #[derive(Debug, Clone, PartialEq)]
@@ -3175,8 +3214,40 @@ struct Step {
     command: Command,
 }
 
+impl Step {
+    /// The lines it is shown in: one, or for a block its opening line,
+    /// its commands two blanks further in, and `end action`.
+    fn lines(&self) -> Vec<String> {
+        let Command::Block { handler, words, steps } = &self.command else {
+            return vec![self.to_string()];
+        };
+        let mark = match (self.attempt, self.spawned) {
+            (true, _) => "try ",
+            _ => "",
+        };
+        if words.len() != 1 {
+            let words: Vec<String> = words.iter().map(|word| written(word)).collect();
+            return vec![format!("{mark}handler {handler} action {}", words.join(" "))];
+        }
+        let mut lines = vec![format!("{mark}handler {handler} action")];
+        lines.extend(steps.iter().flat_map(Step::lines).map(|line| format!("  {line}")));
+        lines.push("end action".to_string());
+        lines
+    }
+
+    /// It on one line, for the operator log and the answer of `action`:
+    /// its lines without their indentation, joined with `; `.
+    fn one_line(&self) -> String {
+        let lines = self.lines();
+        lines.iter().map(|line| line.trim_start()).collect::<Vec<_>>().join("; ")
+    }
+}
+
 impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Command::Block { .. } = &self.command {
+            return f.write_str(&self.lines().join("\n"));
+        }
         if self.attempt {
             f.write_str("try ")?;
         }
@@ -3260,6 +3331,11 @@ impl fmt::Display for Step {
                 sinks.iter().try_for_each(|sink| write!(f, " {}", sink.name()))
             }
             Command::Sleep(length) => write!(f, "sleep {length}"),
+            Command::Handler { handler, words, .. } => {
+                let words: Vec<String> = words.iter().map(|word| written(word)).collect();
+                write!(f, "handler {handler} {}", words.join(" "))
+            }
+            Command::Block { .. } => unreachable!("written above"),
         }
     }
 }
@@ -3625,6 +3701,20 @@ impl Handler {
         format!("{} in {}", self.rate_limit, format_duration(self.rate_period))
     }
 
+    /// Deletes it where it stands: it has no name, acts on nothing and
+    /// carries out nothing more, until `Handlers::bury` removes it.
+    fn doom(&mut self) {
+        self.name.clear();
+        self.enabled = false;
+        self.limited = false;
+        self.waiting.clear();
+        self.filtering.clear();
+        self.sifter = None;
+        self.firing = None;
+        self.detached.clear();
+        self.forget_state();
+    }
+
     /// Refuses a change of what makes up the handler while it is enabled.
     fn open(&self, what: &str) -> Result<(), String> {
         match self.enabled {
@@ -3730,6 +3820,23 @@ fn no_action_word(name: &str) -> Result<(), String> {
              either"
         )),
         _ => Ok(()),
+    }
+}
+
+/// Checks the words of one line of the body of the handler `name`, as it
+/// is entered: whether an action of `name` may have it as a command, as
+/// `handler NAME action` would read it, or, for `handler OTHER action`
+/// with `try` in front or not, whether it may open a block for `OTHER`.
+pub fn check_step(name: &str, words: &[String]) -> Result<(), String> {
+    let texts: Vec<&str> = words.iter().map(String::as_str).collect();
+    let opener = match texts[..] {
+        ["try", "handler", target, "action"] | ["handler", target, "action"] => Some(target),
+        _ => None,
+    };
+    match opener {
+        Some("list") => Err(Handlers::only_answers("handler list")),
+        Some(target) => Target::read(target, name).map(|_| ()),
+        None => Handlers::read_step(name, words).map(|_| ()),
     }
 }
 
@@ -4058,9 +4165,18 @@ impl Handlers {
     /// began or stopped acting through it starts or forgets its count
     /// here, in the same moment.
     pub fn command(&mut self, request: HandlerRequest, now: Instant) -> Result<String, String> {
+        self.bury();
         let answer = self.carry_out(request, now);
         self.keep_count(now);
+        self.bury();
         answer
+    }
+
+    /// Removes the handlers that were deleted. Until then a deleted
+    /// handler keeps its place, with no name and nothing to do, so that
+    /// the place of every other stays where a firing under way has it.
+    fn bury(&mut self) {
+        self.list.retain(|handler| !handler.name.is_empty());
     }
 
     fn carry_out(&mut self, request: HandlerRequest, now: Instant) -> Result<String, String> {
@@ -4162,17 +4278,26 @@ impl Handlers {
     /// Reads the words of an action for the handler `name`: one command,
     /// or with one argument the lines of a script.
     fn read_action(name: &str, words: &[String]) -> Result<Vec<Step>, String> {
-        let commands: Vec<Vec<String>> = match words {
+        let commands: Vec<(usize, Vec<String>)> = match words {
             [script] => {
-                let lines = startup::read(script).map_err(|e| format!("line {} of the action: {}", e.line, e.reason))?;
-                lines.into_iter().map(|(_, _, args)| args).collect()
+                let lines = startup::read_body(script).map_err(|e| format!("line {} of the action: {}", e.line, e.reason))?;
+                lines.into_iter().map(|(number, _, args)| (number, args)).collect()
             }
-            words => vec![words.to_vec()],
+            words => vec![(0, words.to_vec())],
         };
         if commands.is_empty() {
             return Err("the action has no command".to_string());
         }
-        commands.iter().map(|words| Handlers::read_step(name, words)).collect()
+        let lined = matches!(words, [script] if script.contains('\n'));
+        commands
+            .iter()
+            .map(|(number, words)| {
+                Handlers::read_step(name, words).map_err(|reason| match lined {
+                    true => format!("line {number} of the action: {reason}"),
+                    false => reason,
+                })
+            })
+            .collect()
     }
 
     fn read_step(name: &str, words: &[String]) -> Result<Step, String> {
@@ -4239,6 +4364,7 @@ impl Handlers {
                 }
             },
             ["group", form, ..] => return Err(format!("`group {form}` is no command for an action; {ACTION_COMMANDS}")),
+            ["handler", "list", ..] => return Err(Handlers::only_answers("handler list")),
             ["handler", target, ref form @ ..] => {
                 let target = Target::read(target, name)?;
                 match form {
@@ -4247,19 +4373,62 @@ impl Handlers {
                         keys: values(keys)?,
                     },
                     ["pause", "reset"] => Command::PauseReset { handler: target },
-                    ["param", param, form @ ..] => {
+                    ["param", _, "show", ..] => return Err(format!("`show` is no form for an action: {WRITE_FORMS}")),
+                    ["param", param, verb, ..] if !matches!(*verb, "type" | "delete") => {
                         vars::check_name(param)?;
                         Command::Write {
-                            form: WriteForm::read(&format!("handler {target} param {param}"), form)?,
+                            form: WriteForm::read(&format!("handler {target} param {param}"), &form[2..])?,
                             place: WritePlace::Param(target),
                             name: param.to_string(),
                         }
                     }
-                    _ => {
-                        return Err(format!(
-                            "an action may use the forms `pause start KEY...` and `pause reset` of `handler`, and \
-                             `param PARAM` with `set`, `add`, `remove` or `clear`; {ACTION_COMMANDS}"
-                        ))
+                    ["param", param] => {
+                        vars::check_name(param)?;
+                        return Err(format!("`handler {target} param {param}` is followed by no form; {WRITE_FORMS}"));
+                    }
+                    ["action", "-"] => return Err(body::DASH_FORM.to_string()),
+                    ["action", ref rest @ ..] if !rest.is_empty() => {
+                        if spawned {
+                            return Err(
+                                "a block is not spawned: `spawn` stands in front of a command, and `handler NAME action` \
+                                 sets an action"
+                                    .to_string(),
+                            );
+                        }
+                        let words: Vec<String> = rest.iter().map(|word| word.to_string()).collect();
+                        let of = target.of(name).to_string();
+                        let steps = Handlers::read_action(&of, &words).map_err(|reason| {
+                            let lined = reason.strip_prefix("line ").and_then(|rest| rest.split_once(" of the action: "));
+                            match lined {
+                                Some((number, reason)) => {
+                                    format!("the block `handler {target} action`, its line {number}: {reason}")
+                                }
+                                None => format!("the block `handler {target} action`: {reason}"),
+                            }
+                        })?;
+                        Command::Block {
+                            handler: target,
+                            words,
+                            steps,
+                        }
+                    }
+                    form => {
+                        let words: Vec<String> = form.iter().map(|word| word.to_string()).collect();
+                        let mut fields = vec![target.of(name).to_string()];
+                        fields.extend(words.iter().cloned());
+                        let read = control::handler_request(fields)?;
+                        let HandlerRequest::On { form, .. } = read else {
+                            return Err(Handlers::only_answers("handler list"));
+                        };
+                        match form {
+                            HandlerForm::Show => return Err(Handlers::only_answers(&format!("handler {target} show"))),
+                            HandlerForm::Params => return Err(Handlers::only_answers(&format!("handler {target} param"))),
+                            form => Command::Handler {
+                                handler: target,
+                                form,
+                                words,
+                            },
+                        }
                     }
                 }
             }
@@ -4783,6 +4952,12 @@ impl Handlers {
         })
     }
 
+    /// Why a form of `handler` that only answers is no command for an
+    /// action.
+    fn only_answers(form: &str) -> String {
+        format!("`{form}` only answers, and an action changes handlers and does not show them; {ACTION_COMMANDS}")
+    }
+
     fn im_form() -> String {
         "`im` takes an avatar and a message: `im [--type TYPE] AVATAR MESSAGE...`; \
          a shell needs `$ev.sender` in single quotes"
@@ -4794,7 +4969,7 @@ impl Handlers {
         let handler = &mut self.list[index];
         handler.open("its action")?;
         handler.action = Handlers::read_action(&handler.name, words)?;
-        let steps: Vec<String> = handler.action.iter().map(Step::to_string).collect();
+        let steps: Vec<String> = handler.action.iter().map(Step::one_line).collect();
         Ok(format!("handler {}: action: {}", handler.name, steps.join("; ")))
     }
 
@@ -5141,9 +5316,20 @@ impl Handlers {
                         Handlers::fits(word, ty(word).map_err(fail)?, Type::String).map_err(fail)?;
                     }
                 }
+                // A handler outside the family is looked at when the
+                // command is carried out: an action may make it first.
                 Command::PauseStart { handler: target, .. } | Command::PauseReset { handler: target } => {
-                    self.find(target.of(name)).map_err(fail)?;
+                    if target.in_family(name) {
+                        self.find(target.of(name)).map_err(fail)?;
+                    }
                 }
+                Command::Write {
+                    place: WritePlace::Param(target),
+                    ..
+                } if !target.in_family(name) => {}
+                // A block's lines are checked against their event when
+                // their handler is enabled.
+                Command::Handler { .. } | Command::Block { .. } => {}
                 Command::Write {
                     place,
                     name: written,
@@ -5648,6 +5834,9 @@ impl Handlers {
             let Command::PauseStart { handler: target, keys } = &step.command else {
                 continue;
             };
+            if !target.in_family(&handler.name) {
+                continue;
+            }
             let fail = |reason: String| format!("the action of `{}`: `{step}`: {reason}", handler.name);
             let target = self.find(target.of(&handler.name)).map_err(fail)?;
             let types = self.list[target].key_types(self.scope(target)).map_err(fail)?;
@@ -5738,7 +5927,9 @@ impl Handlers {
             .filter(|handler| goes(handler) && handler.name != name)
             .map(|handler| handler.name.clone())
             .collect();
-        self.list.retain(|handler| !goes(handler));
+        for handler in self.list.iter_mut().filter(|handler| goes(handler)) {
+            handler.doom();
+        }
         match with.is_empty() {
             true => format!("handler {name}: deleted"),
             false => format!("handler {name}: deleted, with {}", with.join(" and ")),
@@ -5815,7 +6006,7 @@ impl Handlers {
             true => lines.push("action: none".to_string()),
             false => lines.push("action:".to_string()),
         }
-        lines.extend(handler.action.iter().map(|step| format!("  {step}")));
+        lines.extend(handler.action.iter().flat_map(Step::lines).map(|line| format!("  {line}")));
         lines.join("\n")
     }
 
@@ -6472,6 +6663,7 @@ impl Handlers {
     /// command the bot is to carry out and answer; `None` when nothing
     /// more can start before an answer or an event comes.
     pub fn act(&mut self, view: &dyn View, now: Instant) -> Option<Act> {
+        self.bury();
         self.sweep();
         self.mailbox.set_clock(now);
         self.keep_count(now);
@@ -7365,6 +7557,27 @@ impl Handlers {
                 holds: &[],
                 unseats: false,
             }),
+            // A change of a handler, carried out here as the operator's.
+            Command::Handler { handler: target, form, .. } => {
+                let request = HandlerRequest::On {
+                    name: target.of(&handler.name).to_string(),
+                    form: form.clone(),
+                };
+                let own = handler.name.clone();
+                let outcome = self.change_from_action(&own, request, now);
+                self.next_or_over(index, at, &step.one_line(), step.attempt, outcome)
+            }
+            Command::Block {
+                handler: target, words, ..
+            } => {
+                let request = HandlerRequest::On {
+                    name: target.of(&handler.name).to_string(),
+                    form: HandlerForm::Action(words.clone()),
+                };
+                let own = handler.name.clone();
+                let outcome = self.change_from_action(&own, request, now);
+                self.next_or_over(index, at, &step.one_line(), step.attempt, outcome)
+            }
             // Carried out by the firing itself: no grid, no restriction.
             Command::Sleep(length) => match length {
                 Word::Literal(text) => match parse_duration(text) {
@@ -7549,6 +7762,17 @@ impl Handlers {
 
     /// `handler NAME pause start` of an action: the values of an event
     /// go in as they are, and a written one is read as the key's type.
+    /// A `handler` command of the action of `own`, carried out as the
+    /// operator's: what it changed is written to the operator log under
+    /// `own`. A handler it deletes is buried when no firing is under way.
+    fn change_from_action(&mut self, own: &str, request: HandlerRequest, now: Instant) -> Result<(), String> {
+        let answer = self.carry_out(request, now);
+        self.keep_count(now);
+        let answer = answer?;
+        self.log.get_mut().push(format!("handler {own}: {}", answer.replace('\n', "; ")));
+        Ok(())
+    }
+
     fn start_from_action(&mut self, target: &str, words: &[Word], values: &[Value], now: Instant) -> Result<(), String> {
         let target = self.find(target)?;
         let types = self.list[target].key_types(self.scope(target))?;

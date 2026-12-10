@@ -97,6 +97,8 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl handler list
        rslbot ctl handler NAME event EVENT
        rslbot ctl handler NAME action COMMAND...
+       rslbot ctl handler NAME action
+       rslbot ctl handler NAME action - < FILE
        rslbot ctl handler NAME param
        rslbot ctl handler NAME param PARAM type TYPE
        rslbot ctl handler NAME param PARAM set | add | remove VALUE...
@@ -313,17 +315,24 @@ the place the bot holds), or a request that begins to wait: `request:tp`,
 `request:group`, `request:script` or `request:experience` (`request` for
 all seven). `action` sets what it does:
 one command, or several as the lines of one quoted argument, of which a
-line that starts with `try` may be refused without ending the action. An
+line that starts with `try` may be refused without ending the action.
+`handler NAME action` alone asks for the body one line at a time, with
+the prompt `> `, checks each line as it is entered, and sends the body at
+the line `end` (or `end action`); `cancel`, Ctrl-C and Ctrl-D give it up.
+A line `handler OTHER action` in it opens a block, the action of OTHER,
+with one `>` more, up to its own `end`. `handler NAME action -` reads the
+whole body from standard input, with no `end`. An
 action may use `im`; `say`, `shout` and `whisper`, where only the first
 word of `say`, when it is written out, is read for a channel or a volume,
 as in `say /5 open`, and `//` is refused; `accept $ev` and `decline $ev`
 in a handler for a
-request, which answer that request and never pay a fee; `handler NAME
-pause start` and `pause reset` on its own handler and those that depend
-on it; and `handler NAME param PARAM` and `global NAME` with `set`, `add`,
-`remove` or `clear`, whose values may be `$` values, as in `handler this
-param seen add $ev.sender`. In such a `handler` command `this` stands for
-the handler whose action it is and `parent` for the handler that one
+request, which answer that request and never pay a fee; every form of
+`handler NAME` that changes a handler, on any handler, blocks among them,
+with `handler NAME param PARAM` and `pause start` taking `$` values, as in
+`handler this param seen add $ev.sender`; and `global NAME` with `set`,
+`add`, `remove` or `clear`, whose values may be `$` values. In such a
+`handler` command `this` stands for the handler whose action it is and
+`parent` for the handler that one
 depends on; outside an action neither names a handler, and no handler is
 named either. A
 handler for a `sent` event neither sends nor says anything, and one for
@@ -1107,7 +1116,18 @@ const FILTER_ADD: &str = "a test with one of the operators `==`, `!=`, `in`, `no
      and `is not`: `handler NAME filter add LEFT is not null`; a value of several words has to be quoted";
 
 /// Reads the arguments of `handler`.
-fn handler_request(mut fields: Vec<String>) -> Result<HandlerRequest, String> {
+/// Why `handler NAME action` with no command, or with `-`, is refused
+/// where it came as a command line: `rslbot ctl` and the other interfaces
+/// ask for the body or read it, and send it as the one argument.
+fn body_asked(name: &str) -> String {
+    format!(
+        "`handler {name} action` takes a command, or the body as one argument: `rslbot ctl handler {name} action` asks \
+         for the body line by line, and `rslbot ctl handler {name} action -` reads it from standard input"
+    )
+}
+
+/// The `handler` command from its words after `handler`.
+pub fn handler_request(mut fields: Vec<String>) -> Result<HandlerRequest, String> {
     if fields.first().map(String::as_str) == Some("list") {
         return match fields.len() {
             1 => Ok(HandlerRequest::List),
@@ -1125,7 +1145,7 @@ fn handler_request(mut fields: Vec<String>) -> Result<HandlerRequest, String> {
     let form = match words[..] {
         ["event", event] => HandlerForm::Event(text(event)),
         ["event", ..] => return takes("event", "1 argument, an event: `handler NAME event EVENT`"),
-        ["action"] => return takes("action", "a command: `handler NAME action COMMAND...`"),
+        ["action"] | ["action", "-"] => return Err(body_asked(&name)),
         ["action", ref command @ ..] => HandlerForm::Action(texts(command)),
         ["param"] => HandlerForm::Params,
         ["param", param, ref form @ ..] => HandlerForm::Param {
@@ -1440,6 +1460,17 @@ pub enum RlvRequest {
 pub enum Response {
     Ok(Option<String>),
     Error(String),
+}
+
+/// One line of tab-separated, escaped fields, with its line ending, as
+/// the control socket writes its answers.
+pub fn line_of(fields: &[&str]) -> String {
+    encode_line(fields)
+}
+
+/// The fields of a line `line_of` wrote.
+pub fn fields_of(line: &str) -> Vec<String> {
+    decode_line(line)
 }
 
 /// One line of tab-separated, escaped fields, with its line ending.
@@ -2343,7 +2374,18 @@ pub fn client(args: &[String], address: Result<String, String>, out: &mut dyn Wr
         }
         Some(_) => {}
     }
-    let answer = address.and_then(|address| exchange(&address, &request_line(args), CLIENT_LIMIT));
+    report(ask(args, address), out, err)
+}
+
+/// Sends `args` as one command to the bot listening on `address`, and
+/// waits for its answer as `ctl` does.
+pub fn ask(args: &[String], address: Result<String, String>) -> Result<Response, String> {
+    address.and_then(|address| exchange(&address, &request_line(args), CLIENT_LIMIT))
+}
+
+/// Prints an answer as `ctl` does: the text of a success on `out`, an
+/// error on `err`. Returns the exit status.
+pub fn report(answer: Result<Response, String>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match answer {
         Ok(Response::Ok(None)) => 0,
         Ok(Response::Ok(Some(text))) => {
@@ -3618,6 +3660,21 @@ mod tests {
     }
 
     #[test]
+    fn the_forms_of_a_body_are_refused_on_the_socket() {
+        // Scenario "A client that sends the form" of `handler-bodies`.
+        for line in [&b"handler\tgreet\taction\t-"[..], b"handler\tgreet\taction"] {
+            let refused = Request::decode(line).unwrap_err();
+            assert!(refused.contains("`rslbot ctl handler greet action -`"), "{refused}");
+            assert!(refused.contains("`rslbot ctl handler greet action`"), "{refused}");
+        }
+        // A `-` among other words is a word of a command, as before.
+        assert_eq!(
+            Request::decode(b"handler\tgreet\taction\tsay\t-"),
+            on("greet", HandlerForm::Action(strings(&["say", "-"])))
+        );
+    }
+
+    #[test]
     fn handler_requests_are_read_from_their_lines() {
         assert_eq!(Request::decode(b"handler\tlist"), Ok(Request::Handler(HandlerRequest::List)));
         assert_eq!(
@@ -3762,7 +3819,7 @@ mod tests {
             ("handler list all", "`handler list` takes no arguments"),
             ("handler greet event", "`handler NAME event EVENT`"),
             ("handler greet event im sent", "`handler NAME event EVENT`"),
-            ("handler greet action", "`handler NAME action COMMAND...`"),
+            ("handler greet action", "`rslbot ctl handler greet action -`"),
             ("handler greet param message", VAR_FORMS),
             ("handler greet param add", "`handler greet param NAME add VALUE...`"),
             ("handler greet param message set", "`handler greet param message clear`"),

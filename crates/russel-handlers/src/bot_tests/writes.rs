@@ -152,7 +152,7 @@ fn a_startup_script_with_a_word_of_an_action_outside_one_stops_the_bot() {
     );
     let error = head(
         "handler greet event im:avatar\nhandler greet param seen type set<Avatar>\n\
-         handler greet action handler this param seen delete\n",
+         handler greet action handler this param seen show\n",
     );
     assert_eq!(error.line, 3);
     for word in ["`set VALUE...`", "`add VALUE...`", "`remove VALUE...`", "`clear`"] {

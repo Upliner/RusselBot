@@ -10,6 +10,7 @@
 pub mod autoreply;
 pub mod avatars;
 pub mod backoff;
+pub mod body;
 pub mod bot;
 pub mod commands;
 pub mod config;

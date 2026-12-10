@@ -4832,3 +4832,44 @@ local ding until it stops (`pactl` listed it while nothing played; it
 was gone once the bot stopped at 21:06:46). The bot and the simulator
 were stopped at the end of the run.
 
+
+## Handler bodies
+
+Run on 2026-12-10 after `add-handler-body-blocks`: a handler's action
+written as a block, the lines after `handler NAME action` up to `end`,
+nested blocks among them; every form of `handler` that changes a handler
+as a command of an action, on any handler; and a body written a line at a
+time with `rslbot ctl`, the web console and XMPP, or whole with `-`. The
+debug build was used on a simulator started fresh on a pipe, with `Rig
+Owner` as the second avatar through `listen.py`, whose output was stamped
+with the local time. The config is `login_url`, `user`, `password`,
+`region = "Target"`, `position = [128.0, 128.0, 25.0]`, `socket = true`,
+`[web]` with `listen = "127.0.0.1:8088"` and `startup_file` naming the
+script of the README's "Handlers that make handlers": `test` for `im`,
+filtered on `$ev.text == "start"`, whose block makes `timer1` (pace `1m`)
+with a block of its own (`say "tick tock"`, `sleep 1s`, `say "tock
+tick"`) and enables it. The interactive `rslbot ctl` was driven through a
+pseudo-terminal (Python's `pty`), so that its line editor had a terminal
+of its own.
+
+| # | Inject | Expected | Result (2026-12-10, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 1073 | `cargo test --workspace`, `cargo clippy --workspace --all-targets` | All pass, more tests than the 3894 of before | Pass: 3951 tests; no warning of `clippy` |
+| 1074 | The bot started with the script above | The block is one command, on the line it opens on; `test` enabled before the login | Pass: `startup: line 3: handler test action\nsay "starting timer"\n...\nend action`, answered `handler test: action: say "starting timer"; handler timer1 event timer; handler timer1 rate pace 1m; handler timer1 action; say "tick tock"; sleep 1s; say "tock tick"; end action; handler timer1 enable`; `startup: line 14: handler test enable` next |
+| 1075 | `listen.py 140 im=3,75 text=start` | `starting timer`; `tick tock` a minute later and `tock tick` a second after, each minute; the operator log has the changes under `handler test:` | Pass: the IM at 04:48:56.264, `starting timer` at 56.291; `handler test: handler timer1: made, disabled, for timer`, `…: pace 1m`, `…: action: say "tick tock"; sleep 1s; say "tock tick"` and `…: enabled` at 56.284 to 56.288; `tick tock` at 04:49:56.282 and 04:50:56.282, `tock tick` at 04:49:57.282 and 04:50:57.282 |
+| 1076 | The second `start` of item 1075 | `starting timer`, then the action fails at `handler timer1 event timer`; `timer1` ticks on | Pass: `starting timer` at 04:50:08.190, ``handler test: handler timer1 event timer refused: the handler `timer1` is enabled, and its event can be changed only while it is disabled: `handler timer1 disable` first``; the next `tick tock` at 04:50:56.282, on the pace |
+| 1077 | `ctl handler test2 event im`; `ctl handler test2 action` in the terminal: `say hello`, `sya tick`, the line cleared and `say tick`, `handler timer2 action`, `say "inner`, `"` typed after what is offered again, `end action`, `end` | `write the handler body`; prompts `> ` and `>> `; each wrong line with its error and offered again; the body set | Pass: the prompts `> `, `> `, `> `, `>> `, `>> `, `>> `, `> `; `` `sya` is no command for an action `` with `sya tick` offered again; ``the command ends inside double quotes; close the quote with "`` with `say "inner` offered again; `handler test2: action: say hello; say tick; handler timer2 action; say inner; end action`, status 0 |
+| 1078 | The same with `say bye`, `handler timer2 action` and Ctrl-D at `>> ` | Nothing sent; status 1 | Pass: `rslbot: nothing was set`, status 1; `ctl handler test2 show` gave the action of item 1077 |
+| 1079 | `ctl handler test2 action - < body.rsl`, the file holding `say from a file`, a block for `timer4` indented, `end action` | The body set as it is | Pass: `handler test2: action: say from a file; handler timer4 action; say four; end action`, status 0 |
+| 1080 | The Console tab: `handler test2 action`, `say from the page`, `end`; then `handler test2 action -`, `say one`, Enter, `say two` and Send | The strip and the prompt; the line under the opening line after its prompt; the answer; the field of several lines, Enter making a new line | Pass: `> say from the page`, `> end`, `handler test2: action: say from the page`; `say one` and `say two` under `handler test2 action -`, `handler test2: action: say one; say two`, the box a command line again |
+
+Not covered on this rig: XMPP, as the rig had no XMPP server running;
+`bot_tests.rs` of `russel-xmpp` drives the scenarios of `xmpp-gateway`
+and `handler-bodies` through the gateway and a stand-in server, the
+10-minute give-up with a shortened wait. The wrong lines, the nested
+prompt, the error in the field and giving up on the web console were
+tried in the browser against a bot between logins on the same build, at
+a phone width too. A handler that deletes itself, and one an action
+deletes while it sleeps, are driven by `scripted/tests/blocks.rs` only.
+Nothing of this has been tried on Second Life. The bot and the simulator
+were stopped at the end of the run.

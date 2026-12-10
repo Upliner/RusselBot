@@ -2,6 +2,7 @@
 //! to a target region, sits it on a target object and keeps it there.
 
 mod config;
+mod ctl;
 #[cfg(feature = "local-sound")]
 mod player;
 
@@ -57,6 +58,9 @@ fn ctl_arguments(args: &[String]) -> Option<&[String]> {
 
 fn run_cli(args: Vec<String>) -> i32 {
     if let Some(command) = ctl_arguments(&args) {
+        if let Some((name, whole)) = ctl::body_form(command) {
+            return body_command(name, whole);
+        }
         return control::client(command, control::address(), &mut std::io::stdout(), &mut std::io::stderr());
     }
     let mut positional = Vec::new();
@@ -83,6 +87,31 @@ fn run_cli(args: Vec<String>) -> i32 {
             EXIT_CONFIG
         }
     }
+}
+
+/// `rslbot ctl handler NAME action`, with `-` when `whole`: the body
+/// asked for in a terminal, read line by line from a pipe, or read whole.
+fn body_command(name: &str, whole: bool) -> i32 {
+    let address = control::address();
+    let mut ask = |args: &[String]| control::ask(args, address.clone());
+    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+    let stdin = std::io::stdin();
+    if whole {
+        return ctl::read_body(name, &mut stdin.lock(), &mut ask, &mut out, &mut err);
+    }
+    if !stdin.is_terminal() {
+        let input = ctl::Input::Pipe(&mut stdin.lock());
+        return ctl::write_body(name, input, ctl::step_check(), &mut ask, &mut out, &mut err);
+    }
+    let mut terminal = match ctl::Terminal::new() {
+        Ok(terminal) => terminal,
+        Err(reason) => {
+            eprintln!("rslbot: {reason}");
+            return 1;
+        }
+    };
+    let input = ctl::Input::Terminal(&mut terminal);
+    ctl::write_body(name, input, ctl::step_check(), &mut ask, &mut out, &mut err)
 }
 
 /// Reads a password from standard input and prints its hash.
@@ -191,7 +220,7 @@ fn run_bot(config_path: &Path) -> i32 {
     #[cfg(feature = "xmpp")]
     if let Some(xmpp) = &xmpp {
         let port = Port::new(events.clone(), Interface::Xmpp);
-        modules.push(Box::new(Gateway::new(xmpp, port)));
+        modules.push(Box::new(Gateway::new(xmpp, port, ctl::step_check())));
     }
     // The pages are served the files `ding` plays.
     #[cfg(feature = "web")]
@@ -205,7 +234,7 @@ fn run_bot(config_path: &Path) -> i32 {
         // With `web` among the interfaces that may pay, the pages are
         // sent the transactions, beginning with the ones on file.
         let pays = config.payments.as_ref().is_some_and(|payments| payments.may(Interface::Web));
-        match Web::start(web, port, wall_clock(), pays.then(|| back.newest())) {
+        match Web::start(web, port, wall_clock(), pays.then(|| back.newest()), ctl::step_check()) {
             Ok(web) => modules.push(Box::new(web)),
             Err(e) => {
                 eprintln!("rslbot: {}: `web.listen`: {e}", config_path.display());

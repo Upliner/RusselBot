@@ -61,6 +61,7 @@
       requests: freshRequests(),  // what waits for an answer, on three tabs
       inventory: { root: null, attachedOnly: false, attached: null, started: false },
       history: [],            // console lines sent
+      body: null,             // the body written on the console: {handler, whole, lines, depth, out}
       historyAt: -1,
       money: [],              // transactions, oldest first
       payees: null,           // the avatars of the answer of `payees`
@@ -198,12 +199,20 @@
   }
 
   // The answer line of a command: ok with a text or without, or an error.
+  // A console line that begins a body is answered `body`, and a line of a
+  // body `more` or `refused`; `head` says which.
   function decodeAnswer(line) {
     line = line.replace(/\r?\n$/, '');
     var tab = line.indexOf('\t');
     var head = tab < 0 ? line : line.slice(0, tab);
+    var fields = line.split('\t').map(unescapeField);
+    if (head === 'body') {
+      return { ok: true, head: head, text: '', body: { handler: fields[1] || '', whole: fields[2] === 'whole' } };
+    }
+    if (head === 'more') { return { ok: true, head: head, text: '', depth: Number(fields[1]) || 1 }; }
+    if (head === 'refused') { return { ok: false, head: head, text: fields[1] || '' }; }
     var text = tab < 0 ? '' : unescapeField(line.slice(tab + 1));
-    return { ok: head === 'ok', text: text };
+    return { ok: head === 'ok', head: head, text: text };
   }
 
   function answerOf(response) {
@@ -3620,11 +3629,136 @@
 
   // --------------------------------------------------------------- console
 
+  // The prompt of a line of a body: a `>` for each open block.
+  function bodyPrompt(depth) {
+    return new Array(Math.max(1, depth) + 1).join('>');
+  }
+
+  // A console line `handler NAME action`, or with `-`, found the handler:
+  // the strip goes above the box, and the box takes the body.
+  function beginBody(body, out) {
+    state.body = { handler: body.handler, whole: body.whole, lines: [], depth: 1, out: out, busy: false, error: null };
+    $('console-strip-line').textContent = 'handler ' + body.handler + ' action' + (body.whole ? ' -' : '');
+    show($('console-strip'), true);
+    if (body.whole) {
+      show($('console-line'), false);
+      show($('console-field'), true);
+      $('console-field').focus();
+    } else {
+      $('console-prompt').textContent = bodyPrompt(1);
+      show($('console-prompt'), true);
+      $('console-line').focus();
+    }
+  }
+
+  // The box takes commands again.
+  function endBody() {
+    state.body = null;
+    hideBody();
+    $('console-line').focus();
+  }
+
+  function hideBody() {
+    show($('console-strip'), false);
+    show($('console-prompt'), false);
+    show($('console-field'), false);
+    show($('console-line'), true);
+    $('console-field').value = '';
+    $('console-line').value = '';
+  }
+
+  // The error of a line or of the field, under what was taken; the next
+  // one takes its place.
+  function bodyError(text) {
+    var body = state.body;
+    if (body.error) { body.error.parentNode.removeChild(body.error); }
+    body.error = el('div', 'answer error', 'error: ' + text);
+    body.out.appendChild(body.error);
+  }
+
+  function clearBodyError() {
+    var body = state.body;
+    if (body.error) { body.error.parentNode.removeChild(body.error); body.error = null; }
+  }
+
+  function giveUpBody() {
+    if (!state.body) { return; }
+    clearBodyError();
+    state.body.out.appendChild(el('div', 'answer', 'the body was given up; nothing was set'));
+    endBody();
+  }
+
+  // A line of the body: checked by the bot against the lines taken.
+  function sendBodyLine(line) {
+    var body = state.body;
+    var out = $('console-out');
+    if (line.trim() === 'cancel') { giveUpBody(); return; }
+    body.busy = true;
+    var fields = [body.handler].concat(body.lines, [line]);
+    post('/api/console/body', fields.map(escapeField).join('\t'), false).then(answerOf, unreachable).then(function (result) {
+      body.busy = false;
+      if (state.body !== body) { return; }
+      var end = atEnd(out);
+      if (result.head === 'more' || result.head === 'ok' || result.head === 'error') {
+        clearBodyError();
+        body.out.appendChild(el('div', 'body-line', bodyPrompt(body.depth) + ' ' + line.trim()));
+        body.lines.push(line);
+        $('console-line').value = '';
+      }
+      if (result.head === 'more') {
+        body.depth = result.depth;
+        $('console-prompt').textContent = bodyPrompt(body.depth);
+      } else if (result.head === 'ok' || result.head === 'error') {
+        // The body is closed: the answer of setting it.
+        body.out.appendChild(el('div', 'answer' + (result.ok ? '' : ' error'),
+          result.ok ? (result.text || 'ok') : 'error: ' + result.text));
+        endBody();
+      } else {
+        bodyError(result.text);
+      }
+      if (end) { scrollToEnd(out); }
+    });
+  }
+
+  // The field of a whole body: sent with the button only, as the one
+  // argument of `handler NAME action`.
+  function sendWholeBody() {
+    var body = state.body;
+    var field = $('console-field');
+    var out = $('console-out');
+    var text = field.value;
+    if (text.trim() === '') { return; }
+    body.busy = true;
+    run(['handler', body.handler, 'action', text], false).then(function (result) {
+      body.busy = false;
+      if (state.body !== body) { return; }
+      var end = atEnd(out);
+      if (result.ok) {
+        clearBodyError();
+        body.out.appendChild(el('div', 'body-line', text.replace(/\s+$/, '')));
+        body.out.appendChild(el('div', 'answer', result.text || 'ok'));
+        endBody();
+      } else {
+        bodyError(result.text);
+      }
+      if (end) { scrollToEnd(out); }
+    });
+  }
+
   function wireConsole() {
     var input = $('console-line');
     var out = $('console-out');
     $('console-form').addEventListener('submit', function (event) {
       event.preventDefault();
+      if (state.body) {
+        if (state.body.busy) { return; }
+        if (state.body.whole) { sendWholeBody(); return; }
+        if (input.value.trim() === '') { return; }
+        state.history.push(input.value);
+        state.historyAt = -1;
+        sendBodyLine(input.value);
+        return;
+      }
       var line = input.value;
       if (line.trim() === '') { return; }
       state.history.push(line);
@@ -3637,11 +3771,19 @@
       scrollToEnd(out);
       runLine(line).then(function (result) {
         var end = atEnd(out);
-        answer.className = 'answer' + (result.ok ? '' : ' error');
-        answer.textContent = result.ok ? (result.text || 'ok') : 'error: ' + result.text;
+        if (result.body) {
+          // The lines of the body go where the answer would.
+          answer.className = 'answer';
+          answer.textContent = '';
+          beginBody(result.body, answer);
+        } else {
+          answer.className = 'answer' + (result.ok ? '' : ' error');
+          answer.textContent = result.ok ? (result.text || 'ok') : 'error: ' + result.text;
+        }
         if (end) { scrollToEnd(out); }
       });
     });
+    $('console-cancel').addEventListener('click', function () { giveUpBody(); });
     input.addEventListener('keydown', function (event) {
       var history = state.history;
       if (event.key === 'ArrowUp' && history.length > 0) {
@@ -3757,6 +3899,7 @@
     show($('avatars-made'), false);
     show($('objects-made'), false);
     clear($('console-out'));
+    hideBody();
     show($('mark-chat'), false);
     var inputs = document.querySelectorAll('#app input:not([type="radio"]):not([type="checkbox"])');
     for (var i = 0; i < inputs.length; i++) { inputs[i].value = ''; inputs[i].classList.remove('bad'); }

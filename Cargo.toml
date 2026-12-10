@@ -21,6 +21,8 @@ roxmltree = "0.21.2"
 # Without its default features: playback, WAV and Ogg Vorbis only.
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "wav", "vorbis"] }
 rpassword = "7.5.5"
+# Without its default features: line editing only, for `rslbot ctl`.
+rustyline = { version = "19.0.0", default-features = false }
 serde = { version = "1.0.229", features = ["derive"] }
 sha1 = "0.11.0"
 toml = "1.2.1"

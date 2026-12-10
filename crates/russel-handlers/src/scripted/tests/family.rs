@@ -108,11 +108,9 @@ fn the_name_spelled_out_is_kept_as_it_is() {
         "handler greet:seen: action: handler greet pause start $ev.to"
     );
     assert!(rig.ok("greet:seen show").ends_with("action:\n  handler greet pause start $ev.to"));
-    // A handler of another family is reached by no word.
+    // A handler of another family is reached by its name too.
     rig.ok("other event im");
-    assert!(rig
-        .err("greet:seen action handler other pause reset")
-        .contains("its own family only"));
+    rig.ok("greet:seen action handler other pause reset");
 }
 
 #[test]

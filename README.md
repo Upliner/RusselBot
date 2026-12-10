@@ -562,6 +562,13 @@ before the tables (`[xmpp]`) at the end of the file. `startup_file =
   double quotes are text as any other: `say the price is ${5 or so` says
   `the price is ${5 or so`.
   Blank lines and lines that start with `#` are skipped.
+* **A block** writes the action of a handler on the lines after
+  `handler NAME action`, up to a line `end` (or `end action`), with no
+  quotes to escape: it is the one command `handler NAME action BODY`,
+  and counts for the line it opens on. Inside it, `handler OTHER action`
+  opens a block of its own, see [Actions](#actions). `handler NAME action
+  -` is refused here: it is the form of `rslbot ctl`, the web console and
+  XMPP that takes the whole body at once.
 * The **setting commands** at the head of the script are carried out
   before the first login: `perms`, `autoreply`, `handler`, `global`,
   `xmpp`, and `rlv` other than `rlv cmd`. RLV is then on, the rules, the
@@ -3322,8 +3329,9 @@ instant message, once in two hours for each avatar.
 |---|---|
 | `handler NAME event EVENT` | Makes the handler `NAME`, disabled, when there is none, and sets the event it is for |
 | `handler NAME action COMMAND...` | Sets what it does: one command, or several, see [Actions](#actions) |
+| `handler NAME action`, `handler NAME action -` | Asks for the body a line at a time, or takes it whole, see [Writing a body](#writing-a-body); in the startup script the lines after `handler NAME action` up to `end` are the body |
 | `handler NAME param PARAM type TYPE` | Gives it the parameter `PARAM`, a [variable](#variables) of the type `TYPE`, which it reads as `$params.PARAM` |
-| `handler NAME param PARAM set VALUE...`, `add VALUE...`, `remove VALUE...`, `clear`, `show`, `delete` | Sets, changes, shows or deletes the parameter, as `global` does a global; see [Variables](#variables). An action may use the first four, see [An action that writes](#an-action-that-writes) |
+| `handler NAME param PARAM set VALUE...`, `add VALUE...`, `remove VALUE...`, `clear`, `show`, `delete` | Sets, changes, shows or deletes the parameter, as `global` does a global; see [Variables](#variables). An action may use all but `show`, see [An action that writes](#an-action-that-writes) |
 | `handler NAME param` | Lists its parameters: a line for each with its name, its type, and its value or how many elements it holds |
 | `handler NAME filter add LEFT == RIGHT`, `handler NAME filter add LEFT != RIGHT` | Adds a test; see [Filters](#filters) |
 | `handler NAME filter add LEFT in LIST`, `handler NAME filter add LEFT not in LIST` | Adds a test against a list or a set, `$params.NAME` or `$globals.NAME` (see [Variables](#variables)), or a list the bot keeps; see [Membership tests](#membership-tests) |
@@ -5378,10 +5386,12 @@ global tips add 250
 
 An action may change a variable with four of the forms above, the same
 commands the operator runs: `set VALUE...`, `add VALUE...`, `remove
-VALUE...` and `clear`, after `handler NAME param PARAM` for a handler of
-its own family, named or as `this` or `parent` (see [Dependent
-handlers](#dependent-handlers)), or after `global NAME`. `type`,
-`delete` and `show` stay yours, and are refused when the action is set.
+VALUE...` and `clear`, after `handler NAME param PARAM` for any handler,
+named or as `this` or `parent` (see [Dependent
+handlers](#dependent-handlers)), or after `global NAME`. `type` and
+`delete` of a parameter may stand in an action too; `show`, and `type`
+and `delete` of a global, stay yours, and are refused when the action is
+set.
 A value is a word written out or a `$` value, so a handler can keep what
 it has seen. This one greets every avatar once:
 
@@ -5541,8 +5551,8 @@ need not spell either name: `handler this pause reset`, `handler parent
 param seen add $ev.to`. The action keeps the word as written and `show`
 gives it so. `parent` in a handler that depends on none is refused when
 the action is set, and outside an action neither word names a handler.
-An action reaches its own family only: `A`, and the handlers named
-`A:...`.
+An action reaches any handler, see [Handlers that make
+handlers](#handlers-that-make-handlers).
 
 `$parent.params.PARAM` reads a parameter of the handler depended on,
 wherever `$params.PARAM` may stand: as a value, on the right of `in`, on
@@ -5619,15 +5629,20 @@ An action is one command:
 handler greet action im $ev.sender $params.message
 ```
 
-or several, as the lines of one quoted argument, read as the startup
-script is read:
+or several, as a block: the lines after `handler NAME action`, up to a
+line `end` (or `end action`), in the startup script and wherever a body
+is written (see [Writing a body](#writing-a-body)):
 
 ```
-handler greet action "
+handler greet action
   try im $ev.sender hello
   im $ev.sender $params.message
-"
+end
 ```
+
+The lines of one quoted argument, `handler greet action "..."`, are read
+the same way and give the same action. Indentation is yours to choose, and
+each line is read as a line of the startup script, its quotes included.
 
 The commands are carried out in order, each after the answer of the one
 before. A command that is refused ends the action, which has then failed
@@ -5644,8 +5659,9 @@ An action may use:
 | `im [--type TYPE] AVATAR MESSAGE...` | The avatar is a value of the type `Avatar`, or written out as for `rslbot ctl im`. The message is words and `string` values, joined with single spaces. Without `--type` the message is an automatic response, see [Talking](#talking) |
 | `say WORD...`, `shout WORD...`, `whisper WORD...` | One line of local chat: words and `string` values, joined with single spaces, said as the command of that name says it. The first word of `say`, when it is written out, is read as [the chat bar reads it](#talking): `say /5 open` speaks on channel 5. See [Local chat](#local-chat) |
 | `group chat GROUP MESSAGE...` | One line in a group's chat. The group is a value of the type `Group`, such as `$ev.group`, or written out as for `rslbot ctl group chat`. The message is words and `string` values, joined with single spaces. `group invite` is the one other form of `group` for an action. See [Group chat](#group-chat) |
-| `handler NAME pause start KEY...`, `handler NAME pause reset` | On the handler itself, the one it depends on, and those that depend on that one; `NAME` may be `this` or `parent`, see [Dependent handlers](#dependent-handlers) |
-| `handler NAME param PARAM set VALUE...`, `add VALUE...`, `remove VALUE...`, `clear` | Changes a parameter of a handler of the same family, `NAME` as for `pause`; `add` and `remove` count on a number. See [An action that writes](#an-action-that-writes) and [Counters and counts](#counters-and-counts) |
+| `handler NAME pause start KEY...`, `handler NAME pause reset` | On any handler; `NAME` may be `this` or `parent`, see [Dependent handlers](#dependent-handlers) |
+| `handler NAME param PARAM set VALUE...`, `add VALUE...`, `remove VALUE...`, `clear` | Changes a parameter of any handler, `NAME` as for `pause`; `add` and `remove` count on a number. See [An action that writes](#an-action-that-writes) and [Counters and counts](#counters-and-counts) |
+| `handler NAME event`, `action`, `filter`, `rate`, `pause`, `param PARAM type` and `delete`, `enable`, `disable`, `delete` | Every other form of `handler` that changes a handler, on any handler, carried out as yours is: a handler made, given an action, enabled or deleted by a firing. See [Handlers that make handlers](#handlers-that-make-handlers) |
 | `global NAME set VALUE...`, `add VALUE...`, `remove VALUE...`, `clear` | Changes a global; `add` and `remove` count on a number. See [An action that writes](#an-action-that-writes) and [Counters and counts](#counters-and-counts) |
 | `accept $ev`, `decline $ev` | In a handler for a `request` event: accepts or declines the request the event tells of. See [Requests](#requests) |
 | `pay AMOUNT avatar AVATAR [-d DESCRIPTION...]`, `pay AMOUNT object OBJECT` | Pays as `rslbot ctl pay` does, when `payments.perms` lists `handler`. See [Pay in an action](#pay-in-an-action) |
@@ -5657,7 +5673,8 @@ An action may use:
 
 Every other command is refused when the action is set, `prices`,
 `payees` and `dialog list` among them, and so are `persist`, `type`,
-`delete` and `show` of `global` and `param`,
+`delete` and `show` of `global`, `show` of `param`, the forms of
+`handler` that only answer (`handler list`, `show` and `param` alone),
 the forms of `group` that join, leave or activate, and the commands that
 only answer with text, such as `inventory`, `scan` and `status`: an
 action cannot read an answer. A handler for a `sent` event may use none of `im`,
@@ -5676,6 +5693,77 @@ restrictions](#restrictions) apply to it as to what the bot does by
 itself, it is never the command an [override](#override) lets through,
 and it leaves the override as it is. It changes the placement mode only
 where it moves the avatar, see [Movement in an action](#movement-in-an-action).
+
+#### Handlers that make handlers
+
+An action may change any handler as you would: make one, give it an
+action, a filter, a pace or a pause, enable, disable or delete it. Its
+words are taken as they were written when the action was set, and `this`
+and `parent` name the handler whose action it is and the one that one
+depends on. A block inside a block is the action of the handler it
+names, so a handler can set up a timer of its own:
+
+```
+handler test event im
+handler test filter add $ev.text == "start"
+handler test action
+    say "starting timer"
+    handler timer1 event timer
+    handler timer1 rate pace 1m
+    handler timer1 action
+       say "tick tock"
+       sleep 1s
+       say "tock tick"
+    end action
+    handler timer1 enable
+end action
+handler test enable
+```
+
+An instant message `start` makes `timer1` and enables it: a minute later
+the avatar says `tick tock`, a second after that `tock tick`, and so each
+minute. Inside the inner block, `this` is `timer1`. A second `start`
+fails at its second command: `handler timer1 event timer` is refused, as
+`timer1` is enabled, and the log says so; `timer1` ticks on. Write `try`
+in front of a command whose refusal is to be let go.
+
+Each change is in the operator log under the firing handler:
+`handler test: handler timer1: enabled`. When the action is set, its
+`pause start` and parameter writes are checked against the handler they
+name only when that handler is of its own family, and a block is checked
+as an action, against its own event, when its handler is enabled; any
+other is found, or refused, when the command is carried out. A handler
+that deletes itself ends its firing there.
+
+#### Writing a body
+
+A body can be written a line at a time wherever you give commands:
+
+* **`rslbot ctl handler NAME action`**, with nothing after `action`, in a
+  terminal: it prints `write the handler body` and asks for each line
+  with `> `, one `>` more inside each nested block (`>> `). Each line is
+  checked as it is entered; a wrong one prints its error and is offered
+  again for editing, the cursor at its end. `end` (or `end action`)
+  sends the body, and the answer is printed as for any command. `cancel`,
+  Ctrl-C and Ctrl-D give the body up, and nothing is set. From a pipe the
+  lines are read with no prompt, and the first wrong one, or an input
+  that ends with a block open, ends it with an error.
+* **`rslbot ctl handler NAME action -`** reads standard input to its end
+  as the body, with no `end`: `rslbot ctl handler test action - <
+  handler.rsl`.
+* **The Console tab** of the [web interface](#web-interface): after
+  `handler NAME action`, a strip above the box shows that line, and the
+  box takes the body a line at a time, with the prompt beside it. A wrong
+  line shows its error and stays in the box. `end` sets the body; the
+  strip's ✕ or the line `cancel` gives it up. `handler NAME action -`
+  turns the box into a field of several lines, in which Enter starts a
+  new line and only Send sets the body.
+* **XMPP**: after `handler NAME action` to the control contact, each
+  message is a line (or several lines, read one after another) of the
+  body, answered with the prompt `>`, or with `error: ` and the prompt.
+  `end` sets the body. After `handler NAME action -` the next message is
+  the whole body. `cancel` gives it up, and so do 10 minutes without a
+  message; each owner writes a body of their own.
 
 #### Requests
 

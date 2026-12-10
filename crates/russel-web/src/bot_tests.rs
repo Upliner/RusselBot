@@ -13,7 +13,7 @@ use russel_core::event::Event;
 use russel_core::msglog::{Channel, Logs};
 use russel_core::payments::Interface;
 use russel_core::rlv::Rlv;
-use russel_core::{commands, config, txlog};
+use russel_core::{commands, config, control, txlog};
 use russel_protocol::session::{self, SessionEvent};
 use russel_protocol::{names, udp};
 use std::net::SocketAddr;
@@ -1049,4 +1049,76 @@ fn a_handlers_ding_reaches_the_open_pages() {
         "{log:?}"
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The fields of a line of a body, as the page sends them: the handler,
+/// the lines taken and the new line.
+fn body_fields(fields: &[&str]) -> String {
+    control::line_of(fields).trim_end_matches('\n').to_string()
+}
+
+#[test]
+fn a_body_is_written_on_the_console_one_line_at_a_time() {
+    let mut rig = Rig::new(true);
+    rig.console("handler test event im");
+    logged(&mut rig.bot);
+    // Scenario "The strip": the page is told to ask for the body, and
+    // the bot's `show` that found the handler is not logged.
+    assert_eq!(rig.console("handler test action"), "body\ttest\tlines\n");
+    assert_eq!(rig.console("handler test action -"), "body\ttest\twhole\n");
+    assert_eq!(logged(&mut rig.bot), [] as [&str; 0]);
+    // A NAME that is no handler: the error of `show`, and no strip.
+    let missing = rig.console("handler other action");
+    assert!(missing.starts_with("error\t") && missing.contains("`other`"), "{missing}");
+    // Each line is checked by the web interface itself: nothing reaches
+    // the bot. Scenario "A nested block on the page".
+    let line = |rig: &Rig, fields: &[&str]| rig.unread("/api/console/body", &body_fields(fields));
+    assert_eq!(line(&rig, &["test", "say hello"]), "more\t1\n");
+    assert_eq!(line(&rig, &["test", "say hello", "handler timer1 action"]), "more\t2\n");
+    assert_eq!(line(&rig, &["test", "say hello", "handler timer1 action", "say tick"]), "more\t2\n");
+    let taken = ["test", "say hello", "handler timer1 action", "say tick", "end"];
+    assert_eq!(line(&rig, &taken), "more\t1\n");
+    // Scenario "A wrong line".
+    let wrong = line(&rig, &["test", "say hello", "sya hello"]);
+    assert!(wrong.starts_with("refused\t") && wrong.contains("`sya`"), "{wrong}");
+    let quote = line(&rig, &["test", "say \"hello"]);
+    assert!(quote.starts_with("refused\t") && quote.contains("double quotes"), "{quote}");
+    let dash = line(&rig, &["test", "handler t2 action -"]);
+    assert!(dash.starts_with("refused\t") && dash.contains("whole body at once"), "{dash}");
+    // Scenario "Set from the page": the closing line sets the action, and
+    // the answer is the bot's.
+    let mut closing: Vec<&str> = taken.to_vec();
+    closing.push("end");
+    let set = rig.send("/api/console/body", &body_fields(&closing), false);
+    assert!(
+        set.starts_with("ok\thandler test: action: say hello; handler timer1 action; say tick; end action"),
+        "{set}"
+    );
+    let shown = rig.console("handler test show");
+    assert!(
+        shown.ends_with("action:\\n  say hello\\n  handler timer1 action\\n    say tick\\n  end action\n"),
+        "{shown}"
+    );
+    // An enabled handler: the bot refuses the body.
+    rig.console("handler test enable");
+    let refused = rig.send("/api/console/body", &body_fields(&["test", "say hi", "end"]), false);
+    assert!(
+        refused.starts_with("error\t") && refused.contains("handler test disable"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn a_whole_body_from_the_field_is_sent_as_a_command() {
+    // Scenarios "Sent with the button" and "An error in the field": the
+    // page sends the field as the one argument of `handler NAME action`.
+    let mut rig = Rig::new(true);
+    rig.console("handler test event im");
+    let set = rig.page("handler\ttest\taction\tsay hello\\nsay again");
+    assert_eq!(set, "ok\thandler test: action: say hello; say again\n");
+    let refused = rig.page("handler\ttest\taction\tquit");
+    assert!(
+        refused.starts_with("error\t") && refused.contains("`quit` is no command for an action"),
+        "{refused}"
+    );
 }

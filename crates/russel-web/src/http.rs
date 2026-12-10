@@ -208,6 +208,9 @@ pub enum Route {
     Command,
     /// A command line as it was typed.
     Console,
+    /// A line of a body written on the console: the handler, the lines
+    /// taken, and the new line, as the fields of a request line.
+    ConsoleBody,
     Events,
     /// A file of the sounds directory: the rest of the path names it.
     Sound,
@@ -227,6 +230,7 @@ pub fn route(method: Method, path: &str, has_query: bool) -> Result<Route, u16> 
         "/api/logout" => (Method::Post, Route::Logout),
         "/api/command" => (Method::Post, Route::Command),
         "/api/console" => (Method::Post, Route::Console),
+        "/api/console/body" => (Method::Post, Route::ConsoleBody),
         "/api/events" => (Method::Get, Route::Events),
         // The name is judged where the file is looked for.
         sound if sound.starts_with("/sounds/") => (Method::Get, Route::Sound),
@@ -622,6 +626,7 @@ mod tests {
             (Method::Post, "/api/logout", Route::Logout),
             (Method::Post, "/api/command", Route::Command),
             (Method::Post, "/api/console", Route::Console),
+            (Method::Post, "/api/console/body", Route::ConsoleBody),
             (Method::Get, "/api/events", Route::Events),
             (Method::Get, "/sounds/bell.ogg", Route::Sound),
             // What the name is, is judged where the file is looked for.

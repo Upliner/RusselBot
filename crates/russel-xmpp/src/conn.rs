@@ -61,6 +61,13 @@ pub enum XmppEvent {
     },
     /// The answer to a request from an owner.
     Answer(super::gateway::Answer),
+    /// The body an owner writes has had no message for a while: the
+    /// owner's bare address, and the number of the message it was armed
+    /// by.
+    Idle {
+        owner: String,
+        serial: u64,
+    },
 }
 
 /// The way to one connection's writer thread.

@@ -624,7 +624,33 @@ ul { list-style: none; margin: 0; padding: 0; }
 .out .answer { margin-bottom: .5rem; }
 .out .answer.error { color: var(--error); }
 .out .answer.wait { color: var(--muted); }
-#console-line { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+#console-line, #console-field { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.out .body-line { color: var(--accent); }
+/* The opening line of a body being written, above the box. */
+.body-strip {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-bottom: none;
+  border-radius: 6px 6px 0 0;
+  padding: .15rem .5rem;
+  background: var(--field);
+}
+.body-strip[hidden] { display: none; }
+.body-strip span { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.body-strip .strip-cancel { padding: 0 .4rem; font-size: 11px; line-height: 1.4; }
+#console-form .prompt {
+  align-self: center;
+  font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--muted);
+  white-space: pre;
+}
+#console-form .prompt[hidden] { display: none; }
+#console-field { flex: 1 1 100%; min-height: 8rem; resize: vertical; }
+#console-field[hidden] { display: none; }
 
 /* ---------------------------------------------------------------- login */
 

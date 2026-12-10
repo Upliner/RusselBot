@@ -3,7 +3,8 @@
 //! how far it has got; the bot carries the commands out, the rest of the
 //! script as a task of its own.
 
-use crate::control::{request_line, split, Request, RlvRequest};
+use crate::body;
+use crate::control::{request_line, split, Request, RlvRequest, MAX_COMMAND};
 use std::collections::VecDeque;
 
 /// One command of the script.
@@ -44,13 +45,13 @@ fn ends_quoted(text: &str, mut quoted: bool) -> bool {
 /// its text without the blanks around it, and its arguments.
 pub type Written = (usize, String, Vec<String>);
 
-/// Splits a script into its commands: one per line. A line end inside
-/// double quotes belongs to the argument, and the command goes on in the
-/// next line. Blank lines and lines that start with `#` are skipped,
-/// unless they are inside double quotes. The action of an event handler
-/// is read the same way.
-pub fn read(text: &str) -> Result<Vec<Written>, ScriptError> {
-    let mut script = Vec::new();
+/// The commands of a text as they are written, one per line, each with
+/// the line it starts on. A line end inside double quotes belongs to the
+/// argument, and the command goes on in the next line. Blank lines and
+/// lines that start with `#` are skipped, unless they are inside double
+/// quotes.
+fn commands_of(text: &str) -> Result<Vec<(usize, String)>, ScriptError> {
+    let mut commands = Vec::new();
     let mut lines = text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).enumerate();
     while let Some((index, line)) = lines.next() {
         let start = line.trim_start_matches([' ', '\t']);
@@ -58,19 +59,110 @@ pub fn read(text: &str) -> Result<Vec<Written>, ScriptError> {
             continue;
         }
         let number = index + 1;
-        let fail = |reason: String| ScriptError { line: number, reason };
         let mut command = line.to_string();
         let mut quoted = ends_quoted(line, false);
         while quoted {
             let Some((_, more)) = lines.next() else {
-                return Err(fail("the command ends inside double quotes; close the quote with \"".to_string()));
+                return Err(ScriptError {
+                    line: number,
+                    reason: "the command ends inside double quotes; close the quote with \"".to_string(),
+                });
             };
             command.push('\n');
             command.push_str(more);
             quoted = ends_quoted(more, true);
         }
+        commands.push((number, command.trim_matches([' ', '\t']).to_string()));
+    }
+    Ok(commands)
+}
+
+/// A block being read: the line it opens on, its first words up to
+/// `action`, the lines of its body and the blocks open in it.
+struct Open {
+    number: usize,
+    head: Vec<String>,
+    text: Vec<String>,
+    lines: Vec<String>,
+    blocks: body::Blocks,
+}
+
+/// Splits a script into its commands: one per line, as `commands_of`
+/// reads them. A block (see `body`) is one command, `handler NAME action
+/// BODY`, with the lines of its body as BODY, and counts for the line it
+/// opens on.
+pub fn read(text: &str) -> Result<Vec<Written>, ScriptError> {
+    read_as(text, false)
+}
+
+/// Splits the body of an action into its commands as `read` splits a
+/// script; in a body, `try` may stand in front of a line that opens a
+/// block, and is kept in front of the command the block is.
+pub fn read_body(text: &str) -> Result<Vec<Written>, ScriptError> {
+    read_as(text, true)
+}
+
+fn read_as(text: &str, in_body: bool) -> Result<Vec<Written>, ScriptError> {
+    let mut script = Vec::new();
+    let mut open: Option<Open> = None;
+    for (number, command) in commands_of(text)? {
+        let fail = |reason: String| ScriptError { line: number, reason };
         let args = split(&command).map_err(fail)?;
-        script.push((number, command.trim_matches([' ', '\t']).to_string(), args));
+        match open.as_mut() {
+            None => match body::kind(&args, in_body).map_err(fail)? {
+                body::Kind::Command => script.push((number, command, args)),
+                body::Kind::Opens(name) => {
+                    let head = args[..args.len() - 1].to_vec();
+                    open = Some(Open {
+                        number,
+                        head,
+                        text: vec![command],
+                        lines: Vec::new(),
+                        blocks: body::Blocks::new(&name),
+                    })
+                }
+                body::Kind::Closes => {
+                    return Err(fail(
+                        "`end` closes a block, and no block is open: a block opens with `handler NAME action`".to_string(),
+                    ))
+                }
+            },
+            Some(block) => {
+                let fed = block.blocks.feed(&args).map_err(fail)?;
+                block.text.push(command.clone());
+                match fed {
+                    body::Fed::Done => {
+                        let Open {
+                            number,
+                            mut head,
+                            text,
+                            lines,
+                            ..
+                        } = open.take().expect("a block is open");
+                        let body = lines.join("\n");
+                        let text = text.join("\n");
+                        if text.len() > MAX_COMMAND {
+                            return Err(ScriptError {
+                                line: number,
+                                reason: format!("the block is {} bytes long; the limit of a command is {MAX_COMMAND}", text.len()),
+                            });
+                        }
+                        head.extend(["action".to_string(), body]);
+                        script.push((number, text, head));
+                    }
+                    _ => block.lines.push(command),
+                }
+            }
+        }
+    }
+    if let Some(block) = open {
+        return Err(ScriptError {
+            line: block.number,
+            reason: format!(
+                "the block that opens with `{}` has no `end`",
+                block.text.first().map(String::as_str).unwrap_or_default()
+            ),
+        });
     }
     Ok(script)
 }
@@ -209,7 +301,7 @@ pub fn commands(count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::{AutoreplyRequest, PermsRequest, RlvMode};
+    use crate::control::{AutoreplyRequest, HandlerForm, HandlerRequest, PermsRequest, RlvMode};
 
     fn requests(text: &str) -> Vec<Request> {
         parse(text).unwrap().into_iter().map(|line| line.request).collect()
@@ -277,6 +369,99 @@ mod tests {
         // What is no command of the control socket is still read here.
         assert_eq!(read("try im x y").unwrap()[0].2, ["try", "im", "x", "y"]);
         assert_eq!(read("say \"open").unwrap_err().line, 1);
+    }
+
+    fn action(name: &str, body: &str) -> Request {
+        Request::Handler(HandlerRequest::On {
+            name: name.into(),
+            form: HandlerForm::Action(vec![body.into()]),
+        })
+    }
+
+    #[test]
+    fn a_block_is_one_command_that_counts_for_the_line_it_opens_on() {
+        // Scenarios "A block in the script" and "A comment inside a block"
+        // of `startup-script`, and "A block in the startup script" of
+        // `handler-bodies`.
+        let script = parse("handler test event im\nhandler test action\n  # tell them\n  say hi\nend\nhandler test enable\n").unwrap();
+        assert_eq!(script.len(), 3);
+        assert_eq!((script[1].number, &script[1].request), (2, &action("test", "say hi")));
+        assert_eq!(script[1].text, "handler test action\nsay hi\nend");
+        assert_eq!(script[2].number, 6);
+        // The body is the lines between, which the quoted form has with
+        // the line ends around them.
+        let block = parse("handler greet action\ntry im $ev.sender hello\nim $ev.sender $params.message\nend").unwrap();
+        assert_eq!(
+            block[0].request,
+            action("greet", "try im $ev.sender hello\nim $ev.sender $params.message")
+        );
+    }
+
+    #[test]
+    fn a_nested_block_stays_in_the_body_of_its_outer_block() {
+        let script = parse(
+            "handler test action\n    say \"starting timer\"\n    handler timer1 action\n       say \"tick tock\"\n       \
+             sleep 1s\n    end action\n    handler timer1 enable\nend action\nhandler test enable",
+        )
+        .unwrap();
+        assert_eq!(script.len(), 2);
+        assert_eq!(
+            script[0].request,
+            action(
+                "test",
+                "say \"starting timer\"\nhandler timer1 action\nsay \"tick tock\"\nsleep 1s\nend action\nhandler timer1 enable"
+            )
+        );
+        assert_eq!(script[1].number, 9);
+    }
+
+    #[test]
+    fn quotes_inside_a_block_are_kept_as_written() {
+        let script = parse("handler test action\nsay \"she said \\\"hi\\\"\"\nsay \"two\nlines\"\nend").unwrap();
+        assert_eq!(script[0].request, action("test", "say \"she said \\\"hi\\\"\"\nsay \"two\nlines\""));
+    }
+
+    #[test]
+    fn a_block_that_does_not_close_is_refused_with_its_line() {
+        let refused = refused("say hi\n\n\nhandler test action\nsay hi\n");
+        assert_eq!(refused.line, 4);
+        assert!(refused.reason.contains("has no `end`"), "{}", refused.reason);
+        let nested = self::refused("handler test action\nhandler t1 action\nsay hi\nend\n");
+        assert_eq!(nested.line, 1);
+    }
+
+    #[test]
+    fn end_with_nothing_open_is_refused() {
+        let refused = refused("say hi\nend");
+        assert_eq!(refused.line, 2);
+        assert!(refused.reason.contains("no block is open"), "{}", refused.reason);
+        assert!(self::refused("handler test action\nsay hi\nend\nend")
+            .reason
+            .contains("no block is open"));
+    }
+
+    #[test]
+    fn the_dash_form_is_refused_in_a_script_and_inside_a_block() {
+        let refused = refused("say hi\nhandler test action -");
+        assert_eq!((refused.line, refused.reason.as_str()), (2, crate::body::DASH_FORM));
+        let inside = self::refused("handler test action\nhandler t1 action -\nend");
+        assert_eq!((inside.line, inside.reason.as_str()), (2, crate::body::DASH_FORM));
+    }
+
+    #[test]
+    fn a_body_takes_try_in_front_of_a_block() {
+        let body = read_body("say one\ntry handler t1 action\nsay two\nend\n").unwrap();
+        assert_eq!(body.len(), 2);
+        assert_eq!(body[1].2, ["try", "handler", "t1", "action", "say two"]);
+        assert!(read_body("end").unwrap_err().reason.contains("no block is open"));
+    }
+
+    #[test]
+    fn a_block_too_long_for_a_command_is_refused() {
+        let lines = vec!["say ".to_string() + &"x".repeat(100); 90];
+        let refused = refused(&format!("handler test action\n{}\nend", lines.join("\n")));
+        assert_eq!(refused.line, 1);
+        assert!(refused.reason.contains("8192"), "{}", refused.reason);
     }
 
     #[test]

@@ -30,6 +30,7 @@ russel-xmpp = { workspace = true, optional = true }
 ctrlc.workspace = true
 rodio = { workspace = true, optional = true }
 rpassword.workspace = true
+rustyline.workspace = true
 serde.workspace = true
 toml.workspace = true
 uuid.workspace = true

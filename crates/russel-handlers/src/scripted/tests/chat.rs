@@ -149,7 +149,10 @@ fn say_shout_and_whisper_take_a_message() {
     let reason = rig.err("greet action quit");
     assert!(reason.contains("`quit` is no command for an action"), "{reason}");
     assert!(reason.contains("`im`, `say`, `shout` and `whisper`"), "{reason}");
-    assert!(reason.contains("`accept $ev`") && reason.contains("pause reset"), "{reason}");
+    assert!(
+        reason.contains("`accept $ev`") && reason.contains("every form of `handler NAME`"),
+        "{reason}"
+    );
     // The other commands that speak are none of an action's.
     for command in ["group leave Builders", "dialog list", "inventory Objects"] {
         assert!(rig.err(&format!("greet action {command}")).contains("is no command for an action"));

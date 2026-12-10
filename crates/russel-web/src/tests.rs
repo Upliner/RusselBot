@@ -93,6 +93,11 @@ fn main_loop(incoming: &Receiver<Event>) {
     }
 }
 
+/// The check of a line of a body that the bot makes.
+pub(crate) fn checks() -> StepCheck {
+    Arc::new(russel_handlers::scripted::check_step)
+}
+
 const QUICK: Limits = Limits {
     request: Duration::from_millis(400),
     keepalive: Duration::from_millis(100),
@@ -105,7 +110,7 @@ fn serving_with(password: Option<&str>, limits: Limits) -> Server {
         sounds: None,
     };
     let (events, incoming) = mpsc::channel();
-    let server = listen_with(&config, Port::new(events, Interface::Web), limits).unwrap();
+    let server = listen_with(&config, Port::new(events, Interface::Web), limits, checks()).unwrap();
     thread::spawn(move || main_loop(&incoming));
     server
 }
@@ -115,7 +120,7 @@ impl Web {
     /// tests of the bot; `pays` when it is among the interfaces that may
     /// pay.
     pub(crate) fn quick(config: &WebConfig, events: Sender<Event>, pays: bool) -> Web {
-        let server = listen_with(config, Port::new(events, Interface::Web), QUICK).unwrap();
+        let server = listen_with(config, Port::new(events, Interface::Web), QUICK, checks()).unwrap();
         Web::with(server, START, pays.then_some(&[]))
     }
 
@@ -305,7 +310,7 @@ fn an_address_in_use_is_an_error_that_names_it() {
         sounds: None,
     };
     let (events, _incoming) = mpsc::channel();
-    let error = listen(&config, Port::new(events, Interface::Web))
+    let error = listen(&config, Port::new(events, Interface::Web), checks())
         .err()
         .expect("the address is taken");
     assert!(error.contains(&server.address.to_string()), "{error}");
@@ -1079,7 +1084,7 @@ fn serving_sounds(password: Option<&str>, sounds: Option<std::path::PathBuf>) ->
         sounds,
     };
     let (events, incoming) = mpsc::channel();
-    let server = listen_with(&config, Port::new(events, Interface::Web), QUICK).unwrap();
+    let server = listen_with(&config, Port::new(events, Interface::Web), QUICK, checks()).unwrap();
     thread::spawn(move || main_loop(&incoming));
     server
 }

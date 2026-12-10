@@ -265,8 +265,14 @@
     <section id="tab-console" class="tab" hidden>
       <div class="panel console">
         <div id="console-out" class="out" tabindex="0" aria-label="Console output"></div>
+        <div id="console-strip" class="body-strip" hidden>
+          <span id="console-strip-line"></span>
+          <button type="button" id="console-cancel" class="strip-cancel" title="Give up the body; nothing is set" aria-label="Give up the body">&#x2715;</button>
+        </div>
         <form id="console-form" class="send">
+          <label id="console-prompt" class="prompt" for="console-line" hidden>&gt;</label>
           <input id="console-line" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Command line" placeholder="status, help, scan 20 -n bench, im &quot;Jane Doe&quot; hello">
+          <textarea id="console-field" rows="8" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Handler body" placeholder="the body, one command on each line; Send sets it" hidden></textarea>
           <button type="submit">Send</button>
         </form>
       </div>

@@ -69,10 +69,19 @@ impl Rig {
 
     /// The same with this config.
     fn with(config: Config, grid: bool) -> Rig {
+        Rig::owned_by(config, grid, &[OWNER])
+    }
+
+    /// The same with these owners.
+    fn owned_by(config: Config, grid: bool, owners: &[&str]) -> Rig {
         let fake = Fake::new();
         let (events, incoming) = mpsc::channel();
         let port = Port::new(events.clone(), Interface::Xmpp);
-        let gateway = Gateway::new(&table(fake.address()), port);
+        let table = XmppConfig {
+            owners: owners.iter().map(|owner| owner.to_string()).collect(),
+            ..table(fake.address())
+        };
+        let gateway = Gateway::new(&table, port, crate::gateway::testing::checks());
         let handlers = russel_handlers::all(&config);
         let mut bot = Bot::new(config, Logs::none(), events, vec![Box::new(gateway)], handlers);
         bot.start_modules();
@@ -1404,7 +1413,7 @@ fn xmpp_commands_at_the_head_of_the_startup_script() {
     // any login.
     let (events, _incoming) = mpsc::channel();
     let port = Port::new(events.clone(), Interface::Xmpp);
-    let gateway = Gateway::new(&table(super::DEFAULT_XMPP_SERVER.into()), port);
+    let gateway = Gateway::new(&table(super::DEFAULT_XMPP_SERVER.into()), port, crate::gateway::testing::checks());
     let handlers = russel_handlers::all(&config());
     let mut with_gateway = Bot::new(config(), Logs::none(), events, vec![Box::new(gateway)], handlers);
     with_gateway.startup_head(Instant::now()).unwrap();
@@ -1448,4 +1457,126 @@ fn a_spawned_teleport_is_answered_once() {
     rig.bot.pass_changes();
     rig.bot.turn_modules();
     assert_eq!(rig.quiet(), "");
+}
+
+// ------------------------------------------------------------- bodies
+
+/// A connected rig whose bot has the disabled handler `test` for `im`.
+fn with_test() -> Rig {
+    let mut rig = Rig::connected(false);
+    rig.owner_sends(CONTROL, "handler test event im");
+    assert_eq!(answer(&mut rig), "handler test: made, disabled, for im");
+    rig
+}
+
+/// The owner sends `body` to the control contact: the answer.
+fn told(rig: &mut Rig, body: &str) -> String {
+    rig.owner_sends(CONTROL, body);
+    answer(rig)
+}
+
+#[test]
+fn a_body_is_written_one_message_at_a_time() {
+    let mut rig = with_test();
+    // Scenarios "A body opened" and "Lines over XMPP".
+    assert_eq!(told(&mut rig, "handler test action"), "write the handler body\n>");
+    assert_eq!(told(&mut rig, "say hello"), ">");
+    assert_eq!(told(&mut rig, "handler timer1 action"), ">>");
+    // Scenario "A wrong line over XMPP".
+    let wrong = told(&mut rig, "sya hi");
+    assert!(
+        wrong.starts_with("error: ") && wrong.contains("`sya`") && wrong.ends_with("\n>>"),
+        "{wrong}"
+    );
+    assert_eq!(told(&mut rig, "say tick"), ">>");
+    assert_eq!(told(&mut rig, "end action"), ">");
+    // Scenario "Closed over XMPP".
+    assert_eq!(
+        told(&mut rig, "end"),
+        "handler test: action: say hello; handler timer1 action; say tick; end action"
+    );
+    assert_eq!(told(&mut rig, "status"), rig.bot.status(Interface::Xmpp));
+    // A NAME that is no handler: the error of `show`, and the next
+    // message is a command.
+    let missing = told(&mut rig, "handler other action");
+    assert!(missing.starts_with("error: ") && missing.contains("`other`"), "{missing}");
+    assert!(told(&mut rig, "handler list").contains("test\tim\tdisabled"));
+}
+
+#[test]
+fn a_pasted_body_is_read_line_by_line() {
+    // Scenario "A pasted body".
+    let mut rig = with_test();
+    told(&mut rig, "handler test action");
+    assert_eq!(told(&mut rig, "say one\nsay two\nend"), "handler test: action: say one; say two");
+    // The first wrong line is answered, and the lines after it dropped.
+    told(&mut rig, "handler test action");
+    let wrong = told(&mut rig, "say three\nquit\nsay four");
+    assert!(
+        wrong.starts_with("error: `quit` is no command for an action") && wrong.ends_with("\n>"),
+        "{wrong}"
+    );
+    assert_eq!(told(&mut rig, "end"), "handler test: action: say three");
+}
+
+#[test]
+fn a_whole_body_is_the_next_message() {
+    // Scenario "The next message".
+    let mut rig = with_test();
+    let asked = told(&mut rig, "handler test action -");
+    assert!(asked.contains("next message"), "{asked}");
+    assert_eq!(told(&mut rig, "say \"one\"\nsay \"two\""), "handler test: action: say one; say two");
+    assert_eq!(told(&mut rig, "status"), rig.bot.status(Interface::Xmpp));
+    // The bot's error, and the next message is a command again.
+    told(&mut rig, "handler test action -");
+    let refused = told(&mut rig, "say hi\nquit");
+    assert!(refused.starts_with("error: line 2 of the action: `quit`"), "{refused}");
+    assert_eq!(told(&mut rig, "status"), rig.bot.status(Interface::Xmpp));
+}
+
+#[test]
+fn cancel_gives_a_body_up() {
+    let mut rig = with_test();
+    told(&mut rig, "handler test action");
+    told(&mut rig, "say hi");
+    assert_eq!(told(&mut rig, "cancel"), "the body of `test` was given up; nothing was set");
+    assert!(told(&mut rig, "handler test show").ends_with("action: none"));
+    told(&mut rig, "handler test action -");
+    assert_eq!(told(&mut rig, "cancel"), "the body of `test` was given up; nothing was set");
+}
+
+#[test]
+fn another_owners_messages_are_commands() {
+    // Scenario "Another owner's command".
+    const OTHER: &str = "other@rig.test";
+    let mut rig = Rig::owned_by(full(), false, &[OWNER, OTHER]);
+    rig.connect();
+    rig.fake.expect(&format!("from='$objects@{DOMAIN}' to='{OTHER}'/>"));
+    rig.owner_sends(CONTROL, "handler test event im");
+    answer(&mut rig);
+    assert_eq!(told(&mut rig, "handler test action"), "write the handler body\n>");
+    rig.from(&format!("{OTHER}/laptop"), CONTROL, "status");
+    assert_eq!(rig.body(CONTROL, &format!("{OTHER}/laptop")), rig.bot.status(Interface::Xmpp));
+    // The owner's body is where it was, from another resource too.
+    rig.from(&format!("{OWNER}/laptop"), CONTROL, "say hi");
+    assert_eq!(rig.body(CONTROL, &format!("{OWNER}/laptop")), ">");
+}
+
+#[test]
+fn a_forgotten_body_is_given_up() {
+    // Scenario "Forgotten", with the wait shortened.
+    let mut rig = with_test();
+    rig.bot.module::<Gateway>().set_idle_limit(Duration::from_millis(200));
+    told(&mut rig, "handler test action");
+    told(&mut rig, "say hi");
+    // The wait the opening armed comes to nothing, the one of the last
+    // message gives the body up.
+    rig.next();
+    assert_eq!(rig.quiet(), "");
+    rig.next();
+    let given_up = answer(&mut rig);
+    assert!(given_up.starts_with("the body of `test` was given up after "), "{given_up}");
+    assert!(given_up.ends_with("nothing was set"), "{given_up}");
+    // The next message is a command.
+    assert_eq!(told(&mut rig, "status"), rig.bot.status(Interface::Xmpp));
 }
