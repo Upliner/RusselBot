@@ -170,6 +170,10 @@ A command the page sends, as a command name and its arguments, SHALL be carried 
 
 #### Scenario: Quit
 - **WHEN** the page sends `quit`
+- **THEN** it gets an error that names `shutdown`, and the bot keeps running
+
+#### Scenario: Shutdown
+- **WHEN** the page sends `shutdown`
 - **THEN** it gets the success answer, and the bot logs out and exits
 
 #### Scenario: Paying from the console
@@ -195,11 +199,15 @@ Commands from the page SHALL be carried out in the order they arrive. An answer 
 - **THEN** the seventeenth is answered with an error saying that the bot is busy, and is not carried out
 
 ### Requirement: Console lines
-A console line the page sends SHALL be read as one command line and carried out as the control contact of the XMPP gateway carries out the same line (see `xmpp-gateway`, "Control contact"): split into the command name and its arguments at spaces, tabs and line feeds, with a part between double quotes as one argument and `\"` and `\\` inside it, and an argument that starts with `${` read up to its closing `}` and kept as it is written; and `help` answered with the list of commands. The answer SHALL be the command's answer as "Commands from the page" gives it.
+A console line the page sends SHALL be read as one command line and carried out as the control contact of the XMPP gateway carries out the same line (see `xmpp-gateway`, "Control contact"): split into the command name and its arguments at spaces, tabs and line feeds, with a part between double quotes as one argument and `\"` and `\\` inside it, and an argument that starts with `${` read up to its closing `}` and kept as it is written; with a comment ended as a startup script ends it (see `startup-script`, "Arguments of a command"); with the dots of a with block expanded (see `with-blocks`); and `help` answered with the list of commands. A console line that holds nothing but a comment SHALL be carried out as nothing and answered with nothing. The answer SHALL be the command's answer as "Commands from the page" gives it.
 
 #### Scenario: Name with a space
 - **WHEN** the console line is `im "Jane Doe" see you later`
 - **THEN** Jane Doe receives the IM `see you later` and the answer names Jane Doe
+
+#### Scenario: A comment
+- **WHEN** the console line is `say hello # to everyone`
+- **THEN** the avatar says `hello`
 
 #### Scenario: A value in braces
 - **WHEN** the console line is `handler morning filter add ${ev.time.zone( "UTC" ).hour} == 8`

@@ -18,7 +18,7 @@ A line whose words are exactly `handler NAME action` SHALL open a block for the 
 - **THEN** the action has the two commands as written, and no quote had to be put around the body
 
 ### Requirement: Closing a block
-A line whose words are `end` or `end action` SHALL close the innermost open block. A line that starts with the word `end` followed by other words SHALL be refused, with a text saying that a block closes with `end` or `end action`. A line `end` where no block is open SHALL be refused, with a text saying that no block is open.
+A line whose words are `end` SHALL close the innermost open block, a body block or a with block (see `with-blocks`). A line whose words are `end action` SHALL close the innermost open body block, and `end with` the innermost open with block, each together with every block opened inside it. A line that starts with `end` followed by other words SHALL be refused, with a text naming `end`, `end action` and `end with`. A line that closes a kind of block none of which is open SHALL be refused, with a text saying so, but at the prompt of `rslbot ctl`, where `end` with no block open leaves the prompt (see `ctl-shell`, "Leaving the prompt"). Blocks still open at the end of a script, of a body, or of standard input that is no terminal SHALL close there.
 
 #### Scenario: Both ways of closing
 - **WHEN** one block closes with `end` and another with `end action`
@@ -26,7 +26,19 @@ A line whose words are `end` or `end action` SHALL close the innermost open bloc
 
 #### Scenario: Something else after end
 - **WHEN** a block has the line `end handler`
-- **THEN** the line is refused with a text naming `end` and `end action`
+- **THEN** the line is refused with a text naming `end`, `end action` and `end with`
+
+#### Scenario: A comment after end
+- **WHEN** a block closes with the line `end action # done`
+- **THEN** it is read as `end action`
+
+#### Scenario: End action closes the with blocks inside
+- **WHEN** a body block in the startup script holds `with touch <uuid> --prim`, `with "Eyes buttons" --face` and `.. 7`, and the next line is `end action`
+- **THEN** the body block and both with blocks close, and the line after `end action` is a command of the script
+
+#### Scenario: End with closes a body inside it
+- **WHEN** the startup script has `with handler sttc`, `. action`, `say hi` and `end with`, and then `. enable`
+- **THEN** the action of `sttc` is `say hi`, and `. enable` is refused with a text saying that no with block is open
 
 #### Scenario: End with nothing open
 - **WHEN** the startup script has the line `end` outside any block
@@ -34,7 +46,11 @@ A line whose words are `end` or `end action` SHALL close the innermost open bloc
 
 #### Scenario: A block that does not close
 - **WHEN** the startup script ends inside a block opened on line 4
-- **THEN** the bot rejects its config, naming line 4 and saying that the block has no `end`
+- **THEN** the block closes at the end of the script, and the command of line 4 is carried out with the lines after it as its body
+
+#### Scenario: End action with no body open
+- **WHEN** only a with block is open and the line `end action` follows
+- **THEN** the line is refused with a text saying that no body block is open
 
 ### Requirement: Nested blocks
 Inside a body, a line whose words are exactly `handler OTHER action`, or `try` followed by those words, SHALL open a nested block. Its lines SHALL be the body of OTHER and not commands of the body around it. In it, `this` SHALL name OTHER and `parent` the handler OTHER depends on. `spawn` in front of such a line SHALL be refused. Blocks SHALL nest to any depth within the size of a command.
@@ -59,8 +75,12 @@ The lines of a body SHALL be read as the startup script reads its lines (see `st
 - **THEN** the action has the commands `say one` and `say two`
 
 #### Scenario: A command that is not for an action
-- **WHEN** a block holds the line `quit`
-- **THEN** the line is refused with a text naming `quit` and the commands an action may use
+- **WHEN** a block holds the line `shutdown`
+- **THEN** the line is refused with a text naming `shutdown` and the commands an action may use
+
+#### Scenario: A comment after a line
+- **WHEN** a block holds the line `say one # first`
+- **THEN** the action has the command `say one`
 
 ### Requirement: The body from a file or a message
 `handler NAME action -` SHALL be the form that takes the whole body at once: from standard input with `rslbot ctl`, from a multi-line field on the web console, or from the next message over XMPP. It SHALL be taken only as a command of its own in those places. In the startup script and inside a body it SHALL be refused, with a text saying where the form is taken.
@@ -81,7 +101,7 @@ A control socket line of `handler NAME action` with no further argument, or with
 - **THEN** the bot answers with an error naming `rslbot ctl handler greet action -`, and the action of `greet` is unchanged
 
 ### Requirement: Writing a body with rslbot ctl
-`rslbot ctl handler NAME action` with no further argument SHALL check NAME and that the bot has a handler NAME, then print `write the handler body` and ask for the body one line at a time. The prompt SHALL be `> ` and SHALL have one `>` more for each nested block that is open, such as `>> `. The prompt, the text and the errors SHALL go to standard error.
+`rslbot ctl handler NAME action` with no further argument SHALL check NAME and that the bot has a handler NAME, then print `write the handler body` and ask for the body one line at a time. The prompt SHALL be `> ` and SHALL have one `>` more for each block open inside the body, a with block among them, such as `>> `. The prompt, the text and the errors SHALL go to standard error.
 
 #### Scenario: The first prompt
 - **WHEN** the bot has a handler `test` and `rslbot ctl handler test action` is run in a terminal
@@ -91,16 +111,24 @@ A control socket line of `handler NAME action` with no further argument, or with
 - **WHEN** the line `handler timer1 action` has been entered
 - **THEN** the next prompt is `>> `, and after the line `end action` it is `> ` again
 
+#### Scenario: Inside a with block
+- **WHEN** the line `with touch <uuid> --prim` has been entered
+- **THEN** the next prompt is `>> `, and after the line `end with` it is `> ` again
+
 #### Scenario: No such handler
 - **WHEN** there is no handler `test` and `rslbot ctl handler test action` is run
 - **THEN** it prints the error `handler test show` would give and exits with status 1 without asking for a body
 
 ### Requirement: Each line is checked as it is entered
-`rslbot ctl` SHALL check each line of the body when it is entered: its quotes and braces, its command and the form of its arguments, and whether an action may use it (see "The lines of a body"). A wrong line SHALL print an error and offer the same line again for editing, with the cursor where it was. A line that was taken SHALL NOT be offered again.
+`rslbot ctl` SHALL check each line of the body when it is entered: its quotes and braces, its dots (see `with-blocks`), its command and the form of its arguments, and whether an action may use it (see "The lines of a body"). A wrong line SHALL print an error and offer the same line again for editing, with the cursor where it was. A line that was taken SHALL NOT be offered again.
 
 #### Scenario: An unknown command
 - **WHEN** the line `sya hello` is entered
 - **THEN** an error naming `sya` is printed, and the prompt shows `sya hello` with the cursor at its end
+
+#### Scenario: Too many dots
+- **WHEN** one with block is open in the body and the line `.. 7` is entered
+- **THEN** an error saying that one with block is open is printed, and the line is offered again
 
 #### Scenario: A line that ends inside quotes
 - **WHEN** the line `say "hello` is entered
@@ -125,15 +153,15 @@ The line `cancel`, Ctrl-C and Ctrl-D SHALL give up a body that is still being wr
 - **THEN** nothing is sent, the action of the handler is as it was, and the status is 1
 
 ### Requirement: A body from standard input that is no terminal
-When the standard input of `rslbot ctl handler NAME action` is not a terminal, its lines SHALL be read and checked as in a terminal, but with no prompt. The first wrong line SHALL print its error with its line number, and `rslbot ctl` SHALL exit with status 1 and send nothing. So SHALL an input that ends before the outer block is closed.
+When the standard input of `rslbot ctl handler NAME action` is not a terminal, its lines SHALL be read and checked as in a terminal, but with no prompt. The first wrong line SHALL print its error with its line number, and `rslbot ctl` SHALL exit with status 1 and send nothing. An input that ends before the outer block is closed SHALL close every open block there and send the body.
 
 #### Scenario: A wrong line from a pipe
-- **WHEN** `printf 'say hi\nquit\nend\n' | rslbot ctl handler test action` is run
-- **THEN** an error naming line 2 and `quit` is printed, nothing is sent, and the status is 1
+- **WHEN** `printf 'say hi\nshutdown\nend\n' | rslbot ctl handler test action` is run
+- **THEN** an error naming line 2 and `shutdown` is printed, nothing is sent, and the status is 1
 
 #### Scenario: No end
-- **WHEN** `printf 'say hi\n' | rslbot ctl handler test action` is run
-- **THEN** an error saying that the body has no `end` is printed, and the status is 1
+- **WHEN** `printf 'say hi\n' | rslbot ctl handler test action` is run for the disabled handler `test`
+- **THEN** the action of `test` is `say hi`, and the status is 0
 
 ### Requirement: The body read with rslbot ctl and -
 `rslbot ctl handler NAME action -` SHALL read standard input to its end, as it is, and send `handler NAME action BODY` with it as BODY. The body SHALL be read as the one-argument form is read, with no `end` for the outer block. A body that is too long for a command SHALL be refused before anything is sent.
@@ -143,8 +171,8 @@ When the standard input of `rslbot ctl handler NAME action` is not a terminal, i
 - **THEN** the action of `test` is as in that example, and the status is 0
 
 #### Scenario: A wrong line in the file
-- **WHEN** the third line of `handler.rsl` is `quit`
-- **THEN** the bot's error names line 3 of the action and `quit`, and the status is 1
+- **WHEN** the third line of `handler.rsl` is `shutdown`
+- **THEN** the bot's error names line 3 of the action and `shutdown`, and the status is 1
 
 ### Requirement: Writing a body on the web console
 A console line `handler NAME action` SHALL, when NAME names a handler, put a strip above the command box with that line in a smaller font, and the box SHALL take body lines one at a time. A prompt beside the box SHALL show `>`, with one `>` more for each nested block that is open. A line NAME does not name SHALL be answered with the error `handler NAME show` gives, with no strip.
@@ -183,8 +211,8 @@ The console line `handler NAME action -` SHALL turn the box into a field of seve
 - **THEN** the action of `test` has those two commands, and the box is a command line again
 
 #### Scenario: An error in the field
-- **WHEN** the field holds `quit` and the operator presses Send
-- **THEN** the error naming `quit` is shown, and the field still holds `quit`
+- **WHEN** the field holds `shutdown` and the operator presses Send
+- **THEN** the error naming `shutdown` is shown, and the field still holds `shutdown`
 
 ### Requirement: Giving up a body on the web console
 The strip SHALL have a control that gives up the body, and so SHALL the body line `cancel`. Nothing SHALL be set, the console output SHALL say that the body was given up, and the box SHALL take commands again.

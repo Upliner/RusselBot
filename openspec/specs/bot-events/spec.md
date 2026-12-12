@@ -1242,7 +1242,7 @@ The bot SHALL fire `session:login`, with `region`, a `string`: the region's name
 - **THEN** the `im` is refused since the avatar is not connected, the action has failed, and the handler stays enabled
 
 #### Scenario: Stopped
-- **WHEN** `rslbot ctl quit` is run and the logout is confirmed
+- **WHEN** `rslbot ctl shutdown` is run and the logout is confirmed
 - **THEN** neither a `session:lost` nor any other `session` event fires
 
 #### Scenario: A teleport is no login

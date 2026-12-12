@@ -26,15 +26,31 @@ The startup script SHALL be the text of the config key `startup`, or the content
 - **THEN** the bot carries out no command by itself
 
 ### Requirement: Script lines
-The script SHALL be read as commands, one per line. A line end inside double quotes SHALL belong to the argument it is in, and the command goes on in the next line. A carriage return in front of a line feed SHALL be ignored. A blank line, and a line whose first character after spaces and tabs is `#`, SHALL be skipped, unless it is inside double quotes. A line that opens a block (see `handler-bodies`) SHALL be one command with every line up to the `end` that closes it, and SHALL count for the line it opens on; the lines of the block SHALL NOT be read as commands of the script. The line `handler NAME action -` SHALL be refused, naming the line. A script without commands is valid and carries out nothing.
+The script SHALL be read as commands, one per line. A line end inside double quotes SHALL belong to the argument it is in, and the command goes on in the next line. A carriage return in front of a line feed SHALL be ignored. A comment (see "Arguments of a command") SHALL end the command of its line. A blank line, and a line that holds nothing but a comment, SHALL be skipped, unless it is inside double quotes. A line that opens a body block (see `handler-bodies`) SHALL be one command with every line up to the `end` that closes it, and SHALL count for the line it opens on; the lines of the block SHALL NOT be read as commands of the script. The lines of a with block (see `with-blocks`) SHALL be the commands they stand for. Blocks still open at the end of the script SHALL close there. The line `handler NAME action -` SHALL be refused, naming the line. A script without commands is valid and carries out nothing.
 
 #### Scenario: Comments and blank lines
 - **WHEN** the script is a `# settings` line, the line `rlv mode on`, an empty line and the line `persist`
 - **THEN** the bot carries out `rlv mode on` and `persist`, and nothing else
 
+#### Scenario: A comment after a command
+- **WHEN** the script has the line `say hello # to everyone`
+- **THEN** the avatar says `hello` in local chat
+
+#### Scenario: Number sign inside a word
+- **WHEN** the script has the line `say issue#1 is here`
+- **THEN** the avatar says `issue#1 is here` in local chat
+
+#### Scenario: Number sign in quotes
+- **WHEN** the script has the line `say "#1 is here"`
+- **THEN** the avatar says `#1 is here` in local chat
+
 #### Scenario: Number sign inside a command
 - **WHEN** the script has the line `say #1 is here`
-- **THEN** the avatar says `#1 is here` in local chat
+- **THEN** the avatar says `#1 is here` in local chat, since the `#` touches the `1`
+
+#### Scenario: A request by its number
+- **WHEN** the script's rest has the line `accept tp #7 # the second offer`
+- **THEN** the command accepts request 7, and the words after the second `#` are no part of it
 
 #### Scenario: Argument of two lines
 - **WHEN** the script has `autoreply message "I am a bot.` on one line and `Nobody reads this."` on the next
@@ -49,15 +65,23 @@ The script SHALL be read as commands, one per line. A line end inside double quo
 - **THEN** the script has three commands, the second of which sets the action of `test` to `say hi`
 
 #### Scenario: A comment inside a block
-- **WHEN** a block of the script holds the line `# tell them` before `say hi`
+- **WHEN** a block of the script holds the line `# tell them` before `say hi # now`
 - **THEN** the action has the one command `say hi`
+
+#### Scenario: A block left open
+- **WHEN** the script's last lines are the block `handler test action` on line 4 and `say hi`, with no `end`
+- **THEN** the bot takes the config, and the command of line 4 sets the action of `test` to `say hi`
+
+#### Scenario: A with block in the script
+- **WHEN** the script is `with handler test` on line 1, `. event im` on line 2, `. action say hi` on line 3 and `. enable` on line 4
+- **THEN** the script has three commands, `handler test event im` of line 2, `handler test action say hi` of line 3 and `handler test enable` of line 4, and all three are setting commands
 
 #### Scenario: The body read from elsewhere
 - **WHEN** the script has the line `handler test action -`
 - **THEN** the bot rejects its config, naming the line and saying that the body follows the opening line in a script
 
 ### Requirement: Arguments of a command
-Each command SHALL be split into its name and arguments at spaces and tabs. A part between double quotes SHALL be one argument and keep its spaces and line ends; inside it `\"` SHALL stand for a double quote and `\\` for a backslash. An argument that starts with `${` SHALL go on to the first `}` after it that is not between double quotes, and to the next space or tab after that, and SHALL be kept as it is written: with its spaces and tabs, its double quotes and its backslashes. An argument that starts with `$"` SHALL go on to the double quote that closes it, with `\"` and `\\` inside as in any part between double quotes, and to the next space or tab after that, and SHALL be kept as it is written likewise. A `${` with no such `}` after it in the command, one between double quotes and one that does not start an argument SHALL be text as any other. The arguments SHALL then be passed on as `rslbot ctl` passes on its own, so that the words of a message are joined with single spaces.
+Each command SHALL be split into its name and arguments at spaces and tabs. A `#` that starts an argument, at the start of the line or after a space or a tab and not between double quotes, and that is followed by a space, a tab or the end of the line SHALL begin a comment: it and the rest of its line SHALL NOT be part of the command. A `#` followed by another character, a `#` between double quotes, in an argument that starts with `${` or `$"`, or after other characters of an argument SHALL be text. A part between double quotes SHALL be one argument and keep its spaces and line ends; inside it `\"` SHALL stand for a double quote and `\\` for a backslash. An argument that starts with `${` SHALL go on to the first `}` after it that is not between double quotes, and to the next space or tab after that, and SHALL be kept as it is written: with its spaces and tabs, its double quotes and its backslashes. An argument that starts with `$"` SHALL go on to the double quote that closes it, with `\"` and `\\` inside as in any part between double quotes, and to the next space or tab after that, and SHALL be kept as it is written likewise. A `${` with no such `}` after it in the command, one between double quotes and one that does not start an argument SHALL be text as any other. The arguments SHALL then be passed on as `rslbot ctl` passes on its own, so that the words of a message are joined with single spaces.
 
 #### Scenario: Name of two words
 - **WHEN** the script has the line `perms autoaccept tp "Jane Doe"`
@@ -78,6 +102,14 @@ Each command SHALL be split into its name and arguments at spaces and tabs. A pa
 #### Scenario: A brace between quotes in braces
 - **WHEN** the script has the line `say ${a "}" b} c`
 - **THEN** the command has the two arguments `${a "}" b}` and `c`
+
+#### Scenario: A number sign in braces
+- **WHEN** the script has the line `say ${a # b} c # d`
+- **THEN** the command has the two arguments `${a # b}` and `c`
+
+#### Scenario: A comment after a quoted part of two lines
+- **WHEN** the script has `say "one` on one line and `two" # three` on the next
+- **THEN** the command has the one argument `one` and `two` with a line end between them
 
 #### Scenario: Braces that are not closed
 - **WHEN** the script has the line `say the price is ${5 or so`
@@ -254,7 +286,7 @@ The rest of the script SHALL NOT be carried out when the config's `persist` sett
 - **THEN** `status` is answered, and the script goes on with its next command once the teleport has ended
 
 ### Requirement: A refused command stops the script
-When a command of the rest is answered with an error, the bot SHALL NOT carry out the commands after it, and SHALL keep running. A command that gets no answer SHALL count as refused. The script SHALL NOT wait for the avatar to be connected again: a command that is due while the avatar is not in a region is refused as the control socket refuses it. A `quit` command SHALL stop the bot as it does from the control socket.
+When a command of the rest is answered with an error, the bot SHALL NOT carry out the commands after it, and SHALL keep running. A command that gets no answer SHALL count as refused. The script SHALL NOT wait for the avatar to be connected again: a command that is due while the avatar is not in a region is refused as the control socket refuses it. A `shutdown` command SHALL stop the bot as it does from the control socket.
 
 #### Scenario: Sit that fails
 - **WHEN** the script's rest is `sit <uuid>` with an object that does not exist, followed by `persist`
@@ -270,7 +302,11 @@ When a command of the rest is answered with an error, the bot SHALL NOT carry ou
 
 #### Scenario: Quit at the end
 - **WHEN** the script's rest is `say done` followed by `quit`
-- **THEN** the avatar says `done`, and the bot logs out and exits with the status `rslbot ctl quit` gives it
+- **THEN** the bot rejects its config, naming the line of `quit` and `shutdown`, and does not log in
+
+#### Scenario: Shutdown at the end
+- **WHEN** the script's rest is `say done` followed by `shutdown`
+- **THEN** the avatar says `done`, and the bot logs out and exits with the status `rslbot ctl shutdown` gives it
 
 ### Requirement: The script appears in the operator log
 For every script command it carries out, the bot SHALL write to the operator log a line starting with `startup:` that gives the line the command starts on and the command, and then the command's answer or the reason it was refused. When the script stops before its end, the log SHALL name the line that stopped it and how many commands were not carried out. Chat and instant messages a script command sends SHALL be recorded as those of the same command from the control socket are.

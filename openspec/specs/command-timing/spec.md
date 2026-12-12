@@ -22,11 +22,15 @@ Defines the two words that say when a command starts and whether its answer is w
 - **THEN** the bot rejects its config, naming the line and the form of a duration
 
 ### Requirement: Where sleep is taken
-`sleep` SHALL be a command of the startup script (see `startup-script`) and of the action of a handler (see `event-handlers`, "Sleep in an action"), and of nothing else. Sent through the control socket, the web interface or the XMPP gateway, it SHALL be answered at once with an error that names the startup script and the action of a handler, and no time SHALL pass for it.
+`sleep` SHALL be a command of the startup script (see `startup-script`), of the action of a handler (see `event-handlers`, "Sleep in an action"), and of `rslbot ctl` at its prompt and in a script from standard input, where `rslbot ctl` carries it out itself (see `ctl-shell`), and of nothing else. Sent through the control socket, the web interface or the XMPP gateway, it SHALL be answered at once with an error that names the startup script and the action of a handler, and no time SHALL pass for it.
 
 #### Scenario: From the control socket
 - **WHEN** `rslbot ctl sleep 5s` is run
 - **THEN** the command exits at once with status 1 and a text that names the startup script and the action of a handler
+
+#### Scenario: At the prompt of rslbot ctl
+- **WHEN** `sleep 5s` is entered at the prompt of `rslbot ctl` and then `say hi`
+- **THEN** the prompt comes again five seconds later, the bot was sent no `sleep`, and the avatar says `hi` when that line is entered
 
 #### Scenario: Through XMPP
 - **WHEN** an owner sends `sleep 5s` to the control contact
@@ -52,7 +56,7 @@ A `sleep` SHALL be carried out whether or not the avatar is in a region, and a s
 - **THEN** `status` still prints `mode: holding`
 
 #### Scenario: Stopping
-- **WHEN** `rslbot ctl quit` is run while the startup script is in a `sleep 10m`
+- **WHEN** `rslbot ctl shutdown` is run while the startup script is in a `sleep 10m`
 - **THEN** the bot logs out and exits without waiting for the sleep to end
 
 ### Requirement: Spawn prefix
