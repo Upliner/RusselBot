@@ -4,9 +4,7 @@
 use super::{answers, handling, jane_id, janes};
 use crate::bot_tests::movement::{lines, mode, refusals, seated_with, teleport, teleported, HERE};
 use crate::bot_tests::requests::{line, readme_block};
-use russel_core::bot::testing::{
-    asked, collar, command, hear, looks, ok, refused, says, run_script, script_is_over, send, serve, Around,
-};
+use russel_core::bot::testing::{asked, collar, command, hear, looks, ok, refused, run_script, says, script_is_over, send, serve, Around};
 use russel_core::bot::Bot;
 use russel_core::commands::testing::Call;
 use russel_core::commands::{SAY, SHOUT};
@@ -34,7 +32,10 @@ fn a_sub_of_the_startup_script_called_by_a_handler() {
     hear(&mut bot, janes("hi"));
     assert_eq!(answers(&mut bot), [(jane_id(), "hello".to_string())]);
     // Defined by the operator: in the log as a change.
-    assert_eq!(ok(&mut bot, "sub\twave\twho:Avatar\tim $params.who wave"), "sub wave: defined, 1 command");
+    assert_eq!(
+        ok(&mut bot, "sub\twave\twho:Avatar\tim $params.who wave"),
+        "sub wave: defined, 1 command"
+    );
     assert_eq!(ok(&mut bot, &line("sub list")), "hello who:Avatar\nwave who:Avatar");
 }
 
@@ -47,7 +48,10 @@ fn a_call_held_back_by_rlv() {
     hear(&mut bot, janes("hi"));
     assert_eq!(answers(&mut bot), []);
     let lines = bot.take_handler_lines();
-    let refused = lines.iter().find(|line| line.contains("refused")).unwrap_or_else(|| panic!("{lines:?}"));
+    let refused = lines
+        .iter()
+        .find(|line| line.contains("refused"))
+        .unwrap_or_else(|| panic!("{lines:?}"));
     assert!(
         refused.starts_with("handler greet: hello: line 1: im ") && refused.contains("sendim"),
         "{refused}"
@@ -108,7 +112,10 @@ fn a_call_by_the_operator_refused_by_rlv() {
     says(&mut bot, &collar(), "@tploc=n");
     asked(&mut bot);
     let reason = refused(&mut bot, "call\tgoto");
-    assert!(reason.starts_with("goto: line 1: tp 128 128 25 Club refused: ") && reason.contains("tploc"), "{reason}");
+    assert!(
+        reason.starts_with("goto: line 1: tp 128 128 25 Club refused: ") && reason.contains("tploc"),
+        "{reason}"
+    );
     assert!(reason.contains("`rslbot ctl rlv mode override`"), "{reason}");
     assert_eq!(asked(&mut bot), []);
     // The operator's refusal is no handler's line.
@@ -269,7 +276,10 @@ fn a_top_level_condition_has_no_event() {
     // reads".
     let mut bot = with_mode(full(), "quiet", &[]);
     let reason = refused(&mut bot, "if\t$ev.text == hello\\nsay hi");
-    assert!(reason.contains("`$ev`") && reason.contains("an `if` block outside a body, has no event"), "{reason}");
+    assert!(
+        reason.contains("`$ev`") && reason.contains("an `if` block outside a body") && reason.contains("no event"),
+        "{reason}"
+    );
     assert_eq!(chat(&mut bot), []);
 }
 
@@ -282,7 +292,10 @@ fn the_answer_of_a_top_level_if_block() {
     says(&mut bot, &collar(), "@tploc=n");
     asked(&mut bot);
     let reason = refused(&mut bot, "if\t$globals.mode == loud\\nsay going\\ntp 128 128 25 Club");
-    assert!(reason.starts_with("line 3 of the block: tp 128 128 25 Club refused: ") && reason.contains("tploc"), "{reason}");
+    assert!(
+        reason.starts_with("line 3 of the block: tp 128 128 25 Club refused: ") && reason.contains("tploc"),
+        "{reason}"
+    );
     // A command checked as the block is sent.
     let reason = refused(&mut bot, "if\t$globals.mode == loud\\nsya ready");
     assert!(reason.contains("sya"), "{reason}");
@@ -311,13 +324,21 @@ fn the_readme_s_calls_and_if_blocks_of_your_own() {
 fn a_lookup_of_the_operator_s_call_that_fails() {
     // The line of a failed lookup names no handler.
     let mut bot = calling(full());
-    ok(&mut bot, "sub\tnamed\tav:Avatar\tif $params.av.name == \"Jane Doe\"\n  say yes\nend if");
+    ok(
+        &mut bot,
+        "sub\tnamed\tav:Avatar\tif $params.av.name == \"Jane Doe\"\n  say yes\nend if",
+    );
     let answer = send(&mut bot, &format!("call\tnamed\t{}", jane_id()));
     assert_eq!(russel_core::bot::testing::name_lookups(&mut bot), [jane_id()]);
     assert!(answer.try_recv().is_err());
     russel_core::bot::testing::names_failed(&mut bot, &[jane_id()], Instant::now());
     let lines = bot.take_handler_lines();
-    assert!(lines.iter().any(|line| line.starts_with("control: lookup of `$params.av.name` failed: ")), "{lines:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("control: lookup of `$params.av.name` failed: ")),
+        "{lines:?}"
+    );
     assert!(matches!(answer.try_recv(), Ok(Response::Ok(_))));
     assert_eq!(chat(&mut bot), []);
 }

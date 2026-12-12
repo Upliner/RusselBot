@@ -7,7 +7,7 @@
 //! value of a template is a `string` or a value `into<string>()` casts,
 //! and holds no template, in the arguments of its methods either.
 
-use super::{no_value, path_steps, unescape, vars, Home, Scope, Values, Word, VAR_HOMES};
+use super::{no_value, path_steps, unescape, vars, Home, Locals, Scope, Values, Word, VAR_HOMES};
 use russel_core::control;
 use russel_core::events::{self, EventDef, Read, Type, Value};
 use russel_core::handler::View;
@@ -158,9 +158,15 @@ impl Template {
                         super::a_type(var.ty())
                     ));
                 }
+                // The text it holds reads no local: it is read where no
+                // block is around it.
+                let held = Scope {
+                    locals: Locals::Refused,
+                    ..scope
+                };
                 if let Some(Value::Text(text)) = var.value() {
                     cut.pieces(text)
-                        .and_then(|pieces| check(&pieces, event, scope))
+                        .and_then(|pieces| check(&pieces, event, held))
                         .map_err(|reason| format!("`{shown}` holds `{text}`, which does not read as a template: {reason}"))?;
                 }
                 Ok(Type::String)
@@ -180,12 +186,16 @@ impl Template {
                     return Read::Value(Value::Absent);
                 };
                 let shown = self.to_string();
+                let held = Scope {
+                    locals: Locals::Refused,
+                    ..scope
+                };
                 let read_as = cut.pieces(text).and_then(|pieces| {
-                    check(&pieces, scope.event, scope)?;
+                    check(&pieces, scope.event, held)?;
                     Ok(pieces)
                 });
                 match read_as {
-                    Ok(pieces) => read(&pieces, values, view, scope),
+                    Ok(pieces) => read(&pieces, values, view, held),
                     Err(reason) => {
                         let line = format!(
                             "handler {}: `{shown}` holds `{text}`, which does not read as a template: {reason}",

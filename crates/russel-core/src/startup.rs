@@ -76,10 +76,7 @@ impl<I: Iterator<Item = Result<String, String>>> Commands<I> {
     fn line(&mut self) -> Option<Result<String, ScriptError>> {
         let line = self.lines.next()?;
         self.index += 1;
-        let line = line.map_err(|reason| ScriptError {
-            line: self.index,
-            reason,
-        });
+        let line = line.map_err(|reason| ScriptError { line: self.index, reason });
         Some(line.map(|line| line.strip_suffix('\r').map(str::to_string).unwrap_or(line)))
     }
 
@@ -142,7 +139,7 @@ struct Open {
 /// the command the dots stand for, written out in full. Blocks still
 /// open at the end of the text close there.
 pub fn read(text: &str) -> Result<Vec<Written>, ScriptError> {
-    read_as(text, Reader::new())
+    read_as(text, Reader::script())
 }
 
 /// Splits the body of an action into its commands as `read` splits a
@@ -177,6 +174,28 @@ pub fn read_branches(text: &str) -> Result<Vec<Branch>, ScriptError> {
         }
     }
     Ok(branches)
+}
+
+/// Reads the text of a `for` block: the words of its first line, `NAME
+/// in VALUE`, and the commands of its body, numbered from the first line
+/// as 1.
+pub fn read_loop(text: &str) -> Result<(Vec<String>, Vec<Written>), ScriptError> {
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let head = split(first).map_err(|reason| ScriptError { line: 1, reason })?;
+    match head.as_slice() {
+        [name, word, _] if word == "in" && body::is_var_name(name) => {}
+        _ => {
+            return Err(ScriptError {
+                line: 1,
+                reason: body::FOR_FORM.to_string(),
+            })
+        }
+    }
+    let lines = read_as(rest, Reader::in_body())?
+        .into_iter()
+        .map(|(number, text, words)| (number + 1, text, words))
+        .collect();
+    Ok((head, lines))
 }
 
 /// The text of a command: as it is written, or written out in full when
@@ -286,6 +305,7 @@ pub fn is_setting(request: &Request) -> bool {
         | Request::Handler(_)
         | Request::Global(_)
         | Request::Sub(_)
+        | Request::Local { .. }
         | Request::Xmpp(_) => true,
         Request::Rlv(rlv) => !matches!(rlv, RlvRequest::Cmd(_)),
         _ => false,
@@ -459,7 +479,8 @@ mod tests {
             Request::Accept {
                 kind: "tp".into(),
                 who: Some("#7".into()),
-                pay: None
+                pay: None,
+                only: None,
             }
         );
     }
@@ -521,7 +542,8 @@ mod tests {
         // Scenarios "A block in the script" and "A comment inside a block"
         // of `startup-script`, and "A block in the startup script" of
         // `handler-bodies`.
-        let script = parse("handler test event im\nhandler test action\n  # tell them\n  say hi # now\nend\nhandler test enable\n").unwrap();
+        let script =
+            parse("handler test event im\nhandler test action\n  # tell them\n  say hi # now\nend\nhandler test enable\n").unwrap();
         assert_eq!(script.len(), 3);
         assert_eq!((script[1].number, &script[1].request), (2, &action("test", "say hi")));
         assert_eq!(script[1].text, "handler test action\nsay hi\nend");
@@ -1033,7 +1055,11 @@ end with
         // Scenario "A call before the sub".
         let error = refused("wave \"Jane Doe\"\nsub wave who:Avatar\nim $params.who hello\nend sub\n");
         assert_eq!(error.line, 1);
-        assert!(error.reason.contains("unknown command `wave`") && error.reason.contains("`call"), "{}", error.reason);
+        assert!(
+            error.reason.contains("unknown command `wave`") && error.reason.contains("`call"),
+            "{}",
+            error.reason
+        );
     }
 
     #[test]
@@ -1048,6 +1074,23 @@ end with
             Request::If("$globals.mode == quiet\nsay ready\nelse\nshout ready".to_string())
         );
         assert_eq!(script[4].text, "if $globals.mode == quiet\nsay ready\nelse\nshout ready\nend if");
+    }
+
+    #[test]
+    fn a_local_of_the_script_is_a_setting_command() {
+        // Scenario "A local of the script before the first login".
+        let text = "local vips type set<Avatar>\nlocal vips add \"Jane Doe\"\nhandler greet param vips type set<Avatar>\n";
+        let script = parse(text).unwrap();
+        assert_eq!(script.len(), 3);
+        assert!(script.iter().all(|line| is_setting(&line.request)));
+        // A top-level `for` block is one command and no setting one.
+        let script = parse("for av in $friends\nim $locals.av hi\nend for\n").unwrap();
+        assert_eq!(script.len(), 1);
+        assert_eq!(script[0].request, Request::For("av in $friends\nim $locals.av hi".to_string()));
+        assert!(!is_setting(&script[0].request));
+        // `return` outside a block stops the script there.
+        let error = refused("say hi\nreturn\n");
+        assert_eq!((error.line, error.reason.as_str()), (2, crate::body::RETURN_OUTSIDE));
     }
 
     #[test]
@@ -1083,7 +1126,8 @@ end with
 
     #[test]
     fn the_branches_of_an_if_text() {
-        let branches = read_branches("$ev.text == one\nsay 1\nelif $ev.text == two\nsay 2\nelse\nif $ev.text == x\nsay x\nend if\nsay many").unwrap();
+        let branches =
+            read_branches("$ev.text == one\nsay 1\nelif $ev.text == two\nsay 2\nelse\nif $ev.text == x\nsay x\nend if\nsay many").unwrap();
         type Shape = (Option<Vec<String>>, Vec<(usize, Vec<String>)>);
         let shape: Vec<Shape> = branches
             .into_iter()
@@ -1097,12 +1141,14 @@ end with
                 (Some(words("$ev.text == two")), vec![(4, words("say 2"))]),
                 (
                     None,
-                    vec![(6, vec!["if".to_string(), "$ev.text == x\nsay x".to_string()]), (9, words("say many"))]
+                    vec![
+                        (6, vec!["if".to_string(), "$ev.text == x\nsay x".to_string()]),
+                        (9, words("say many"))
+                    ]
                 ),
             ]
         );
         assert!(read_branches("").is_err());
         assert!(read_branches("$ev.text == one\nelse\nelse").is_err());
     }
-
 }

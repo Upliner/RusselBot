@@ -36,8 +36,8 @@ VALUE SHALL be a variable that is a list or a set (`$params.NAME`, `$globals.NAM
 - **THEN** a firing sends Jane Doe and John Roe `hello`
 
 #### Scenario: The permissions asked for
-- **WHEN** a handler for `request:script` has the block `for kind in $ev.permissions` with `say $"${locals.kind}"`, and a script asks for permission to trigger animations and to take controls
-- **THEN** the avatar says `anim` and then `controls`
+- **WHEN** a handler for `request:script` has the block `for kind in $ev.permissions` with `if $locals.kind == anim`, `say animations`, `else`, `say other` and `end if`, and a script asks for permission to trigger animations and to take controls
+- **THEN** the avatar says `animations` and then `other`
 
 #### Scenario: A value that is no list
 - **WHEN** a handler for `im:avatar` has the block `for word in $ev.text`

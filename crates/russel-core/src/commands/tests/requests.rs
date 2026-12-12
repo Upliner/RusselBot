@@ -69,6 +69,7 @@ impl Filed {
                 kind: self.kind().to_string(),
                 who: None,
                 pay: None,
+                only: None,
             },
             _ => Request::Decline {
                 kind: self.kind().to_string(),
@@ -498,6 +499,7 @@ fn an_accept_or_a_decline_refused_in_its_call_leaves_the_request_where_it_was() 
                     kind: kind.to_string(),
                     who: None,
                     pay: None,
+                    only: None,
                 },
                 _ => Request::Decline {
                     kind: kind.to_string(),
@@ -624,6 +626,7 @@ fn what_one_call_refuses_comes_kind_by_kind() {
                 kind: "friend".into(),
                 who: None,
                 pay: None,
+                only: None,
             },
             Request::Inventory(vec![]),
             Request::Decline {
@@ -634,6 +637,7 @@ fn what_one_call_refuses_comes_kind_by_kind() {
                 kind: "inventory".into(),
                 who: None,
                 pay: None,
+                only: None,
             },
         ] {
             rig.command_on(request, &reply);
@@ -991,6 +995,7 @@ fn an_exempt_accept_tp_is_not_barred_and_its_move_is_its_givers() {
         kind: "tp".into(),
         who: None,
         pay: None,
+        only: None,
     });
     assert_eq!(rig.calls(), [Call::AcceptTp(lure(1))]);
     assert_eq!(
@@ -1013,6 +1018,7 @@ fn an_exempt_accept_tp_is_not_barred_and_its_move_is_its_givers() {
             kind: "tp".into(),
             who: None,
             pay: None,
+            only: None,
         },
     );
     assert_eq!(rig.calls(), [Call::AcceptTp(lure(2))]);
@@ -1193,4 +1199,75 @@ fn five_that_wait_for_the_inventory_answered_last_first_get_each_its_own_answer(
     assert_eq!(rig.waiting(), [] as [&str; 0]);
     assert!(rig.nothing_waits());
     assert_eq!(rig.commands.next_deadline(), None);
+}
+
+/// `accept anim` with these kinds to grant, as an action gives it.
+fn accept_only(rig: &mut Rig, kind: &str, only: &[perms::Kind]) -> Receiver<Response> {
+    rig.command(Request::Accept {
+        kind: kind.to_string(),
+        who: None,
+        pay: None,
+        only: Some(only.to_vec()),
+    })
+}
+
+#[test]
+fn an_accept_with_kinds_grants_those_of_the_request() {
+    // Scenario "Part of a request granted" of "Accepting a request".
+    const CAMERA: i32 = 0x400;
+    let mut rig = Rig::new();
+    take_refusals();
+    rig.janes_asks(ball(), ANIM | CAMERA);
+    rig.told();
+    let answer = accept_only(&mut rig, "anim", &[perms::Kind::Anim]);
+    assert_eq!(rig.calls(), [Call::Grant(ball(), script_of(ball()), ANIM)]);
+    let text = match answered_once(&answer) {
+        Response::Ok(Some(text)) => text,
+        other => panic!("{other:?}"),
+    };
+    assert!(text.ends_with(": trigger animations; not granted: track the camera"), "{text}");
+    // Granted and forgotten.
+    assert_eq!(rig.waiting(), [] as [&str; 0]);
+    // The mask of each kind: `anim` with both of its bits, `camera` too.
+    for (asked, only, granted) in [
+        (0x10 | 0x8000 | CONTROLS, perms::Kind::Anim, 0x10 | 0x8000),
+        (0x400 | 0x800 | ANIM, perms::Kind::Camera, 0x400 | 0x800),
+        (CONTROLS | ATTACH, perms::Kind::Controls, CONTROLS),
+        (CONTROLS | ATTACH, perms::Kind::Attach, ATTACH),
+    ] {
+        rig.janes_asks(ball(), asked);
+        rig.told();
+        let answer = accept_only(&mut rig, only.name(), &[only]);
+        assert_eq!(rig.calls(), [Call::Grant(ball(), script_of(ball()), granted)], "{only}");
+        assert!(matches!(answered_once(&answer), Response::Ok(Some(_))));
+    }
+    // A kind the request does not ask for is passed over.
+    rig.janes_asks(ball(), ANIM);
+    rig.told();
+    let answer = accept_only(&mut rig, "anim", &[perms::Kind::Anim, perms::Kind::Camera]);
+    assert_eq!(rig.calls(), [Call::Grant(ball(), script_of(ball()), ANIM)]);
+    assert!(matches!(answered_once(&answer), Response::Ok(Some(text)) if text.ends_with(": trigger animations")));
+}
+
+#[test]
+fn an_accept_with_kinds_that_grants_nothing_is_refused() {
+    // Scenario "None asked for" of "Nothing left to grant".
+    let mut rig = Rig::new();
+    take_refusals();
+    rig.janes_asks(ball(), ANIM | CONTROLS);
+    rig.told();
+    let answer = accept_only(&mut rig, "anim", &[perms::Kind::Camera]);
+    let reason = error(&answer);
+    assert!(
+        reason.contains("grants nothing of the request, which asks for `anim` and `controls`"),
+        "{reason}"
+    );
+    assert_eq!(rig.calls(), []);
+    // The request waits on, and the operator's `accept anim` grants it
+    // whole.
+    assert_eq!(rig.waiting().len(), 1);
+    take_refusals();
+    let answer = rig.accept("anim", None);
+    assert_eq!(rig.calls(), [Call::Grant(ball(), script_of(ball()), ANIM | CONTROLS)]);
+    assert!(matches!(answered_once(&answer), Response::Ok(Some(text)) if text.ends_with(": take controls, trigger animations")));
 }

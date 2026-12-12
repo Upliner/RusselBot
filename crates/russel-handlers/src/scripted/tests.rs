@@ -192,8 +192,17 @@ impl Rig {
                 }
                 // An answer to a request: it no longer waits when the
                 // stand-in takes the answer.
-                Request::Accept { kind, who, pay } => {
+                // The kinds to grant follow the request: `accept script #3
+                // anim controls`.
+                Request::Accept { kind, who, pay, only } => {
                     assert_eq!(pay, None, "an action pays nothing");
+                    let who = who.map(|who| match &only {
+                        Some(kinds) => {
+                            let kinds: Vec<&str> = kinds.iter().map(|kind| kind.name()).collect();
+                            format!("{who} {}", kinds.join(" "))
+                        }
+                        None => who,
+                    });
                     self.answer(job.handler, "accept", &kind, who, &job.reply);
                     continue;
                 }
@@ -268,7 +277,8 @@ impl Rig {
         let answer = match self.refusal {
             Some(reason) => Response::Error(reason.to_string()),
             None => {
-                if let Some(number) = who.strip_prefix('#').and_then(|number| number.parse::<u64>().ok()) {
+                let number = who.split(' ').next().and_then(|who| who.strip_prefix('#'));
+                if let Some(number) = number.and_then(|number| number.parse::<u64>().ok()) {
                     self.sight.waiting.retain(|waits| *waits != number);
                 }
                 Response::Ok(None)
@@ -346,14 +356,14 @@ mod dialogs;
 mod ding;
 mod expressions;
 mod family;
-mod ifs;
-mod subs;
 mod find;
 mod grid;
 mod group_chat;
+mod ifs;
 mod is;
 mod lazy;
 mod lazy_lists;
+mod locals;
 mod lower;
 mod measure;
 mod money;
@@ -368,6 +378,7 @@ mod requests;
 mod restored;
 mod session;
 mod state;
+mod subs;
 mod templates;
 mod timer;
 mod variables;

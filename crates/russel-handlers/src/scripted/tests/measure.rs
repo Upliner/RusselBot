@@ -263,6 +263,9 @@ pub(super) struct Case {
     /// Where the handlers of the rules leave waiting what the rules
     /// accepted: the requirement that names the case.
     pub(super) less: Option<&'static str>,
+    /// Where `accept-script` grants a script part of a request the rules
+    /// refused whole: the requirement that names the case.
+    pub(super) part: Option<&'static str>,
 }
 
 const LESS: &str = "Where a rule's handlers accept less";
@@ -276,11 +279,20 @@ fn case(name: &'static str, rules: Rules, request: perms::Request, accepted: boo
         granted: Vec::new(),
         accepted,
         less: None,
+        part: None,
     }
 }
 
 fn less(mut case: Case, requirement: &'static str) -> Case {
     case.less = Some(requirement);
+    case
+}
+
+/// The requirement that lets `accept-script` grant part of a request.
+const PART: &str = "Script requests for several permissions";
+
+fn part(mut case: Case) -> Case {
+    case.part = Some(PART);
     case
 }
 
@@ -311,7 +323,12 @@ pub(super) fn table() -> Vec<Case> {
             asked(avatar(jane(), "Jane Doe"), notecard()),
             false,
         ),
-        case("two kinds, one auto-accepted", rules(&[], &[Kind::Anim], &[]), janes_both(), false),
+        part(case(
+            "two kinds, one auto-accepted",
+            rules(&[], &[Kind::Anim], &[]),
+            janes_both(),
+            false,
+        )),
         case(
             "two kinds, both auto-accepted",
             rules(&[], &[Kind::Anim, Kind::Controls], &[]),
@@ -456,12 +473,12 @@ pub(super) fn table() -> Vec<Case> {
             true,
         ),
         // What RLV grants.
-        case(
+        part(case(
             "controls stand in the way without RLV",
             rules(&[], &[Kind::Anim], &[]),
             janes_both(),
             false,
-        ),
+        )),
         granting(
             case(
                 "the animations decide under acceptpermission",
@@ -481,12 +498,12 @@ pub(super) fn table() -> Vec<Case> {
             ),
             &[Kind::Attach],
         ),
-        case(
+        part(case(
             "another permission beside those RLV grants, without RLV",
             rules(&[], &[Kind::Anim], &[]),
             asked(object(ball(), janes()), script(ball(), ANIM | ATTACH)),
             false,
-        ),
+        )),
         granting(
             case(
                 "an exception RLV overrides",
@@ -519,12 +536,12 @@ pub(super) fn table() -> Vec<Case> {
             janes_both(),
             true,
         ),
-        case(
+        part(case(
             "one of them from a list, another owner",
             rules(&[(Kind::Controls, &["Jane Doe"])], &[Kind::Anim], &[]),
             asked(object(ball(), johns()), script(ball(), ANIM | CONTROLS)),
             false,
-        ),
+        )),
         case(
             "one of them from a list, that one alone",
             rules(&[(Kind::Controls, &["Jane Doe"])], &[Kind::Anim], &[]),
@@ -537,12 +554,12 @@ pub(super) fn table() -> Vec<Case> {
             janes_both(),
             true,
         ),
-        case(
+        part(case(
             "on one list and not on the other",
             rules(&[(Kind::Anim, &["Jane Doe"]), (Kind::Controls, &["John Roe"])], &[], &[]),
             janes_both(),
             false,
-        ),
+        )),
         case(
             "on one list and not on the other, that one alone",
             rules(&[(Kind::Anim, &["Jane Doe"]), (Kind::Controls, &["John Roe"])], &[], &[]),

@@ -720,7 +720,9 @@ fn carry(command: Request, own: bool, shared: &Shared) -> Response {
         own,
     };
     let response = match shared.events.send(event) {
-        true if later => answered.recv().unwrap_or_else(|_| Response::Error("the bot did not answer".to_string())),
+        true if later => answered
+            .recv()
+            .unwrap_or_else(|_| Response::Error("the bot did not answer".to_string())),
         true => answered
             .recv_timeout(ANSWER_LIMIT)
             .unwrap_or_else(|_| Response::Error("the bot did not answer".to_string())),

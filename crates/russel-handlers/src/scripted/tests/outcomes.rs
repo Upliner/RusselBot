@@ -39,10 +39,14 @@ impl Rig {
         let index = self.handlers.find("seen").unwrap();
         let handler = &self.handlers.list[index];
         let values = Handlers::values(event.record(), Outcomes::default(), &self.sight);
-        let read = |holds: bool| match self.handlers.entry_holds(self.handlers.scope_of(handler), &handler.checks[0], holds, &values, &self.sight) {
-            Got::Is(outcome) => outcome,
-            other => panic!("`{}` came to {other:?}", handler.filter[0]),
-        };
+        let read =
+            |holds: bool| match self
+                .handlers
+                .entry_holds(self.handlers.scope_of(handler), &handler.checks[0], holds, &values, &self.sight)
+            {
+                Got::Is(outcome) => outcome,
+                other => panic!("`{}` came to {other:?}", handler.filter[0]),
+            };
         let (holds, fails) = (read(true), read(false));
         assert_eq!(
             holds, fails,

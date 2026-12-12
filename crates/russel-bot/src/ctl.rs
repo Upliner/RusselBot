@@ -131,14 +131,7 @@ impl Subs {
 /// `rslbot ctl handler NAME action` or `rslbot ctl sub NAME PARAM...`,
 /// the block `opening` opens, with `input` as standard input. Returns the
 /// exit status.
-pub fn write_body(
-    opening: &[String],
-    input: Input,
-    check: StepCheck,
-    ask: &mut Ask,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> i32 {
+pub fn write_body(opening: &[String], input: Input, check: StepCheck, ask: &mut Ask, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let sub = opening[0] == "sub";
     // Whether there is such a handler: asked before a line is written.
     if !sub {
@@ -284,14 +277,7 @@ struct Shell<'a, 'b> {
 /// `rslbot ctl` with no command, with `input` as standard input: the
 /// prompt in a terminal, a script from anything else. Returns the exit
 /// status.
-pub fn shell(
-    input: Input,
-    check: StepCheck,
-    ask: &mut Ask,
-    sleep: &mut dyn Sleep,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-) -> i32 {
+pub fn shell(input: Input, check: StepCheck, ask: &mut Ask, sleep: &mut dyn Sleep, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let subs = Subs::default();
     let mut shell = Shell {
         reader: Reader::new(),
@@ -367,7 +353,9 @@ impl Shell<'_, '_> {
     }
 
     fn script(&mut self, input: &mut dyn BufRead, err: &mut dyn Write) -> i32 {
-        let lines = input.lines().map(|line| line.map_err(|e| format!("cannot read standard input: {e}")));
+        let lines = input
+            .lines()
+            .map(|line| line.map_err(|e| format!("cannot read standard input: {e}")));
         for command in Commands::new(lines) {
             let (number, command) = match command {
                 Ok(command) => command,
@@ -429,7 +417,10 @@ impl Shell<'_, '_> {
         }
         let checked = match &read {
             Did::Line { words, handler } => (self.check)(handler, words),
-            Did::Opened { words, around: Some(around) } => (self.check)(around, words),
+            Did::Opened {
+                words,
+                around: Some(around),
+            } => (self.check)(around, words),
             // The line of a branch, or one that opens an `if` block: its
             // condition.
             Did::Branch { words, around } => (self.check)(around.as_deref().unwrap_or_default(), words),
@@ -886,15 +877,15 @@ mod tests {
     fn answer(args: &[String]) -> Result<Response, String> {
         let texts: Vec<&str> = args.iter().map(String::as_str).collect();
         match texts[..] {
-            ["sub", "wave", "show"] => Ok(Response::Ok(Some("sub wave who:Avatar\n  im $params.who hello\nend sub".to_string()))),
+            ["sub", "wave", "show"] => Ok(Response::Ok(Some(
+                "sub wave who:Avatar\n  im $params.who hello\nend sub".to_string(),
+            ))),
             ["sub", name, "show"] => Ok(Response::Error(format!("there is no sub `{name}`; `sub list` lists the subs"))),
             ["call", ..] => Ok(Response::Ok(Some("called".to_string()))),
             ["if", ..] => Ok(Response::Ok(Some("no branch was taken".to_string()))),
             ["status", ..] => Ok(Response::Ok(Some("in Target, standing".to_string()))),
             ["sit", ..] => Ok(Response::Error("there is nothing to sit on".to_string())),
-            ["handler", name, "show"] if !["test", "greet"].contains(&name) => {
-                Ok(Response::Error(format!("there is no handler `{name}`")))
-            }
+            ["handler", name, "show"] if !["test", "greet"].contains(&name) => Ok(Response::Error(format!("there is no handler `{name}`"))),
             _ => Ok(Response::Ok(None)),
         }
     }
@@ -945,13 +936,7 @@ mod tests {
     fn the_prompt_and_a_command_and_its_answer() {
         // Scenarios "The first prompt", "A command and its answer",
         // "A comment" and "Blank line".
-        let mut terminal = Typed::new(&[
-            Some("status"),
-            Some(""),
-            Some("   "),
-            Some("say hello # to everyone"),
-            None,
-        ]);
+        let mut terminal = Typed::new(&[Some("status"), Some(""), Some("   "), Some("say hello # to everyone"), None]);
         let done = at_prompt(&mut terminal);
         assert_eq!((done.run.status, done.run.err.as_str()), (0, ""));
         assert_eq!(done.run.out, "in Target, standing\n");
@@ -971,7 +956,10 @@ mod tests {
         let done = session(Input::Terminal(&mut terminal), |_| {
             Err("cannot connect to /run/rslbot.sock: No such file or directory".to_string())
         });
-        assert_eq!(done.run.err, "rslbot: cannot connect to /run/rslbot.sock: No such file or directory\n");
+        assert_eq!(
+            done.run.err,
+            "rslbot: cannot connect to /run/rslbot.sock: No such file or directory\n"
+        );
         assert_eq!(terminal.prompts(), ["rslbot> ", "rslbot> "]);
     }
 
@@ -979,13 +967,7 @@ mod tests {
     fn a_wrong_line_at_the_prompt_is_offered_again() {
         // Scenarios "An unknown command", "An open quote" and "Not a
         // duration".
-        let mut terminal = Typed::new(&[
-            Some("sya hello"),
-            Some("say \"hello"),
-            Some("sleep soon"),
-            Some("say hello"),
-            None,
-        ]);
+        let mut terminal = Typed::new(&[Some("sya hello"), Some("say \"hello"), Some("sleep soon"), Some("say hello"), None]);
         let done = at_prompt(&mut terminal);
         let errors: Vec<&str> = done.run.err.lines().collect();
         assert_eq!(errors.len(), 3, "{errors:?}");
@@ -1077,7 +1059,10 @@ mod tests {
         let lines: Vec<&str> = done.run.out.lines().collect();
         assert!(lines.contains(&"say MESSAGE..."), "{lines:?}");
         assert!(lines.contains(&"shutdown"), "{lines:?}");
-        assert!(lines.iter().all(|line| !line.contains("rslbot ctl") && !line.is_empty()), "{lines:?}");
+        assert!(
+            lines.iter().all(|line| !line.contains("rslbot ctl") && !line.is_empty()),
+            "{lines:?}"
+        );
         assert_eq!(lines.len(), CTL_USAGE.lines().take_while(|line| !line.is_empty()).count() - 2);
     }
 
@@ -1127,13 +1112,17 @@ mod tests {
         assert_eq!((done.run.status, done.run.err.as_str()), (0, ""));
         assert_eq!(done.sent(), ["handler test show", "handler test action say hi"]);
         // A body the bot refuses names the line it opened on.
-        let done = session(Input::Pipe(&mut "say one\nhandler test action\nsay hi\nend\n".as_bytes()), |args| {
-            match args[0].as_str() {
+        let done = session(
+            Input::Pipe(&mut "say one\nhandler test action\nsay hi\nend\n".as_bytes()),
+            |args| match args[0].as_str() {
                 "handler" if args[2] == "action" => Ok(Response::Error("the handler `test` is enabled".to_string())),
                 _ => Ok(Response::Ok(None)),
-            }
-        });
-        assert_eq!((done.run.status, done.run.err.as_str()), (1, "rslbot: line 2: the handler `test` is enabled\n"));
+            },
+        );
+        assert_eq!(
+            (done.run.status, done.run.err.as_str()),
+            (1, "rslbot: line 2: the handler `test` is enabled\n")
+        );
     }
 
     #[test]
@@ -1146,16 +1135,28 @@ mod tests {
         // Scenario "A line that does not read".
         let done = script("say one\nsay \"two\n");
         assert_eq!(done.run.status, 1);
-        assert!(done.run.err.starts_with("rslbot: line 2: ") && done.run.err.contains("quote"), "{}", done.run.err);
+        assert!(
+            done.run.err.starts_with("rslbot: line 2: ") && done.run.err.contains("quote"),
+            "{}",
+            done.run.err
+        );
         assert_eq!(done.sent(), ["say one"]);
         // An unknown command.
         let done = script("say one\n\nsya two\n");
         assert_eq!(done.run.status, 1);
-        assert!(done.run.err.starts_with("rslbot: line 3: ") && done.run.err.contains("`sya`"), "{}", done.run.err);
+        assert!(
+            done.run.err.starts_with("rslbot: line 3: ") && done.run.err.contains("`sya`"),
+            "{}",
+            done.run.err
+        );
         // Scenario "A stray end in a script".
         let done = script("say one\nend\nsay two\n");
         assert_eq!(done.run.status, 1);
-        assert!(done.run.err.starts_with("rslbot: line 2: ") && done.run.err.contains("no block is open"), "{}", done.run.err);
+        assert!(
+            done.run.err.starts_with("rslbot: line 2: ") && done.run.err.contains("no block is open"),
+            "{}",
+            done.run.err
+        );
         assert_eq!(done.sent(), ["say one"]);
     }
 
@@ -1255,7 +1256,88 @@ mod tests {
         // From a pipe, at its close.
         let done = script("if $globals.mode == quiet\n  say ready\nelse\n  shout ready\nend if\nsay after\n");
         assert_eq!((done.run.status, done.run.err.as_str()), (0, ""));
-        assert_eq!(done.sent(), ["if $globals.mode == quiet\nsay ready\nelse\nshout ready", "say after"]);
+        assert_eq!(
+            done.sent(),
+            ["if $globals.mode == quiet\nsay ready\nelse\nshout ready", "say after"]
+        );
+    }
+
+    #[test]
+    fn a_for_block_at_the_prompt() {
+        // Scenario "The prompts" of `for-blocks`.
+        let mut terminal = Typed::new(&[
+            Some("for av in $friends"),
+            Some("if $locals.av in $nearby.avatars"),
+            Some("im $locals.av hi"),
+            Some("end if"),
+            Some("end for"),
+            None,
+        ]);
+        let done = at_prompt(&mut terminal);
+        assert_eq!((done.run.status, done.run.err.as_str()), (0, ""));
+        assert_eq!(terminal.prompts(), ["rslbot> ", "> ", ">> ", ">> ", "> ", "rslbot> "]);
+        assert_eq!(
+            done.sent(),
+            ["for av in $friends\nif $locals.av in $nearby.avatars\nim $locals.av hi\nend if"]
+        );
+        // From a pipe, at its close.
+        let done = script("for av in $friends\n  im $locals.av hi\nend for\nsay after\n");
+        assert_eq!((done.run.status, done.run.err.as_str()), (0, ""));
+        assert_eq!(done.sent(), ["for av in $friends\nim $locals.av hi", "say after"]);
+    }
+
+    #[test]
+    fn a_for_line_without_in_is_offered_again() {
+        // Scenario "A for line without in" of `handler-bodies`, at the
+        // prompt and in a body.
+        let mut terminal = Typed::new(&[Some("for av $friends"), None]);
+        let done = at_prompt(&mut terminal);
+        assert!(done.run.err.contains("`for NAME in VALUE`"), "{}", done.run.err);
+        assert_eq!(terminal.shown[1], ("rslbot> ".to_string(), "for av $friends".to_string()));
+        assert!(done.events.is_empty());
+        let mut bot = Bot::new(&["test"]);
+        let mut terminal = Typed::new(&[Some("for av $friends"), Some("say hi"), Some("end")]);
+        let run = typed(&mut bot, "test", &mut terminal);
+        assert!(run.err.contains("`for NAME in VALUE`"), "{}", run.err);
+        assert_eq!(terminal.shown[1].1, "for av $friends");
+        assert_eq!(bot.bodies(), ["say hi"]);
+    }
+
+    #[test]
+    fn a_local_and_a_return_stand_inside_a_block() {
+        // Scenario "At the prompt" of `local-variables`.
+        for line in ["local n type int", "return"] {
+            let mut terminal = Typed::new(&[Some(line), None]);
+            let done = at_prompt(&mut terminal);
+            assert!(done.run.err.starts_with("rslbot: "), "{line}: {}", done.run.err);
+            assert!(done.run.err.contains("block"), "{line}: {}", done.run.err);
+            assert_eq!(terminal.shown[1], ("rslbot> ".to_string(), line.to_string()), "{line}");
+            assert!(done.events.is_empty(), "{line}");
+        }
+        // Inside a block both are taken.
+        let mut terminal = Typed::new(&[
+            Some("for av in $friends"),
+            Some("local n type int"),
+            Some("return"),
+            Some("end for"),
+            None,
+        ]);
+        let done = at_prompt(&mut terminal);
+        assert_eq!((done.run.status, done.run.err.as_str()), (0, ""));
+        assert_eq!(done.sent(), ["for av in $friends\nlocal n type int\nreturn"]);
+        // A local of a wrong form is offered again.
+        let mut terminal = Typed::new(&[Some("for av in $friends"), Some("local n tpye int"), Some("cancel"), None]);
+        let done = at_prompt(&mut terminal);
+        assert!(done.run.err.starts_with("rslbot: "), "{}", done.run.err);
+        assert_eq!(terminal.shown[2].1, "local n tpye int");
+    }
+
+    #[test]
+    fn the_usage_names_for_local_and_return() {
+        // The "Usage" text.
+        for word in ["`for NAME in VALUE`", "`local NAME type\nTYPE`", "`return`", "$locals.NAME"] {
+            assert!(CTL_USAGE.contains(word), "{word}");
+        }
     }
 
     /// `rslbot ctl` with the opening `words` of a block, written at the
@@ -1309,7 +1391,13 @@ mod tests {
             &mut err,
         );
         assert_eq!(status, 0);
-        assert_eq!(sent, [words("sub greet who:Avatar").into_iter().chain(["im $params.who hello\n".to_string()]).collect::<Vec<_>>()]);
+        assert_eq!(
+            sent,
+            [words("sub greet who:Avatar")
+                .into_iter()
+                .chain(["im $params.who hello\n".to_string()])
+                .collect::<Vec<_>>()]
+        );
     }
 
     #[test]

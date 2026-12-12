@@ -731,6 +731,34 @@ The deprecated `persist` takes these forms:
 
 Configs written for earlier versions still load, but these things changed:
 
+* **`accept-script` grants a script's request the permissions its rules
+  cover.** A request for `anim`, whose rule is `all`, and `controls`,
+  which has none, waited whole; now the script is granted animations
+  alone, the request no longer waits, and `accept controls` cannot grant
+  the rest. The rules live in the `if` blocks of the action of
+  `accept-script` now (see [The handlers and sets of the
+  rules](#the-handlers-and-sets-of-the-rules)): its filter has no entry
+  of the short form, `handler accept-script show` gives the blocks where
+  it gave four expressions, and the handler fires for every script's
+  request, which counts towards its rate limit. To keep requests with a
+  permission waiting whole, add a test to the handler while it is
+  disabled; with this one a request that asks for `controls` waits for
+  you, as before:
+
+  ```
+  rslbot ctl handler accept-script disable
+  rslbot ctl handler accept-script filter add $ev.permissions not contains controls
+  rslbot ctl handler accept-script enable
+  ```
+
+  Tests and expressions you added to the filter of `accept-script` stay,
+  and they are yours. An action you gave it gets the short form's lines
+  in front of it.
+* **A sub cannot be named `for`, `local`, `locals` or `return`**, the
+  words of the new [blocks](#locals-for-blocks-and-return); a startup
+  script that defines one stops at that line with an error that names the
+  word.
+
 * **A handler cannot be named `this` or `parent`.** Inside an action the
   two words name the handler whose action it is and the one it depends
   on (see [Dependent handlers](#dependent-handlers)); a startup script
@@ -1324,12 +1352,15 @@ back the lines entered before in the same run.
   says; the line that closes the body sends it. `cancel`, Ctrl-C and
   Ctrl-D in a body give it up, close every block and print `rslbot:
   nothing was set`; Ctrl-D in a `with` block closes the blocks.
-* `sub NAME PARAM...` and `if CONDITION` open their blocks with no
-  question to the bot, and are taken as a body is: each line is checked,
-  an `elif` or an `else` where no `if` block is open among them, and the
-  line that closes the outer block sends it, a sub as its definition and
-  an `if` block as one command. `cancel` gives them up as it gives up a
-  body.
+* `sub NAME PARAM...`, `if CONDITION` and `for NAME in VALUE` open
+  their blocks with no question to the bot, and are taken as a body is:
+  each line is checked, an `elif` or an `else` where no `if` block is
+  open among them, and the line that closes the outer block sends it, a
+  sub as its definition and an `if` or a `for` block as one command.
+  `cancel` gives them up as it gives up a body. `local` and `return`
+  stand only inside a block, and are offered again at `rslbot> `. The
+  web console and the XMPP gateway take the same blocks a line at a
+  time.
 
 ```
 rslbot> sub wave who:Avatar
@@ -2997,9 +3028,12 @@ exceptions in, empty or not, and a rule makes no
 accept-tp delete`, `perms status` prints `tp: none`, and the next
 `perms autoaccept tp` makes the handler again with only what it names.
 
-`accept-script` reads a request permission by permission. For each of
-the four whose rule is not `all` it has an
-[expression](#expressions), and every one of them has to hold:
+`accept-script` reads a request permission by permission, and **grants
+a request the permissions its rules cover**. Its filter has no entry of
+the short form: its action builds the set of permissions to grant in a
+[local](#locals-for-blocks-and-return), with an [`if`
+block](#if-blocks) for each of the four, and grants what the set holds
+with `accept $ev $locals.grant`:
 
 ```
 $ rslbot ctl perms autoaccept anim "Jane Doe"
@@ -3024,37 +3058,66 @@ parameters:
   camera_except_avatars (set<Avatar>): empty
   camera_objects (set<Object>): empty
   camera_except_objects (set<Object>): empty
-filter:
-  1. $ev.permissions not contains anim or $ev.sender.person in $params.anim_avatars or $ev.sender in $params.anim_objects
-  2. $ev.permissions not contains attach or $ev.granted contains attach or $ev.sender.person in $params.attach_avatars or $ev.sender in $params.attach_objects
-  3. $ev.permissions not contains controls or $ev.granted contains controls or $ev.sender.person in $params.controls_avatars or $ev.sender in $params.controls_objects
-  4. $ev.permissions not contains camera or $ev.sender.person in $params.camera_avatars or $ev.sender in $params.camera_objects
+filter: none
 pause: 0, key: none, running: 0
 rate limit: 50 in 1m
 action:
-  accept $ev
+  local grant type set<RequestKind>
+  if $ev.permissions contains anim and ( $ev.sender.person in $params.anim_avatars or $ev.sender in $params.anim_objects )
+    local grant add anim
+  end if
+  if $ev.permissions contains attach and ( $ev.sender.person in $params.attach_avatars or $ev.sender in $params.attach_objects )
+    local grant add attach
+  end if
+  if $ev.permissions contains controls and ( $ev.sender.person in $params.controls_avatars or $ev.sender in $params.controls_objects )
+    local grant add controls
+  end if
+  if $ev.permissions contains camera and ( $ev.sender.person in $params.camera_avatars or $ev.sender in $params.camera_objects )
+    local grant add camera
+  end if
+  if $locals.grant is empty
+    return
+  end if
+  for kind in $ev.granted
+    local grant add $locals.kind
+  end for
+  accept $ev $locals.grant
 ```
 
-Each expression has three parts, any of which lets the request through
-for that permission:
+The condition of a permission's block is that the request asks for it
+and, where its rule is not `all`, that the object's owner or the object
+itself is one of the rule's entries: `perms autoaccept anim all` leaves
+`$ev.permissions contains anim` alone, and `perms revoke anim all` puts
+the rest back. An exception of the permission is joined with `and`:
+`$ev.permissions contains anim and ( $ev.sender.person is null or
+$ev.sender.person not in $params.anim_except_avatars )`, so it keeps its
+sender out of the requests for that permission only.
 
-* `$ev.permissions not contains anim`: the request does not ask for it.
-  So a permission nobody gave a rule, whose sets are empty, keeps out
-  only the requests that ask for it.
-* `$ev.granted contains attach`, for `attach` and `controls` alone: RLV
-  grants it, while a collar holds `acceptpermission` (see
-  [What the bot does by itself](#what-the-bot-does-by-itself)).
-* `$ev.sender.person in $params.anim_avatars or $ev.sender in
-  $params.anim_objects`: the object's owner, or the object itself, is one
-  of the rule's entries.
+When no rule covers a permission of the request, the action ends at its
+`return` and the request waits whole, whatever RLV grants. Otherwise
+what RLV grants (`attach` and `controls`, while a collar holds
+`acceptpermission`, see [What the bot does by
+itself](#what-the-bot-does-by-itself)) is added, and the script is
+granted those permissions and no other. With `anim` from everyone and
+`controls` from Jane Doe, her ball's request for both is granted both,
+and John Roe's is granted animations alone; the log names what was not
+granted:
 
-`perms autoaccept anim all` takes entry 1 away, and `perms revoke anim
-all` puts it back. With `anim` from everyone and `controls` from Jane
-Doe, her ball's request for both is accepted, and John Roe's waits. An
-exception of a script permission begins the same way, so it keeps its
-sender out of the requests for that permission only:
-`$ev.permissions not contains anim or $ev.sender.person is null or
-$ev.sender.person not in $params.anim_except_avatars`.
+```
+handler accept-script: permission request (anim, controls) from Ball <uuid> of John Roe <uuid>: accepted, granted trigger animations; not granted: take controls
+```
+
+The rest of such a request is not granted later: the request no longer
+waits, and `accept controls` finds none. `accept $ev KIND...`, which
+names the kinds to grant (see [Requests](#requests)), is how the action
+does it, and you can write it in a handler of your own. Lines you add
+after `accept $ev $locals.grant` are yours, and the short form keeps
+them; an action of yours without that line follows the short form's
+lines whole, and a line of the short form's you changed is written anew.
+
+**`accept-script` fires for every script's request**, also one it grants
+nothing: each writes the handler's line `acting on request:script` and
+counts towards its rate limit.
 
 ```
 $ rslbot ctl perms autoaccept tp "Jane Doe"
@@ -3084,7 +3147,8 @@ add a test, an expression or a command, give one a pause, disable it, or
 change a set by hand (`handler accept-tp param avatars add "John Roe"`);
 `perms status` reads the rules back off them. The short form adds and
 removes only the tests and expressions that name the kind's own sets
-(for `accept-script`, those of the permission it changes), enables the
+(for `accept-script`, the lines of its action that come before `accept
+$ev $locals.grant`), enables the
 kind's handler, and makes a handler or a parameter again that you
 deleted. Keep your own sets for your own tests: an expression of yours
 that names `$params.avatars` in `accept-tp` is taken for the short
@@ -5972,8 +6036,10 @@ handler greet action call hello $ev.sender
 handler greet enable
 ```
 
-A parameter is written `NAME:TYPE`, with a type a variable may have but
-a list or a set, and a call gives one argument for each, in their order.
+A parameter is written `NAME:TYPE`, with a type a variable may have, a
+list and a set among them, and a call gives one argument for each, in
+their order (see [Lists and sets handed to a
+sub](#lists-and-sets-handed-to-a-sub)).
 In the body, `$params.NAME` is the argument, with its type, wherever a
 variable of that type may stand; `$globals`, `$me`, the lists the bot
 keeps and the lookups of the grid read as they do in an action. A sub has
@@ -5981,7 +6047,9 @@ no event and belongs to no handler: `$ev`, `$parent.params`, and `this`
 and `parent` in the sub's own commands are refused. A handler body
 inside it reads `this` as its own handler, as everywhere.
 
-Its commands are those of an action, `if` blocks and calls included. The
+Its commands are those of an action, `if` and `for` blocks, calls,
+`local` and `return` included (see [Locals, for blocks and
+return](#locals-for-blocks-and-return)). The
 example of the request reads a field of an avatar parameter, as
 a field after an avatar kept in a variable (see
 [Variables](#variables)) does, and its `end sub` closes the `if` block too:
@@ -6031,11 +6099,123 @@ and `sub NAME show` the sub as `handler NAME show` gives an action. A sub
 of a name already there is replaced, in its place. Subs are not saved: a
 restarted bot has those its startup script defines. A sub may not be named
 as a command of the bot, nor `list`, `call`, `if`, `elif`, `else`,
-`end`, `with`, `try`, `spawn`, `this` or `parent`.
+`end`, `with`, `try`, `spawn`, `this`, `parent`, `for`, `local`, `locals`
+or `return`.
+
+#### Locals, for blocks and return
+
+A local is a variable of the block that declares it: `local NAME type
+TYPE` declares one, with the types a global may have, and `local NAME
+set`, `add`, `remove` and `clear` write it as `global` does. It lives
+from its line to the end of its block (the action, a sub, a branch of an
+`if` block or the body of a `for` block), and the lines after it there
+read it as `$locals.NAME`, in the blocks inside its own too. It starts
+with nothing: a list or a set empty, any other type with no value, so
+`local n set 0` comes before `local n add 1`. Each firing, and each
+call, has locals of its own. `for NAME in VALUE` opens a block that goes
+through the elements of a list, and `end for` closes it; `return` ends
+the action, or the sub, there. The request's example:
+
+```
+handler hello event im:avatar
+handler hello action
+  local n type int
+  local n set 0
+  for av in $nearby.avatars
+    say $"Hello, ${locals.av.display_name}!"
+    local n add 1
+  end for
+  if $locals.n == 0
+    return
+  end if
+  im $ev.sender $"I greeted ${locals.n}."
+end action
+handler hello enable
+```
+
+With Jane Doe and John Roe in the region, an instant message makes the
+avatar say `Hello, JD!` and `Hello, John Roe!` (their display names,
+looked up as the line needs them) and answer `I greeted 2.`; with
+nobody there, it says nothing and answers nothing.
+
+**Locals.** `$locals.NAME` stands where a global of its type may: as a
+value, on the right of `in`, with `count()`, a field after an avatar,
+and `${locals.NAME}` in a template. A name declared again while its
+local is in scope is refused, naming the line of the first; one of a
+block that has ended is free again. A local is not seen by a sub the
+block calls (a call hands the sub what it needs as arguments), nor in a
+handler body inside the action, nor by a filter, a pause key or a
+template kept in a variable, which are read outside every block.
+`local` outside every block is refused, but in the startup script: a
+local declared there, outside every block, lives to the end of the
+script, and the script's own top-level `for` and `if` blocks and calls
+read it, though the sub bodies and handler bodies it writes do not.
+`local NAME show` and `delete` are no forms: the block's end deletes it.
+
+**For blocks.** VALUE is a list or a set: a variable, a parameter or a
+local that is one, `$friends`, `$groups` or `$nearby.avatars` with or
+without `quick()`, `get()` and `must()`, or a list of the event, as
+`$ev.permissions` and `$ev.buttons`. The elements are read once, when
+the block is reached, a list the bot keeps as the right of `in` reads it
+(waited for, as it is, or with `must()` given up on), and the body is
+carried out for each in order, with `$locals.NAME` the element, of the
+element type, and the body's other locals made anew each time. A change
+to the list while the body runs does not change what it goes through.
+With no element, the body is not carried out. A command of the body that
+is refused ends the action, as anywhere; `try` and `spawn` do not stand
+in front of `for`. `enable` checks the body as the rest of the action,
+so a handler for `sent:im` with an `im` in a `for` block is refused.
+
+**Return.** `return` takes no value, and is neither tried nor spawned.
+In an action it ends the firing with success, so its pause starts; in a
+`for` block it leaves the block and the action; in a sub it ends the
+sub, and the caller goes on after the call, or a spawned call ends.
+
+`handler NAME show` gives the blocks indented, as an `if` block:
+
+```
+action:
+  local n type int
+  local n set 0
+  for av in $nearby.avatars
+    say $"Hello, ${locals.av.display_name}!"
+    local n add 1
+  end for
+  if $locals.n == 0
+    return
+  end if
+  im $ev.sender $"I greeted ${locals.n}."
+```
+
+#### Lists and sets handed to a sub
+
+A parameter of a sub may be a `list<T>` or a `set<T>`. It takes a `$`
+value that is a list of T: a variable, a parameter or a local that is a
+list or a set, a list the bot keeps whose elements are T, or a list of
+the event. A call hands the sub a copy of the elements as they are when
+it is made, each once for a set, so a change to the list after the call,
+or in the sub, touches the other side not at all. A word written out is
+refused: `call greet "Jane Doe"` names `avis` and says that it takes a
+`$` value. In the body, the parameter stands where a variable that is a
+list or a set may: on the right of `in`, with `count()`, as the value of
+a `for` block and as the argument of a call. In the startup script:
+
+```
+sub greet avis:set<Avatar>
+  for av in $params.avis
+    im $locals.av "Greetings to our faithful subscriber"
+  end for
+end sub
+local subscribe_list type set<Avatar>
+local subscribe_list add "Jane Doe" "John Roe"
+call greet $locals.subscribe_list
+```
+
+Jane Doe and John Roe each receive the message.
 
 #### Calls and if blocks of your own
 
-You call a sub, and write an `if` block, outside every body too: in the
+You call a sub, and write an `if` or a `for` block, outside every body too: in the
 [startup script](#startup-script), at the [prompt of `rslbot
 ctl`](#the-prompt-and-scripts-from-standard-input), on the console of the
 [web interface](#web-interface) and to the control contact of the [XMPP
@@ -6065,7 +6245,7 @@ The avatar says `ready`, then `one` and `two`. An `if` block outside a
 body is one command, read up to its `end if` and checked as a whole when
 it is sent; a call, or a condition, there reads what needs no event and
 no handler: `$globals`, `$me`, the lists the bot keeps and lookups of the
-grid. `$ev`, `$params` and `$parent.params` are refused, so `if $me.state.sitting
+grid, and in the startup script its own locals. `$ev`, `$params` and `$parent.params` are refused, so `if $me.state.sitting
 != none`, `stand` and `end if` stands the avatar up where it sits, and
 `call hello $globals.boss` greets the avatar the global holds.
 
@@ -6074,7 +6254,13 @@ commands one per line, or with the error of the command that ended it,
 naming the sub and the line: `goto: line 1: tp 128 128 25 Club refused:
 refused by RLV: tploc, ...`. An `if` block is answered when its branch
 has ended, in the same way, with `line 3 of the block: ...` for a
-refusal, or with `no branch was taken`. Until then the call waits, and
+refusal, or with `no branch was taken`. A `for` block is answered when it
+has gone through its elements, or with `the for block went through no
+element`; a refusal names the line, the loop variable and the element it
+was at, as `line 2 of the block (av at element 1 of 2, ...): tp ...
+refused: ...` with the variable in backquotes and the element as `show`
+gives it. `return` in a block at top level ends it, with the answers so
+far. Until then the call waits, and
 holds what it came through: `rslbot ctl` waits for it as long as it
 takes, the console of the page takes no other line, and it is one of the
 16 commands the XMPP gateway carries out at once. `spawn call NAME`
@@ -6082,7 +6268,9 @@ answers `spawned` at once, and the sub goes on to its end by itself.
 
 On the control socket, an `if` block is the command `if` with one
 argument: the lines of the block, the condition of its first branch
-first, joined with line feeds, and without `end if`.
+first, joined with line feeds, and without `end if`. A `for` block is the
+command `for` with one argument in the same way: `av in $friends`, then
+its lines, without `end for`.
 
 #### With blocks
 

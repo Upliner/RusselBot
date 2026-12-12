@@ -1600,7 +1600,10 @@ fn a_with_block_over_xmpp() {
     assert_eq!(told(&mut rig, ". enable"), "handler test: enabled\n>");
     assert_eq!(told(&mut rig, ". disable # for a while"), "handler test: disabled\n>");
     let refused = told(&mut rig, ".. enable");
-    assert!(refused.starts_with("error: ") && refused.ends_with("1 `with` block is open\n>"), "{refused}");
+    assert!(
+        refused.starts_with("error: ") && refused.ends_with("1 `with` block is open\n>"),
+        "{refused}"
+    );
     assert_eq!(told(&mut rig, "end with"), "ok");
     assert_eq!(told(&mut rig, "status"), rig.bot.status(Interface::Xmpp));
 }
@@ -1614,7 +1617,10 @@ fn a_body_opened_under_a_with_block_over_xmpp() {
     assert_eq!(told(&mut rig, "end action"), "handler test: action: say hi\n>");
     // A line that carries out a command ends its message.
     let refused = told(&mut rig, ". enable\n. show");
-    assert!(refused.contains("is the last line of its message") && refused.ends_with("\n>"), "{refused}");
+    assert!(
+        refused.contains("is the last line of its message") && refused.ends_with("\n>"),
+        "{refused}"
+    );
     // A body for no handler: the bot's error, and the with block stays.
     let missing = told(&mut rig, "with other\n");
     assert_eq!(missing, ">>");
@@ -1633,7 +1639,10 @@ fn with_blocks_are_each_owners_own() {
     assert_eq!(told(&mut rig, "with handler greet"), ">");
     rig.from(&format!("{OTHER}/laptop"), CONTROL, ". enable");
     let refused = rig.body(CONTROL, &format!("{OTHER}/laptop"));
-    assert!(refused.starts_with("error: ") && refused.contains("no `with` block is open"), "{refused}");
+    assert!(
+        refused.starts_with("error: ") && refused.contains("no `with` block is open"),
+        "{refused}"
+    );
 }
 
 #[test]
@@ -1642,7 +1651,10 @@ fn a_comment_over_xmpp() {
     // a comment.
     let mut rig = with_test();
     assert_eq!(told(&mut rig, "# a note to self"), "ok");
-    assert_eq!(told(&mut rig, "handler test filter add $ev.text == hi # greetings"), "handler test: test 1: $ev.text == hi");
+    assert_eq!(
+        told(&mut rig, "handler test filter add $ev.text == hi # greetings"),
+        "handler test: test 1: $ev.text == hi"
+    );
 }
 
 #[test]
@@ -1679,11 +1691,41 @@ fn an_if_block_over_xmpp() {
 }
 
 #[test]
+fn a_for_block_over_xmpp() {
+    // A top-level `for` block sent line by line, as an `if` block is.
+    let mut rig = Rig::connected(true);
+    told(&mut rig, "global crowd type list<string>");
+    told(&mut rig, "global crowd add one two");
+    assert_eq!(told(&mut rig, "for word in $globals.crowd"), ">");
+    let wrong = told(&mut rig, "elif");
+    assert!(wrong.starts_with("error: ") && wrong.ends_with("\n>"), "{wrong}");
+    assert_eq!(told(&mut rig, "local n type int"), ">");
+    assert_eq!(told(&mut rig, "say $locals.word"), ">");
+    rig.calls();
+    assert_eq!(told(&mut rig, "end for"), "ok");
+    assert_eq!(rig.calls(), [Call::Say(0, 1, "one".into()), Call::Say(0, 1, "two".into())]);
+    // Given up.
+    assert_eq!(told(&mut rig, "for word in $globals.crowd"), ">");
+    assert_eq!(
+        told(&mut rig, "cancel"),
+        "`for word in $globals.crowd` was given up; nothing was set"
+    );
+    // Without `in`, and `return` with no block open.
+    let wrong = told(&mut rig, "for word $globals.crowd");
+    assert!(wrong.starts_with("error: ") && wrong.contains("`for NAME in VALUE`"), "{wrong}");
+    assert!(told(&mut rig, "return").starts_with("error: "));
+    assert!(told(&mut rig, "help").contains("\nfor TEXT\n"));
+}
+
+#[test]
 fn a_sub_written_over_xmpp_and_then_called() {
     let mut rig = Rig::connected(true);
     assert_eq!(told(&mut rig, "sub greet who:Avatar"), ">");
     let wrong = told(&mut rig, "im $ev.sender hello");
-    assert!(wrong.starts_with("error: ") && wrong.contains("`$ev`") && wrong.ends_with("\n>"), "{wrong}");
+    assert!(
+        wrong.starts_with("error: ") && wrong.contains("`$ev`") && wrong.ends_with("\n>"),
+        "{wrong}"
+    );
     assert_eq!(told(&mut rig, "im $params.who hello"), ">");
     assert_eq!(told(&mut rig, "end sub"), "sub greet: defined, 1 command");
     // Called without `call`.
@@ -1695,7 +1737,10 @@ fn a_sub_written_over_xmpp_and_then_called() {
         told(&mut rig, "sub wave who:Avatar -"),
         "send the body of the sub `wave` as the next message; `cancel` gives it up"
     );
-    assert_eq!(told(&mut rig, "im $params.who hi\nim $params.who bye"), "sub wave: defined, 2 commands");
+    assert_eq!(
+        told(&mut rig, "im $params.who hi\nim $params.who bye"),
+        "sub wave: defined, 2 commands"
+    );
     // A sub forgotten while it is written.
     rig.bot.module::<Gateway>().set_idle_limit(Duration::from_millis(200));
     told(&mut rig, "sub later");

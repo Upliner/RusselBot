@@ -439,7 +439,8 @@ fn an_expression_is_no_value() {
         "scripts action accept $ev or $ev",
         "scripts action decline $ev && $ev",
     ] {
-        assert!(rig.err(line).contains("takes the request, `$ev`, and nothing else"), "{line}");
+        let reason = rig.err(line);
+        assert!(reason.contains("in an action takes the request, `$ev`, and "), "{line}: {reason}");
     }
 }
 

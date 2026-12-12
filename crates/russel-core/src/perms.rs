@@ -50,6 +50,9 @@ impl Kind {
         Kind::Experience,
     ];
 
+    /// The kinds of the permissions a script asks for.
+    pub const SCRIPT: [Kind; 4] = [Kind::Anim, Kind::Attach, Kind::Controls, Kind::Camera];
+
     /// The kinds the config's deprecated `perms` table takes: those there
     /// were when the startup script took its place.
     pub const CONFIG: [Kind; 7] = [
@@ -146,6 +149,24 @@ pub fn script_kinds(mask: i32) -> Result<Vec<Kind>, String> {
         .into_iter()
         .filter(|kind| PERMISSIONS.iter().any(|(bit, of, _)| of == kind && mask & bit != 0))
         .collect())
+}
+
+/// The permission bits of these script kinds: `anim` both of its own.
+pub fn kind_bits(kinds: &[Kind]) -> i32 {
+    PERMISSIONS
+        .iter()
+        .filter(|(_, kind, _)| kinds.contains(kind))
+        .fold(0, |bits, (bit, _, _)| bits | bit)
+}
+
+/// The kinds by name, joined: "`anim` and `controls`".
+pub fn kind_names(kinds: &[Kind]) -> String {
+    let names: Vec<String> = kinds.iter().map(|kind| format!("`{kind}`")).collect();
+    match names.split_last() {
+        None => "nothing".to_string(),
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+    }
 }
 
 /// Who a command names among the waiting requests: whoever sent one, as

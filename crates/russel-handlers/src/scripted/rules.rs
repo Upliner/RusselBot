@@ -11,14 +11,16 @@
 //! makes no global.
 //!
 //! A kind has one handler. The four script permissions share
-//! `accept-script`, which has an entry for each permission whose rule is
-//! not `all`: the request does not ask for it, RLV grants it, or the
-//! sender is in its sets.
+//! `accept-script`, whose entries are no part of its filter: its action
+//! builds the set of permissions to grant, with an `if` block for each
+//! whose condition is the permission's entries, and grants what it holds
+//! and what RLV grants (see "The action of accept-script").
 
-use super::{Entry as Part, Expr, Handlers, Home, Is, Left, ListSide, Listed, Right, Test, VarPlace, Vars, Word};
+use super::{Command, Entry as Part, Expr, Handlers, Home, Is, Left, ListSide, Listed, Right, Step, Test, VarPlace, Vars, Word};
 use russel_core::control::{FilterOp, PermsRequest};
 use russel_core::events::{self, Type, Value};
 use russel_core::perms::{self, Entry, Kind, Rule, Rules};
+use std::sync::Arc;
 
 /// The handler of the script permissions.
 const SCRIPT: &str = "accept-script";
@@ -91,12 +93,6 @@ fn from_objects(kind: Kind) -> bool {
     is_script(kind) || matches!(kind, Kind::Inventory | Kind::Experience)
 }
 
-/// Whether RLV can grant the permission (see `rlv-restrictions`,
-/// "Acceptances that RLV switches on").
-fn rlv_grants(kind: Kind) -> bool {
-    matches!(kind, Kind::Attach | Kind::Controls)
-}
-
 /// The parameter of a set of entries or, with `except`, of exceptions:
 /// `avatars`, `except_objects`, and in `accept-script`, which four kinds
 /// share, `anim_avatars` and `anim_except_objects`.
@@ -157,19 +153,6 @@ fn any_of(mut tests: Vec<Test>) -> Part {
     }
 }
 
-/// The tests an entry of a script permission begins with: the request
-/// does not ask for it, or RLV grants it.
-fn script_front(kind: Kind) -> Vec<Test> {
-    let mut front = Vec::new();
-    if is_script(kind) {
-        front.push(written("$ev.permissions", FilterOp::NotContains, kind.name()));
-        if rlv_grants(kind) {
-            front.push(written("$ev.granted", FilterOp::Contains, kind.name()));
-        }
-    }
-    front
-}
-
 /// The entries a kind's handler is made with and that the short form
 /// never removes: an invitation that costs nothing.
 fn fixed(kind: Kind) -> Vec<Part> {
@@ -182,7 +165,7 @@ fn fixed(kind: Kind) -> Vec<Part> {
 /// The entry on the kind's sets of entries: one of them holds the
 /// request's sender, object, group or experience.
 fn entry_on_sets(kind: Kind) -> Part {
-    let mut tests = script_front(kind);
+    let mut tests = Vec::new();
     for reads in reads(kind) {
         tests.push(member(reads.word(), FilterOp::In, &set_name(kind, false, *reads)));
     }
@@ -194,7 +177,7 @@ fn entry_on_sets(kind: Kind) -> Part {
 /// from a group's object or one whose owner the grid has not confirmed,
 /// passes a set of avatars.
 fn entry_on_exceptions(kind: Kind, reads: Reads) -> Part {
-    let mut tests = script_front(kind);
+    let mut tests = Vec::new();
     if reads == Reads::Person && from_objects(kind) {
         tests.push(test(reads.word(), FilterOp::Is, Right::Is(Is::Null)));
     }
@@ -227,6 +210,55 @@ fn entries_of(rule: &Rule) -> &[Entry] {
     match rule {
         Rule::All => &[],
         Rule::List(entries) => entries,
+    }
+}
+
+/// The condition of the `if` block of a script permission in the action
+/// of `accept-script`: the request asks for it, and where the rule is not
+/// `all` the sender is in its sets, and it is in none of the exceptions
+/// that hold something, each written as `entry_on_exceptions` gives it.
+fn script_condition(kind: Kind, all: bool, exceptions: &[Reads]) -> String {
+    let mut parts = vec![format!("$ev.permissions contains {kind}")];
+    let bracket = |part: Part| match part {
+        Part::Test(test) => test.to_string(),
+        Part::Expression(expr) => format!("( {expr} )"),
+    };
+    if !all {
+        parts.push(bracket(entry_on_sets(kind)));
+    }
+    parts.extend(exceptions.iter().map(|reads| bracket(entry_on_exceptions(kind, *reads))));
+    parts.join(" and ")
+}
+
+/// The test an `if` block of a script permission opens with.
+fn asks_for(kind: Kind) -> String {
+    format!("$ev.permissions contains {kind}")
+}
+
+/// The `if` block of the permission `kind` among `steps`, before the line
+/// that grants: its condition.
+fn script_block(steps: &[Step], kind: Kind) -> Option<&Expr> {
+    let opening = asks_for(kind);
+    steps.iter().take_while(|step| !grants(step)).find_map(|step| match &step.command {
+        Command::If { branches, .. } => branches
+            .first()
+            .map(|(condition, _)| condition)
+            .filter(|condition| condition.tests().first().is_some_and(|test| test.to_string() == opening)),
+        _ => None,
+    })
+}
+
+/// Whether a step is the short form's last line, `accept $ev
+/// $locals.grant`: what follows it is the operator's.
+fn grants(step: &Step) -> bool {
+    match &step.command {
+        Command::Accept {
+            request: Word::Ev(path),
+            kinds,
+        } if path.is_empty() => {
+            matches!(&kinds[..], [Word::Var { home: Home::Locals, name, .. }] if name == "grant")
+        }
+        _ => false,
     }
 }
 
@@ -399,9 +431,13 @@ impl Handlers {
     /// kind's sets of entries.
     fn read_rule(&self, kind: Kind) -> Shape {
         let sets = entry_sets(kind);
-        let all = self
-            .handler_of(kind)
-            .is_some_and(|index| !self.list[index].filter.iter().any(|part| names_any(part, &sets)));
+        let names = |test: &&Test| sets.iter().any(|set| test.reads(Home::Params, set));
+        // A script permission's entries are in the condition of its `if`
+        // block, and with no such block the action grants it nothing.
+        let all = self.handler_of(kind).is_some_and(|index| match is_script(kind) {
+            true => script_block(&self.list[index].action, kind).is_some_and(|condition| !condition.tests().iter().any(names)),
+            false => !self.list[index].filter.iter().any(|part| names_any(part, &sets)),
+        });
         let rule = match all {
             true => Rule::All,
             false => Rule::List(self.entries_in(false, kind)),
@@ -474,14 +510,21 @@ impl Handlers {
             entries => self.change_entries(index, false, kind, entries_of(&old.0), entries),
         }
         self.change_entries(index, true, kind, &old.1, &new.1);
-        // The entries of its filter on the kind's sets. A new
-        // `accept-script` has the entries of every script permission,
-        // which has had no rule but an empty list until now.
-        for of in with {
-            if of == kind || fresh {
-                let all = of == kind && new.0 == Rule::All;
-                self.sync_entries(index, of, all);
+        // The entries of its filter on the kind's sets; for the script
+        // permissions the action, whose other permissions keep their
+        // rules, which for a new `accept-script` are empty lists.
+        match is_script(kind) {
+            true => {
+                let all: Vec<bool> = SCRIPT_PERMISSIONS
+                    .iter()
+                    .map(|of| match *of == kind {
+                        true => new.0 == Rule::All,
+                        false => !fresh && self.read_rule(*of).0 == Rule::All,
+                    })
+                    .collect();
+                self.write_script_action(index, &all, fresh)?;
             }
+            false => self.sync_entries(index, kind, new.0 == Rule::All),
         }
         // Read again from now on; and the handler acts.
         match self.list[index].enabled {
@@ -521,6 +564,48 @@ impl Handlers {
             }
         }
         handler.filter = kept;
+    }
+
+    /// Writes the action of `accept-script` at `index` as "The action of
+    /// accept-script" has it, with `all` the rules of the four script
+    /// permissions that are `all`, and the exceptions their sets hold now.
+    /// The lines after the last of the short form's are the operator's and
+    /// are kept; where there is none, the operator's action follows the
+    /// short form's lines whole, but in a handler just made.
+    fn write_script_action(&mut self, index: usize, all: &[bool], fresh: bool) -> Result<(), String> {
+        let mut lines = vec!["local grant type set<RequestKind>".to_string()];
+        for (kind, all) in SCRIPT_PERMISSIONS.iter().zip(all) {
+            let held: Vec<Reads> = reads(*kind)
+                .iter()
+                .copied()
+                .filter(|reads| self.holds(index, &set_name(*kind, true, *reads)))
+                .collect();
+            lines.push(format!("if {}", script_condition(*kind, *all, &held)));
+            lines.push(format!("  local grant add {kind}"));
+            lines.push("end if".to_string());
+        }
+        lines.extend(
+            [
+                "if $locals.grant is empty",
+                "  return",
+                "end if",
+                "for kind in $ev.granted",
+                "  local grant add $locals.kind",
+                "end for",
+                "accept $ev $locals.grant",
+            ]
+            .map(String::from),
+        );
+        let handler = &self.list[index];
+        let theirs: &[Step] = match (fresh, handler.action.iter().position(grants)) {
+            (true, _) => &[],
+            (false, Some(at)) => &handler.action[at + 1..],
+            (false, None) => &handler.action,
+        };
+        lines.extend(theirs.iter().flat_map(Step::lines));
+        let action = Handlers::read_action(&handler.name, &[lines.join("\n")])?;
+        self.list[index].action = Arc::from(action);
+        Ok(())
     }
 
     /// The parameter `name` of the handler at `index`, a set of `ty`,

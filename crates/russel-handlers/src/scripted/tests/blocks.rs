@@ -411,9 +411,7 @@ fn a_body_holds_the_commands_its_dots_stand_for_and_shows_them_in_full() {
     let uuid = "1b85a31d-7074-3b45-93c4-791145313286";
     let mut rig = Rig::new();
     rig.ok("sttc event im");
-    let body = format!(
-        "with touch {uuid} --prim\n. BTN_Free # the free button\nsleep 1s\n. BTN_Free\nsay one # first"
-    );
+    let body = format!("with touch {uuid} --prim\n. BTN_Free # the free button\nsleep 1s\n. BTN_Free\nsay one # first");
     let answer = rig.body_ok("sttc", &body);
     assert_eq!(
         answer,
@@ -483,7 +481,9 @@ fn an_if_block_shown() {
         "{shown}"
     );
     rig.body_ok("greet", "if $ev.text == hello\nim $ev.sender hi\nend if");
-    assert!(rig.ok("greet show").ends_with("action:\n  if $ev.text == hello\n    im $ev.sender hi\n  end if"));
+    assert!(rig
+        .ok("greet show")
+        .ends_with("action:\n  if $ev.text == hello\n    im $ev.sender hi\n  end if"));
 }
 
 #[test]
@@ -511,7 +511,8 @@ fn an_if_block_on_one_line_and_in_a_nested_block() {
     );
     let shown = rig.ok("test show");
     assert!(
-        shown.ends_with("action:\n  handler timer1 action\n    if $globals.ticks > 3\n      handler this disable\n    end if\n  end action"),
+        shown
+            .ends_with("action:\n  handler timer1 action\n    if $globals.ticks > 3\n      handler this disable\n    end if\n  end action"),
         "{shown}"
     );
 }
@@ -528,7 +529,10 @@ fn a_call_is_shown_with_call() {
     );
     // A word that is no command, while there is no such sub.
     let reason = rig.body("greet", "wave $ev.sender").unwrap_err();
-    assert!(reason.contains("`wave` is no command for an action") && reason.contains("`call NAME ARG...`"), "{reason}");
+    assert!(
+        reason.contains("`wave` is no command for an action") && reason.contains("`call NAME ARG...`"),
+        "{reason}"
+    );
 }
 
 #[test]
@@ -554,12 +558,16 @@ fn the_lines_of_a_branch_are_checked_as_lines_of_the_action() {
     let reason = rig.body("greet", "if ( $ev.text == one\nsay 1").unwrap_err();
     assert!(reason.contains("a `)` is missing"), "{reason}");
     // The step check of `rslbot ctl` reads conditions too.
-    assert!(check_step("greet", &split("if ( $ev.text == one").unwrap()).unwrap_err().contains("a `)` is missing"));
+    assert!(check_step("greet", &split("if ( $ev.text == one").unwrap())
+        .unwrap_err()
+        .contains("a `)` is missing"));
     assert_eq!(check_step("greet", &split("elif $ev.text == two").unwrap()), Ok(()));
     assert_eq!(check_step("greet", &split("else").unwrap()), Ok(()));
     assert!(check_step("greet", &split("sub wave").unwrap()).is_err());
     // In a sub, `this` names no handler.
-    assert!(check_step("", &split("handler this disable").unwrap()).unwrap_err().contains("names no handler"));
+    assert!(check_step("", &split("handler this disable").unwrap())
+        .unwrap_err()
+        .contains("names no handler"));
 }
 
 #[test]

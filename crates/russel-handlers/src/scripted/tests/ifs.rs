@@ -82,8 +82,11 @@ fn a_condition_that_is_not_decided_passes_on() {
     rig.ok("scripts event request:script");
     rig.ok("scripts param banned type set<Avatar>");
     rig.ok("scripts param banned add \"John Roe\"");
-    rig.act_lines("scripts", "if $ev.sender.person in $params.banned\ndecline $ev\nelse\naccept $ev\nend if")
-        .unwrap();
+    rig.act_lines(
+        "scripts",
+        "if $ev.sender.person in $params.banned\ndecline $ev\nelse\naccept $ev\nend if",
+    )
+    .unwrap();
     rig.ok("scripts enable");
     let request: perms::Request = asked(object(ball(), group_owned()), script(ball(), ANIM));
     let event = rig.waits(request, &[]);
@@ -114,7 +117,8 @@ fn a_condition_reads_what_the_commands_before_it_wrote() {
     rig.global_ok("last type string");
     rig.global_ok("last set nothing");
     rig.ok("greet event im:avatar");
-    rig.act_lines("greet", "global last set $ev.text\nif $globals.last == hello\nsay hi\nend if").unwrap();
+    rig.act_lines("greet", "global last set $ev.text\nif $globals.last == hello\nsay hi\nend if")
+        .unwrap();
     rig.ok("greet enable");
     rig.fire(&janes("hello"));
     assert_eq!(rig.chat(), ["hi"]);
@@ -212,7 +216,8 @@ fn enable_checks_every_branch_for_the_event() {
     // message in a branch for every message".
     let mut rig = Rig::new();
     rig.ok("echo event sent:im");
-    rig.act_lines("echo", "if $ev.text == hi\nsleep 1s\nelse\nim $ev.to again\nend if").unwrap();
+    rig.act_lines("echo", "if $ev.text == hi\nsleep 1s\nelse\nim $ev.to again\nend if")
+        .unwrap();
     let reason = rig.err("echo enable");
     assert!(reason.contains("a handler for `sent` sends no instant message"), "{reason}");
     assert!(
@@ -228,8 +233,12 @@ fn a_global_a_condition_names_is_read_by_the_handler() {
     rig.global_ok("balls type set<Object>");
     rig.global_ok(&format!("balls add {}", ball()));
     rig.ok("scripts event request:script");
-    rig.act_lines("scripts", "if $ev.sender in $globals.balls\naccept $ev\nend if").unwrap();
+    rig.act_lines("scripts", "if $ev.sender in $globals.balls\naccept $ev\nend if")
+        .unwrap();
     rig.ok("scripts enable");
     let reason = rig.global_err("balls delete");
-    assert!(reason.contains("`scripts`") && reason.contains("handler scripts disable"), "{reason}");
+    assert!(
+        reason.contains("`scripts`") && reason.contains("handler scripts disable"),
+        "{reason}"
+    );
 }

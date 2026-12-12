@@ -254,6 +254,16 @@ pub trait Handler {
         Some(reply)
     }
 
+    /// The commands handed to the handler from now on, up to the next
+    /// call, are those of the startup script (`true`) or not (`false`).
+    fn in_script(&mut self, on: bool) {
+        let _ = on;
+    }
+
+    /// The startup script has ended: what it kept for its later lines may
+    /// go.
+    fn script_ended(&mut self) {}
+
     /// When the handler is to be asked for its next step again although
     /// no event came.
     fn deadline(&self) -> Option<Instant> {
@@ -298,6 +308,21 @@ impl Set {
         self.handlers
             .iter_mut()
             .find_map(|handler| handler.command(request, origin, view, now))
+    }
+
+    /// Tells every handler whether the commands handed to it from now on
+    /// are the startup script's.
+    pub fn in_script(&mut self, on: bool) {
+        for handler in &mut self.handlers {
+            handler.in_script(on);
+        }
+    }
+
+    /// Tells every handler that the startup script has ended.
+    pub fn script_ended(&mut self) {
+        for handler in &mut self.handlers {
+            handler.script_ended();
+        }
     }
 
     /// Offers a command answered later to the handlers in their order;

@@ -187,6 +187,7 @@ impl Held {
         let what = match home {
             Home::Globals => "global",
             Home::Params | Home::Parent => "parameter",
+            Home::Locals => "local",
         };
         match ty {
             Type::String => format!("nothing follows a `string` {what} but `{}` and `into<T>()`", events::LOWER),
@@ -1574,8 +1575,22 @@ fn unbraced(text: &str) -> Option<Result<String, String>> {
     Some(Ok(format!("${}", &text[2..close])))
 }
 
+/// What the log adds to the line of an `accept` that granted part of a
+/// script's request, from the bot's answer: `, granted trigger
+/// animations; not granted: take controls`. Nothing for any other answer.
+fn granted_in_part(answer: Option<&str>) -> String {
+    let Some(text) = answer else {
+        return String::new();
+    };
+    let Some(cut) = text.find("; not granted: ") else {
+        return String::new();
+    };
+    let granted = text[..cut].rfind(": ").map_or(0, |at| at + 2);
+    format!(", granted {}", &text[granted..])
+}
+
 /// The roots of a variable.
-const VAR_HOMES: [Home; 3] = [Home::Params, Home::Globals, Home::Parent];
+const VAR_HOMES: [Home; 4] = [Home::Params, Home::Globals, Home::Parent, Home::Locals];
 
 impl Word {
     /// Reads an argument. One that starts with `$` and a letter is a
@@ -1954,6 +1969,42 @@ impl Word {
         own.or_else(|| self.inner().into_iter().find_map(|word| word.outside_of(homes)))
     }
 
+    /// Reads the arguments of a call: values, and a list the bot keeps
+    /// itself, which a parameter that is a list or a set takes.
+    fn call_args(args: &[&str]) -> Result<Vec<Word>, String> {
+        let arg = |text: &&str| -> Result<Word, String> {
+            let bare = match unbraced(text) {
+                None => text.to_string(),
+                Some(bare) => bare?,
+            };
+            match ListRoot::read(&bare, &bare, false, false) {
+                Some(Ok(kept)) if kept.of == Of::List => Ok(Word::Kept(kept)),
+                _ => Word::read(text),
+            }
+        };
+        args.iter().map(arg).collect()
+    }
+
+    /// The list the bot keeps it is, itself: an argument of a call.
+    fn kept_itself(&self) -> Option<ListSide> {
+        match self {
+            Word::Kept(kept) if kept.of == Of::List => Some(kept.side()),
+            _ => None,
+        }
+    }
+
+    /// Whether it reads a local, itself or in a value written in it.
+    fn reads_locals(&self) -> bool {
+        let own = match self {
+            Word::Var { home, .. } => *home == Home::Locals,
+            Word::Held(held) => held.home == Home::Locals,
+            Word::Template(template) => matches!(&**template, Template::Var { home: Home::Locals, .. }),
+            Word::Kept(ListRoot { list, .. }) => list.word().is_some_and(Word::reads_locals),
+            _ => false,
+        };
+        own || self.inner().into_iter().any(Word::reads_locals)
+    }
+
     /// Whether it is a template or holds one: as the argument of a
     /// method, a value to search for or the distance of a `scan()`.
     fn holds_template(&self) -> bool {
@@ -2191,6 +2242,82 @@ struct Scope<'a> {
     /// The sub whose parameters `params` are, where it is a sub's body
     /// that is read.
     sub: Option<&'a str>,
+    /// The locals in scope.
+    locals: Locals<'a>,
+}
+
+/// The locals a value may read where it stands.
+#[derive(Clone, Copy)]
+enum Locals<'a> {
+    /// None: a filter, a pause key and a kept template read no local.
+    Refused,
+    /// Those in scope on a line of a body being checked.
+    Checked(&'a LocalScope),
+    /// Those of the run being carried out: its frames from the innermost
+    /// one a call pushed, and the startup script's under them where the
+    /// run is the script's.
+    Running { frames: &'a [Frame], script: Option<&'a Vars> },
+}
+
+/// Why no local is read where none stands.
+const NO_LOCAL_HERE: &str = "a filter, a pause key and a kept template read no local: a local is read as `$locals.NAME` \
+     in the body that declares it, from the line after its `local NAME type TYPE`";
+
+impl<'a> Locals<'a> {
+    /// The local `name` in scope, or why there is none.
+    fn get(self, name: &str) -> Result<&'a Var, String> {
+        let found = match self {
+            Locals::Refused => return Err(NO_LOCAL_HERE.to_string()),
+            Locals::Checked(scope) => scope.vars.get(name),
+            Locals::Running { frames, script } => {
+                let mut found = frames.iter().rev().find_map(|frame| frame.locals.get(name));
+                if found.is_none() {
+                    found = script.and_then(|vars| vars.get(name));
+                }
+                found
+            }
+        };
+        found.ok_or_else(|| VarPlace::Local.none(name))
+    }
+}
+
+/// The locals in scope on a line of a body being checked: their types,
+/// and the line each was declared on, 0 for one of the startup script.
+#[derive(Debug, Clone, Default)]
+struct LocalScope {
+    vars: Vars,
+    lines: Vec<(String, u32)>,
+}
+
+impl LocalScope {
+    /// The locals of the startup script, which its top-level blocks read.
+    fn of_script(vars: &Vars) -> LocalScope {
+        let mut scope = LocalScope::default();
+        for var in vars.iter() {
+            scope.declare(var.name(), var.ty(), 0);
+        }
+        scope
+    }
+
+    /// Declares the local `name` on `line`.
+    fn declare(&mut self, name: &str, ty: Type, line: u32) {
+        self.vars.declare(name, ty);
+        self.lines.push((name.to_string(), line));
+    }
+
+    /// The error for a local `name` declared where one is in scope; none
+    /// where none is.
+    fn taken(&self, name: &str) -> Option<String> {
+        let (_, line) = self.lines.iter().find(|(named, _)| named == name)?;
+        let at = match line {
+            0 => "by the startup script, outside every block".to_string(),
+            line => format!("on line {line}"),
+        };
+        Some(format!(
+            "a local `{name}` is in scope here already, declared {at}: one name is declared once in a block and the \
+             blocks inside it"
+        ))
+    }
 }
 
 impl<'a> Scope<'a> {
@@ -2207,11 +2334,15 @@ impl<'a> Scope<'a> {
             globals: none,
             log: Box::leak(Box::default()),
             sub: None,
+            locals: Locals::Refused,
         }
     }
 
     /// How the place of a variable of `home` is said.
     fn place(&self, home: Home) -> VarPlace<'a> {
+        if home == Home::Locals {
+            return VarPlace::Local;
+        }
         if let (Home::Params, Some(sub)) = (home, self.sub) {
             return VarPlace::Sub(sub);
         }
@@ -2219,6 +2350,7 @@ impl<'a> Scope<'a> {
             (Home::Params, _) | (Home::Parent, None) => VarPlace::Params(self.handler),
             (Home::Parent, Some((parent, _))) => VarPlace::Params(parent),
             (Home::Globals, _) => VarPlace::Globals,
+            (Home::Locals, _) => VarPlace::Local,
         }
     }
 
@@ -2227,6 +2359,7 @@ impl<'a> Scope<'a> {
     /// depends on none.
     fn var(&self, home: Home, name: &str) -> Result<&'a Var, String> {
         let vars = match (home, self.parent) {
+            (Home::Locals, _) => return self.locals.get(name),
             (Home::Params, _) => self.params,
             (Home::Globals, _) => self.globals,
             (Home::Parent, Some((_, params))) => params,
@@ -3113,8 +3246,9 @@ enum Command {
     /// one of `set`, `add`, `remove` and `clear`: the words as they were
     /// written.
     Write { place: WritePlace, name: String, form: WriteForm },
-    /// `accept REQUEST`
-    Accept(Word),
+    /// `accept REQUEST [KIND...]`: with kinds, those of a script's
+    /// request to grant, and no other.
+    Accept { request: Word, kinds: Vec<Word> },
     /// `decline REQUEST`
     Decline(Word),
     /// `pay AMOUNT avatar AVATAR [-d WORD...]` or `pay AMOUNT object
@@ -3206,7 +3340,65 @@ enum Command {
     /// `call NAME ARG...`, written with `call` or without: the sub and the
     /// words of its arguments.
     Call { sub: String, args: Vec<Word> },
+    /// `local NAME type TYPE`: a local of the block it stands in. Its
+    /// other forms are writes (`WritePlace::Local`).
+    Local { name: String, ty: Type },
+    /// `return`: out of the action, the sub or the top-level block.
+    Return,
+    /// A `for` block: the loop variable, what it goes through, and the
+    /// steps of its body.
+    For { var: String, over: Over, body: Arc<[Step]> },
 }
+
+/// What a `for` block goes through: a list the bot keeps, with its
+/// method, or a value that is a list, a variable or a list of values of
+/// the event.
+#[derive(Debug, Clone, PartialEq)]
+enum Over {
+    Kept(ListSide),
+    Value(Word),
+}
+
+impl Over {
+    /// Reads the value after `in`.
+    fn read(text: &str) -> Result<Over, String> {
+        let bare = match unbraced(text) {
+            None => text.to_string(),
+            Some(bare) => bare?,
+        };
+        if let Some(split) = Listed::split(&bare) {
+            split?;
+            return Listed::read(text).map(Over::Kept);
+        }
+        match Word::read(text)? {
+            word @ (Word::Var { .. } | Word::Ev(_)) => Ok(Over::Value(word)),
+            Word::Literal(_) => Err(format!("`{text}` is a word written out, and {FOR_VALUES}")),
+            word => Err(format!("`{word}` is no list: {FOR_VALUES}")),
+        }
+    }
+
+    /// The words it reads: the value, or the distance of a `scan()`.
+    fn words(&self) -> Vec<&Word> {
+        match self {
+            Over::Value(word) => vec![word],
+            Over::Kept(side) => side.list.word().into_iter().collect(),
+        }
+    }
+}
+
+impl fmt::Display for Over {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Over::Kept(side) => write!(f, "{side}"),
+            Over::Value(word) => write!(f, "{word}"),
+        }
+    }
+}
+
+/// What a `for` block goes through, as an error says it.
+const FOR_VALUES: &str = "a for block goes through a list or a set (`$params.NAME`, `$globals.NAME`, \
+     `$parent.params.NAME` or `$locals.NAME`), a list the bot keeps (`$friends`, `$groups`, `$nearby.avatars` and \
+     `$nearby.objects`, with a method or without) or a list of values of the event, as `$ev.permissions`";
 
 impl Command {
     /// Whether it moves the avatar, or has the bot move it: `tp`, `tplm`,
@@ -3235,6 +3427,8 @@ impl Command {
             }
             Command::PauseStart { keys, .. } => words.extend(keys),
             Command::Write { form, .. } => words.extend(form.words()),
+            Command::For { over, .. } => words.extend(over.words()),
+            Command::Local { .. } | Command::Return => {}
             Command::PauseReset { .. }
             | Command::Stand
             | Command::Home
@@ -3243,8 +3437,11 @@ impl Command {
             | Command::Block { .. }
             | Command::If { .. } => {}
             Command::Call { args, .. } => words.extend(args),
-            Command::Accept(word)
-            | Command::Decline(word)
+            Command::Accept { request, kinds } => {
+                words.push(request);
+                words.extend(kinds);
+            }
+            Command::Decline(word)
             | Command::DialogIgnore(word)
             | Command::Tplm(word)
             | Command::Wear(word)
@@ -3372,6 +3569,8 @@ impl fmt::Display for Target {
 enum WritePlace {
     Param(Target),
     Global,
+    /// A local in scope.
+    Local,
 }
 
 /// What a write of an action does, with the words of its values as they
@@ -3476,10 +3675,14 @@ impl Step {
     /// they are written; not the steps of a block for another action.
     fn deep(&self) -> Vec<&Step> {
         let mut steps = vec![self];
-        if let Command::If { branches, otherwise } = &self.command {
-            for inner in branches.iter().map(|(_, steps)| steps).chain(otherwise) {
-                steps.extend(inner.iter().flat_map(Step::deep));
+        match &self.command {
+            Command::If { branches, otherwise } => {
+                for inner in branches.iter().map(|(_, steps)| steps).chain(otherwise) {
+                    steps.extend(inner.iter().flat_map(Step::deep));
+                }
             }
+            Command::For { body, .. } => steps.extend(body.iter().flat_map(Step::deep)),
+            _ => {}
         }
         steps
     }
@@ -3498,7 +3701,13 @@ impl Step {
     /// block each branch's line, its commands two blanks further in, and
     /// `end if`.
     fn lines(&self) -> Vec<String> {
-        let indented = |steps: &[Step]| steps.iter().flat_map(Step::lines).map(|line| format!("  {line}")).collect::<Vec<_>>();
+        let indented = |steps: &[Step]| {
+            steps
+                .iter()
+                .flat_map(Step::lines)
+                .map(|line| format!("  {line}"))
+                .collect::<Vec<_>>()
+        };
         if let Command::If { branches, otherwise } = &self.command {
             let mut lines = Vec::new();
             for (number, (expr, steps)) in branches.iter().enumerate() {
@@ -3511,6 +3720,12 @@ impl Step {
                 lines.extend(indented(steps));
             }
             lines.push("end if".to_string());
+            return lines;
+        }
+        if let Command::For { var, over, body } = &self.command {
+            let mut lines = vec![format!("for {var} in {over}")];
+            lines.extend(indented(body));
+            lines.push("end for".to_string());
             return lines;
         }
         let Command::Block { handler, words, steps } = &self.command else {
@@ -3540,7 +3755,7 @@ impl Step {
 
 impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Command::Block { .. } | Command::If { .. } = &self.command {
+        if let Command::Block { .. } | Command::If { .. } | Command::For { .. } = &self.command {
             return f.write_str(&self.lines().join("\n"));
         }
         if self.attempt {
@@ -3573,13 +3788,17 @@ impl fmt::Display for Step {
                 match place {
                     WritePlace::Param(handler) => write!(f, "handler {handler} param {name} {}", form.verb())?,
                     WritePlace::Global => write!(f, "global {name} {}", form.verb())?,
+                    WritePlace::Local => write!(f, "local {name} {}", form.verb())?,
                 }
                 match form.words() {
                     [] => Ok(()),
                     values => write!(f, " {}", words(values)),
                 }
             }
-            Command::Accept(request) => write!(f, "accept {request}"),
+            Command::Accept { request, kinds } => {
+                write!(f, "accept {request}")?;
+                kinds.iter().try_for_each(|kind| write!(f, " {kind}"))
+            }
             Command::Decline(request) => write!(f, "decline {request}"),
             Command::Pay { amount, to, description } => {
                 match to {
@@ -3634,7 +3853,9 @@ impl fmt::Display for Step {
                 true => write!(f, "call {sub}"),
                 false => write!(f, "call {sub} {}", words(args)),
             },
-            Command::Block { .. } | Command::If { .. } => unreachable!("written above"),
+            Command::Local { name, ty } => write!(f, "local {name} type {ty}"),
+            Command::Return => f.write_str("return"),
+            Command::Block { .. } | Command::If { .. } | Command::For { .. } => unreachable!("written above"),
         }
     }
 }
@@ -3727,7 +3948,21 @@ enum Owner {
         reply: mpsc::Sender<Response>,
         answers: Vec<String>,
         carried: usize,
-        block: bool,
+        block: Option<Block>,
+        /// A command of the startup script: its locals are read and
+        /// written.
+        script: bool,
+    },
+}
+
+/// The top-level block a run of the operator's is, which says so where
+/// it carried out nothing.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Block {
+    If,
+    /// A `for` block, and whether it went through an element.
+    For {
+        went: bool,
     },
 }
 
@@ -3742,6 +3977,34 @@ struct Frame {
     sub: Option<String>,
     /// A call pushed it, and not a branch: a refusal in it ends the call.
     called: bool,
+    /// The locals declared in it so far.
+    locals: Vars,
+    /// It is the body of a `for` block: the elements it goes through.
+    each: Option<Each>,
+}
+
+/// The elements the body of a `for` block goes through: the loop
+/// variable, its type, the elements as they were read when the block was
+/// reached, each with how an avatar given by name was written, and the
+/// number of the next one.
+#[derive(Debug, Clone)]
+struct Each {
+    var: String,
+    ty: Type,
+    elements: Vec<(Value, String)>,
+    next: usize,
+}
+
+impl Each {
+    /// Where it is, for an error: the element it is at.
+    fn at(&self) -> String {
+        let shown = self
+            .elements
+            .get(self.next.saturating_sub(1))
+            .map(|(value, _)| value.show())
+            .unwrap_or_default();
+        format!("`{}` at element {} of {}, {shown}", self.var, self.next, self.elements.len())
+    }
 }
 
 /// Where a run is in what it carries out: the frames, the outer one
@@ -3765,6 +4028,8 @@ impl Cursor {
                 args: None,
                 sub: None,
                 called: false,
+                locals: Vars::default(),
+                each: None,
             }],
             tried: 0,
         }
@@ -3780,6 +4045,8 @@ impl Cursor {
             args: Some(Arc::new(args)),
             sub: Some(sub.name.clone()),
             called: true,
+            locals: Vars::default(),
+            each: None,
         });
     }
 
@@ -3817,7 +4084,65 @@ impl Cursor {
             args,
             sub,
             called: false,
+            locals: Vars::default(),
+            each: None,
         });
+    }
+
+    /// Goes into `steps`, the body of the `for` block it is at, once for
+    /// each of `elements`, the first now, with `var` of the type `ty`
+    /// holding the element. None to go through goes into nothing.
+    fn enter_each(&mut self, steps: Arc<[Step]>, var: &str, ty: Type, elements: Vec<(Value, String)>) -> bool {
+        let Some((first, written)) = elements.first().cloned() else {
+            return false;
+        };
+        self.enter(steps);
+        if let Some(frame) = self.frames.last_mut() {
+            frame.locals.declare_as(var, ty, first, &written);
+            frame.each = Some(Each {
+                var: var.to_string(),
+                ty,
+                elements,
+                next: 1,
+            });
+        }
+        true
+    }
+
+    /// `return`: out of the sub it is in to the step that called it, or
+    /// where it is in no sub out of every frame, which ends the run with
+    /// success.
+    fn ret(&mut self) {
+        match self.frames.iter().rposition(|frame| frame.called) {
+            Some(at) => self.frames.truncate(at),
+            None => self.frames.clear(),
+        }
+        self.tried = 0;
+    }
+
+    /// Declares a local in the frame it is in.
+    fn declare(&mut self, name: &str, ty: Type) {
+        if let Some(frame) = self.frames.last_mut() {
+            frame.locals.declare(name, ty);
+        }
+    }
+
+    /// The locals that hold `name` where it is: those of a frame down to
+    /// the innermost one a call pushed.
+    fn locals_with(&mut self, name: &str) -> Option<&mut Vars> {
+        let from = self.frames.iter().rposition(|frame| frame.called).unwrap_or(0);
+        self.frames[from..]
+            .iter_mut()
+            .rev()
+            .map(|frame| &mut frame.locals)
+            .find(|locals| locals.get(name).is_some())
+    }
+
+    /// The elements of the `for` blocks it is in, for an error; none in
+    /// none.
+    fn rounds(&self) -> Option<String> {
+        let rounds: Vec<String> = self.frames.iter().filter_map(|frame| frame.each.as_ref()).map(Each::at).collect();
+        (!rounds.is_empty()).then(|| rounds.join(", "))
     }
 
     /// The step it is at; none once the run is over.
@@ -3833,7 +4158,24 @@ impl Cursor {
         };
         frame.at += 1;
         self.tried = 0;
-        while self.frames.len() > 1 && self.frames.last().is_some_and(|frame| frame.at >= frame.steps.len()) {
+        while let Some(frame) = self.frames.last_mut() {
+            if frame.at < frame.steps.len() {
+                return;
+            }
+            // The body of a `for` block goes round again, its locals anew,
+            // while an element is left.
+            if let Some(each) = frame.each.as_mut() {
+                if let Some((element, written)) = each.elements.get(each.next).cloned() {
+                    each.next += 1;
+                    frame.at = 0;
+                    frame.locals = Vars::default();
+                    frame.locals.declare_as(&each.var, each.ty, element, &written);
+                    return;
+                }
+            }
+            if self.frames.len() == 1 {
+                return;
+            }
             self.frames.pop();
             if let Some(frame) = self.frames.last_mut() {
                 frame.at += 1;
@@ -3843,7 +4185,9 @@ impl Cursor {
 
     /// Whether a step follows the one it is at.
     fn more(&self) -> bool {
-        self.frames.iter().any(|frame| frame.at + 1 < frame.steps.len())
+        self.frames
+            .iter()
+            .any(|frame| frame.at + 1 < frame.steps.len() || frame.each.as_ref().is_some_and(|each| each.next < each.elements.len()))
     }
 
     /// The number of the step it is at in its frame, from 1.
@@ -4073,7 +4417,9 @@ impl Handler {
     /// action's `if` blocks.
     fn all_tests(&self) -> Vec<&Test> {
         let filter = self.filter.iter().flat_map(Entry::tests);
-        filter.chain(self.action.iter().flat_map(Step::deep).flat_map(Step::tests)).collect()
+        filter
+            .chain(self.action.iter().flat_map(Step::deep).flat_map(Step::tests))
+            .collect()
     }
 
     /// The variables the handler reads, each once, in the order it names
@@ -4111,11 +4457,16 @@ impl Handler {
                 }
             }
         }
-        for word in self.key.iter().chain(self.action.iter().flat_map(Step::deep).flat_map(|step| step.command.words())) {
+        for word in self
+            .key
+            .iter()
+            .chain(self.action.iter().flat_map(Step::deep).flat_map(|step| step.command.words()))
+        {
             named_in_order.extend(named(word));
         }
         let mut read: Vec<(Home, String)> = Vec::new();
-        for (home, name) in named_in_order {
+        // A local is no variable of the bot.
+        for (home, name) in named_in_order.into_iter().filter(|(home, _)| *home != Home::Locals) {
             if !read.iter().any(|(at, named)| *at == home && named == name) {
                 read.push((home, name.clone()));
             }
@@ -4385,9 +4736,10 @@ impl Sub {
 
     /// Whether its body writes the global `name`.
     fn writes_global(&self, name: &str) -> bool {
-        self.steps.iter().flat_map(Step::deep).any(|step| {
-            matches!(&step.command, Command::Write { place: WritePlace::Global, name: written, .. } if written == name)
-        })
+        self.steps
+            .iter()
+            .flat_map(Step::deep)
+            .any(|step| matches!(&step.command, Command::Write { place: WritePlace::Global, name: written, .. } if written == name))
     }
 }
 
@@ -4406,6 +4758,11 @@ pub struct Handlers {
     answered: Option<String>,
     /// No variables: the parameters of a run that has no handler.
     no_params: Vars,
+    /// The locals of the startup script, declared outside every block,
+    /// until the script ends.
+    script_locals: Vars,
+    /// The commands handed over now are the startup script's.
+    in_script: bool,
     /// The global variables.
     globals: Vars,
     /// Lines for the operator log, until the bot takes them. A value read
@@ -4508,10 +4865,7 @@ async fn firing(cx: rt::Cx<ForHandlers>) {
         // A `tp` waits for a teleport under way to end, whoever began it:
         // handed over meanwhile, it would be refused while the avatar is
         // between regions, or take the place of that teleport.
-        while cx
-            .with(move |lent| lent.handlers.waits_for_teleport(lent.at, lent.view))
-            .await
-        {
+        while cx.with(move |lent| lent.handlers.waits_for_teleport(lent.at, lent.view)).await {
             cx.later().await;
         }
         let turn = cx.with(move |lent| lent.handlers.turn(lent.at, lent.view, lent.now)).await;
@@ -4663,6 +5017,7 @@ impl Handlers {
             globals: &self.globals,
             log: &self.log,
             sub: None,
+            locals: Locals::Refused,
         }
     }
 
@@ -4705,7 +5060,10 @@ impl Handlers {
         {
             let answer = match outcome {
                 Err(reason) => Response::Error(reason),
-                Ok(()) if block && carried == 0 => Response::Ok(Some("no branch was taken".to_string())),
+                Ok(()) if block == Some(Block::If) && carried == 0 => Response::Ok(Some("no branch was taken".to_string())),
+                Ok(()) if block == Some(Block::For { went: false }) => {
+                    Response::Ok(Some("the for block went through no element".to_string()))
+                }
                 Ok(()) if answers.is_empty() => Response::Ok(None),
                 Ok(()) => Response::Ok(Some(answers.join("\n"))),
             };
@@ -4786,12 +5144,25 @@ impl Handlers {
                         globals: &self.globals,
                         log: &self.log,
                         sub: None,
+                        locals: Locals::Refused,
                     },
                 };
                 (base, run.map(|run| &run.firing))
             }
         };
-        let frame = firing.and_then(|firing| firing.cursor.frames.last());
+        // The locals of the frames down to the innermost one a call
+        // pushed: a sub sees none of the body that called it.
+        let frames = firing.map_or(&[][..], |firing| &firing.cursor.frames[..]);
+        let from = frames.iter().rposition(|frame| frame.called).unwrap_or(0);
+        let script = self.reads_script(at).then_some(&self.script_locals);
+        let base = Scope {
+            locals: Locals::Running {
+                frames: &frames[from..],
+                script,
+            },
+            ..base
+        };
+        let frame = frames.last();
         match frame.and_then(|frame| Some((frame.args.as_deref()?, frame.sub.as_deref()?))) {
             Some((args, sub)) => Scope {
                 params: args,
@@ -4801,6 +5172,18 @@ impl Handlers {
             },
             None => base,
         }
+    }
+
+    /// Whether what `at` carries out now reads the locals of the startup
+    /// script: a command of the script, outside every sub it calls.
+    fn reads_script(&self, at: At) -> bool {
+        let At::Run(id) = at else {
+            return false;
+        };
+        let Some(run) = self.runs.iter().find(|run| run.id == id) else {
+            return false;
+        };
+        matches!(run.owner, Owner::Operator { script: true, .. }) && !run.firing.cursor.frames.iter().any(|frame| frame.called)
     }
 
     /// The scope the body of `sub` is checked in: no event, no handler, and
@@ -4814,6 +5197,7 @@ impl Handlers {
             globals: &self.globals,
             log: &self.log,
             sub: Some(&sub.name),
+            locals: Locals::Refused,
         }
     }
 
@@ -4998,7 +5382,11 @@ impl Handlers {
             }
             SubRequest::Delete(name) => {
                 self.sub(&name)?;
-                if let Some(caller) = self.subs.iter().find(|sub| sub.name != name && Sub::calls_in(&sub.steps).contains(&name.as_str())) {
+                if let Some(caller) = self
+                    .subs
+                    .iter()
+                    .find(|sub| sub.name != name && Sub::calls_in(&sub.steps).contains(&name.as_str()))
+                {
                     return Err(format!(
                         "the sub `{}` calls `{name}`, which is deleted only while no sub calls it: `sub {} delete` or \
                          a definition of `{}` without the call first",
@@ -5031,13 +5419,10 @@ impl Handlers {
             };
             vars::check_name(param_name).map_err(|reason| format!("`{param}`: {reason}"))?;
             let ty = Type::variable(written).map_err(|reason| format!("`{param}`: {reason}"))?;
-            if ty.element().is_some() {
-                return Err(format!(
-                    "`{param}`: a parameter of a sub is neither a list nor a set: a call hands it one value"
-                ));
-            }
             if typed.iter().any(|(other, _)| other == param_name) {
-                return Err(format!("`{param_name}` names two parameters of `{name}`: each has a name of its own"));
+                return Err(format!(
+                    "`{param_name}` names two parameters of `{name}`: each has a name of its own"
+                ));
             }
             typed.push((param_name.to_string(), ty));
         }
@@ -5094,14 +5479,17 @@ impl Handlers {
             for next in &cycle[2..] {
                 text.push_str(&format!(", which calls `{next}`"));
             }
-            return Err(format!(
-                "{text}: no sub calls itself, directly or through the subs it calls"
-            ));
+            return Err(format!("{text}: no sub calls itself, directly or through the subs it calls"));
         }
         let sub = self.sub(name)?;
         self.check_sub(sub).map_err(|reason| format!("the sub `{name}`: {reason}"))?;
-        for caller in self.subs.iter().filter(|other| other.name != name && Sub::calls_in(&other.steps).contains(&name)) {
-            self.check_sub(caller).map_err(|reason| format!("the sub `{}`, which calls `{name}`: {reason}", caller.name))?;
+        for caller in self
+            .subs
+            .iter()
+            .filter(|other| other.name != name && Sub::calls_in(&other.steps).contains(&name))
+        {
+            self.check_sub(caller)
+                .map_err(|reason| format!("the sub `{}`, which calls `{name}`: {reason}", caller.name))?;
         }
         for index in (0..self.list.len()).filter(|&index| self.list[index].enabled) {
             let handler = &self.list[index];
@@ -5380,19 +5768,27 @@ impl Handlers {
                 }
             },
             [answer @ ("accept" | "decline"), ref rest @ ..] => {
-                // The request itself, and nothing else: no kind, no
-                // written word, no `--pay`.
-                let request = match rest {
-                    [request] => Word::read(request).ok().filter(|word| !matches!(word, Word::Literal(_))),
-                    _ => None,
+                // The request itself, no kind, no written word and no
+                // `--pay`; after it, for `accept`, the kinds to grant.
+                let (request, kinds) = match (answer, rest) {
+                    ("accept", [request, kinds @ ..]) => (Word::read(request).ok(), kinds),
+                    (_, [request]) => (Word::read(request).ok(), &[][..]),
+                    _ => (None, &[][..]),
                 };
-                let Some(request) = request else {
+                let Some(request) = request.filter(|word| !matches!(word, Word::Literal(_))) else {
                     return Err(format!(
-                        "`{answer}` in an action takes the request, `$ev`, and nothing else: `{answer} $ev`"
+                        "`{answer}` in an action takes the request, `$ev`, and {}: `{answer} $ev`",
+                        match answer {
+                            "accept" => "after it the kinds of a script's request to grant",
+                            _ => "nothing else",
+                        }
                     ));
                 };
                 match answer {
-                    "accept" => Command::Accept(request),
+                    "accept" => Command::Accept {
+                        request,
+                        kinds: Handlers::read_grant_kinds(kinds)?,
+                    },
                     _ => Command::Decline(request),
                 }
             }
@@ -5517,6 +5913,21 @@ impl Handlers {
                     ))
                 }
             },
+            ["local", ref rest @ ..] => Handlers::read_local(rest)?,
+            ["return"] if attempt || spawned => {
+                return Err("`return` is neither tried nor spawned: it ends the body or the block it stands in".to_string())
+            }
+            ["return"] => Command::Return,
+            ["return", ..] => {
+                return Err("`return` gives back no value: it ends the body or the block it stands in, and takes no word".to_string())
+            }
+            ["for", text] if !spawned && !attempt => Handlers::read_for(body, text, line)?,
+            ["for", ..] if spawned || attempt => {
+                return Err("a `for` block is neither tried nor spawned: `try` and `spawn` stand in front of a command".to_string())
+            }
+            ["for", ..] => {
+                return Err("a `for` block is written on lines of its own: `for NAME in VALUE`, its commands, and `end for`".to_string())
+            }
             ["if", text] if !spawned => Handlers::read_if(body, text, line)?,
             ["if", ..] if spawned => {
                 return Err("an `if` block is neither tried nor spawned: `spawn` stands in front of a command".to_string())
@@ -5525,10 +5936,7 @@ impl Handlers {
                 return Err("an `if` block is written on lines of its own: `if CONDITION`, its commands, and `end if`".to_string())
             }
             ["sub", ..] => {
-                return Err(
-                    "`sub` is no command for an action: a sub is defined outside every block, with `sub NAME PARAM...`"
-                        .to_string(),
-                )
+                return Err("`sub` is no command for an action: a sub is defined outside every block, with `sub NAME PARAM...`".to_string())
             }
             ["call", ref rest @ ..] => match rest {
                 [] => return Err("`call` takes the name of a sub and its arguments: `call NAME ARG...`".to_string()),
@@ -5536,13 +5944,13 @@ impl Handlers {
                     control::check_sub_name(sub)?;
                     Command::Call {
                         sub: sub.to_string(),
-                        args: values(args)?,
+                        args: Word::call_args(args)?,
                     }
                 }
             },
             [sub, ref args @ ..] if body.subs.iter().any(|known| known == sub) => Command::Call {
                 sub: sub.to_string(),
-                args: values(args)?,
+                args: Word::call_args(args)?,
             },
             [other, ..] => return Err(format!("`{other}` is no command for an action; {ACTION_COMMANDS}")),
         };
@@ -5559,8 +5967,8 @@ impl Handlers {
             let words = step.command.words().into_iter().find_map(Word::outside);
             if let Some(read) = words.or_else(|| step.tests().into_iter().find_map(Test::outside)) {
                 return Err(format!(
-                    "`{read}` stands outside every handler here: a sub, or an `if` block outside a body, has no \
-                     event and no parent; a sub is handed what it needs as its parameters"
+                    "`{read}` stands outside every handler here: a sub, an `if` block outside a body and a `for` \
+                     block outside a body have no event and no parent; a sub is handed what it needs as its parameters"
                 ));
             }
         }
@@ -5578,8 +5986,8 @@ impl Handlers {
             let mut steps = Vec::new();
             for (number, _, words) in lines {
                 let at = line + number as u32 - 1;
-                let step = Handlers::read_step_at(body, &words, at)
-                    .map_err(|reason| format!("line {number} of the `if` block: {reason}"))?;
+                let step =
+                    Handlers::read_step_at(body, &words, at).map_err(|reason| format!("line {number} of the `if` block: {reason}"))?;
                 steps.push(step);
             }
             match condition {
@@ -5591,6 +5999,55 @@ impl Handlers {
             }
         }
         Ok(Command::If { branches: read, otherwise })
+    }
+
+    /// Reads the words after `local`: `NAME type TYPE`, or a write of the
+    /// local NAME, `set`, `add`, `remove` or `clear`.
+    fn read_local(rest: &[&str]) -> Result<Command, String> {
+        let Some((name, form)) = rest.split_first() else {
+            return Err(format!(
+                "`local` takes a name and a form: `local NAME type TYPE`; {}",
+                control::LOCAL_FORMS
+            ));
+        };
+        vars::check_name(name)?;
+        match form {
+            ["type", ty] => Ok(Command::Local {
+                name: name.to_string(),
+                ty: Type::variable(ty)?,
+            }),
+            ["type", ..] => Err(format!("`local {name} type` takes one type, such as `string` or `set<Avatar>`")),
+            [shown @ ("show" | "delete"), ..] => Err(format!("{}; {}", control::local_no_form(shown), control::LOCAL_FORMS)),
+            [] => Err(format!("`local {name}` is followed by no form; {}", control::LOCAL_FORMS)),
+            [verb, ..] if !matches!(*verb, "set" | "add" | "remove" | "clear") => {
+                Err(format!("`{verb}` is no form of a local; {}", control::LOCAL_FORMS))
+            }
+            form => Ok(Command::Write {
+                form: WriteForm::read(&format!("local {name}"), form)?,
+                place: WritePlace::Local,
+                name: name.to_string(),
+            }),
+        }
+    }
+
+    /// Reads the text of a `for` block, `NAME in VALUE` first: the value
+    /// read as `Over::read` reads it, and the commands of its body as
+    /// those of `body`, numbered from `line`, the line of `for`.
+    fn read_for(body: Body, text: &str, line: u32) -> Result<Command, String> {
+        let (head, lines) = startup::read_loop(text).map_err(|e| format!("line {} of the `for` block: {}", e.line, e.reason))?;
+        let [var, _, over] = <[String; 3]>::try_from(head).map_err(|_| body::FOR_FORM.to_string())?;
+        let over = Over::read(&over)?;
+        let mut steps = Vec::new();
+        for (number, _, words) in lines {
+            let at = line + number as u32 - 1;
+            let step = Handlers::read_step_at(body, &words, at).map_err(|reason| format!("line {number} of the `for` block: {reason}"))?;
+            steps.push(step);
+        }
+        Ok(Command::For {
+            var,
+            over,
+            body: steps.into(),
+        })
     }
 
     /// Reads words that are written out, the words of `what`: a value is
@@ -5974,7 +6431,14 @@ impl Handlers {
         let subs: Vec<String> = self.subs.iter().map(|sub| sub.name.clone()).collect();
         let handler = &mut self.list[index];
         handler.open("its action")?;
-        handler.action = Handlers::read_action_in(Body { own: &handler.name, subs: &subs }, words)?.into();
+        handler.action = Handlers::read_action_in(
+            Body {
+                own: &handler.name,
+                subs: &subs,
+            },
+            words,
+        )?
+        .into();
         let steps: Vec<String> = handler.action.iter().map(Step::one_line).collect();
         Ok(format!("handler {}: action: {}", handler.name, steps.join("; ")))
     }
@@ -6019,6 +6483,7 @@ impl Handlers {
     fn filter_add(&mut self, index: usize, left: &str, op: FilterOp, right: &str) -> Result<String, String> {
         self.list[index].open("its filter")?;
         let test = Test::read(left, op, right)?;
+        Handlers::no_locals(&[&test])?;
         self.held_fit(index, &[&test])?;
         Handlers::add_entry(&mut self.list[index], Entry::Test(test))
     }
@@ -6027,8 +6492,47 @@ impl Handlers {
     fn filter_expression(&mut self, index: usize, words: &[String]) -> Result<String, String> {
         self.list[index].open("its filter")?;
         let expr = Reader::read(words)?;
+        Handlers::no_locals(&expr.tests())?;
         self.held_fit(index, &expr.tests())?;
         Handlers::add_entry(&mut self.list[index], Entry::Expression(expr))
+    }
+
+    /// Reads the kinds to grant after `accept $ev`: a kind of a script's
+    /// request written out, or a value that `enable` checks.
+    fn read_grant_kinds(words: &[&str]) -> Result<Vec<Word>, String> {
+        let read = |text: &&str| -> Result<Word, String> {
+            match Word::read(text)? {
+                Word::Literal(name) if !perms::Kind::SCRIPT.iter().any(|kind| kind.name() == name) => Err(format!(
+                    "`accept` in an action takes the request, `$ev`, and after it the kinds of a script's request \
+                     to grant: `{name}` is none of `anim`, `attach`, `controls` and `camera`, and a kind is one of \
+                     them, a `RequestKind` value or a list of them"
+                )),
+                word => Ok(word),
+            }
+        };
+        words.iter().map(read).collect()
+    }
+
+    /// That no value of `tests` reads a local: a filter reads none.
+    fn no_locals(tests: &[&Test]) -> Result<(), String> {
+        for test in tests {
+            let left = match &test.left {
+                Left::Value(word) => word.reads_locals().then(|| word.to_string()),
+                Left::Kept(_) => None,
+            };
+            let right = match &test.right {
+                Right::Word(word) => word.reads_locals().then(|| word.to_string()),
+                Right::List(side) => {
+                    let local = matches!(side.list, Listed::Var { home: Home::Locals, .. });
+                    (local || side.list.word().is_some_and(Word::reads_locals)).then(|| side.to_string())
+                }
+                _ => None,
+            };
+            if let Some(word) = left.or(right) {
+                return Err(format!("`{word}`: {NO_LOCAL_HERE}"));
+            }
+        }
+        Ok(())
     }
 
     /// That a field after a variable in `tests` follows one that is an
@@ -6105,7 +6609,11 @@ impl Handlers {
         let handler = &mut self.list[index];
         handler.open("its pause key")?;
         let read = |value: &String| Word::value(value, "a value of the pause key");
-        handler.key = values.iter().map(read).collect::<Result<Vec<Word>, String>>()?;
+        let key = values.iter().map(read).collect::<Result<Vec<Word>, String>>()?;
+        if let Some(word) = key.iter().find(|word| word.reads_locals()) {
+            return Err(format!("`{word}`: {NO_LOCAL_HERE}"));
+        }
+        handler.key = key;
         handler.pauses.clear();
         Ok(format!("handler {}: pause key {}", handler.name, handler.key_words()))
     }
@@ -6304,11 +6812,21 @@ impl Handlers {
     /// Checks the steps of an action, or of a branch, against the event
     /// and the variables of `scope`, as `enable` does: values that fit,
     /// and the commands the event allows. `fail` says which step failed.
-    fn check_steps(&self, steps: &[Step], scope: Scope, fail: &dyn Fn(&Step, String) -> String) -> Result<(), String> {
-        let name = scope.handler;
-        let event = scope.event;
-        let ty = |word: &Word| word.ty(event, scope);
+    fn check_steps(&self, steps: &[Step], outer: Scope, fail: &dyn Fn(&Step, String) -> String) -> Result<(), String> {
+        let name = outer.handler;
+        let event = outer.event;
+        // The locals of the blocks around these steps, and from line to
+        // line those these steps declare; a body starts with none.
+        let mut locals = match outer.locals {
+            Locals::Checked(known) => known.clone(),
+            _ => LocalScope::default(),
+        };
         for step in steps {
+            let scope = Scope {
+                locals: Locals::Checked(&locals),
+                ..outer
+            };
+            let ty = |word: &Word| word.ty(event, scope);
             let fail = |reason: String| fail(step, reason);
             if step.command.moves() && events::covers("moved", event.name) {
                 return Err(fail(
@@ -6402,6 +6920,7 @@ impl Handlers {
                             params: &called.vars,
                             parent: None,
                             sub: Some(&called.name),
+                            locals: Locals::Refused,
                             ..scope
                         };
                         let named = |inner: &Step, reason: String| {
@@ -6421,11 +6940,33 @@ impl Handlers {
                             (&target.params, VarPlace::Params(&target.name))
                         }
                         WritePlace::Global => (&self.globals, VarPlace::Globals),
+                        WritePlace::Local => (&locals.vars, VarPlace::Local),
                     };
                     let var = vars.get(written).ok_or_else(|| at.none(written)).map_err(fail)?;
                     Handlers::check_write(var, at, form, ty).map_err(fail)?;
                 }
-                Command::Accept(request) | Command::Decline(request) => {
+                Command::Accept { request, kinds } => {
+                    Handlers::fits(request, ty(request).map_err(fail)?, Type::Request).map_err(fail)?;
+                    // A sub has no event: the kinds are checked against the
+                    // event of a handler that calls it.
+                    if !kinds.is_empty() && !event.name.is_empty() && !matches!(event.name, "request" | "request:script") {
+                        return Err(fail(format!(
+                            "kinds to grant are for a script's request, and a handler for `{}` has none: a handler \
+                             for `request:script` or `request` grants them",
+                            event.name
+                        )));
+                    }
+                    for kind in kinds.iter().filter(|kind| !matches!(kind, Word::Literal(_))) {
+                        let got = ty(kind).map_err(fail)?;
+                        if !(got.fits(Type::RequestKind) || got.element().is_some_and(|element| element.fits(Type::RequestKind))) {
+                            return Err(fail(format!(
+                                "`{kind}` is {}, and a kind to grant is a `RequestKind` or a list or a set of them",
+                                a_type(got)
+                            )));
+                        }
+                    }
+                }
+                Command::Decline(request) => {
                     Handlers::fits(request, ty(request).map_err(fail)?, Type::Request).map_err(fail)?;
                 }
                 Command::Pay { amount, to, description } => {
@@ -6521,9 +7062,51 @@ impl Handlers {
                         Handlers::fits(length, ty(length).map_err(fail)?, Type::Duration).map_err(fail)?;
                     }
                 }
+                Command::Local { name: declared, .. } => {
+                    if let Some(reason) = locals.taken(declared) {
+                        return Err(fail(reason));
+                    }
+                }
+                Command::Return => {}
+                // The value, and the body with the loop variable as a
+                // local of the element's type.
+                Command::For { var, over, body } => {
+                    if let Some(reason) = locals.taken(var) {
+                        return Err(fail(reason));
+                    }
+                    let element = Handlers::check_over(over, scope).map_err(fail)?;
+                    let mut inner = locals.clone();
+                    inner.declare(var, element, step.line);
+                    let scope = Scope {
+                        locals: Locals::Checked(&inner),
+                        ..scope
+                    };
+                    self.check_steps(body, scope, &|inner: &Step, reason: String| {
+                        format!("line {}: `{}`: {reason}", inner.line, inner.head())
+                    })
+                    .map_err(fail)?;
+                }
+            }
+            if let Command::Local { name: declared, ty } = &step.command {
+                locals.declare(declared, *ty, step.line);
             }
         }
         Ok(())
+    }
+
+    /// The type of the elements a `for` block goes through: those of a
+    /// list the bot keeps, or of a value that is a list or a set.
+    fn check_over(over: &Over, scope: Scope) -> Result<Type, String> {
+        match over {
+            Over::Kept(side) => {
+                side.list.check_scan(scope.event, scope)?;
+                Ok(side.list.element().unwrap_or(Type::Any))
+            }
+            Over::Value(word) => {
+                let ty = word.ty(scope.event, scope)?;
+                ty.element().ok_or_else(|| format!("`{word}` is {}, and {FOR_VALUES}", a_type(ty)))
+            }
+        }
     }
 
     /// Checks the arguments of a call of `sub`: one for each parameter, in
@@ -6542,9 +7125,26 @@ impl Handlers {
             return Err(format!("`{}` takes {takes}: {given}", sub.name));
         }
         for ((param, wanted), arg) in sub.params.iter().zip(args) {
-            let fits = match arg {
-                Word::Literal(text) => events::read(*wanted, text).map(|_| ()),
-                word => ty(word).and_then(|got| Handlers::fits(word, got, *wanted)),
+            let fits = match (wanted.element(), arg) {
+                (Some(_), Word::Literal(text)) => Err(format!(
+                    "`{text}` is written out, and a list or a set takes a `$` value that is a list: a variable, a \
+                     local, a list the bot keeps or a list of the event, as `$globals.NAME`"
+                )),
+                (Some(element), word) => {
+                    let got = match word.kept_itself() {
+                        Some(side) => Ok(side.list.element()),
+                        None => ty(word).map(Type::element),
+                    };
+                    got.and_then(|got| match got {
+                        Some(got) if got.fits(element) => Ok(()),
+                        Some(got) => Err(format!(
+                            "`{word}` is a list of `{got}`, and a list of `{element}` is asked for there"
+                        )),
+                        None => Err(format!("`{word}` is no list, and a list of `{element}` is asked for there")),
+                    })
+                }
+                (None, Word::Literal(text)) => events::read(*wanted, text).map(|_| ()),
+                (None, word) => ty(word).and_then(|got| Handlers::fits(word, got, *wanted)),
             };
             fits.map_err(|reason| format!("the parameter `{param}` of `{}` is a `{wanted}`: {reason}", sub.name))?;
         }
@@ -6574,7 +7174,8 @@ impl Handlers {
                     }
                     value => Handlers::fits(value, ty(value)?, wanted)?,
                 }
-                if var.value().is_none() {
+                // A local gets its value as the body is carried out.
+                if var.value().is_none() && !matches!(at, VarPlace::Local) {
                     return Err(vars::nothing_to_count(at, var.name()));
                 }
                 return Ok(());
@@ -6701,12 +7302,7 @@ impl Handlers {
     /// Checks every test of an expression, as a test of the filter is
     /// checked; the error names the test.
     fn check_expr(&self, scope: Scope, expr: &Expr) -> Result<Reading, String> {
-        let parts = |parts: &[Expr]| {
-            parts
-                .iter()
-                .map(|part| self.check_expr(scope, part))
-                .collect::<Result<Vec<_>, _>>()
-        };
+        let parts = |parts: &[Expr]| parts.iter().map(|part| self.check_expr(scope, part)).collect::<Result<Vec<_>, _>>();
         match expr {
             Expr::Test(test) => self
                 .check_test(scope, test)
@@ -7482,15 +8078,7 @@ impl Handlers {
     /// give. It stops at the part that settles it, and also, asked whether
     /// `and` holds or whether `or` does not, at a part that is not decided:
     /// what is asked can then no longer be so.
-    fn parts_hold(
-        &self,
-        scope: Scope,
-        parts: &[Reading],
-        any: bool,
-        holds: bool,
-        values: &Values,
-        view: &dyn View,
-    ) -> Got<Option<bool>> {
+    fn parts_hold(&self, scope: Scope, parts: &[Reading], any: bool, holds: bool, values: &Values, view: &dyn View) -> Got<Option<bool>> {
         // `or` is settled by a part that holds, `and` by one that does not.
         let settles = any;
         let mut undecided = false;
@@ -8134,9 +8722,10 @@ impl Handlers {
             for flight in std::mem::take(&mut self.list[index].detached) {
                 match answer_of(&flight.answer) {
                     None => self.list[index].detached.push(flight),
-                    Some(Ok(_)) => {
+                    Some(Ok(text)) => {
                         if let Some(answered) = &flight.answered {
-                            self.log.get_mut().push(format!("handler {name}: {answered}"));
+                            let line = format!("handler {name}: {answered}{}", granted_in_part(text.as_deref()));
+                            self.log.get_mut().push(line);
                         }
                     }
                     Some(Err(reason)) => {
@@ -8181,7 +8770,11 @@ impl Handlers {
             self.stood_owed = false;
         }
         if let (Ok(()), Some(answered)) = (&outcome, &flight.answered) {
-            let line = format!("handler {}: {answered}", self.owner_name(index));
+            let line = format!(
+                "handler {}: {answered}{}",
+                self.owner_name(index),
+                granted_in_part(self.answered.as_deref())
+            );
             self.log.get_mut().push(line);
         }
         self.settle(index, &flight.described, flight.attempt, outcome)
@@ -8215,6 +8808,21 @@ impl Handlers {
         }
         if let Command::Call { sub, args } = &step.command {
             return self.step_call(index, &step, sub, args, &values, view);
+        }
+        if let Command::For { var, over, body } = &step.command {
+            return self.step_for(index, var, over, body, &values, view);
+        }
+        match &step.command {
+            // A local of the frame it stands in, which ends with it.
+            Command::Local { name, ty } => {
+                firing.cursor.declare(name, *ty);
+                return Stepped::Next;
+            }
+            Command::Return => {
+                firing.cursor.ret();
+                return Stepped::Next;
+            }
+            _ => {}
         }
         // Nothing of the handler is changed from here on but by the
         // methods that end a command.
@@ -8402,17 +9010,52 @@ impl Handlers {
                     };
                     given.push(value);
                 }
-                let target = match place {
-                    WritePlace::Param(target) => Some(target.of(&own).to_string()),
-                    WritePlace::Global => None,
+                let outcome = match place {
+                    WritePlace::Local => self.write_local(index, name, form, given),
+                    WritePlace::Param(target) => {
+                        let target = target.of(&own).to_string();
+                        self.write_from_action(Some(&target), name, form, given)
+                    }
+                    WritePlace::Global => self.write_from_action(None, name, form, given),
                 };
-                let outcome = self.write_from_action(target.as_deref(), name, form, given);
                 self.next_or_over(index, &step.to_string(), step.attempt, outcome)
             }
-            Command::Accept(word) | Command::Decline(word) => {
+            Command::Accept { request: word, .. } | Command::Decline(word) => {
                 // The request is the event itself: what answers it was
                 // kept beside the record when the event fired.
-                let accept = matches!(step.command, Command::Accept(_));
+                let accept = matches!(step.command, Command::Accept { .. });
+                // The kinds to grant, read now: written, values and the
+                // elements of lists.
+                let only = match &step.command {
+                    Command::Accept { kinds, .. } if !kinds.is_empty() => {
+                        let scope = self.scope_in(index);
+                        let mut only: Vec<perms::Kind> = Vec::new();
+                        for kind in kinds {
+                            let values = match kind {
+                                Word::Literal(text) => vec![Value::Enum(
+                                    Type::RequestKind,
+                                    perms::Kind::parse(text).map_or("", perms::Kind::name),
+                                )],
+                                word => match word.get(&values, view, scope) {
+                                    Value::List(elements) => elements,
+                                    Value::Absent => return self.give_up(index, &absent(word)),
+                                    value => vec![value],
+                                },
+                            };
+                            let named = values.iter().filter_map(|value| match value {
+                                Value::Enum(_, name) => perms::Kind::parse(name),
+                                _ => None,
+                            });
+                            for named in named {
+                                if !only.contains(&named) {
+                                    only.push(named);
+                                }
+                            }
+                        }
+                        Some(only)
+                    }
+                    _ => None,
+                };
                 let named = match (word, &firing.event.request) {
                     (Word::Ev(path), Some(request)) if path.is_empty() => {
                         Some((request.kind.clone(), request.who.clone(), request.described.clone()))
@@ -8437,6 +9080,7 @@ impl Handlers {
                         kind,
                         who: Some(who),
                         pay: None,
+                        only,
                     },
                     false => Request::Decline { kind, who: Some(who) },
                 };
@@ -8989,6 +9633,31 @@ impl Handlers {
         vars.write(at, name, change).map(|_| ())
     }
 
+    /// A write of a local in scope where the firing or the run at `index`
+    /// is: one of its frames, or the startup script's.
+    fn write_local(&mut self, index: At, name: &str, form: &WriteForm, given: Vec<Given>) -> Result<(), String> {
+        let in_frames = self
+            .firing_at_mut(index)
+            .is_some_and(|firing| firing.cursor.locals_with(name).is_some());
+        let script = self.reads_script(index);
+        let vars = match (in_frames, script) {
+            (true, _) => match self.firing_at_mut(index).and_then(|firing| firing.cursor.locals_with(name)) {
+                Some(vars) => vars,
+                None => return Err(VarPlace::Local.none(name)),
+            },
+            (false, true) => &mut self.script_locals,
+            (false, false) => return Err(VarPlace::Local.none(name)),
+        };
+        let ty = vars.get(name).ok_or_else(|| VarPlace::Local.none(name))?.ty();
+        let change = match form {
+            WriteForm::Clear => Change::Clear,
+            WriteForm::Set(_) => Change::Set(Handlers::kept(ty, given)?),
+            WriteForm::Add(_) => Change::Add(Handlers::kept(ty, given)?),
+            WriteForm::Remove(_) => Change::Remove(Handlers::kept(ty, given)?),
+        };
+        vars.write(VarPlace::Local, name, change).map(|_| ())
+    }
+
     /// What a write keeps in a variable of the type `ty`: for a list or a
     /// set each value, those of a list among them; for a `string` the
     /// words and texts joined with single spaces; for any other variable
@@ -9080,7 +9749,8 @@ impl Handlers {
                 Some((sub, line)) => format!("{sub}: line {line}: {described} refused: {reason}"),
                 None if operators => {
                     let line = firing.cursor.step().map_or(0, |step| step.line);
-                    format!("line {line} of the block: {described} refused: {reason}")
+                    let rounds = firing.cursor.rounds().map(|rounds| format!(" ({rounds})")).unwrap_or_default();
+                    format!("line {line} of the block{rounds}: {described} refused: {reason}")
                 }
                 None => format!("{described} refused: {reason}"),
             };
@@ -9190,9 +9860,40 @@ impl Handlers {
         let mut vars = sub.vars.clone();
         for ((param, ty), arg) in sub.params.iter().zip(args) {
             let read = match arg {
-                Word::Literal(text) => Kept::read(*ty, text).and_then(|kept| {
-                    vars.write(VarPlace::Sub(&sub.name), param, Change::Set(vec![kept])).map(|_| ())
-                }),
+                Word::Literal(text) => {
+                    Kept::read(*ty, text).and_then(|kept| vars.write(VarPlace::Sub(&sub.name), param, Change::Set(vec![kept])).map(|_| ()))
+                }
+                // A list or a set is handed a copy of the elements, each
+                // once for a set; a list the bot keeps is read as a `for`
+                // block reads it.
+                word if ty.element().is_some() => {
+                    let elements = match word.kept_itself() {
+                        Some(side) => match Handlers::kept_list(&side, values, view, scope) {
+                            Ok(list) => list.elements(view).unwrap_or_default(),
+                            Err(Got::Needs(need)) => return Stepped::Needs(need),
+                            Err(Got::Must(word)) => return self.give_up(index, &format!("`{word}` is absent")),
+                            Err(Got::Is(_)) => Vec::new(),
+                        },
+                        None => match word.get(values, view, scope) {
+                            Value::List(elements) => elements,
+                            Value::Absent => return self.give_up(index, &format!("`{word}` is absent")),
+                            value => vec![value],
+                        },
+                    };
+                    let mut kept: Vec<(Value, String)> = Vec::new();
+                    for element in elements {
+                        if matches!(ty, Type::Set(_)) && kept.iter().any(|(held, _)| *held == element) {
+                            continue;
+                        }
+                        let written = match &element {
+                            Value::Name(key) => scope.written(word, key),
+                            _ => String::new(),
+                        };
+                        kept.push((element, written));
+                    }
+                    vars.put_elements(param, kept);
+                    Ok(())
+                }
                 word => match word.get(values, view, scope) {
                     Value::Absent => return self.give_up(index, &format!("`{word}` is absent")),
                     value => {
@@ -9243,6 +9944,74 @@ impl Handlers {
                 Stepped::Entered
             }
             None => Stepped::Over,
+        }
+    }
+
+    /// The `for` block the firing or the run at `index` is at: the elements
+    /// read once, the body gone into with the first, or for none the next
+    /// command. A list the bot keeps is read as on the right of `in`: one
+    /// not ready is waited for, as it is, or with `must()` the end of the
+    /// firing where it does not come.
+    fn step_for(&mut self, index: At, var: &str, over: &Over, body: &Arc<[Step]>, values: &Values, view: &dyn View) -> Stepped {
+        let scope = self.scope_in(index);
+        let (ty, elements) = match over {
+            Over::Kept(side) => {
+                let ty = side.list.element().unwrap_or(Type::Any);
+                match Handlers::kept_list(side, values, view, scope) {
+                    Ok(list) => (ty, list.elements(view).unwrap_or_default()),
+                    Err(Got::Needs(need)) => return Stepped::Needs(need),
+                    Err(Got::Must(word)) => return self.give_up(index, &format!("`{word}` is absent")),
+                    Err(Got::Is(_)) => (ty, Vec::new()),
+                }
+            }
+            Over::Value(word) => {
+                let ty = match Handlers::check_over(over, scope) {
+                    Ok(ty) => ty,
+                    Err(reason) => return self.give_up(index, &reason),
+                };
+                match word.get(values, view, scope) {
+                    Value::List(elements) => (ty, elements),
+                    Value::Absent => return self.give_up(index, &format!("`{word}` is absent")),
+                    value => (ty, vec![value]),
+                }
+            }
+        };
+        // An avatar a variable keeps by name keeps how it was written.
+        let elements: Vec<(Value, String)> = elements
+            .into_iter()
+            .map(|element| {
+                let written = match (&element, over) {
+                    (Value::Name(key), Over::Value(word)) => scope.written(word, key),
+                    _ => String::new(),
+                };
+                (element, written)
+            })
+            .collect();
+        if !elements.is_empty() {
+            self.went(index);
+        }
+        let Some(firing) = self.firing_at_mut(index) else {
+            return Stepped::Over;
+        };
+        match !body.is_empty() && firing.cursor.enter_each(body.clone(), var, ty, elements) {
+            true => Stepped::Entered,
+            false => Stepped::Next,
+        }
+    }
+
+    /// The operator's `for` block at `at` went through an element.
+    fn went(&mut self, at: At) {
+        if let At::Run(id) = at {
+            if let Some(Run {
+                owner: Owner::Operator {
+                    block: Some(Block::For { went }),
+                    ..
+                },
+                ..
+            }) = self.runs.iter_mut().find(|run| run.id == id)
+            {
+                *went = true;
+            }
         }
     }
 
@@ -9423,8 +10192,17 @@ impl russel_core::handler::Handler for Handlers {
             Request::Global(request) => Some(self.global_command(request.clone())),
             Request::Sub(request) => Some(self.sub_command(request.clone())),
             Request::Perms(request) => self.perms(request),
+            Request::Local { name, form } => Some(self.script_local(name, form.clone())),
             _ => None,
         }
+    }
+
+    fn in_script(&mut self, on: bool) {
+        self.in_script = on;
+    }
+
+    fn script_ended(&mut self) {
+        self.script_locals = Vars::default();
     }
 
     fn command_later(
@@ -9435,12 +10213,16 @@ impl russel_core::handler::Handler for Handlers {
         view: &dyn View,
         _now: Instant,
     ) -> Option<mpsc::Sender<Response>> {
-        let block = matches!(request, Request::If(_));
+        let block = match request {
+            Request::If(_) => Some(Block::If),
+            Request::For(_) => Some(Block::For { went: false }),
+            _ => None,
+        };
         let step = match request {
             // A word that is no command and no sub's name is the bot's to
             // answer, as an unknown command.
             Request::Call { name, explicit: false, .. } if self.sub(name).is_err() => return Some(reply),
-            Request::Call { .. } | Request::If(_) => self.operator_step(request),
+            Request::Call { .. } | Request::If(_) | Request::For(_) => self.operator_step(request),
             _ => return Some(reply),
         };
         match step {
@@ -9487,7 +10269,13 @@ impl Handlers {
                 let [step] = <[Step; 1]>::try_from(lines).map_err(|_| "an if block is one command".to_string())?;
                 step
             }
-            _ => unreachable!("only a call and an if block are carried out later"),
+            Request::For(text) => {
+                let lines = Handlers::read_action_in(body, &[format!("for {text}\nend for")])
+                    .map_err(|reason| reason.replacen(" of the action: ", " of the block: ", 1))?;
+                let [step] = <[Step; 1]>::try_from(lines).map_err(|_| "a for block is one command".to_string())?;
+                step
+            }
+            _ => unreachable!("only a call, an if block and a for block are carried out later"),
         };
         let homes = [Home::Params, Home::Parent];
         for inner in step.deep() {
@@ -9495,6 +10283,7 @@ impl Handlers {
             if let Some(read) = words.or_else(|| inner.tests().into_iter().find_map(|test| test.outside_of(&homes))) {
                 let what = match request {
                     Request::If(_) => "an if block outside a body",
+                    Request::For(_) => "a for block outside a body",
                     _ => "a call outside a body",
                 };
                 return Err(format!(
@@ -9511,6 +10300,16 @@ impl Handlers {
             globals: &self.globals,
             log: &self.log,
             sub: None,
+            locals: Locals::Refused,
+        };
+        // A command of the startup script reads its locals.
+        let script = LocalScope::of_script(&self.script_locals);
+        let scope = match self.in_script {
+            true => Scope {
+                locals: Locals::Checked(&script),
+                ..scope
+            },
+            false => scope,
         };
         let fail = |step: &Step, reason: String| match step.line {
             0 | 1 => format!("`{}`: {reason}", step.head()),
@@ -9520,9 +10319,26 @@ impl Handlers {
         Ok(step)
     }
 
+    /// `local NAME FORM` of the startup script, outside every block: a
+    /// local of the script, which its later lines read until it ends.
+    /// From anywhere else it is refused.
+    fn script_local(&mut self, name: &str, form: VarForm) -> Result<String, String> {
+        if !self.in_script {
+            return Err(body::LOCAL_OUTSIDE.to_string());
+        }
+        if let VarForm::Type(_) = form {
+            if self.script_locals.get(name).is_some() {
+                return Err(format!(
+                    "a local `{name}` of the startup script is declared already: one name is declared once"
+                ));
+            }
+        }
+        self.script_locals.command(VarPlace::Local, name, form, &|_| None)
+    }
+
     /// Starts the operator's run of `step`, which answers on `reply` when
     /// it ends; `block` for an if block.
-    fn start_run(&mut self, step: Step, standing: Standing, reply: mpsc::Sender<Response>, block: bool, view: &dyn View) {
+    fn start_run(&mut self, step: Step, standing: Standing, reply: mpsc::Sender<Response>, block: Option<Block>, view: &dyn View) {
         self.ran += 1;
         let run = Run {
             id: self.ran,
@@ -9532,6 +10348,7 @@ impl Handlers {
                 answers: Vec::new(),
                 carried: 0,
                 block,
+                script: self.in_script,
             },
             firing: Firing {
                 event: Fired {

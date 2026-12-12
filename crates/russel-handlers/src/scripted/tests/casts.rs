@@ -1131,7 +1131,11 @@ fn a_field_an_avatar_does_not_have() {
     let reason = enabling(
         "relay",
         "im:avatar",
-        &["param boss type Avatar", "param boss set Jane Doe", "filter add $params.boss.owner is null"],
+        &[
+            "param boss type Avatar",
+            "param boss set Jane Doe",
+            "filter add $params.boss.owner is null",
+        ],
     )
     .unwrap_err();
     assert!(reason.contains("`owner`") && reason.contains("Avatar"), "{reason}");
@@ -1182,7 +1186,10 @@ fn a_field_after_a_parameter_of_the_parent() {
     rig.making("greet:again", "im:avatar", &["action im jane.doe seen"]);
     rig.ok("greet:again filter add $parent.params.boss.name == \"Jane Doe\"");
     let reason = rig.err("greet:again filter add $parent.params.word.name == Jane");
-    assert!(reason.contains("nothing follows a `string` parameter but `lower()` and `into<T>()`"), "{reason}");
+    assert!(
+        reason.contains("nothing follows a `string` parameter but `lower()` and `into<T>()`"),
+        "{reason}"
+    );
     rig.ok("greet action im jane.doe seen");
     rig.ok("greet enable");
     rig.ok("greet:again enable");

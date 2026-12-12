@@ -1219,7 +1219,7 @@ impl Commands {
                 Request::Tp(args) => Ok(self.begin_task(tp(self.mailbox.cx(), origin, args, reply.clone()))),
                 Request::AskTp { to, message } => check_length(&message, MAX_TEXT)
                     .map(|()| self.begin_task(requesttp(self.mailbox.cx(), origin, to, message, reply.clone()))),
-                Request::Accept { kind, who, pay } if kind == "group" => Ok(self.begin_task(group::accept_group(
+                Request::Accept { kind, who, pay, .. } if kind == "group" => Ok(self.begin_task(group::accept_group(
                     self.mailbox.cx(),
                     origin,
                     via,
@@ -1228,7 +1228,9 @@ impl Commands {
                     pay,
                     reply.clone(),
                 ))),
-                Request::Accept { kind, who, .. } => Ok(self.begin_task(accept(self.mailbox.cx(), origin, kind, who, reply.clone()))),
+                Request::Accept { kind, who, only, .. } => {
+                    Ok(self.begin_task(accept(self.mailbox.cx(), origin, kind, who, only, reply.clone())))
+                }
                 Request::Decline { kind, who } if kind == "group" => self.decline_group(who.as_deref(), grid.as_deref_mut(), now),
                 Request::Decline { kind, who } => Ok(self.begin_task(decline(self.mailbox.cx(), origin, kind, who, reply.clone()))),
                 Request::AddFriend { to, message } => check_length(&message, MAX_TEXT)
@@ -1258,7 +1260,9 @@ impl Commands {
                 | Request::Ding { .. }
                 | Request::Sub(_)
                 | Request::Call { .. }
-                | Request::If(_) => Err("not a command for the grid".to_string()),
+                | Request::If(_)
+                | Request::For(_)
+                | Request::Local { .. } => Err("not a command for the grid".to_string()),
                 Request::Sleep(_) => Err(SLEEP_WHERE.to_string()),
                 Request::Spawn(_) => Err("a spawned command is carried out as the command itself".to_string()),
                 Request::Inventory(args) => Ok(self.begin_task(inventory(self.mailbox.cx(), origin, args, reply.clone()))),
@@ -3296,6 +3300,7 @@ impl Commands {
         origin: Origin,
         kind: &str,
         who: Option<&str>,
+        only: Option<&[perms::Kind]>,
         grid: Option<&mut (dyn Grid + '_)>,
         now: Instant,
     ) -> Result<(Answering, perms::Request), String> {
@@ -3309,7 +3314,7 @@ impl Commands {
         let barred = Commands::barred(&request, origin.limits(grid.restrictions()), grid.sitting());
         let answering = match barred {
             Some(refusal) => Err(origin.refused(refusal)),
-            None => self.accepting(origin, &request, grid, now),
+            None => self.accepting(origin, &request, only, grid, now),
         };
         match answering {
             // It keeps its place among the waiting ones.
@@ -3335,6 +3340,7 @@ impl Commands {
         &mut self,
         origin: Origin,
         request: &perms::Request,
+        only: Option<&[perms::Kind]>,
         grid: &mut (dyn Grid + '_),
         now: Instant,
     ) -> Result<Answering, String> {
@@ -3344,7 +3350,7 @@ impl Commands {
                 self.moved_by(origin, MoveKind::Tp, None, None);
                 Ok(Answering::Teleport(self.teleport.take(origin, TeleportEnd::Superseded)))
             }
-            Ask::Script { .. } => Commands::grant(request, grid, now).map(Answering::Answered),
+            Ask::Script { .. } => Commands::grant(request, only, grid, now).map(Answering::Answered),
             // An invitation has its own command, which may pay its fee.
             Ask::Group { .. } => Err("an invitation is accepted with `accept group`".to_string()),
             // An offer, as `sendtp` without a message makes it.
@@ -3370,8 +3376,15 @@ impl Commands {
         }
     }
 
-    /// Grants a script's request what it asked for; the answer's text.
-    fn grant<G: Grid + ?Sized>(request: &perms::Request, grid: &mut G, now: Instant) -> Result<String, String> {
+    /// Grants a script's request what it asked for, or with `only` those
+    /// of its permissions whose kinds are named; the answer's text, which
+    /// names what was not granted too.
+    fn grant<G: Grid + ?Sized>(
+        request: &perms::Request,
+        only: Option<&[perms::Kind]>,
+        grid: &mut G,
+        now: Instant,
+    ) -> Result<String, String> {
         let Ask::Script {
             object,
             item,
@@ -3381,12 +3394,36 @@ impl Commands {
         else {
             return Err("not a script's request".to_string());
         };
-        grid.grant_permissions(*object, *item, *mask, now)?;
+        let granted = match (only, experience) {
+            (None, _) => *mask,
+            (Some(_), Some(_)) => {
+                return Err("an experience is allowed whole: `accept` names no kinds for it".to_string());
+            }
+            (Some(kinds), None) => {
+                let granted = *mask & perms::kind_bits(kinds);
+                if granted == 0 {
+                    return Err(format!(
+                        "it grants nothing of the request, which asks for {}",
+                        perms::script_kinds(*mask)
+                            .map(|kinds| perms::kind_names(&kinds))
+                            .unwrap_or_default()
+                    ));
+                }
+                granted
+            }
+        };
+        grid.grant_permissions(*object, *item, granted, now)?;
         Ok(match experience {
             // An experience is allowed whole: the script gets what it
             // asked for, as the mask came, and the grid remembers.
             Some(experience) => format!("allowed {experience} for {}", request.sender),
-            None => format!("granted {}: {}", request.sender, perms::permission_names(*mask)),
+            None if granted == *mask => format!("granted {}: {}", request.sender, perms::permission_names(granted)),
+            None => format!(
+                "granted {}: {}; not granted: {}",
+                request.sender,
+                perms::permission_names(granted),
+                perms::permission_names(*mask & !granted)
+            ),
         })
     }
 
@@ -3522,7 +3559,7 @@ impl Commands {
         }
         if !granted.is_empty() && granted.len() == kinds.len() {
             let done = match grid {
-                Some(grid) => Commands::grant(&request, grid, now),
+                Some(grid) => Commands::grant(&request, None, grid, now),
                 None => Err(NOT_CONNECTED.to_string()),
             };
             return match done {
@@ -4131,13 +4168,20 @@ enum Answering {
 /// `accept KIND [WHO]`: the request taken out, the restriction and what
 /// can be done at once; then the wait for the teleport, or for the folder
 /// and the answer that names it.
-async fn accept(cx: rt::Cx<ForCommands>, origin: Origin, kind: String, who: Option<String>, reply: Sender<Response>) {
+async fn accept(
+    cx: rt::Cx<ForCommands>,
+    origin: Origin,
+    kind: String,
+    who: Option<String>,
+    only: Option<Vec<perms::Kind>>,
+    reply: Sender<Response>,
+) {
     let refused = reply.clone();
     let started = cx
         .with(move |lent| {
             let started = lent
                 .commands
-                .start_accept(origin, &kind, who.as_deref(), lent.grid.as_deref_mut(), lent.now);
+                .start_accept(origin, &kind, who.as_deref(), only.as_deref(), lent.grid.as_deref_mut(), lent.now);
             started.map_err(|reason| refuse_from(origin, "accept", &refused, reason)).ok()
         })
         .await;
@@ -6020,6 +6064,7 @@ mod tests {
                 kind: kind.to_string(),
                 who: who.map(str::to_string),
                 pay: None,
+                only: None,
             })
         }
     }
@@ -6730,6 +6775,7 @@ mod tests {
             kind: "anim".to_string(),
             who: None,
             pay: None,
+            only: None,
         };
         rig.commands.handle(request, reply, None::<&mut FakeGrid>, rig.now);
         assert_eq!(error(&answer), NOT_CONNECTED);

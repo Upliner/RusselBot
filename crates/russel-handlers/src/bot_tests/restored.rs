@@ -281,5 +281,8 @@ fn the_with_example_presses_the_buttons_of_the_hud_one_second_apart() {
     assert_eq!(times[0], 30, "{times:?}");
     assert!(times.windows(2).all(|pair| pair[1] - pair[0] == 10), "{times:?}");
     let lines = bot.take_handler_lines();
-    assert!(lines.contains(&"handler sttc: acting on attachments_restored".to_string()), "{lines:?}");
+    assert!(
+        lines.contains(&"handler sttc: acting on attachments_restored".to_string()),
+        "{lines:?}"
+    );
 }

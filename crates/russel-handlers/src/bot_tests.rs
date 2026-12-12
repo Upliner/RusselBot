@@ -28,6 +28,7 @@ mod grid;
 mod group_chat;
 mod lazy;
 mod lazy_lists;
+mod loops;
 mod money;
 mod moved;
 mod movement;

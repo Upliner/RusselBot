@@ -2,10 +2,12 @@
 //! opens; a `with` block, which a line `with WORDS...` opens and whose
 //! words lines that start with dots repeat; an `if` block, which a line
 //! `if CONDITION` opens and whose branches `elif CONDITION` and `else`
-//! start; and a sub block, which a line `sub NAME PARAM...` opens outside
+//! start; a `for` block, which a line `for NAME in VALUE` opens; and a
+//! sub block, which a line `sub NAME PARAM...` opens outside
 //! every block. `end` closes the innermost block, `end action` the
 //! innermost body, `end with` the innermost `with` block, `end if` the
-//! innermost `if` block and `end sub` the innermost sub block, each with
+//! innermost `if` block, `end for` the innermost `for` block and `end
+//! sub` the innermost sub block, each with
 //! every block opened inside it, and the blocks still open at the end of
 //! what is read close there. A body and a sub are scopes of their own: the
 //! dots in one count only the `with` blocks opened in it; an `if` block is
@@ -29,11 +31,33 @@ pub const SUB_DASH_FORM: &str = "`sub NAME PARAM... -` takes the whole body at o
      in a script, the body follows the line `sub NAME PARAM...` and ends with `end sub`";
 
 /// The words that close a block, as an error names them.
-const END_FORMS: &str = "a block closes with `end`, `end action`, `end with`, `end if` or `end sub`";
+const END_FORMS: &str = "a block closes with `end`, `end action`, `end with`, `end if`, `end for` or `end sub`";
+
+/// The form of a line that opens a `for` block.
+pub const FOR_FORM: &str = "a `for` block opens with `for NAME in VALUE`: the loop variable's name, the word `in`, and \
+     a list, a set, a list the bot keeps or a list of values of the event, as `for av in $nearby.avatars`";
+
+/// Why `return` is refused outside every body and block.
+pub const RETURN_OUTSIDE: &str =
+    "`return` ends a body or a block: it stands in the action of a handler, in a sub, or in an `if` or `for` block";
+
+/// Why `local` is refused outside every block but in the startup script.
+pub const LOCAL_OUTSIDE: &str = "a local lives in a body or a block, and ends with it: write `local` in the action of a \
+     handler, in a sub, or in an `if` or `for` block; at the top of the startup script a local lives until the script \
+     ends";
+
+/// The longest name of a variable.
+const MAX_VAR_NAME: usize = 32;
+
+/// Whether `name` is made as a variable's name is: 1 to 32 letters, digits
+/// and `_`.
+pub fn is_var_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= MAX_VAR_NAME && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
 
 /// The lines that open a block, as an error names them.
 const OPEN_FORMS: &str =
-    "a block opens with `handler NAME action`, `with WORDS...`, `if CONDITION` or `sub NAME PARAM...`";
+    "a block opens with `handler NAME action`, `with WORDS...`, `if CONDITION`, `for NAME in VALUE` or `sub NAME PARAM...`";
 
 /// The word an action names the handler whose action it is by.
 const THIS: &str = "this";
@@ -61,6 +85,8 @@ pub enum Close {
     If,
     /// `end sub`: the innermost sub block.
     Sub,
+    /// `end for`: the innermost `for` block.
+    For,
 }
 
 /// A line that starts a branch of an `if` block.
@@ -80,11 +106,13 @@ pub enum Kind {
     Opens(String),
     /// `if CONDITION...`: it opens an `if` block.
     OpensIf,
+    /// `for NAME in VALUE`: it opens a `for` block.
+    OpensFor,
     /// `sub NAME PARAM...`: it opens a sub block for NAME.
     OpensSub(String),
     /// `elif CONDITION...` or `else`.
     Branch(Branch),
-    /// `end`, `end action`, `end with`, `end if` or `end sub`.
+    /// `end`, `end action`, `end with`, `end if`, `end for` or `end sub`.
     Closes(Close),
 }
 
@@ -100,8 +128,14 @@ pub fn is_param(word: &str) -> bool {
 pub fn kind(words: &[String], in_body: bool) -> Result<Kind, String> {
     let texts: Vec<&str> = words.iter().map(String::as_str).collect();
     // `try` and `spawn` stand in front of a command, and no block.
-    let first = texts.iter().position(|word| *word != "try" && *word != "spawn").unwrap_or(texts.len());
-    if first > 0 && matches!(texts.get(first), Some(&("if" | "elif" | "else" | "sub"))) {
+    let first = texts
+        .iter()
+        .position(|word| *word != "try" && *word != "spawn")
+        .unwrap_or(texts.len());
+    if first > 0 && texts.get(first) == Some(&"return") {
+        return Err("`return` is neither tried nor spawned: it ends the body or the block it stands in".to_string());
+    }
+    if first > 0 && matches!(texts.get(first), Some(&("if" | "elif" | "else" | "sub" | "for"))) {
         return Err(format!(
             "`{}` is a block, and a block is neither tried nor spawned: `try` and `spawn` stand in front of a command",
             texts[first]
@@ -113,15 +147,25 @@ pub fn kind(words: &[String], in_body: bool) -> Result<Kind, String> {
         ["end", "with"] => return Ok(Kind::Closes(Close::With)),
         ["end", "if"] => return Ok(Kind::Closes(Close::If)),
         ["end", "sub"] => return Ok(Kind::Closes(Close::Sub)),
+        ["end", "for"] => return Ok(Kind::Closes(Close::For)),
         ["end", ..] => return Err(format!("`{}` closes no block: {END_FORMS}", texts.join(" "))),
         ["if"] => return Err("`if` takes a condition: `if CONDITION`, written as a filter expression".to_string()),
         ["if", ..] => return Ok(Kind::OpensIf),
+        ["for", name, "in", _] if is_var_name(name) => return Ok(Kind::OpensFor),
+        ["for", name, "in", _] => {
+            return Err(format!(
+                "`{name}` is no name for the loop variable: a name is 1 to {MAX_VAR_NAME} letters, digits and `_`"
+            ))
+        }
+        ["for", ..] => return Err(FOR_FORM.to_string()),
+        ["return"] => return Ok(Kind::Command),
+        ["return", ..] => {
+            return Err("`return` gives back no value: it ends the body or the block it stands in, and takes no word".to_string())
+        }
         ["elif"] => return Err("`elif` takes a condition: `elif CONDITION`, written as a filter expression".to_string()),
         ["elif", ..] => return Ok(Kind::Branch(Branch::Elif)),
         ["else"] => return Ok(Kind::Branch(Branch::Else)),
-        ["else", "if", ..] => {
-            return Err("`else if` is written `elif`: `elif CONDITION` starts a branch with a condition".to_string())
-        }
+        ["else", "if", ..] => return Err("`else if` is written `elif`: `elif CONDITION` starts a branch with a condition".to_string()),
         ["else", ..] => {
             return Err("`else` takes no words: it starts the last branch, and `elif CONDITION` one with a condition".to_string())
         }
@@ -175,6 +219,8 @@ enum Frame {
     If { has_else: bool },
     /// A sub block, with the sub's name.
     Sub(String),
+    /// A `for` block.
+    For,
 }
 
 impl Frame {
@@ -253,6 +299,8 @@ pub struct Reader {
     /// How many frames the lines cannot close: the `if` block whose
     /// branches `in_branches` reads.
     floor: usize,
+    /// The lines are those of the startup script, whose top takes `local`.
+    script: bool,
 }
 
 impl Default for Reader {
@@ -270,6 +318,16 @@ impl Reader {
             pending: None,
             outer: Vec::new(),
             floor: 0,
+            script: false,
+        }
+    }
+
+    /// Lines at the top of the startup script: as `new`, and `local`
+    /// declares a local of the script there.
+    pub fn script() -> Reader {
+        Reader {
+            script: true,
+            ..Reader::new()
         }
     }
 
@@ -321,6 +379,7 @@ impl Reader {
             }),
             outer: Vec::new(),
             floor: 0,
+            script: false,
         })
     }
 
@@ -428,7 +487,10 @@ impl Reader {
             } else {
                 ""
             };
-            return Err(format!("`{}` stands for the words of {count} `with` blocks, and {open}{hint}", words[at]));
+            return Err(format!(
+                "`{}` stands for the words of {count} `with` blocks, and {open}{hint}",
+                words[at]
+            ));
         }
         let mut expanded = words[..at].to_vec();
         for level in &scope[..count] {
@@ -501,7 +563,15 @@ impl Reader {
                             handler: self.handler(),
                             words,
                         },
-                        false => Read::Command(words),
+                        false => {
+                            let at = words.iter().position(|word| word != "try" && word != "spawn");
+                            match at.map(|at| words[at].as_str()) {
+                                Some("return") if !in_body => return Err(RETURN_OUTSIDE.to_string()),
+                                Some("local") if !in_body && !self.script => return Err(LOCAL_OUTSIDE.to_string()),
+                                _ => {}
+                            }
+                            Read::Command(words)
+                        }
                     },
                     Kind::Opens(word) => {
                         let around = around(self);
@@ -516,6 +586,12 @@ impl Reader {
                         let around = around(self);
                         let condition = text.trim_start().strip_prefix("if").unwrap_or(text).trim().to_string();
                         self.open(Frame::If { has_else: false }, vec!["if".to_string()], Some(condition), text);
+                        Read::Block { words, around }
+                    }
+                    Kind::OpensFor => {
+                        let around = around(self);
+                        let head = text.trim_start().strip_prefix("for").unwrap_or(text).trim().to_string();
+                        self.open(Frame::For, vec!["for".to_string()], Some(head), text);
                         Read::Block { words, around }
                     }
                     Kind::OpensSub(name) => {
@@ -569,7 +645,9 @@ impl Reader {
             ));
         };
         if let Frame::If { has_else: true } = self.frames[at] {
-            return Err(format!("`{word}` comes after `else`, and `else` is the last branch of an `if` block"));
+            return Err(format!(
+                "`{word}` comes after `else`, and `else` is the last branch of an `if` block"
+            ));
         }
         self.truncate(at + 1);
         self.frames[at] = Frame::If {
@@ -596,18 +674,19 @@ impl Reader {
             Close::With => self.frames.iter().rposition(|frame| matches!(frame, Frame::With(_))),
             Close::If => self.frames.iter().rposition(|frame| matches!(frame, Frame::If { .. })),
             Close::Sub => self.frames.iter().rposition(|frame| matches!(frame, Frame::Sub(_))),
+            Close::For => self.frames.iter().rposition(|frame| matches!(frame, Frame::For)),
         };
         let Some(at) = at.filter(|at| *at >= self.floor) else {
             return Err(match close {
                 Close::Any if self.floor > 0 => {
-                    "`end` closes a block, and no block is open in the `if` block: its text ends where it closes"
-                        .to_string()
+                    "`end` closes a block, and no block is open in the `if` block: its text ends where it closes".to_string()
                 }
                 Close::Any => format!("`end` closes a block, and no block is open: {OPEN_FORMS}"),
                 Close::Action => "`end action` closes a body, and no body block is open".to_string(),
                 Close::With => "`end with` closes a `with` block, and no `with` block is open".to_string(),
                 Close::If => "`end if` closes an `if` block, and no `if` block is open".to_string(),
                 Close::Sub => "`end sub` closes a sub block, and no sub block is open".to_string(),
+                Close::For => "`end for` closes a `for` block, and no `for` block is open".to_string(),
             });
         };
         self.truncate(at);
@@ -846,7 +925,7 @@ mod tests {
         // Scenario "Something else after end".
         let refused = kind(&words("end handler"), true).unwrap_err();
         assert!(
-            refused.contains("`end handler`") && refused.contains("`end`, `end action`, `end with`, `end if` or `end sub`"),
+            refused.contains("`end handler`") && refused.contains("`end`, `end action`, `end with`, `end if`, `end for` or `end sub`"),
             "{refused}"
         );
         // Scenario "A comment after end".
@@ -911,7 +990,12 @@ mod tests {
             [words("handler imding event im")]
         );
         assert_eq!(
-            commands(&[&format!("with {touch}"), "with \"Eyes buttons\" --face", ". staticposeF --face 4", ".. 7"]),
+            commands(&[
+                &format!("with {touch}"),
+                "with \"Eyes buttons\" --face",
+                ". staticposeF --face 4",
+                ".. 7"
+            ]),
             [
                 words(&format!("{touch} staticposeF --face 4")),
                 words(&format!("{touch} \"Eyes buttons\" --face 7"))
@@ -923,7 +1007,10 @@ mod tests {
             [words("handler sttc param count type int")]
         );
         let too_many = refused(&["with handler", ".. enable"]);
-        assert!(too_many.contains("`..`") && too_many.contains("1 `with` block is open"), "{too_many}");
+        assert!(
+            too_many.contains("`..`") && too_many.contains("1 `with` block is open"),
+            "{too_many}"
+        );
         assert!(refused(&[". enable"]).contains("no `with` block is open"));
         // A word with other characters is no dots.
         assert_eq!(commands(&["with handler", "..7"]), [words("..7")]);
@@ -998,7 +1085,12 @@ mod tests {
         // closes a body inside it", "End with" and "End action with no
         // body open".
         let mut reader = Reader::new();
-        for line in ["handler test action", "with touch <uuid> --prim", "with \"Eyes buttons\" --face", ".. 7"] {
+        for line in [
+            "handler test action",
+            "with touch <uuid> --prim",
+            "with \"Eyes buttons\" --face",
+            ".. 7",
+        ] {
             reader.feed(line).unwrap();
         }
         assert_eq!(reader.depth(), 3);
@@ -1013,8 +1105,7 @@ mod tests {
             commands(&["with handler sttc", ". action", "say hi", "end with"]),
             [words("handler sttc action \"say hi\"")]
         );
-        assert!(refused(&["with handler sttc", ". action", "say hi", "end with", ". enable"])
-            .contains("no `with` block is open"));
+        assert!(refused(&["with handler sttc", ". action", "say hi", "end with", ". enable"]).contains("no `with` block is open"));
         assert_eq!(
             commands(&["with handler", "with imding", "end with", ". list"]),
             [words("handler list")]
@@ -1046,10 +1137,7 @@ mod tests {
         for line in lines {
             reader.feed(line).unwrap();
         }
-        assert_eq!(
-            reader.open_lines(),
-            ["with handler", "with sttc", ".. action", "with say", ". hi"]
-        );
+        assert_eq!(reader.open_lines(), ["with handler", "with sttc", ".. action", "with say", ". hi"]);
         assert_eq!(reader.heads(), 3);
         let mut again = Reader::new();
         for line in reader.open_lines() {
@@ -1057,7 +1145,10 @@ mod tests {
         }
         assert_eq!(again, reader);
         reader.feed("end action").unwrap();
-        assert_eq!((reader.open_lines(), reader.heads()), (vec!["with handler".to_string(), "with sttc".to_string()], 2));
+        assert_eq!(
+            (reader.open_lines(), reader.heads()),
+            (vec!["with handler".to_string(), "with sttc".to_string()], 2)
+        );
         reader.feed("end with").unwrap();
         reader.feed("end").unwrap();
         assert_eq!((reader.open_lines(), reader.depth()), (Vec::<String>::new(), 0));
@@ -1070,10 +1161,7 @@ mod tests {
         assert_eq!(commands(&["with handler greet", ". event im"]), [words("handler greet event im")]);
         assert_eq!(
             commands(&["say hi", "handler test action", "say hi", "handler t1 action", "say one"]),
-            [
-                words("say hi"),
-                words("handler test action \"say hi\nhandler t1 action\nsay one\"")
-            ]
+            [words("say hi"), words("handler test action \"say hi\nhandler t1 action\nsay one\"")]
         );
     }
 
@@ -1178,7 +1266,10 @@ mod tests {
 
     #[test]
     fn written_quotes_the_words_that_need_it() {
-        assert_eq!(written(&words("touch u --prim \"Eyes buttons\" --face 7")), "touch u --prim \"Eyes buttons\" --face 7");
+        assert_eq!(
+            written(&words("touch u --prim \"Eyes buttons\" --face 7")),
+            "touch u --prim \"Eyes buttons\" --face 7"
+        );
         assert_eq!(written(&words("say \"#\" hi")), "say \"#\" hi");
     }
 
@@ -1224,15 +1315,29 @@ mod tests {
         );
         // Scenario "Three branches", and "An empty branch".
         assert_eq!(
-            body_commands(&["if $ev.text == one", "say 1", "elif $ev.text == two", "say 2", "else", "say many", "end if"]),
-            [texts(&["if", "$ev.text == one\nsay 1\nelif $ev.text == two\nsay 2\nelse\nsay many"])]
+            body_commands(&[
+                "if $ev.text == one",
+                "say 1",
+                "elif $ev.text == two",
+                "say 2",
+                "else",
+                "say many",
+                "end if"
+            ]),
+            [texts(&[
+                "if",
+                "$ev.text == one\nsay 1\nelif $ev.text == two\nsay 2\nelse\nsay many"
+            ])]
         );
         assert_eq!(
             body_commands(&["if $ev.text == quiet", "else", "say hello", "end"]),
             [texts(&["if", "$ev.text == quiet\nelse\nsay hello"])]
         );
         // Scenario "Closed by the end of the body".
-        assert_eq!(body_commands(&["if $ev.text == one", "say 1"]), [texts(&["if", "$ev.text == one\nsay 1"])]);
+        assert_eq!(
+            body_commands(&["if $ev.text == one", "say 1"]),
+            [texts(&["if", "$ev.text == one\nsay 1"])]
+        );
     }
 
     #[test]
@@ -1276,7 +1381,12 @@ mod tests {
         reader.feed("say 1").unwrap();
         assert_eq!(
             reader.feed("end action"),
-            Ok(Read::Closed(Some(texts(&["handler", "greet", "action", "if $ev.text == one\nsay 1"]))))
+            Ok(Read::Closed(Some(texts(&[
+                "handler",
+                "greet",
+                "action",
+                "if $ev.text == one\nsay 1"
+            ]))))
         );
         // Scenario "End if with no if block open".
         assert!(body_refused(&["end if"]).contains("no `if` block is open"));
@@ -1327,12 +1437,27 @@ mod tests {
     fn a_sub_block_is_one_command() {
         // Scenario "A sub block".
         assert_eq!(
-            commands(&["sub wave who:Avatar", "anim play \"Animations/Wave\"", "im $params.who hello", "end sub"]),
-            [texts(&["sub", "wave", "who:Avatar", "anim play \"Animations/Wave\"\nim $params.who hello"])]
+            commands(&[
+                "sub wave who:Avatar",
+                "anim play \"Animations/Wave\"",
+                "im $params.who hello",
+                "end sub"
+            ]),
+            [texts(&[
+                "sub",
+                "wave",
+                "who:Avatar",
+                "anim play \"Animations/Wave\"\nim $params.who hello"
+            ])]
         );
         // A sub with no parameters, and the forms that are commands.
         assert_eq!(commands(&["sub twice", "say one", "end"]), [texts(&["sub", "twice", "say one"])]);
-        for line in ["sub list", "sub wave show", "sub wave delete", "sub hello who:Avatar \"im $params.who hello\""] {
+        for line in [
+            "sub list",
+            "sub wave show",
+            "sub wave delete",
+            "sub hello who:Avatar \"im $params.who hello\"",
+        ] {
             assert_eq!(commands(&[line]), [words(line)], "{line}");
         }
         assert_eq!(refused(&["sub wave who:Avatar -"]), SUB_DASH_FORM);
@@ -1340,7 +1465,10 @@ mod tests {
         // Scenario "End sub closes the if block in it".
         assert_eq!(
             commands(&["sub count n:int", "if $params.n > 1", "say many", "end sub", "say after"]),
-            [texts(&["sub", "count", "n:int", "if $params.n > 1\nsay many"]), texts(&["say", "after"])]
+            [
+                texts(&["sub", "count", "n:int", "if $params.n > 1\nsay many"]),
+                texts(&["say", "after"])
+            ]
         );
     }
 
@@ -1390,11 +1518,17 @@ mod tests {
         assert_eq!(reader.prompt(), ">");
         reader.feed("else").unwrap();
         reader.feed("shout ready").unwrap();
-        assert_eq!(reader.open_lines(), ["if $globals.mode == quiet", "say ready", "else", "shout ready"]);
+        assert_eq!(
+            reader.open_lines(),
+            ["if $globals.mode == quiet", "say ready", "else", "shout ready"]
+        );
         assert_eq!(reader.heads(), 1);
         assert_eq!(
             reader.feed("end if"),
-            Ok(Read::Closed(Some(texts(&["if", "$globals.mode == quiet\nsay ready\nelse\nshout ready"]))))
+            Ok(Read::Closed(Some(texts(&[
+                "if",
+                "$globals.mode == quiet\nsay ready\nelse\nshout ready"
+            ]))))
         );
         assert_eq!(reader.prompt(), "");
         // The request's example.
@@ -1444,4 +1578,137 @@ mod tests {
         assert!(LineChecker::for_block(&words("say hi"), any()).is_err());
     }
 
+    // ------------------------------------------------------ for blocks
+
+    #[test]
+    fn a_for_block_in_a_body_is_one_command() {
+        // Scenario "A for block in a body".
+        assert_eq!(
+            body_commands(&["for av in $nearby.avatars", "say $\"Hello, ${locals.av.display_name}!\"", "end for"]),
+            [texts(&["for", "av in $nearby.avatars\nsay $\"Hello, ${locals.av.display_name}!\""])]
+        );
+        assert_eq!(kind(&words("for av in $friends"), true), Ok(Kind::OpensFor));
+        assert_eq!(kind(&words("end for"), true), Ok(Kind::Closes(Close::For)));
+        // A block closed by the end of the body.
+        assert_eq!(
+            body_commands(&["for av in $friends", "im $locals.av hi"]),
+            [texts(&["for", "av in $friends\nim $locals.av hi"])]
+        );
+    }
+
+    #[test]
+    fn a_for_line_of_another_form_is_refused() {
+        // Scenario "No in".
+        assert_eq!(body_refused(&["for av $nearby.avatars"]), FOR_FORM);
+        assert_eq!(body_refused(&["for"]), FOR_FORM);
+        assert_eq!(body_refused(&["for av in $friends $groups"]), FOR_FORM);
+        assert!(body_refused(&["for my-av in $friends"]).contains("`my-av` is no name"));
+        // Scenario "Spawned".
+        for line in ["spawn for av in $nearby.avatars", "try for av in $friends"] {
+            assert!(body_refused(&[line]).contains("neither tried nor spawned"), "{line}");
+        }
+    }
+
+    #[test]
+    fn end_for_closes_the_blocks_inside_it() {
+        // Scenario "End for closes an if block inside it".
+        assert_eq!(
+            body_commands(&[
+                "for av in $friends",
+                "if $locals.av in $nearby.avatars",
+                "say friend",
+                "end for",
+                "say after"
+            ]),
+            [
+                texts(&["for", "av in $friends\nif $locals.av in $nearby.avatars\nsay friend"]),
+                texts(&["say", "after"])
+            ]
+        );
+        // Scenario "End action closes a for block inside it".
+        let mut reader = Reader::new();
+        reader.feed("handler greet action").unwrap();
+        reader.feed("for av in $friends").unwrap();
+        reader.feed("im $locals.av hi").unwrap();
+        assert_eq!(
+            reader.feed("end action").unwrap(),
+            Read::Closed(Some(texts(&["handler", "greet", "action", "for av in $friends\nim $locals.av hi"])))
+        );
+        // Scenario "End for with no for block open".
+        assert_eq!(
+            body_refused(&["end for"]),
+            "`end for` closes a `for` block, and no `for` block is open"
+        );
+        // Scenario "Something else after end" names `end for`.
+        assert!(body_refused(&["end loop"]).contains("`end for`"));
+    }
+
+    #[test]
+    fn a_top_level_for_block_is_a_command_and_counts_in_the_prompt() {
+        // Scenario "The prompts".
+        let mut reader = Reader::new();
+        let mut prompts = Vec::new();
+        for line in [
+            "for av in $friends",
+            "if $locals.av in $nearby.avatars",
+            "im $locals.av hi",
+            "end if",
+        ] {
+            reader.feed(line).unwrap();
+            prompts.push(reader.prompt());
+        }
+        assert_eq!(prompts, [">", ">>", ">>", ">"]);
+        assert_eq!(
+            reader.feed("end for").unwrap(),
+            Read::Closed(Some(texts(&[
+                "for",
+                "av in $friends\nif $locals.av in $nearby.avatars\nim $locals.av hi\nend if"
+            ])))
+        );
+        assert_eq!(reader.prompt(), "");
+        // A `for` block in a sub, and `end sub` closing it.
+        assert_eq!(
+            commands(&[
+                "sub greet avis:set<Avatar>",
+                "for av in $params.avis",
+                "im $locals.av hi",
+                "end sub"
+            ]),
+            [texts(&[
+                "sub",
+                "greet",
+                "avis:set<Avatar>",
+                "for av in $params.avis\nim $locals.av hi"
+            ])]
+        );
+    }
+
+    #[test]
+    fn return_and_local_outside_every_block() {
+        // Scenarios "Alone at the prompt" and "At the prompt".
+        assert_eq!(refused(&["return"]), RETURN_OUTSIDE);
+        assert_eq!(refused(&["local n type int"]), LOCAL_OUTSIDE);
+        // The startup script takes `local` at its top, and no `return`.
+        let mut script = Reader::script();
+        assert_eq!(
+            script.feed("local n type int").unwrap(),
+            Read::Command(texts(&["local", "n", "type", "int"]))
+        );
+        assert_eq!(script.feed("return").unwrap_err(), RETURN_OUTSIDE);
+        // In a block both are lines of it.
+        assert_eq!(
+            commands(&["if $globals.n == 1", "local m type int", "return", "end if"]),
+            [texts(&["if", "$globals.n == 1\nlocal m type int\nreturn"])]
+        );
+        assert_eq!(body_commands(&["return"]), [texts(&["return"])]);
+    }
+
+    #[test]
+    fn return_takes_no_value_and_is_neither_tried_nor_spawned() {
+        // Scenarios "A value" and "Tried".
+        assert!(body_refused(&["return 1"]).contains("gives back no value"));
+        for line in ["try return", "spawn return"] {
+            assert!(body_refused(&[line]).contains("`return` is neither tried nor spawned"), "{line}");
+        }
+    }
 }

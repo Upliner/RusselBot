@@ -67,17 +67,29 @@ fn a_sub_block_defines_the_sub() {
     );
     rig.sub_ok("twice", &["say one", "say two"]);
     assert_eq!(rig.subs(), "wave who:Avatar\ntwice");
-    assert_eq!(rig.sub("wave who:Avatar", &["im $params.who hi"]), Ok("sub wave: replaced, 1 command".to_string()));
+    assert_eq!(
+        rig.sub("wave who:Avatar", &["im $params.who hi"]),
+        Ok("sub wave: replaced, 1 command".to_string())
+    );
     assert_eq!(rig.subs(), "wave who:Avatar\ntwice");
-    assert_eq!(rig.sub_line("wave show"), Ok("sub wave who:Avatar\n  im $params.who hi\nend sub".to_string()));
+    assert_eq!(
+        rig.sub_line("wave show"),
+        Ok("sub wave who:Avatar\n  im $params.who hi\nend sub".to_string())
+    );
 }
 
 #[test]
 fn a_sub_in_one_command() {
     // Scenario "One line", as the socket hands it over.
     let mut rig = Rig::new();
-    assert_eq!(rig.sub_line("hello who:Avatar \"im $params.who hello\""), Ok("sub hello: defined, 1 command".to_string()));
-    assert_eq!(rig.sub_line("hello show"), Ok("sub hello who:Avatar\n  im $params.who hello\nend sub".to_string()));
+    assert_eq!(
+        rig.sub_line("hello who:Avatar \"im $params.who hello\""),
+        Ok("sub hello: defined, 1 command".to_string())
+    );
+    assert_eq!(
+        rig.sub_line("hello show"),
+        Ok("sub hello who:Avatar\n  im $params.who hello\nend sub".to_string())
+    );
 }
 
 #[test]
@@ -97,6 +109,11 @@ fn the_name_of_a_sub() {
     assert!(reason.contains("`say` is a command"), "{reason}");
     let reason = rig.sub_line("\"my sub\" \"say hi\"").unwrap_err();
     assert!(reason.contains("letters, digits, `_` and `-`"), "{reason}");
+    // Scenario "A word of a block".
+    for word in ["for", "local", "locals", "return"] {
+        let reason = rig.sub_line(&format!("{word} \"say hi\"")).unwrap_err();
+        assert!(reason.contains(&format!("`{word}`")), "{reason}");
+    }
     assert_eq!(rig.subs(), "there are no subs; `sub NAME PARAM... BODY` defines one");
 }
 
@@ -106,8 +123,11 @@ fn the_parameters_of_a_sub() {
     let mut rig = Rig::new();
     rig.sub_ok("invite av:Avatar group:Group", &["group invite $params.group $params.av"]);
     assert_eq!(rig.subs(), "invite av:Avatar group:Group");
-    let reason = rig.sub_err("greet all:set<Avatar>", &["say hi"]);
-    assert!(reason.contains("neither a list nor a set"), "{reason}");
+    rig.sub_ok("greet avis:set<Avatar>", &["say hi"]);
+    assert_eq!(rig.subs(), "invite av:Avatar group:Group\ngreet avis:set<Avatar>");
+    // Scenario "A list of positions".
+    let reason = rig.sub_err("visit spots:list<Vector>", &["say hi"]);
+    assert!(reason.contains("a list and a set hold no `Vector`"), "{reason}");
     let reason = rig.sub_err("pair a:int a:int", &["say hi"]);
     assert!(reason.contains("`a`"), "{reason}");
     let reason = rig.sub_err("pair a:number", &["say hi"]);
@@ -122,7 +142,10 @@ fn the_commands_of_a_sub() {
     let mut rig = Rig::new();
     let reason = rig.sub_err("save", &["say saving", "persist"]);
     assert!(reason.starts_with("line 2 of the sub `save`: "), "{reason}");
-    assert!(reason.contains("`persist` is no command for an action") && reason.contains(ACTION_COMMANDS), "{reason}");
+    assert!(
+        reason.contains("`persist` is no command for an action") && reason.contains(ACTION_COMMANDS),
+        "{reason}"
+    );
     // `if` blocks and calls are commands of a sub.
     rig.sub_ok("twice", &["say one", "say two"]);
     rig.sub_ok("maybe n:int", &["if $params.n > 1", "call twice", "else", "twice", "end if"]);
@@ -143,7 +166,15 @@ fn a_sub_has_no_event_and_no_handler() {
     assert!(reason.contains("a sub has no event and no handler"), "{reason}");
     let reason = rig.sub_err("told", &["say $parent.params.text"]);
     assert!(reason.contains("`$parent.params`"), "{reason}");
-    rig.sub_ok("ticker", &["handler tick event timer", "handler tick action", "handler this disable", "end action"]);
+    rig.sub_ok(
+        "ticker",
+        &[
+            "handler tick event timer",
+            "handler tick action",
+            "handler this disable",
+            "end action",
+        ],
+    );
     assert_eq!(
         rig.sub_line("ticker show"),
         Ok("sub ticker\n  handler tick event timer\n  handler tick action\n    handler this disable\n  end action\nend sub".to_string())
@@ -155,7 +186,10 @@ fn the_parameters_in_the_body_of_a_sub() {
     // Scenario "No such parameter".
     let mut rig = Rig::new();
     let reason = rig.sub_err("tell who:Avatar", &["say $params.text"]);
-    assert!(reason.contains("`text`") && reason.contains("the sub `tell` has no parameter"), "{reason}");
+    assert!(
+        reason.contains("`text`") && reason.contains("the sub `tell` has no parameter"),
+        "{reason}"
+    );
     // A field after an avatar parameter.
     rig.sub_ok("named who:Avatar", &["say $params.who.name"]);
 }
@@ -195,12 +229,18 @@ fn a_called_sub_is_there_and_its_arguments_fit() {
     assert!(reason.contains("there is no sub `hello`; `sub list`"), "{reason}");
     rig.sub_ok("greet", &["call wave \"Jane Doe\""]);
     let reason = rig.sub_err("greet", &["call wave"]);
-    assert!(reason.contains("`wave` takes 1 argument, `wave who:Avatar`: `who` is not given"), "{reason}");
+    assert!(
+        reason.contains("`wave` takes 1 argument, `wave who:Avatar`: `who` is not given"),
+        "{reason}"
+    );
     let reason = rig.sub_err("count n:int", &["call wave $params.n"]);
     assert!(reason.contains("`who`") && reason.contains("`int`"), "{reason}");
     // A change to `wave` that `greet` no longer fits is refused.
     let reason = rig.sub_err("wave who:Avatar text:string", &["im $params.who $params.text"]);
-    assert!(reason.contains("the sub `greet`, which calls `wave`") && reason.contains("`text`"), "{reason}");
+    assert!(
+        reason.contains("the sub `greet`, which calls `wave`") && reason.contains("`text`"),
+        "{reason}"
+    );
 }
 
 // ------------------------------------------------ listing and showing
@@ -220,7 +260,10 @@ fn showing_a_sub() {
     // Scenario "Shown".
     let mut rig = Rig::new();
     rig.sub_ok("wave who:Avatar", &["with im $params.who", ". hello # first"]);
-    assert_eq!(rig.sub_line("wave show"), Ok("sub wave who:Avatar\n  im $params.who hello\nend sub".to_string()));
+    assert_eq!(
+        rig.sub_line("wave show"),
+        Ok("sub wave who:Avatar\n  im $params.who hello\nend sub".to_string())
+    );
     let reason = rig.sub_line("hello show").unwrap_err();
     assert!(reason.contains("`sub list`"), "{reason}");
 }
@@ -252,7 +295,10 @@ fn calling(rig: &mut Rig, action: &str) {
 /// The instant messages sent since the last look: the recipient and the
 /// text.
 fn ims(rig: &mut Rig) -> Vec<(String, String)> {
-    std::mem::take(&mut rig.done).into_iter().map(|(_, to, text, _)| (to, text)).collect()
+    std::mem::take(&mut rig.done)
+        .into_iter()
+        .map(|(_, to, text, _)| (to, text))
+        .collect()
 }
 
 #[test]
@@ -286,7 +332,10 @@ fn an_argument_of_another_type_is_refused_by_enable() {
     rig.ok("greet event im:avatar");
     rig.ok("greet action call hello $ev.text");
     let reason = rig.err("greet enable");
-    assert!(reason.contains("`who`") && reason.contains("`string`") && reason.contains("`Avatar`"), "{reason}");
+    assert!(
+        reason.contains("`who`") && reason.contains("`string`") && reason.contains("`Avatar`"),
+        "{reason}"
+    );
 }
 
 #[test]
@@ -305,7 +354,10 @@ fn a_call_of_a_sub_that_is_not_there_yet() {
 fn a_refusal_inside_a_sub_refuses_the_call() {
     // Scenario "Refused inside".
     let mut rig = Rig::new();
-    rig.sub_ok("hello who:Avatar", &["im $params.who one", "im $params.who two", "im $params.who three"]);
+    rig.sub_ok(
+        "hello who:Avatar",
+        &["im $params.who one", "im $params.who two", "im $params.who three"],
+    );
     rig.ok("greet event im:avatar");
     rig.ok("greet action \"call hello $ev.sender\nsay done\"");
     rig.ok("greet enable");
@@ -317,7 +369,9 @@ fn a_refusal_inside_a_sub_refuses_the_call() {
     assert_eq!(rig.chat_lines(), Vec::<String>::new());
     let lines = rig.log();
     assert!(
-        lines.iter().any(|line| line.starts_with("handler greet: hello: line 2: im ") && line.contains("refused")),
+        lines
+            .iter()
+            .any(|line| line.starts_with("handler greet: hello: line 2: im ") && line.contains("refused")),
         "{lines:?}"
     );
     // With `try` the action goes on after the call.
@@ -371,7 +425,10 @@ fn disable_ends_a_call_that_sleeps() {
 fn an_if_block_in_a_sub_reads_its_parameters() {
     // Scenario "A parameter in a condition" of `if-blocks`.
     let mut rig = Rig::new();
-    rig.sub_ok("greet who:Avatar", &["if $params.who in $friends", "im $params.who \"hi friend\"", "end if"]);
+    rig.sub_ok(
+        "greet who:Avatar",
+        &["if $params.who in $friends", "im $params.who \"hi friend\"", "end if"],
+    );
     calling(&mut rig, "call greet $ev.sender");
     rig.sight.friends = Some(vec![jane()]);
     rig.fire(&janes("hi"));
@@ -384,10 +441,22 @@ fn an_if_block_in_a_sub_reads_its_parameters() {
 fn a_block_inside_a_sub_reads_this_as_its_own_handler() {
     // Scenario "This in a block inside a sub".
     let mut rig = Rig::new();
-    rig.sub_ok("ticker", &["handler tick event timer", "handler tick action", "handler this disable", "end action"]);
+    rig.sub_ok(
+        "ticker",
+        &[
+            "handler tick event timer",
+            "handler tick action",
+            "handler this disable",
+            "end action",
+        ],
+    );
     calling(&mut rig, "call ticker");
     rig.fire(&janes("hi"));
-    assert!(rig.ok("tick show").ends_with("action:\n  handler this disable"), "{}", rig.ok("tick show"));
+    assert!(
+        rig.ok("tick show").ends_with("action:\n  handler this disable"),
+        "{}",
+        rig.ok("tick show")
+    );
 }
 
 #[test]
@@ -399,7 +468,10 @@ fn a_command_on_a_handler_that_is_not_there_is_refused_as_it_is_carried_out() {
     rig.log();
     rig.fire(&janes("hi"));
     let lines = rig.log();
-    assert!(lines.iter().any(|line| line.contains("start: line 1:") && line.contains("timer1")), "{lines:?}");
+    assert!(
+        lines.iter().any(|line| line.contains("start: line 1:") && line.contains("timer1")),
+        "{lines:?}"
+    );
 }
 
 // ---------------------------------------------------- what enable checks
@@ -450,7 +522,10 @@ fn changing_a_sub_that_an_enabled_handler_calls() {
         reason.contains("`greet`") && reason.contains("`text`") && reason.contains("handler greet disable"),
         "{reason}"
     );
-    assert_eq!(rig.sub_line("hello show"), Ok("sub hello who:Avatar\n  im $params.who hello\nend sub".to_string()));
+    assert_eq!(
+        rig.sub_line("hello show"),
+        Ok("sub hello who:Avatar\n  im $params.who hello\nend sub".to_string())
+    );
     rig.ok("greet disable");
     rig.sub_ok("hello who:Avatar text:string", &["im $params.who $params.text"]);
     let reason = rig.err("greet enable");
@@ -514,7 +589,9 @@ fn a_spawned_call_refused_after_the_action_went_on() {
     assert_eq!(rig.chat_lines(), Vec::<String>::new());
     let lines = rig.log();
     assert!(
-        lines.iter().any(|line| line.starts_with("handler greet: wave: line 2: im ") && line.contains("refused")),
+        lines
+            .iter()
+            .any(|line| line.starts_with("handler greet: wave: line 2: im ") && line.contains("refused")),
         "{lines:?}"
     );
     assert_eq!(rig.state("greet"), "enabled");
@@ -554,9 +631,11 @@ fn the_example_of_the_request() {
     };
     assert_eq!(
         rig.sub_line("invite_if_name_matches show"),
-        Ok("sub invite_if_name_matches av:Avatar name:string\n  if $params.av.name == $params.name\n    \
+        Ok(
+            "sub invite_if_name_matches av:Avatar name:string\n  if $params.av.name == $params.name\n    \
             group invite MyGroup $params.av\n  end if\nend sub"
-            .to_string())
+                .to_string()
+        )
     );
     rig.ok("greet event im:avatar");
     rig.ok("greet action spawn call invite_if_name_matches $ev.sender \"Jane Doe\"");
@@ -580,4 +659,144 @@ fn the_example_of_the_request() {
         })
         .collect();
     assert_eq!(invited, [format!("greet: MyGroup {}", jane())]);
+}
+
+// ------------------------------------------- lists and sets as arguments
+
+/// The sub `greet` of the request: an IM to each avatar of a set.
+fn greeting_subscribers() -> Rig {
+    let mut rig = Rig::new();
+    let body = [
+        "for av in $params.avis",
+        "im $locals.av \"Greetings to our faithful subscriber\"",
+        "end for",
+    ];
+    rig.sub_ok("greet avis:set<Avatar>", &body);
+    rig
+}
+
+/// The recipients of the IMs sent since the last look.
+fn greeted(rig: &mut Rig) -> Vec<String> {
+    ims(rig).into_iter().map(|(to, _)| to).collect()
+}
+
+#[test]
+fn a_local_set_handed_to_a_sub() {
+    // Scenario "A local set" of "A list or a set as an argument".
+    let mut rig = greeting_subscribers();
+    rig.ok("tell event im:avatar");
+    let action = [
+        "local subscribe_list type set<Avatar>",
+        "local subscribe_list add \"Bob\" \"Alice\"",
+        "call greet $locals.subscribe_list",
+    ];
+    rig.ok(&format!("tell action \"{}\"", action.join("\n").replace('"', "\\\"")));
+    rig.ok("tell enable");
+    rig.fire(&janes("hi"));
+    // As written: the grid's lookup makes `Bob Resident` of `Bob`.
+    assert_eq!(greeted(&mut rig), ["Bob", "Alice"]);
+}
+
+#[test]
+fn a_global_set_handed_to_a_sub() {
+    // Scenario "Over a parameter" of `for-blocks`.
+    let mut rig = greeting_subscribers();
+    rig.global_ok("subscribers type set<Avatar>");
+    rig.global_ok("subscribers add \"Jane Doe\" \"John Roe\"");
+    calling(&mut rig, "call greet $globals.subscribers");
+    rig.fire(&janes("hi"));
+    assert_eq!(greeted(&mut rig), ["Jane Doe", "John Roe"]);
+}
+
+#[test]
+fn the_avatars_nearby_handed_to_a_sub() {
+    // Scenario "The avatars nearby".
+    let mut rig = greeting_subscribers();
+    calling(&mut rig, "call greet $nearby.avatars");
+    rig.sight.nearby = Some(vec![jane(), john()]);
+    rig.fire(&janes("hi"));
+    assert_eq!(ims(&mut rig).len(), 2);
+}
+
+#[test]
+fn a_list_of_another_element_type_is_refused() {
+    // Scenario "Another element type".
+    let mut rig = greeting_subscribers();
+    rig.ok("greet2 event im:avatar");
+    rig.ok("greet2 action call greet $groups");
+    let reason = rig.err("greet2 enable");
+    assert!(
+        reason.contains("`avis`") && reason.contains("`Group`") && reason.contains("`Avatar`"),
+        "{reason}"
+    );
+    // A word written out, and a value that is no list.
+    rig.ok("greet2 action call greet \"Jane Doe\"");
+    let reason = rig.err("greet2 enable");
+    assert!(reason.contains("`avis`") && reason.contains("a `$` value"), "{reason}");
+    rig.ok("greet2 action call greet $ev.sender");
+    let reason = rig.err("greet2 enable");
+    assert!(reason.contains("`avis`") && reason.contains("no list"), "{reason}");
+}
+
+#[test]
+fn a_list_handed_to_a_set_keeps_each_element_once() {
+    // Scenario "A list for a set" of "What a list argument hands the sub".
+    let mut rig = Rig::new();
+    rig.global_ok("words type list<string>");
+    rig.global_ok("words add yes no yes");
+    rig.sub_ok("tell ws:set<string>", &["say $\"${params.ws.count()}\""]);
+    rig.sub_ok("tell_all ws:list<string>", &["say $\"${params.ws.count()}\""]);
+    calling(&mut rig, "\"call tell $globals.words\ncall tell_all $globals.words\"");
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.chat_lines(), ["2", "3"]);
+}
+
+#[test]
+fn a_list_argument_is_a_copy() {
+    // Scenario "Changed after the call".
+    let mut rig = Rig::new();
+    let body = ["sleep 5s", "for av in $params.avis", "im $locals.av hi", "end for"];
+    rig.sub_ok("greet avis:set<Avatar>", &body);
+    rig.global_ok("vips type set<Avatar>");
+    rig.global_ok("vips add \"Jane Doe\" \"John Roe\"");
+    calling(&mut rig, "spawn call greet $globals.vips");
+    rig.fire(&janes("hi"));
+    rig.global_ok("vips clear");
+    rig.later(5);
+    rig.carry_out();
+    assert_eq!(greeted(&mut rig), ["Jane Doe", "John Roe"]);
+}
+
+#[test]
+fn a_list_parameter_in_the_body_of_a_sub() {
+    // Scenario "A count" of "A list parameter in a sub's body".
+    let mut rig = Rig::new();
+    rig.sub_ok("count avis:set<Avatar>", &["say $\"${params.avis.count()} subscribers\""]);
+    rig.global_ok("vips type set<Avatar>");
+    rig.global_ok("vips add \"Jane Doe\" \"John Roe\"");
+    calling(&mut rig, "call count $globals.vips");
+    rig.fire(&janes("hi"));
+    assert_eq!(rig.chat_lines(), ["2 subscribers"]);
+    // Scenario "Handed on", and a membership test on it.
+    let mut rig = greeting_subscribers();
+    rig.sub_ok("outer avis:set<Avatar>", &["call greet $params.avis"]);
+    rig.sub_ok("member avis:set<Avatar>", &["if $me in $params.avis", "say in", "end if"]);
+    // No value for any other command.
+    let reason = rig.sub_err("shown avis:set<Avatar>", &["say $params.avis"]);
+    assert!(reason.contains("$params.avis"), "{reason}");
+}
+
+#[test]
+fn a_loop_and_a_local_in_a_sub() {
+    // Scenario "A loop and a local" of "The commands of a sub".
+    let mut rig = Rig::new();
+    let body = [
+        "local n type int",
+        "local n set 0",
+        "for av in $friends",
+        "local n add 1",
+        "end for",
+        "return",
+    ];
+    rig.sub_ok("count", &body);
 }

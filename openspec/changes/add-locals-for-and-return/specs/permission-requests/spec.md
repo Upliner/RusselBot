@@ -163,7 +163,7 @@ The handler `accept-script`, for `request:script`, SHALL grant a request the per
 
 #### Scenario: Back to a list
 - **WHEN** the rule for `anim` is `all` and `rslbot ctl perms revoke anim all` is run
-- **THEN** the if block for `anim` in the action of `accept-script` has the condition `$ev.permissions contains anim and ($ev.sender.person in $params.anim_avatars or $ev.sender in $params.anim_objects)` again, and `perms status` prints `anim: none`
+- **THEN** the if block for `anim` in the action of `accept-script` has the condition `$ev.permissions contains anim and ( $ev.sender.person in $params.anim_avatars or $ev.sender in $params.anim_objects )` again, and `perms status` prints `anim: none`
 
 #### Scenario: On one list and not on the other
 - **WHEN** the rule for `anim` is the list `Jane Doe`, the rule for `controls` is the list `John Roe`, and a script in an object of Jane Doe asks for both in one request
@@ -198,11 +198,11 @@ An exception SHALL be an element of the kind's sets of exceptions, as an entry i
 
 #### Scenario: One object of a listed owner
 - **WHEN** the rule for `anim` is the list `Jane Doe`, its exceptions list the UUID of one of her objects, and a script in that object asks for permission to trigger animations
-- **THEN** the if block for `anim` of `accept-script` has the condition `$ev.permissions contains anim and ($ev.sender.person in $params.anim_avatars or $ev.sender in $params.anim_objects) and $ev.sender not in $params.anim_except_objects`, and the request waits
+- **THEN** the if block for `anim` of `accept-script` has the condition `$ev.permissions contains anim and ( $ev.sender.person in $params.anim_avatars or $ev.sender in $params.anim_objects ) and ( $ev.sender.person is null or $ev.sender.person not in $params.anim_except_avatars ) and $ev.sender not in $params.anim_except_objects`, since the UUID is in both sets of exceptions, and the request waits
 
 #### Scenario: An exception under a script permission from everyone
 - **WHEN** the rule for `anim` is `all` and its exceptions list `John Roe`
-- **THEN** the if block for `anim` of `accept-script` has the condition `$ev.permissions contains anim and ($ev.sender.person is null or $ev.sender.person not in $params.anim_except_avatars)`, with no entry on `anim_avatars` and `anim_objects`
+- **THEN** the if block for `anim` of `accept-script` has the condition `$ev.permissions contains anim and ( $ev.sender.person is null or $ev.sender.person not in $params.anim_except_avatars )`, with no entry on `anim_avatars` and `anim_objects`
 
 #### Scenario: An avatar that offers a teleport
 - **WHEN** the rule for `tp` is `all` and `rslbot ctl perms revoke tp "John Roe"` is run
@@ -236,6 +236,48 @@ A handler of a rule SHALL be one like any other, and so SHALL its parameters: th
 - **THEN** the handler has that expression and the test `$ev.sender.person not in $params.except_avatars`
 
 
+### Requirement: RLV restrictions come before the rules
+While RLV restrictions are in force (see `rlv-restrictions`, "When restrictions are in force"), they SHALL be looked at before the auto-accept rules, before the wait for the operator and before the `accept` command, whatever "Deciding a request", "Requests that wait" and "Accept command" say:
+
+- A teleport offer that `tplure` forbids SHALL be dropped when it arrives: it SHALL NOT be accepted, also not as the answer to a `requesttp`, and SHALL NOT wait for the operator. An offer that waits already SHALL NOT be accepted with `accept tp` while `tplure` forbids it, or while the avatar sits and `unsit` is in force, and SHALL keep waiting. An offer that the rules, a `requesttp` or `accepttp` would have the bot accept by itself while the avatar sits and `unsit` is in force SHALL wait for the operator instead.
+- A script permission request with the kind `attach` or `controls` SHALL be dropped while `denypermission` is in force: it SHALL NOT be accepted, by itself or with `accept`, and SHALL NOT wait.
+- A teleport offer for which `accepttp` is held SHALL be accepted by the bot itself, and the kinds `attach` and `controls` SHALL count as auto-accepted while `acceptpermission` is in force, whatever the rules and exceptions of `tp`, `attach` and `controls` are: the bot itself SHALL accept a request that asks for nothing else, and the handler of the rules one that asks for more (see `rlv-restrictions`, "Acceptances that RLV switches on").
+
+The bot SHALL send no refusal for a request it drops. The rules and exceptions themselves SHALL NOT be changed by any restriction, and `perms status` SHALL show them as they are. Inventory offers SHALL be decided and accepted as they are without RLV. Restrictions SHALL be looked at when a request arrives and when it is to be accepted: a request that waits is not dropped or accepted because a restriction is set or lifted later. While RLV is off none of this SHALL apply.
+
+#### Scenario: Auto-accepted avatar under tplure
+- **WHEN** the rule for `tp` is `all`, a collar holds `tplure`, and Jane Doe offers the bot a teleport
+- **THEN** the avatar stays where it is, the offer does not wait, and the operator log says it was dropped because of `tplure`
+
+#### Scenario: Accept on command
+- **WHEN** Jane Doe's offer waits, a collar then holds `tplure`, and `rslbot ctl accept tp "Jane Doe"` is run
+- **THEN** the command exits with status 1 naming `tplure`, and the offer still waits
+
+#### Scenario: Seated and held
+- **WHEN** the rule for `tp` is `all`, a chair holds `unsit` while the avatar sits on it, and Jane Doe offers the bot a teleport
+- **THEN** the avatar stays seated and the offer waits for the operator
+
+#### Scenario: Accepted for RLV
+- **WHEN** the rule for `controls` is an empty list, a collar holds `acceptpermission`, and the collar's script asks for permission to take controls
+- **THEN** the bot grants it, and `rslbot ctl perms status` shows the rule for `controls` as an empty list
+
+#### Scenario: Denied for RLV
+- **WHEN** the rule for `attach` is `all`, a collar holds `denypermission`, and a script asks for permission to attach its object
+- **THEN** the bot sends no answer and `rslbot ctl accept attach` finds no request
+
+#### Scenario: Inventory offers are untouched
+- **WHEN** a collar holds `tplure` and `denypermission`, the rule for `inventory` is `all`, and Jane Doe offers the bot a notecard
+- **THEN** the bot accepts the notecard
+
+#### Scenario: Set while a request waits
+- **WHEN** a script's request for controls waits for the operator and a collar then says `@acceptpermission=add` to its owner
+- **THEN** the request still waits, and the same script's next request is granted
+
+#### Scenario: Another permission beside those RLV grants
+- **WHEN** the rule for `anim` is `all`, the rule for `attach` is an empty list, a collar holds `acceptpermission`, and a script asks for permission to trigger animations and to attach in one request
+- **THEN** the request is accepted whole, and without `acceptpermission` it is granted animations alone
+
+
 ## ADDED Requirements
 
 ### Requirement: The action of accept-script
@@ -250,11 +292,11 @@ The action of `accept-script` SHALL be: `local grant type set<RequestKind>`; for
 - **THEN** `accept-script` fires, ends at its `return`, the request waits, and the firing counts towards the handler's rate limit
 
 ### Requirement: The condition of a script permission
-The condition of the if block for a script permission KIND SHALL be `$ev.permissions contains KIND`, followed, where the rule is not `all`, by `and ($ev.sender.person in $params.KIND_avatars or $ev.sender in $params.KIND_objects)`, and by `and` with each entry that "Exceptions of a rule" gives the permission. `perms status` SHALL read the rule and the exceptions of KIND from that condition, as it reads them from the filter of the other kinds' handlers.
+The condition of the if block for a script permission KIND SHALL be `$ev.permissions contains KIND`, followed, where the rule is not `all`, by `and ( $ev.sender.person in $params.KIND_avatars or $ev.sender in $params.KIND_objects )`, and by `and` with each entry that "Exceptions of a rule" gives the permission. `perms status` SHALL read the rule and the exceptions of KIND from that condition, as it reads them from the filter of the other kinds' handlers.
 
 #### Scenario: All with an exception
 - **WHEN** the rule for `controls` is `all` and its exceptions list the UUID of one chair
-- **THEN** the if block for `controls` has the condition `$ev.permissions contains controls and $ev.sender not in $params.controls_except_objects`, and `perms status` prints `controls: all` with that exception
+- **THEN** the if block for `controls` has the condition `$ev.permissions contains controls and ( $ev.sender.person is null or $ev.sender.person not in $params.controls_except_avatars ) and $ev.sender not in $params.controls_except_objects`, the UUID being in both sets of exceptions, and `perms status` prints `controls: all` with that exception
 
 ### Requirement: The operator's lines in accept-script
 When the short form writes the action of `accept-script`, it SHALL keep the lines after its line `accept $ev $locals.grant` as they are, as the operator's. Where the action holds no such line, the short form's lines SHALL be put in front of the action. Lines the operator changed among the short form's SHALL be written anew.

@@ -2529,10 +2529,11 @@ handler greet action spawn call invite_if_name_matches $ev.sender "Jane Doe"
   or replaces one in its place. Nothing is saved: the startup script
   defines the subs a bot starts with. A sub block stands outside every
   other block; an action has no `sub`.
-- **Typed parameters, one value each.** `NAME:TYPE`, a type a variable
-  may have but a list or a set; the arguments are read into variables of
-  those types, which the body reads as `$params`, fields after an avatar,
-  an object or a group included.
+- **Typed parameters.** `NAME:TYPE`, a type a variable may have; the
+  arguments are read into variables of those types, which the body reads
+  as `$params`, fields after an avatar, an object or a group included.
+  A list or a set came with `add-locals-for-and-return` (see "Locals, for
+  blocks and return" below).
 - **No event and no handler.** `$ev`, `$parent.params`, `this` and
   `parent` are refused in a sub's own commands as it is read, and a
   sub's commands on handlers name them. A body is checked against an
@@ -2555,12 +2556,76 @@ handler greet action spawn call invite_if_name_matches $ev.sender "Jane Doe"
 - **No cycle.** A definition that would let a sub call itself, directly
   or through others, is refused, naming the subs of the cycle: there is no
   depth limit to reason about.
-- **Not taken.** Loops, `return` and values a sub gives back, local
-  variables, default arguments and a variable number of them; list and
-  set parameters, which a call would need a written form for; and
-  inlining the sub's commands into the action at `enable`, which would
+- **Not taken.** Values a sub gives back, default arguments and a
+  variable number of them (loops, `return`, locals and list parameters
+  came later, see below); and inlining the sub's commands into the action at `enable`, which would
   hide which sub a line came from and keep a call from seeing the sub as
   it is.
+
+## Locals, for blocks and return
+
+Built with `add-locals-for-and-return`.
+
+```
+sub greet avis:set<Avatar>
+  for av in $params.avis
+    im $locals.av "Greetings to our faithful subscriber"
+  end for
+end sub
+local subscribe_list type set<Avatar>
+local subscribe_list add "Jane Doe" "John Roe"
+call greet $locals.subscribe_list
+```
+
+### Decided
+
+- **A local is a variable of its block.** `local NAME type TYPE` and
+  `local NAME set|add|remove|clear`, read by the reader of `global`'s
+  writes; no `show` and no `delete`, since the block's end deletes it.
+  `$locals` is a fourth home beside `$params`, `$globals` and `$parent`,
+  read wherever a variable may stand, templates included.
+- **Scope is checked statically.** `check_steps` carries a `LocalScope`
+  down the steps: a local is in scope from its line to the end of its
+  block and in the blocks inside it, a name taken in scope is refused
+  with the line that took it, and one whose block has ended is free
+  again. A local is no variable of the bot, so `enable` asks for no value
+  of it and no global count is kept of it.
+- **Locals live in the cursor's frames.** Each frame of a firing's
+  cursor has its own `Vars`, made when the frame is entered and dropped
+  when it ends; `$locals.NAME` is searched from the innermost frame out
+  to the frame of the innermost call, so a sub sees none of its caller's
+  and two firings share nothing.
+- **Not where no block is.** A filter, a pause key and a template kept
+  in a variable are read outside every block, and `Locals::Refused`
+  refuses `$locals` there, a filter and a pause key when they are set.
+  A nested handler body is a handler of its own, and reads none either.
+- **The startup script's locals.** The bot tells the handlers that a
+  command comes from the script (`Handler::in_script`), and they keep
+  the script's locals in `Handlers.script_locals` until the script ends
+  (`Handler::script_ended`). A top-level block or call of the script
+  reads them; a sub body and a handler body do not. An `Origin::Script`
+  on every request was weighed and not taken: the requests have no
+  origin today, and every interface would have had to carry one.
+- **For blocks repeat a frame.** `for NAME in VALUE` reads the elements
+  once (a kept list as the right of `in` reads it, waiting for it if it
+  must), enters the body's frame with the first in the loop variable,
+  and `Cursor::advance` enters it anew, locals made anew, for each next
+  one. VALUE is `Over`: a kept list, or a `$` value whose type is a list.
+  The loop variable's type is the element type, and an avatar a variable
+  held by name keeps how it was written.
+- **Return unwinds the cursor.** `return` truncates the frames to the
+  innermost call, or clears them all, which ends the run as a success: a
+  firing's pause starts, a call's caller goes on, a top-level block is
+  answered with what it did.
+- **Lists handed to a sub are copies.** A parameter of the type
+  `list<T>` or `set<T>` takes a `$` value that is a list of T, a list
+  the bot keeps among them; the call copies its elements, each once for a
+  set, so neither side sees the other's later changes. A written argument
+  is refused: there is no written form of a list on one line that would
+  not be read as several arguments.
+- **Not taken.** `break`, `continue` and `while`; values that a sub or
+  `return` gives back; locals read as a bare `$NAME`; and `local` or
+  `for` in a filter or a pause key, which are read before any block.
 
 ## What the features to be replaced do today
 
@@ -2603,7 +2668,7 @@ the measure the short form's handlers are held to.
 | An avatar stands for its objects | `$ev.sender.person`. `$ev.sender in LIST` is the avatar itself and no object of it. Built | Built: the test on `accept-KIND` reads `$ev.sender.person` |
 | A UUID stands for an object, an experience or the group of an invitation too | `$ev.sender in LIST`, `$ev.experience in LIST`, `$ev.group in LIST`, joined with `or` in one expression. Built: the lists have the types `Object`, `Experience` and `Group`, so one list cannot hold all three as a rule did | Built: one expression on `accept-KIND` that names every set of the kind, and a UUID in every set of the kind |
 | An unconfirmed owner matches nothing | Rule 2 above; `claimed_owner` is a `string` apart from `owner`; an absent `sender.person` fails closed. Built | Built: no test reads `claimed_owner` |
-| A script that asks for several kinds is accepted only when every kind is | For each permission, `$ev.permissions not contains KIND or ...` with the permission's own tests; `$ev.granted contains KIND` for what RLV grants. Built | Built: `accept-script` with an entry for each script permission whose rule is not `all`, and `$ev.granted contains KIND` in those of `attach` and `controls` |
+| A script that asks for several kinds is accepted only when every kind is | For each permission, `$ev.permissions not contains KIND or ...` with the permission's own tests; `$ev.granted contains KIND` for what RLV grants. Built | Built, and since `add-locals-for-and-return` different on purpose: `accept-script` grants the permissions whose rules cover the request and what RLV grants with them, with an `if` block for each permission in its action and `accept $ev $locals.grant`; a request no rule covers waits whole. The table marks the cases that are granted part as `part` |
 | An invitation with a fee is never accepted by itself and waits for `accept group --pay` | `fee`, and either the same rule for a handler's `accept` or a handler's own right to pay (see below). Built as the same rule: `accept $ev` never pays, and `filter add $ev.fee == 0` keeps a handler from trying | Built: `accept-group` has `$ev.fee == 0` |
 | An invitation whose inviter's UUID was not found can still match a rule by the inviter's name | `inviter_name`; `docs/objects.md` leaves `sender` absent then. Built: `$ev.inviter_name` is a `string`, compared letter for letter with `==` or against a list of the type `string`, and not as an avatar's name is | Built, and stricter: the entry reads `$ev.sender.person`, which is absent then, so the invitation waits; and so it does once `group` has an exception that is an avatar, since the rules match an inviter by the name the invitation gives and `is null` would let through one they refuse. This is the gap that is left |
 | What is not accepted waits for the operator | The event fires for a waiting request, and a handler that does not act leaves it waiting. Built | Built: `accept $ev`, and nothing else |
@@ -2613,16 +2678,20 @@ A test runs `stands_for` and the `accept KIND WHO` of the commands
 that the two cannot drift apart; another runs a table of requests and
 rules through `covers` and through the handlers the short form makes, so
 that the handlers accept nothing the rules refused, and leave waiting
-only what a requirement names.
+only what a requirement names. That table is read permission by
+permission now: a handler grants no permission for which `covers`
+refuses the request.
 
-A matrix of kinds is one handler with an expression for each kind:
+A matrix of kinds is one handler with a condition for each kind:
 "`anim` from everyone, `attach` from everyone but one avatar" is
-`accept-script` with no entry for `anim` and `$ev.permissions not
-contains attach or $ev.granted contains attach or $ev.sender.person is
-null or $ev.sender.person not in $params.attach_except_avatars`. Without expressions
-it took a handler for every combination, and the short form of
-`add-autoaccept-short-form` made one, so that an exception of one script
-permission held for all of them.
+`accept-script` with the `if` block `$ev.permissions contains anim` and
+the block `$ev.permissions contains attach and ( $ev.sender.person is
+null or $ev.sender.person not in $params.attach_except_avatars )`.
+Without expressions it took a handler for every combination, and the
+short form of `add-autoaccept-short-form` made one, so that an exception
+of one script permission held for all of them; with
+`add-locals-for-and-return` the blocks build the set of permissions to
+grant.
 
 The lists the bot keeps add what `perms` cannot say today: "accept
 teleports from friends" is `filter add $ev.sender in $friends`.

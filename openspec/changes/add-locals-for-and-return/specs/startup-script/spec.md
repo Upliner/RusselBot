@@ -66,5 +66,5 @@ The setting commands are every `perms` command, every `autoreply` command, every
 - **THEN** only `rlv mode on` is carried out before the first login, and the rest waits for the config placement
 
 #### Scenario: A local of the script before the first login
-- **WHEN** the script starts with `local vips type set<Avatar>`, `local vips add "Jane Doe"` and `handler greet param vips type set<Avatar>`
+- **WHEN** the script starts with `local vips type set<Avatar>`, `local vips add "Jane Doe"` and `handler greet event im:avatar`
 - **THEN** the three lines are carried out before the first login

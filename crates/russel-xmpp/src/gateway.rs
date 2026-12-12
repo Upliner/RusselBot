@@ -787,9 +787,7 @@ impl Gateway {
             Err(reason) => return self.refused(pending, reason),
         };
         match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-            [] if text.trim().is_empty() => {
-                return self.refused(pending, "there is no command; send `help` for the list".to_string())
-            }
+            [] if text.trim().is_empty() => return self.refused(pending, "there is no command; send `help` for the list".to_string()),
             // A message that is only a comment.
             [] => {
                 self.answer(pending, Response::Ok(None));
@@ -842,9 +840,7 @@ impl Gateway {
                     // The line of a branch, or one that opens an `if`
                     // block: its condition.
                     Did::Branch { words, around } => (self.check)(around.as_deref().unwrap_or_default(), words)?,
-                    Did::Block { words, around } if words[0] == "if" => {
-                        (self.check)(around.as_deref().unwrap_or_default(), words)?
-                    }
+                    Did::Block { words, around } if words[0] == "if" => (self.check)(around.as_deref().unwrap_or_default(), words)?,
                     _ => {}
                 }
                 Ok(read)
@@ -938,10 +934,7 @@ impl Gateway {
         match (after, response) {
             (
                 After::Open {
-                    handler,
-                    whole,
-                    opened,
-                    ..
+                    handler, whole, opened, ..
                 },
                 Response::Ok(_),
             ) => {
@@ -958,16 +951,12 @@ impl Gateway {
                 self.keep_body(bare(&pending.owner), writing, pending.clone());
                 self.answer(pending, Response::Ok(Some(text)));
             }
-            (After::Open { before, .. }, Response::Error(reason)) => {
-                self.answer(pending, Response::Error(after_prompt(reason, &before)))
-            }
+            (After::Open { before, .. }, Response::Error(reason)) => self.answer(pending, Response::Error(after_prompt(reason, &before))),
             (After::Prompt(prompt), Response::Ok(text)) => {
                 let text = format!("{}\n{prompt}", text.unwrap_or_else(|| "ok".to_string()));
                 self.answer(pending, Response::Ok(Some(text)))
             }
-            (After::Prompt(prompt), Response::Error(reason)) => {
-                self.answer(pending, Response::Error(after_prompt(reason, &prompt)))
-            }
+            (After::Prompt(prompt), Response::Error(reason)) => self.answer(pending, Response::Error(after_prompt(reason, &prompt))),
             (_, response) => self.answer(pending, response),
         }
     }
@@ -1134,8 +1123,6 @@ fn show(name: &str) -> Request {
         form: HandlerForm::Show,
     })
 }
-
-
 
 /// The bare address of a full one, in lower case.
 fn bare(address: &str) -> String {

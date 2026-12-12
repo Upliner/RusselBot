@@ -136,6 +136,7 @@ Usage: rslbot ctl
        rslbot ctl call NAME [ARG...]
        rslbot ctl NAME [ARG...]
        rslbot ctl if TEXT
+       rslbot ctl for TEXT
        rslbot ctl shutdown
        rslbot ctl spawn COMMAND...
 
@@ -153,15 +154,19 @@ open at the end of the input close there. `sleep DURATION` waits in
 and a wrong one is offered again; `help` lists the commands, and `exit`,
 `quit`, `end` with no block open and Ctrl-D leave. From standard input the
 first line that is wrong or refused stops `rslbot ctl` with status 1.
-`handler NAME action`, `sub NAME [PARAM:TYPE...]` and `if CONDITION` open
-blocks that are sent as one command at the line that closes them; a first
+`handler NAME action`, `sub NAME [PARAM:TYPE...]`, `if CONDITION` and
+`for NAME in VALUE` open blocks that are sent as one command at the line
+that closes them; a first
 word that is no command is a call where the bot has a sub of that name.
 
 `sub NAME [PARAM:TYPE...]` with no body asks for it as `handler NAME
 action` does, and with `-` reads it from standard input. `call NAME` (or
-`NAME`) carries the sub out as your commands, and `if TEXT` the lines of an
-`if` block, the condition first; both are answered when they have ended,
-however long that takes, and `spawn call NAME` answers at once.
+`NAME`) carries the sub out as your commands, `if TEXT` the lines of an
+`if` block, the condition first, and `for TEXT` those of a `for` block,
+`NAME in VALUE` first; they are answered when they have ended, however
+long that takes, and `spawn call NAME` answers at once. `local NAME type
+TYPE` declares a local of a block, read as `$locals.NAME`, and `return`
+ends the block; at the prompt both stand only inside a block.
 
 `say` speaks in local chat; MESSAGE is read as a viewer's chat bar reads it,
 so `/1 hello` goes to channel 1. `im` sends an instant message. AVATAR is
@@ -453,8 +458,15 @@ block of branches, `elif CONDITION`, `else` and `end if`, with conditions
 written as a filter expression of a handler; it reads `$globals`, `$me`
 and the lists the bot keeps, and carries out the commands of the first
 branch whose condition holds. On the control socket `if TEXT` takes the
-block's lines as one argument, its first line the condition. `call`, a
-sub by its name and `if` are waited for as long as they take.
+block's lines as one argument, its first line the condition. `for NAME in
+VALUE` opens a block whose lines are carried out once for each element of
+VALUE, a list, a set or a list the bot keeps, with the element in
+`$locals.NAME`, up to `end for`; on the control socket `for TEXT` takes the
+lines as one argument, `NAME in VALUE` first. `local NAME type TYPE` in a
+block declares a local that lives until the block ends, changed with the
+forms of `global` and read as `$locals.NAME`; `return` ends the block.
+`call`, a sub by its name, `if` and `for` are waited for as long as they
+take.
 
 `spawn` in front of any of these commands carries it out as it is carried
 out without `spawn`, and does not wait for its end: a command that is
@@ -505,6 +517,9 @@ pub enum Request {
         who: Option<String>,
         /// `--pay SUM`, for an invitation with a fee.
         pay: Option<u32>,
+        /// The kinds of a script's request to grant, and no other: what
+        /// `accept $ev KIND...` of an action names. No text form gives it.
+        only: Option<Vec<crate::perms::Kind>>,
     },
     /// `decline KIND [WHO]`, both still to be read; `decline group [WHO]`
     /// names an invitation as `accept group` does.
@@ -598,10 +613,23 @@ pub enum Request {
     /// `call NAME ARG...`, or `NAME ARG...` where NAME is no command and
     /// may be a sub's: `explicit` says whether `call` was written. Whoever
     /// knows the subs settles a call without it.
-    Call { name: String, args: Vec<String>, explicit: bool },
+    Call {
+        name: String,
+        args: Vec<String>,
+        explicit: bool,
+    },
     /// `if TEXT`: an `if` block, its condition the first line of TEXT and
     /// the lines of its branches after it.
     If(String),
+    /// `for TEXT`: a `for` block, `NAME in VALUE` the first line of TEXT
+    /// and the lines of its body after it.
+    For(String),
+    /// `local NAME FORM`: a local of the startup script, which only the
+    /// script declares outside a block.
+    Local {
+        name: String,
+        form: VarForm,
+    },
 }
 
 /// The `sub` commands.
@@ -612,7 +640,11 @@ pub enum SubRequest {
     Delete(String),
     /// `sub NAME PARAM... BODY`: the parameters as they are written,
     /// `NAME:TYPE`, and the body's lines.
-    Define { name: String, params: Vec<String>, body: String },
+    Define {
+        name: String,
+        params: Vec<String>,
+        body: String,
+    },
 }
 
 impl Request {
@@ -620,7 +652,7 @@ impl Request {
     /// however long that takes: a call of a sub and an `if` block, which
     /// nobody waits for with a time limit.
     pub fn answered_later(&self) -> bool {
-        matches!(self, Request::Call { .. } | Request::If(_))
+        matches!(self, Request::Call { .. } | Request::If(_) | Request::For(_))
     }
 }
 
@@ -633,15 +665,62 @@ impl SubRequest {
 
 /// The words that are commands of the bot, which no sub is named.
 pub const COMMANDS: &[&str] = &[
-    "accept", "accepttp", "addfriend", "anim", "attach", "autoreply", "call", "decline", "detach", "dialog", "ding",
-    "friends", "global", "group", "handler", "home", "if", "im", "inventory", "list", "pay", "payees", "perms",
-    "persist", "prices", "profile", "quit", "requesttp", "rlv", "say", "scan", "sendtp", "shout", "shutdown", "sit",
-    "sleep", "sound", "spawn", "stand", "status", "sub", "touch", "tp", "tplm", "unsit", "unwear", "wear", "whisper",
+    "accept",
+    "accepttp",
+    "addfriend",
+    "anim",
+    "attach",
+    "autoreply",
+    "call",
+    "decline",
+    "detach",
+    "dialog",
+    "ding",
+    "for",
+    "friends",
+    "global",
+    "group",
+    "handler",
+    "home",
+    "if",
+    "im",
+    "inventory",
+    "list",
+    "local",
+    "pay",
+    "payees",
+    "perms",
+    "persist",
+    "prices",
+    "profile",
+    "quit",
+    "requesttp",
+    "return",
+    "rlv",
+    "say",
+    "scan",
+    "sendtp",
+    "shout",
+    "shutdown",
+    "sit",
+    "sleep",
+    "sound",
+    "spawn",
+    "stand",
+    "status",
+    "sub",
+    "touch",
+    "tp",
+    "tplm",
+    "unsit",
+    "unwear",
+    "wear",
+    "whisper",
     "xmpp",
 ];
 
 /// The words of blocks and actions, which no sub is named either.
-const BLOCK_WORDS: &[&str] = &["elif", "else", "end", "with", "try", "this", "parent", "chat"];
+const BLOCK_WORDS: &[&str] = &["elif", "else", "end", "with", "try", "this", "parent", "chat", "locals"];
 
 /// The longest name of a sub.
 pub const MAX_SUB_NAME: usize = 32;
@@ -649,8 +728,7 @@ pub const MAX_SUB_NAME: usize = 32;
 /// Checks the name of a sub: 1 to 32 letters, digits, `_` and `-`, and
 /// no command's or block word's.
 pub fn check_sub_name(name: &str) -> Result<(), String> {
-    let made = (1..=MAX_SUB_NAME).contains(&name.len())
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    let made = (1..=MAX_SUB_NAME).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
     if !made {
         return Err(format!(
             "`{name}` cannot be a sub's name: a name is 1 to {MAX_SUB_NAME} letters, digits, `_` and `-`"
@@ -728,6 +806,8 @@ impl Request {
             Request::Sub(_) => "sub",
             Request::Call { .. } => "call",
             Request::If(_) => "if",
+            Request::For(_) => "for",
+            Request::Local { .. } => "local",
             Request::Inventory(_) => "inventory",
             Request::Attach { .. } => "attach",
             Request::Wear(_) => "wear",
@@ -1477,6 +1557,29 @@ fn global_request(mut fields: Vec<String>) -> Result<GlobalRequest, String> {
     Ok(GlobalRequest::On { name, form })
 }
 
+/// Reads the arguments of `local`: a name and a form of a variable but
+/// `show` and `delete`.
+fn local_request(mut fields: Vec<String>) -> Result<Request, String> {
+    if fields.is_empty() {
+        return Err("`local` takes a name and a form: `local NAME type TYPE`, then `set`, `add`, `remove` or `clear`".to_string());
+    }
+    let name = fields.remove(0);
+    let words: Vec<&str> = fields.iter().map(String::as_str).collect();
+    let form = var_form("local", &name, &words, false)?;
+    if let VarForm::Show | VarForm::Delete = form {
+        return Err(format!("{}; {LOCAL_FORMS}", local_no_form(&words[0..1].join(""))));
+    }
+    Ok(Request::Local { name, form })
+}
+
+/// The forms of a local, as an error lists them.
+pub const LOCAL_FORMS: &str = "a local takes the forms `type TYPE`, `set VALUE...`, `add VALUE...`, `remove VALUE...` and `clear`";
+
+/// The error for a form of a variable that a local has not.
+pub fn local_no_form(form: &str) -> String {
+    format!("`{form}` is no form of a local: nothing shows or deletes a local, which ends with its block")
+}
+
 /// The answer to `list`, which is no command any more.
 pub const NO_LIST: &str = "there is no `list` command: a list is a variable now, `global NAME FORM` for one that several \
      handlers read and `handler NAME param PARAM FORM` for one a handler reads, of the type `set<TYPE>` or `list<TYPE>`; \
@@ -1719,6 +1822,7 @@ impl Request {
                     kind: "group".to_string(),
                     who: rest.pop(),
                     pay,
+                    only: None,
                 })
             }
             "accept" => {
@@ -1734,6 +1838,7 @@ impl Request {
                     kind: fields.next().unwrap_or_default(),
                     who: fields.next(),
                     pay: None,
+                    only: None,
                 })
             }
             "decline" => match fields.first().map(String::as_str) {
@@ -1845,6 +1950,7 @@ impl Request {
                     kind: "tp".to_string(),
                     who: fields.pop(),
                     pay: None,
+                    only: None,
                 })
             }
             "perms" => {
@@ -2119,10 +2225,23 @@ impl Request {
             "if" => match given {
                 0 => Err("`if` takes a condition: `if CONDITION`, written as a filter expression".to_string()),
                 1 => Ok(Request::If(fields.remove(0))),
-                _ => Err("`if` takes one argument on the control socket, the lines of the block with the condition \
+                _ => Err(
+                    "`if` takes one argument on the control socket, the lines of the block with the condition \
                      first: `rslbot ctl`, the web console and XMPP take an `if` block line by line"
-                    .to_string()),
+                        .to_string(),
+                ),
             },
+            "for" => match given {
+                0 => Err(crate::body::FOR_FORM.to_string()),
+                1 => Ok(Request::For(fields.remove(0))),
+                _ => Err(
+                    "`for` takes one argument on the control socket, the lines of the block with `NAME in VALUE` \
+                     first: `rslbot ctl`, the web console and XMPP take a `for` block line by line"
+                        .to_string(),
+                ),
+            },
+            "local" => local_request(fields),
+            "return" => Err(crate::body::RETURN_OUTSIDE.to_string()),
             "" => Err("no command given".to_string()),
             other => match check_sub_name(other) {
                 Ok(()) => Ok(Request::Call {
@@ -2597,7 +2716,9 @@ fn serve(mut stream: sys::Stream, events: &Sender<Event>) {
             let (reply, answer) = mpsc::channel();
             let later = request.answered_later();
             match events.send(Event::Control { request, reply }) {
-                Ok(()) if later => answer.recv().unwrap_or_else(|_| Response::Error("the bot did not answer".to_string())),
+                Ok(()) if later => answer
+                    .recv()
+                    .unwrap_or_else(|_| Response::Error("the bot did not answer".to_string())),
                 Ok(()) => answer
                     .recv_timeout(ANSWER_LIMIT)
                     .unwrap_or_else(|_| Response::Error("the bot did not answer".to_string())),
@@ -2623,9 +2744,10 @@ fn exchange(address: &str, line: &str, limit: Option<Duration>) -> Result<Respon
     match stream.read_to_string(&mut answer) {
         Ok(_) if answer.is_empty() => Err(format!("the bot at {address} closed the connection without answering")),
         Ok(_) => Response::decode(&answer),
-        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-            Err(format!("no answer from the bot at {address} within {} s", limit.map_or(0, |limit| limit.as_secs())))
-        }
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Err(format!(
+            "no answer from the bot at {address} within {} s",
+            limit.map_or(0, |limit| limit.as_secs())
+        )),
         Err(e) => Err(failed("cannot read from", e)),
     }
 }
@@ -2791,6 +2913,7 @@ mod tests {
                 kind: text("tp"),
                 who: Some(text("jane.doe")),
                 pay: None,
+                only: None,
             })
         );
         assert_eq!(Request::decode(b"touch\tabc"), Ok(Request::Touch(text("abc"), Aim::default())));
@@ -3235,6 +3358,7 @@ mod tests {
                 kind: kind.to_string(),
                 who: who.map(str::to_string),
                 pay: None,
+                only: None,
             })
         };
         assert_eq!(read("accept\ttp"), accept("tp", None));
@@ -3416,6 +3540,7 @@ mod tests {
                 kind: "group".into(),
                 who: who.map(str::to_string),
                 pay,
+                only: None,
             })
         };
         assert_eq!(read("accept\tgroup"), accept(None, None));
@@ -3533,6 +3658,7 @@ mod tests {
             kind: "tp".into(),
             who: Some("#7".into()),
             pay: None,
+            only: None,
         });
         assert_eq!(read("accept\ttp\t#7"), accepted);
         for line in ["accept tp #7", "accept tp \"#7\""] {
@@ -5053,8 +5179,14 @@ mod tests {
     #[test]
     fn the_forms_of_sub() {
         assert_eq!(from_ctl(&["sub", "list"]), Ok(Request::Sub(SubRequest::List)));
-        assert_eq!(from_ctl(&["sub", "wave", "show"]), Ok(Request::Sub(SubRequest::Show("wave".into()))));
-        assert_eq!(from_ctl(&["sub", "wave", "delete"]), Ok(Request::Sub(SubRequest::Delete("wave".into()))));
+        assert_eq!(
+            from_ctl(&["sub", "wave", "show"]),
+            Ok(Request::Sub(SubRequest::Show("wave".into())))
+        );
+        assert_eq!(
+            from_ctl(&["sub", "wave", "delete"]),
+            Ok(Request::Sub(SubRequest::Delete("wave".into())))
+        );
         // Scenario "One line".
         assert_eq!(
             from_ctl(&["sub", "hello", "who:Avatar", "im $params.who hello"]),
@@ -5079,7 +5211,9 @@ mod tests {
         }
         assert!(from_ctl(&["sub", "hello"]).unwrap_err().contains("`rslbot ctl sub hello`"));
         // Scenarios "A command's name" and "Bad name".
-        assert!(from_ctl(&["sub", "say", "text:string", "say hi"]).unwrap_err().contains("`say` is a command"));
+        assert!(from_ctl(&["sub", "say", "text:string", "say hi"])
+            .unwrap_err()
+            .contains("`say` is a command"));
         let error = from_ctl(&["sub", "my sub", "say hi"]).unwrap_err();
         assert!(error.contains("letters, digits, `_` and `-`"), "{error}");
         for word in ["call", "if", "elif", "else", "end", "with", "try", "spawn", "this", "parent"] {
@@ -5128,12 +5262,52 @@ mod tests {
     }
 
     #[test]
+    fn a_for_block_is_one_argument() {
+        // Scenario "Sent as one argument" of `for-blocks`.
+        let text = "av in $friends\nim $locals.av hi";
+        assert_eq!(from_ctl(&["for", text]), Ok(Request::For(text.to_string())));
+        assert_eq!(Request::For(text.to_string()).name(), "for");
+        assert!(Request::For(text.to_string()).answered_later());
+        let error = Request::decode(b"for\tav\tin\t$friends").unwrap_err();
+        assert!(error.contains("`rslbot ctl`") && error.contains("line by line"), "{error}");
+        assert_eq!(from_ctl(&["for"]).unwrap_err(), crate::body::FOR_FORM);
+    }
+
+    #[test]
+    fn local_and_return_as_requests() {
+        // `local` decodes for the startup script, whose handlers take it.
+        assert_eq!(
+            from_ctl(&["local", "n", "type", "int"]),
+            Ok(Request::Local {
+                name: "n".into(),
+                form: VarForm::Type("int".into())
+            })
+        );
+        assert_eq!(
+            from_ctl(&["local", "who", "add", "Bob", "Alice"]),
+            Ok(Request::Local {
+                name: "who".into(),
+                form: VarForm::Add(vec!["Bob".into(), "Alice".into()])
+            })
+        );
+        for form in ["show", "delete"] {
+            let error = from_ctl(&["local", "n", form]).unwrap_err();
+            assert!(error.contains(&format!("`{form}` is no form of a local")), "{error}");
+        }
+        assert!(from_ctl(&["local"]).is_err());
+        // `return` outside a block, and the names no sub has.
+        assert_eq!(from_ctl(&["return"]).unwrap_err(), crate::body::RETURN_OUTSIDE);
+        for name in ["for", "local", "return", "locals"] {
+            assert!(check_sub_name(name).is_err(), "{name}");
+        }
+    }
+
+    #[test]
     fn the_usage_names_sub_call_and_if() {
-        for line in ["sub list", "sub NAME show | delete", "call NAME [ARG...]", "if TEXT"] {
+        for line in ["sub list", "sub NAME show | delete", "call NAME [ARG...]", "if TEXT", "for TEXT"] {
             assert!(CTL_USAGE.contains(&format!("rslbot ctl {line}\n")), "{line}");
         }
         let text = help();
         assert!(text.contains("\ncall NAME [ARG...]\n"), "{text}");
     }
-
 }

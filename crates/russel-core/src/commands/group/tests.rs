@@ -1652,6 +1652,7 @@ fn accept_group_takes_the_one_invitation_named() {
         kind: "group".into(),
         who: Some("John Roe".into()),
         pay: None,
+        only: None,
     }));
     assert!(reason.contains("`group`") && reason.contains("John Roe"), "{reason}");
     let told = rig.told();
@@ -3575,6 +3576,7 @@ fn a_handlers_acceptance_writes_no_line_of_its_own() {
             kind: "group".into(),
             who: Some(who.into()),
             pay: None,
+            only: None,
         };
         rig.commands
             .handle_through(HANDLER, Interface::Handler, request, reply, Some(&mut rig.grid), rig.now);

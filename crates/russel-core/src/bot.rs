@@ -671,7 +671,9 @@ impl Bot {
             operator_line(&format!("startup: line {}: {}", line.number, escape::escape(&line.text)));
             let (reply, answer) = mpsc::channel();
             // No setting command stops the bot.
+            self.with_handlers(|handlers, _| handlers.in_script(true));
             let _ = self.control(line.request, reply, now);
+            self.with_handlers(|handlers, _| handlers.in_script(false));
             let fail = |reason: String| startup::ScriptError { line: line.number, reason };
             match answer.try_recv() {
                 Ok(Response::Ok(text)) => Bot::script_answered(line.number, text),
@@ -730,6 +732,7 @@ impl Bot {
             if was_running && !self.script.running() {
                 operator_line("startup: the script is done");
             }
+            self.with_handlers(|handlers, _| handlers.script_ended());
             return None;
         };
         operator_line(&format!("startup: line {}: {}", line.number, escape::escape(&line.text)));
@@ -753,6 +756,7 @@ impl Bot {
                     ),
                 };
                 operator_line(&format!("startup: line {line} refused: {reason}; {after}"));
+                self.with_handlers(|handlers, _| handlers.script_ended());
                 false
             }
         }
@@ -1339,7 +1343,15 @@ impl Bot {
             // A call of a sub and an if block are carried out by the
             // handlers over time, as the operator's commands, and answered
             // when they end.
-            request @ (Request::Call { .. } | Request::If(_)) => {
+            // A local of the startup script is the handlers', which refuse
+            // it from anywhere else.
+            request @ Request::Local { .. } => {
+                let _ = reply.send(match self.handler_command(&request, own, false, now) {
+                    Ok(answer) => Response::Ok(Some(answer)),
+                    Err(reason) => Response::Error(reason),
+                });
+            }
+            request @ (Request::Call { .. } | Request::If(_) | Request::For(_)) => {
                 self.look_at_state(now);
                 let standing = Standing::Operator { exempt, page: own, via };
                 let unanswered = self.with_handlers(|handlers, bot| handlers.command_later(&request, standing, reply, bot, now));
@@ -4569,12 +4581,17 @@ async fn script_rest(cx: rt::Cx<ForBot>) {
             request => {
                 let (reply, answer) = mpsc::channel();
                 let exit = cx
-                    .with(move |lent| match lent.bot.control(request, reply, lent.now) {
-                        Flow::Exit(code) => {
-                            lent.bot.script_exit = Some(code);
-                            true
+                    .with(move |lent| {
+                        lent.bot.with_handlers(|handlers, _| handlers.in_script(true));
+                        let flow = lent.bot.control(request, reply, lent.now);
+                        lent.bot.with_handlers(|handlers, _| handlers.in_script(false));
+                        match flow {
+                            Flow::Exit(code) => {
+                                lent.bot.script_exit = Some(code);
+                                true
+                            }
+                            Flow::Continue => false,
                         }
-                        Flow::Continue => false,
                     })
                     .await;
                 // The bot stops: its answer is taken at the next call.

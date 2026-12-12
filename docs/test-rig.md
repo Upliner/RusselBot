@@ -4985,3 +4985,67 @@ refusals and the override of an operator call are driven by
 `bot_tests/subs.rs` only, as the rig's avatar wears no RLV relay. Nothing
 of this has been tried on Second Life. The bot and the simulator were
 stopped at the end of the run.
+
+## Locals, for blocks and return
+
+Run on 2026-12-13 after `add-locals-for-and-return`: locals in an action
+and in the startup script, `for` blocks over a set handed to a sub and
+over `$nearby.avatars`, an early `return`, and `accept-script` granting
+part of a request. The debug build was used on a simulator started fresh
+on a pipe, with `Rig Owner` and `Rig Alt` logged in once through
+`listen.py` before the bot, so that their names were known, and the boxes
+of `asker.py` left in the region by an earlier run. The config is
+`login_url`, `user`, `password`, `region = "Target"`, `position = [128.0,
+128.0, 25.0]`, `socket = true` and `startup_file` naming this script:
+
+```
+sub greet avis:set<Avatar>
+  for av in $params.avis
+    im $locals.av "Greetings to our faithful subscriber"
+  end for
+end sub
+handler hello event im:avatar
+handler hello action
+  local n type int
+  local n set 0
+  for av in $nearby.avatars
+    say $"Hello, ${locals.av.display_name}!"
+    local n add 1
+  end for
+  if $ev.text == stop
+    return
+  end if
+  im $ev.sender $"I greeted ${locals.n}."
+end action
+handler hello enable
+perms autoaccept anim all
+sleep 0
+local subscribe_list type set<Avatar>
+local subscribe_list add "Rig Owner" "Rig Alt"
+sleep 15s
+call greet $locals.subscribe_list
+```
+
+| # | Inject | Expected | Result (2026-12-13, OpenSim feccd9c) |
+|---|---|---|---|
+| 1105 | `cargo test --workspace`, `cargo clippy --workspace --all-targets`, `cargo fmt --check`, `openspec validate add-locals-for-and-return --strict` | All pass, more tests than the 4104 of before | Pass: 4181 tests (1 ignored); no warning of `clippy`; the change is valid |
+| 1106 | The bot started with the script above | The sub one command with its `for` block; `hello` enabled before the login; the script's locals made after it, and the call handing the sub the set | Pass: `startup: line 1: sub greet avis:set<Avatar>\nfor av in $params.avis\n…\nend for\nend sub`, `sub greet: defined, 1 command`; `handler hello: enabled` and `anim: everyone is auto-accepted` before `logging in`; `local subscribe_list: made, of the type set<Avatar>` and `added 2 values; it holds 2 values` after `the avatar is in place`; `startup: line 25 answered: sent to Rig Owner <7e570000-…aa>; sent to Rig Alt <7e570000-…a1>`, and an `im_out` line `Greetings to our faithful subscriber` for each |
+| 1107 | `listen.py 12 im=4 text=hi` | The `for` block over `$nearby.avatars` greets each avatar by display name, and the count comes back | Pass: `chat 1 Sit Bot: Hello, Rig Owner!` and `autoresponse Sit Bot …: I greeted 1.` at the helper (the bot's own avatar is not in `$nearby.avatars`) |
+| 1108 | `listen.py 12 im=4 text=stop` | The greeting, then `return`, and no instant message | Pass: `chat 1 Sit Bot: Hello, Rig Owner!` and nothing more at the helper; no `im_auto` line in the log |
+| 1109 | With `listen.py` logged in, `ctl say /78 ask 20` (animations and controls) | Animations alone granted; the log names both | Pass: `chat 1 Asker box: granted: 16`; `handler accept-script: acting on request:script` and `handler accept-script: permission request (anim, controls) from Asker box <0100a463-…> of Rig Owner <7e570000-…aa>: accepted, granted trigger animations; not granted: take controls` |
+| 1110 | `ctl perms waiting`; `ctl accept controls` | The request no longer waits, and the rest cannot be granted | Pass: nothing listed, status 0; `rslbot: no request of kind \`controls\` waits`, status 1 |
+| 1111 | `ctl say /78 ask 4`; `ctl perms waiting`; `ctl decline controls` | A request no rule covers waits whole, as before | Pass: `permission request (controls) from Asker box …: waits; \`rslbot ctl accept controls\` accepts it`, listed as number 2; declined, and the box said `granted: 0` |
+| 1112 | `ctl perms status`; `ctl handler accept-script show` | `anim: all`; `filter: none` and the action of the short form, `anim`'s block with the bare condition | Pass: `anim: all` and `none` for the other kinds; the action as README shows it, with `if $ev.permissions contains anim` alone and `accept $ev $locals.grant` last |
+| 1113 | `rslbot ctl` from a pipe: `for av in $friends`, `  say $"friend ${locals.av.name}"`, `end for`, `return` | The block carried out for the one friend; `return` at top level refused, stopping the script | Pass: `control: said on channel 0: friend Rig Owner`; `rslbot: line 4: \`return\` ends a body or a block: it stands in the action of a handler, in a sub, or in an \`if\` or \`for\` block`, status 1 |
+
+Not covered on this rig: the interactive prompt and the web console with
+`for` blocks, driven by the ctl tests (`a_for_block_at_the_prompt`,
+`a_local_and_a_return_stand_inside_a_block`) and the `russel-web` bot test
+`a_for_block_on_the_console`; XMPP, by `a_for_block_over_xmpp` of
+`russel-xmpp` against a stand-in server. What RLV grants with a request
+(`acceptpermission`) is driven by the bot tests of `bot_tests/autoaccept.rs`
+only, as the rig's avatar wears no RLV relay; the operator's lines kept
+in the action of `accept-script` by `the_operator_s_lines_in_accept_script`
+of `scripted/tests/autoaccept.rs`. Nothing of this has been
+tried on Second Life. The bot and the simulator were stopped at the end of
+the run.

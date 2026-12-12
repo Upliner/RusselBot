@@ -741,6 +741,7 @@ mod tests {
             kind: "tp".into(),
             who: None,
             pay: None,
+            only: None,
         }));
         assert!(!may_be_own(&Command::Decline {
             kind: "tp".into(),

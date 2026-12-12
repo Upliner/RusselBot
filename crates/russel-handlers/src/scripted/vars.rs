@@ -24,6 +24,8 @@ pub(super) enum Home {
     Globals,
     /// The parameters of the handler a handler depends on.
     Parent,
+    /// The locals of the body being carried out: `$locals.NAME`.
+    Locals,
 }
 
 impl Home {
@@ -33,6 +35,7 @@ impl Home {
             Home::Params => "$params",
             Home::Globals => "$globals",
             Home::Parent => "$parent.params",
+            Home::Locals => "$locals",
         }
     }
 }
@@ -45,6 +48,8 @@ pub(super) enum Place<'a> {
     Params(&'a str),
     /// The parameters of the sub of this name.
     Sub(&'a str),
+    /// The locals in scope on a line of a body.
+    Local,
 }
 
 impl Place<'_> {
@@ -55,6 +60,7 @@ impl Place<'_> {
             Place::Globals => "global".to_string(),
             Place::Params(handler) => format!("handler {handler} param"),
             Place::Sub(sub) => format!("sub {sub}"),
+            Place::Local => "local".to_string(),
         }
     }
 
@@ -68,6 +74,9 @@ impl Place<'_> {
                 "the sub `{sub}` has no parameter `{name}`: its parameters are those of its opening line, `sub {sub} \
                  NAME:TYPE...`"
             ),
+            Place::Local => {
+                format!("no local `{name}` is in scope on this line; `local {name} type TYPE` declares one before it")
+            }
         }
     }
 
@@ -77,6 +86,7 @@ impl Place<'_> {
             Place::Globals => format!("the global `{name}`"),
             Place::Params(handler) => format!("the parameter `{name}` of `{handler}`"),
             Place::Sub(sub) => format!("the parameter `{name}` of the sub `{sub}`"),
+            Place::Local => format!("the local `{name}`"),
         }
     }
 }
@@ -385,6 +395,39 @@ impl Vars {
     pub(super) fn put(&mut self, name: &str, value: Value) {
         if let Some(var) = self.get_mut(name) {
             var.written.clear();
+            var.value = Some(value);
+        }
+    }
+
+    /// Gives the list or the set `name` these elements, each with how an
+    /// avatar given by name was written.
+    pub(super) fn put_elements(&mut self, name: &str, elements: Vec<(Value, String)>) {
+        if let Some(var) = self.get_mut(name) {
+            var.written.clear();
+            for (value, written) in &elements {
+                var.note(value, written);
+            }
+            var.value = Some(Value::List(elements.into_iter().map(|(value, _)| value).collect()));
+        }
+    }
+
+    /// Declares the variable `name` of the type `ty`, with no value or,
+    /// as a list or a set, holding nothing: a local. One of that name
+    /// already here is made anew.
+    pub(super) fn declare(&mut self, name: &str, ty: Type) {
+        match self.get_mut(name) {
+            Some(var) => *var = Var::new(name, ty),
+            None => self.vars.push(Var::new(name, ty)),
+        }
+    }
+
+    /// Declares the variable `name` holding `value`, of the type `ty`: the
+    /// variable of a loop, an element at a time.
+    /// `written` is how an avatar given by name was written.
+    pub(super) fn declare_as(&mut self, name: &str, ty: Type, value: Value, written: &str) {
+        self.declare(name, ty);
+        if let Some(var) = self.get_mut(name) {
+            var.note(&value, written);
             var.value = Some(value);
         }
     }

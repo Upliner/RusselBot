@@ -210,7 +210,10 @@ fn the_pages_commands_are_answered_as_the_control_sockets() {
     assert!(rig.unread("/api/console", "dance!").contains("dance!"));
     // A word that could name a sub is the bot's to settle.
     let unknown = rig.console("dance");
-    assert!(unknown.starts_with("error\t") && unknown.contains("`call NAME ARG...`"), "{unknown}");
+    assert!(
+        unknown.starts_with("error\t") && unknown.contains("`call NAME ARG...`"),
+        "{unknown}"
+    );
     assert_eq!(unknown, by_socket(&mut rig.bot, "dance"));
 }
 
@@ -1079,7 +1082,10 @@ fn a_body_is_written_on_the_console_one_line_at_a_time() {
     // the bot. Scenario "A nested block on the page".
     let line = |rig: &Rig, fields: &[&str]| rig.unread("/api/console/body", &body_fields(fields));
     let opened = "handler test action";
-    assert_eq!(line(&rig, &[opened, "say hello"]), "more\t1\t1\tbody\thandler test action\tsay hello\n");
+    assert_eq!(
+        line(&rig, &[opened, "say hello"]),
+        "more\t1\t1\tbody\thandler test action\tsay hello\n"
+    );
     assert_eq!(
         line(&rig, &[opened, "say hello", "handler timer1 action"]),
         "more\t2\t1\tbody\thandler test action\tsay hello\thandler timer1 action\n"
@@ -1125,7 +1131,10 @@ fn a_sub_and_an_if_block_on_the_console() {
     // A sub written line by line, and called without `call`: scenario
     // "Without call" of `subroutines`.
     let mut rig = Rig::new(true);
-    assert_eq!(rig.unread("/api/console", "sub greet who:Avatar"), "more\t1\t1\tbody\tsub greet who:Avatar\n");
+    assert_eq!(
+        rig.unread("/api/console", "sub greet who:Avatar"),
+        "more\t1\t1\tbody\tsub greet who:Avatar\n"
+    );
     let opened = "sub greet who:Avatar";
     assert_eq!(
         rig.unread("/api/console/body", &body_fields(&[opened, "im $params.who hello"])),
@@ -1133,13 +1142,20 @@ fn a_sub_and_an_if_block_on_the_console() {
     );
     let wrong = rig.unread("/api/console/body", &body_fields(&[opened, "im $ev.sender hello"]));
     assert!(wrong.starts_with("refused\t") && wrong.contains("`$ev`"), "{wrong}");
-    let set = rig.send("/api/console/body", &body_fields(&[opened, "im $params.who hello", "end sub"]), false);
+    let set = rig.send(
+        "/api/console/body",
+        &body_fields(&[opened, "im $params.who hello", "end sub"]),
+        false,
+    );
     assert_eq!(set, "ran\t0\t0\twith\tok\tsub greet: defined, 1 command\n");
     let called = rig.console(&format!("greet {}", jane()));
     assert!(called.starts_with("ok\t"), "{called}");
     assert_eq!(rig.calls(), [Call::Im(jane(), "hello".to_string())]);
     // The whole body at once.
-    assert_eq!(rig.unread("/api/console", "sub wave who:Avatar -"), "body\twave\twhole\tsub\twave\twho:Avatar\n");
+    assert_eq!(
+        rig.unread("/api/console", "sub wave who:Avatar -"),
+        "body\twave\twhole\tsub\twave\twho:Avatar\n"
+    );
     // Scenario "Given up on the page" of `if-blocks`: the block is the
     // page's until it closes, and the page gives it up by itself.
     rig.console("global mode type string");
@@ -1153,6 +1169,34 @@ fn a_sub_and_an_if_block_on_the_console() {
     let ran = rig.send("/api/console/body", &body_fields(&[opened, "say ready", "end if"]), false);
     assert_eq!(ran, "ran\t0\t0\twith\tok\t\n");
     assert_eq!(rig.calls(), [Call::Say(0, 1, "ready".into())]);
+}
+
+#[test]
+fn a_for_block_on_the_console() {
+    // A top-level `for` block, written and given up on the page as an
+    // `if` block is, and its line in the help.
+    let mut rig = Rig::new(true);
+    rig.console("global crowd type list<string>");
+    rig.console("global crowd add one two");
+    let opened = "for word in $globals.crowd";
+    assert_eq!(rig.unread("/api/console", opened), "more\t1\t1\tbody\tfor word in $globals.crowd\n");
+    let wrong = rig.unread("/api/console/body", &body_fields(&[opened, "else"]));
+    assert!(wrong.starts_with("refused\t") && wrong.contains("`else`"), "{wrong}");
+    let local = rig.unread("/api/console/body", &body_fields(&[opened, "local n type int"]));
+    assert_eq!(local, "more\t1\t1\tbody\tfor word in $globals.crowd\tlocal n type int\n");
+    // Given up: the page sends nothing more, and the next line is a
+    // command of its own.
+    assert_eq!(rig.console("say next"), "ok\n");
+    rig.calls();
+    let ran = rig.send("/api/console/body", &body_fields(&[opened, "say $locals.word", "end for"]), false);
+    assert_eq!(ran, "ran\t0\t0\twith\tok\t\n");
+    assert_eq!(rig.calls(), [Call::Say(0, 1, "one".into()), Call::Say(0, 1, "two".into())]);
+    // A `for` line without `in`, and a `local` with no block open.
+    let wrong = rig.unread("/api/console", "for word $globals.crowd");
+    assert!(wrong.starts_with("error\t") && wrong.contains("`for NAME in VALUE`"), "{wrong}");
+    let local = rig.unread("/api/console", "local n type int");
+    assert!(local.starts_with("error\t"), "{local}");
+    assert!(rig.unread("/api/console", "help").contains("for TEXT"));
 }
 
 #[test]
@@ -1171,7 +1215,10 @@ fn a_with_block_on_the_console() {
         line(&mut rig, &["with handler greet", ". enable"]),
         "ran\t1\t1\twith\tok\thandler greet: enabled\twith handler greet\n"
     );
-    assert_eq!(rig.unread("/api/console/body", &body_fields(&["with handler greet", "end with"])), "more\t0\t0\twith\n");
+    assert_eq!(
+        rig.unread("/api/console/body", &body_fields(&["with handler greet", "end with"])),
+        "more\t0\t0\twith\n"
+    );
     // A dotted line that opens a body under the with block, and the
     // line that closes it: the with block stays open.
     rig.console("handler greet disable");
@@ -1194,7 +1241,11 @@ fn a_comment_on_the_console() {
     rig.console("handler greet event im");
     let shown = rig.console("handler greet filter add $ev.text == hi # greetings");
     assert!(shown.starts_with("ok\t"), "{shown}");
-    assert!(rig.console("handler greet show").contains("$ev.text == hi\\n"), "{}", rig.console("handler greet show"));
+    assert!(
+        rig.console("handler greet show").contains("$ev.text == hi\\n"),
+        "{}",
+        rig.console("handler greet show")
+    );
 }
 
 #[test]
