@@ -1295,11 +1295,14 @@ asks again:
 $ rslbot ctl
 rslbot> say hello # to everyone
 rslbot> sya hi
-rslbot: unknown command `sya`
+rslbot: unknown command `sya`: no command and no sub has that name; `call NAME ARG...` calls a sub, and `sub list` lists the subs
 rslbot> sya hi
 ```
 
-The wrong line stays at the prompt, here to be corrected to `say hi`.
+The wrong line stays at the prompt, here to be corrected to `say hi`. A
+first word that is no command is the name of a [sub](#subs) where the bot
+has one: `rslbot ctl` asks the bot once in a run, and sends `wave "Jane
+Doe"` as `call wave "Jane Doe"`. A sub sent in the run makes it ask again.
 
 A line is read as a line of the [startup script](#startup-script) is,
 comments and [`with` blocks](#with-blocks) among them, and it is checked
@@ -1321,6 +1324,37 @@ back the lines entered before in the same run.
   says; the line that closes the body sends it. `cancel`, Ctrl-C and
   Ctrl-D in a body give it up, close every block and print `rslbot:
   nothing was set`; Ctrl-D in a `with` block closes the blocks.
+* `sub NAME PARAM...` and `if CONDITION` open their blocks with no
+  question to the bot, and are taken as a body is: each line is checked,
+  an `elif` or an `else` where no `if` block is open among them, and the
+  line that closes the outer block sends it, a sub as its definition and
+  an `if` block as one command. `cancel` gives them up as it gives up a
+  body.
+
+```
+rslbot> sub wave who:Avatar
+> im $params.who hello
+> end sub
+sub wave: defined, 1 command
+rslbot> if $globals.mode == quiet
+> say ready
+> end if
+no branch was taken
+rslbot> wave "Jane Doe"
+sent to Jane Doe <1a1a1a1a-1a1a-1a1a-1a1a-1a1a1a1a1a1a>
+```
+
+A call and an `if` block are answered when they have ended (see [Calls
+and if blocks of your own](#calls-and-if-blocks-of-your-own)), and
+`rslbot ctl` waits for them as long as that takes, where it gives up on
+any other command after 90 seconds: `rslbot ctl call slow` for a sub that
+sleeps two minutes exits with status 0 when it has ended.
+
+`rslbot ctl sub NAME PARAM...`, with no body, asks for the body in a
+terminal with `write the sub body`, and reads it line by line from a pipe,
+as `rslbot ctl handler NAME action` does (see [Writing a
+body](#writing-a-body)); `rslbot ctl sub NAME PARAM... - < FILE` sends the
+whole file as the body.
 
 ```
 rslbot> with handler greet
@@ -5424,6 +5458,28 @@ start.
   [startup script](#startup-script) makes, where `global` and `handler`
   commands are setting commands and run before the first login.
 
+**A field after an avatar, an object or a group.** A variable of the type
+`Avatar`, `Object` or `Group` takes the fields of its type, read off what
+`into<Avatar>()`, `into<Object>()` or `into<Group>()` gives for what it
+holds (see [Casts](#casts)): the one kept by name is looked up by that
+name, and the one kept by UUID by its UUID, a lazy value with its methods.
+`$params.boss.uuid` of a `boss` kept by UUID is read with no lookup.
+
+```
+handler relay param boss type Avatar
+handler relay param boss set "Jane Doe"
+handler relay action im $ev.sender $params.boss.uuid.into<string>()
+handler relay filter add $globals.boss.display_name.quick() is not null
+```
+
+This holds for `$params.NAME`, `$globals.NAME` and
+`$parent.params.NAME`. A field after a variable of any other type is
+refused, saying what may follow it: `` `$params.spot.x`: nothing follows
+a parameter or a global but `lower()`, `count()`, `into<T>()`, and a
+field after an `Avatar`, an `Object` or a `Group` ``. That is said as the
+test or the command is added where the variable is there, and by
+`enable` otherwise.
+
 **A number is counted with `add` and `remove`.** On a variable of the
 type `int`, `float` or `amount`, `add` adds one value of that type to
 what it holds and `remove` takes one away, and the answer gives the new
@@ -5750,6 +5806,8 @@ An action may use:
 | `tplm`, `requesttp`, `sendtp`, `addfriend`, `group invite`, `touch` | Teleports by a landmark, asks for or offers a teleport, offers friendship, invites into a group, or clicks an object, as the command of that name does. See [More commands in an action](#more-commands-in-an-action) |
 | `attach`, `wear`, `detach`, `anim play`, `anim stop`, `sound` | Changes what the avatar wears, plays or stops an animation, or plays a sound, as the command of that name does. See [More commands in an action](#more-commands-in-an-action) |
 | `sleep DURATION` | Lets the time pass before the next command: written out, `3s` or `1h30m`, or a value of the type `duration`, such as `$params.delay`. See [Sleep and spawn in an action](#sleep-and-spawn-in-an-action) |
+| `if CONDITION`, `elif CONDITION`, `else`, `end if` | Carries out the commands of the first branch whose condition holds, a [filter expression](#expressions). See [If blocks](#if-blocks) |
+| `call SUB ARG...`, `SUB ARG...` | Carries out the commands of a sub with these arguments. See [Subs](#subs) |
 
 Every other command is refused when the action is set, `prices`,
 `payees` and `dialog list` among them, and so are `persist`, `type`,
@@ -5757,7 +5815,8 @@ Every other command is refused when the action is set, `prices`,
 `handler` that only answer (`handler list`, `show` and `param` alone),
 the forms of `group` that join, leave or activate, and the commands that
 only answer with text, such as `inventory`, `scan` and `status`: an
-action cannot read an answer. A handler for a `sent` event may use none of `im`,
+action cannot read an answer. The rules below hold for the commands of
+every branch of an [`if` block](#if-blocks) as well. A handler for a `sent` event may use none of `im`,
 `say`, `shout`, `whisper` and `group chat`: what it sent would fire it,
 or another handler for a `sent` event, again. For the same reason only a
 handler for `money:received` may use `pay` among the handlers for
@@ -5814,6 +5873,216 @@ name only when that handler is of its own family, and a block is checked
 as an action, against its own event, when its handler is enabled; any
 other is found, or refused, when the command is carried out. A handler
 that deletes itself ends its firing there.
+
+#### If blocks
+
+In an action, a line `if CONDITION` opens an `if` block, and `end if`
+closes it. The condition is written as a [filter
+expression](#expressions): tests joined with `and`, `or` and `not`, and
+brackets. A line `elif CONDITION` starts another branch, and `else`
+the last one:
+
+```
+handler greet event im
+handler greet action
+  if $ev.text == one
+    say 1
+  elif $ev.text == two
+    say 2
+  else
+    say many
+  end if
+end action
+handler greet enable
+```
+
+An instant message `two` makes the avatar say `2` and nothing else, and
+`three` makes it say `many`. The conditions are read in order when the
+block is reached, with the values a command at that place would read, so
+what the commands before it wrote counts; a condition after the one that
+holds is not read, and nothing is looked up for it. A condition that does
+not hold passes on to the next branch, and so does one that is [not
+decided](#expressions):
+
+```
+handler scripts event request:script
+handler scripts param banned type set<Avatar>
+handler scripts param banned add "John Roe"
+handler scripts action
+  if $ev.sender.person in $params.banned
+    decline $ev
+  else
+    accept $ev
+  end if
+end action
+handler scripts enable
+```
+
+A script in an object that a group owns has no avatar behind it, and is
+accepted. With no branch that holds and no `else`, the block carries out
+nothing, and the commands after it follow. A branch may be empty, and
+the block writes no line of its own to the operator log.
+
+A condition waits for its lookups as a filter does: `if
+$ev.sender.display_name == JD` waits for the sender's name. A lookup that
+fails is logged and read as absent; where `must()` cannot give its
+value, the action fails there, and no branch is carried out. The
+commands of a branch are those of any action, `if` blocks included, and
+`try` and `spawn` count as they do outside: a branch command that is
+refused ends the action. `try` and `spawn` do not stand in front of
+`if`, `elif` is written as one word, and `else` stands alone.
+
+`enable` checks each condition as a test of the filter, against the
+handler's event, and the commands of every branch as the other commands
+of the action: a handler for `sent:im` with `im $ev.to again` in its
+`else` branch is refused, though a firing might never get there. A
+global a condition names is read by the handler, as one its filter names.
+
+`handler greet show` gives the block back indented, with `not`, `and`
+and `or` however they were written, so `! $ev.text == one || $ev.text ==
+two` is shown as `not $ev.text == one or $ev.text == two`:
+
+```
+action:
+  if $ev.text == one
+    say 1
+  elif $ev.text == two
+    say 2
+  else
+    say many
+  end if
+```
+
+The answer to the command that sets the action gives the block on one
+line, its lines joined with `; `: `if $ev.text == hello; say hi; else;
+say what; end if`.
+
+#### Subs
+
+A sub is a body of commands with a name and typed parameters, which
+actions, other subs and you call. A line `sub NAME PARAM...` opens its
+block, outside every other block, and `end sub` (or `end`) closes it:
+
+```
+sub hello who:Avatar
+  im $params.who hello
+end sub
+handler greet event im:avatar
+handler greet action call hello $ev.sender
+handler greet enable
+```
+
+A parameter is written `NAME:TYPE`, with a type a variable may have but
+a list or a set, and a call gives one argument for each, in their order.
+In the body, `$params.NAME` is the argument, with its type, wherever a
+variable of that type may stand; `$globals`, `$me`, the lists the bot
+keeps and the lookups of the grid read as they do in an action. A sub has
+no event and belongs to no handler: `$ev`, `$parent.params`, and `this`
+and `parent` in the sub's own commands are refused. A handler body
+inside it reads `this` as its own handler, as everywhere.
+
+Its commands are those of an action, `if` blocks and calls included. The
+example of the request reads a field of an avatar parameter, as
+a field after an avatar kept in a variable (see
+[Variables](#variables)) does, and its `end sub` closes the `if` block too:
+
+```
+sub invite_if_name_matches av:Avatar name:string
+    if $params.av.name == $params.name
+        group invite MyGroup $params.av
+end sub
+```
+
+`call NAME ARG...` carries the sub out; where the first word is no
+command and the bot has a sub of that name as the line is read, `call`
+may be left out, and `handler NAME show` gives it with `call` all the
+same. A written argument is read as a value of its type is written for a
+variable, a `Vector` as one argument of three numbers: `call goto "128
+128 25" Club`; in an action an argument may be a `$` value of the type.
+The commands of the sub are carried out in order as those of an action,
+as the calling handler's. One that is refused without `try` ends the sub,
+and the call is refused with its error; the log names the handler, the
+sub and the line: `handler greet: hello: line 1: im ... refused: ...`.
+`try call` lets that go, and `spawn call` does not wait for the sub,
+which goes on to its end by itself while the action goes on. A call
+carries out the sub as it was when the call started, and `handler NAME
+disable` ends a firing that sleeps in a call.
+
+What is checked when:
+
+* **Defining a sub** checks its parameters and every command against
+  their types and the globals as they are then: `sleep $params.n` with
+  `n:int` is refused, and so is `say $globals.motd` while there is no
+  global `motd`. Commands on handlers are looked at when they are carried
+  out. The subs a sub calls must exist, and no sub calls itself, directly
+  or through others.
+* **`enable`** checks each call: the sub exists, the arguments fit, and
+  every command reached, through the subs those call too, is one the
+  handler's event allows. A handler for `sent:im` that calls a sub that
+  sends an `im` is refused, naming the sub. The globals a called sub reads
+  are read by the handler, so `global motd delete` is refused while it is
+  enabled.
+* **Replacing a sub** checks the subs and the enabled handlers that call
+  it, and **`sub NAME delete`** is refused while an enabled handler or
+  another sub calls it.
+
+`sub list` gives each sub's opening line, in the order they were made,
+and `sub NAME show` the sub as `handler NAME show` gives an action. A sub
+of a name already there is replaced, in its place. Subs are not saved: a
+restarted bot has those its startup script defines. A sub may not be named
+as a command of the bot, nor `list`, `call`, `if`, `elif`, `else`,
+`end`, `with`, `try`, `spawn`, `this` or `parent`.
+
+#### Calls and if blocks of your own
+
+You call a sub, and write an `if` block, outside every body too: in the
+[startup script](#startup-script), at the [prompt of `rslbot
+ctl`](#the-prompt-and-scripts-from-standard-input), on the console of the
+[web interface](#web-interface) and to the control contact of the [XMPP
+gateway](#xmpp-gateway). Their commands are carried out as yours, through
+the interface you used: RLV holds them back as it holds your own
+commands, with the same hint, a teleport among them makes the placement
+mode `manual`, and the operator log has a line for each. Where `rlv mode
+override` is on, a call or a block is the one command it lets through,
+and every command in it is free. In the startup script:
+
+```
+global mode type string
+global mode set quiet
+sub twice
+  say one
+  say two
+end sub
+if $globals.mode == quiet
+  say ready
+else
+  shout ready
+end if
+call twice
+```
+
+The avatar says `ready`, then `one` and `two`. An `if` block outside a
+body is one command, read up to its `end if` and checked as a whole when
+it is sent; a call, or a condition, there reads what needs no event and
+no handler: `$globals`, `$me`, the lists the bot keeps and lookups of the
+grid. `$ev`, `$params` and `$parent.params` are refused, so `if $me.state.sitting
+!= none`, `stand` and `end if` stands the avatar up where it sits, and
+`call hello $globals.boss` greets the avatar the global holds.
+
+A call is answered when the sub has ended, with the answers of its
+commands one per line, or with the error of the command that ended it,
+naming the sub and the line: `goto: line 1: tp 128 128 25 Club refused:
+refused by RLV: tploc, ...`. An `if` block is answered when its branch
+has ended, in the same way, with `line 3 of the block: ...` for a
+refusal, or with `no branch was taken`. Until then the call waits, and
+holds what it came through: `rslbot ctl` waits for it as long as it
+takes, the console of the page takes no other line, and it is one of the
+16 commands the XMPP gateway carries out at once. `spawn call NAME`
+answers `spawned` at once, and the sub goes on to its end by itself.
+
+On the control socket, an `if` block is the command `if` with one
+argument: the lines of the block, the condition of its first branch
+first, joined with line feeds, and without `end if`.
 
 #### With blocks
 

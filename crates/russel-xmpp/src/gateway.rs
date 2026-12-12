@@ -14,7 +14,7 @@ use super::queue::{Outgoing, WaitQueue};
 use super::stanza::{self, Condition, Shown, Stanza, NS_DISCO_INFO, NS_PING};
 use super::stream::Element;
 use super::XmppConfig;
-use russel_core::body::{Read as Did, Reader, StepCheck};
+use russel_core::body::{is_param, Read as Did, Reader, StepCheck};
 use russel_core::config::Secret;
 use russel_core::control::{request_line, GroupRequest, HandlerForm, HandlerRequest, ImType, Request, Response, XmppRequest};
 use russel_core::dialogs::{Closing, Dialog};
@@ -101,11 +101,12 @@ enum After {
 
 /// The blocks an owner has open over XMPP.
 enum Writing {
-    /// `with` blocks and bodies, a line at a time, each checked as it
-    /// comes.
+    /// `with` blocks, bodies, subs and `if` blocks, a line at a time, each
+    /// checked as it comes.
     Lines(Reader),
-    /// The body of a handler, in the next message, whole.
-    Whole(String),
+    /// The body of a handler or of a sub, in the next message, whole: the
+    /// words that open its block.
+    Whole(Vec<String>),
 }
 
 /// An owner's body, with the number of the message that last came for it.
@@ -132,6 +133,9 @@ pub struct Waiting {
     answer: Receiver<Response>,
     pending: Pending,
     after: After,
+    /// A call or an `if` block, answered when it has ended, however long
+    /// that takes.
+    later: bool,
 }
 
 /// The stanza error condition for the error text of `im`, `say` or
@@ -539,7 +543,8 @@ impl Gateway {
                     None
                 }
             }
-            XmppEvent::Answer(Answer { pending, response, after }) => {
+            XmppEvent::Answer(answer) => {
+                let Answer { pending, response, after } = *answer;
                 self.answer_after(&pending, response, after);
                 None
             }
@@ -547,11 +552,9 @@ impl Gateway {
                 if self.bodies.get(&owner).is_some_and(|body| body.serial == serial) {
                     let body = self.bodies.remove(&owner).expect("the body is there");
                     // With blocks alone close with no word.
-                    if let Some(handler) = body.handler() {
+                    if let Some(what) = body.what() {
                         let minutes = self.idle_limit.as_secs() / 60;
-                        let text = format!(
-                            "the body of `{handler}` was given up after {minutes} minutes with no message; nothing was set"
-                        );
+                        let text = format!("{what} was given up after {minutes} minutes with no message; nothing was set");
                         self.answer(&body.pending, Response::Ok(Some(text)));
                     }
                 }
@@ -726,10 +729,16 @@ impl Gateway {
             return self.refuse(&pending, reason);
         }
         let (reply, answer) = mpsc::channel();
+        let later = request.answered_later();
         Some(Command {
             request,
             reply,
-            waiting: Waiting { answer, pending, after },
+            waiting: Waiting {
+                answer,
+                pending,
+                after,
+                later,
+            },
             own,
         })
     }
@@ -743,19 +752,24 @@ impl Gateway {
         let owner = bare(&pending.owner);
         let writing = self.bodies.remove(&owner).map(|body| body.writing);
         let reader = match writing {
-            Some(Writing::Whole(handler)) => {
+            Some(Writing::Whole(opening)) => {
                 if text.trim() == "cancel" {
-                    self.answer(pending, Response::Ok(Some(given_up(&handler))));
+                    self.answer(pending, Response::Ok(Some(given_up(&whole_named(&opening)))));
                     return None;
                 }
-                return Some((set_body(&handler, text.to_string()), After::Nothing, false));
+                let mut words = opening;
+                words.push(text.to_string());
+                return match Request::decode(request_line(&words).as_bytes()) {
+                    Ok(request) => Some((request, After::Nothing, false)),
+                    Err(reason) => self.refused(pending, reason),
+                };
             }
             Some(Writing::Lines(reader)) => reader,
             None => return self.command_message(text, pending),
         };
         if text.trim() == "cancel" {
-            let text = match reader.outer_body() {
-                Some(handler) => given_up(handler),
+            let text = match lines_named(&reader) {
+                Some(what) => given_up(&what),
                 None => "the with blocks were closed".to_string(),
             };
             self.answer(pending, Response::Ok(Some(text)));
@@ -795,6 +809,14 @@ impl Gateway {
                 };
                 return Some((show(name), after, true));
             }
+            // A sub's body is asked for at once.
+            ["sub", name, ref params @ .., "-"] if name != "list" && params.iter().all(|param| is_param(param)) => {
+                let opening = args[..args.len() - 1].to_vec();
+                let text = format!("send {} as the next message; `cancel` gives it up", whole_named(&opening));
+                self.keep_body(bare(&pending.owner), Writing::Whole(opening), pending.clone());
+                self.answer(pending, Response::Ok(Some(text)));
+                return None;
+            }
             _ => {}
         }
         self.lines(Reader::new(), &[text], pending)
@@ -817,6 +839,12 @@ impl Gateway {
                         words,
                         around: Some(around),
                     } => (self.check)(around, words)?,
+                    // The line of a branch, or one that opens an `if`
+                    // block: its condition.
+                    Did::Branch { words, around } => (self.check)(around.as_deref().unwrap_or_default(), words)?,
+                    Did::Block { words, around } if words[0] == "if" => {
+                        (self.check)(around.as_deref().unwrap_or_default(), words)?
+                    }
                     _ => {}
                 }
                 Ok(read)
@@ -923,7 +951,7 @@ impl Gateway {
                         (Writing::Lines(opened), text)
                     }
                     _ => (
-                        Writing::Whole(handler.clone()),
+                        Writing::Whole(vec!["handler".to_string(), handler.clone(), "action".to_string()]),
                         format!("send the body of `{handler}` as the next message; `cancel` gives it up"),
                     ),
                 };
@@ -972,7 +1000,12 @@ impl Gateway {
     /// The request of `command` has been handed to the bot: its answer goes
     /// to the owner now if there is one, or else once it comes.
     pub fn waited(&mut self, waiting: Waiting) {
-        let Waiting { answer, pending, after } = waiting;
+        let Waiting {
+            answer,
+            pending,
+            after,
+            later,
+        } = waiting;
         match answer.try_recv() {
             Ok(response) => self.answer_after(&pending, response, after),
             Err(mpsc::TryRecvError::Disconnected) => self.answer(&pending, Response::Error("the bot did not answer".to_string())),
@@ -980,11 +1013,13 @@ impl Gateway {
                 let (events, waiting) = (self.events.clone(), self.waiting.clone());
                 waiting.fetch_add(1, Ordering::SeqCst);
                 thread::spawn(move || {
-                    let response = answer
-                        .recv_timeout(ANSWER_LIMIT)
-                        .unwrap_or_else(|_| Response::Error("the bot did not answer".to_string()));
+                    let answered = match later {
+                        true => answer.recv().ok(),
+                        false => answer.recv_timeout(ANSWER_LIMIT).ok(),
+                    };
+                    let response = answered.unwrap_or_else(|| Response::Error("the bot did not answer".to_string()));
                     waiting.fetch_sub(1, Ordering::SeqCst);
-                    events.send(XmppEvent::Answer(Answer { pending, response, after }));
+                    events.send(XmppEvent::Answer(Box::new(Answer { pending, response, after })));
                 });
             }
         }
@@ -1051,18 +1086,36 @@ impl Gateway {
 }
 
 impl Body {
-    /// The handler of the body being written, if one is.
-    fn handler(&self) -> Option<&str> {
+    /// What is being written that is sent when it closes, as the words
+    /// that it was given up name it: none for `with` blocks alone.
+    fn what(&self) -> Option<String> {
         match &self.writing {
-            Writing::Lines(reader) => reader.outer_body(),
-            Writing::Whole(handler) => Some(handler),
+            Writing::Lines(reader) => lines_named(reader),
+            Writing::Whole(opening) => Some(whole_named(opening)),
         }
     }
 }
 
+/// The block open in `reader` that is sent when it closes, named: the
+/// body of a handler, or the line that opened a sub or an `if` block.
+fn lines_named(reader: &Reader) -> Option<String> {
+    match reader.outer_body() {
+        Some(handler) => Some(format!("the body of `{handler}`")),
+        None => reader.outer_block().map(|opening| format!("`{opening}`")),
+    }
+}
+
+/// The body asked for whole after the words `opening`, named.
+fn whole_named(opening: &[String]) -> String {
+    match opening[0].as_str() {
+        "handler" => format!("the body of `{}`", opening[1]),
+        _ => format!("the body of the sub `{}`", opening[1]),
+    }
+}
+
 /// The words that a body was given up.
-fn given_up(handler: &str) -> String {
-    format!("the body of `{handler}` was given up; nothing was set")
+fn given_up(what: &str) -> String {
+    format!("{what} was given up; nothing was set")
 }
 
 /// An error followed by the prompt for the next line, when blocks are
@@ -1082,13 +1135,7 @@ fn show(name: &str) -> Request {
     })
 }
 
-/// `handler NAME action BODY`.
-fn set_body(handler: &str, body: String) -> Request {
-    Request::Handler(HandlerRequest::On {
-        name: handler.to_string(),
-        form: HandlerForm::Action(vec![body]),
-    })
-}
+
 
 /// The bare address of a full one, in lower case.
 fn bare(address: &str) -> String {

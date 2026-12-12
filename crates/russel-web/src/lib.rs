@@ -530,14 +530,42 @@ fn console(words: &[String], shared: &Shared) -> Result<Request, Response> {
     })
 }
 
-/// The console line `handler NAME action -`, which turns the box into a
-/// field for the whole body: the handler.
-fn whole_form(line: &str) -> Option<String> {
-    let args = control::split(line).ok()?;
-    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["handler", name, "action", "-"] => Some(name.to_string()),
-        _ => None,
+/// The console line `handler NAME action -` or `sub NAME PARAM... -`,
+/// which turns the box into a field for the whole body: the words that
+/// open the block.
+fn whole_form(line: &str) -> Option<Vec<String>> {
+    let mut args = control::split(line).ok()?;
+    if args.last().map(String::as_str) != Some("-") {
+        return None;
     }
+    args.pop();
+    let texts: Vec<&str> = args.iter().map(String::as_str).collect();
+    let fits = match texts[..] {
+        ["handler", _, "action"] => true,
+        ["sub", "list"] => false,
+        ["sub", _, ref params @ ..] => params.iter().all(|param| russel_core::body::is_param(param)),
+        _ => false,
+    };
+    fits.then_some(args)
+}
+
+/// Whether the bot has the sub `name`: asked with the page's own `sub
+/// NAME show`, which is not logged.
+fn has_sub(name: &str, shared: &Shared) -> bool {
+    let show = Request::Sub(control::SubRequest::Show(name.to_string()));
+    matches!(carry(show, true, shared), Response::Ok(_))
+}
+
+/// `words` as the bot reads them: with `call` in front of a word that is
+/// no command where the bot has a sub of that name.
+fn settled(words: &[String], shared: &Shared) -> Vec<String> {
+    let mut words = words.to_vec();
+    if let Some(at) = control::bare_call(&words) {
+        if has_sub(&words[at], shared) {
+            words.insert(at, "call".to_string());
+        }
+    }
+    words
 }
 
 /// Whether the bot has the handler `name`: asked with the page's own
@@ -566,9 +594,10 @@ fn taken(reader: &Reader) -> String {
     control::line_of(&fields)
 }
 
-/// Whether a body is open, as the page is told it.
+/// Whether a block is open that is sent when it closes, a body, a sub or
+/// an `if` block, as the page is told it.
 fn kind_of(reader: &Reader) -> &'static str {
-    match reader.inner_body() {
+    match reader.outer_block() {
         Some(_) => "body",
         None => "with",
     }
@@ -616,9 +645,15 @@ fn console_line(open: &[String], line: &str, shared: &Shared) -> String {
         if line.trim().is_empty() {
             return Response::Error("there is no command; send `help` for the list".to_string()).encode();
         }
-        if let Some(name) = whole_form(line) {
-            return match has_handler(&name, shared) {
-                Ok(()) => control::line_of(&["body", &name, "whole"]),
+        if let Some(opening) = whole_form(line) {
+            let found = match opening[0].as_str() {
+                "handler" => has_handler(&opening[1], shared),
+                _ => Ok(()),
+            };
+            let mut fields = vec!["body", &opening[1], "whole"];
+            fields.extend(opening.iter().map(String::as_str));
+            return match found {
+                Ok(()) => control::line_of(&fields),
                 Err(refused) => refused.encode(),
             };
         }
@@ -627,12 +662,18 @@ fn console_line(open: &[String], line: &str, shared: &Shared) -> String {
         Ok(read) => read,
         Err(reason) => return wrong(reason),
     };
+    // A word that is no command is a call where the bot has a sub of
+    // that name.
     let checked = match &read {
-        Did::Line { words, handler } => (shared.check)(handler, words),
+        Did::Line { words, handler } => (shared.check)(handler, &settled(words, shared)),
         Did::Opened {
             words,
             around: Some(around),
         } => (shared.check)(around, words),
+        // The line of a branch, or one that opens an `if` block: its
+        // condition.
+        Did::Branch { words, around } => (shared.check)(around.as_deref().unwrap_or_default(), words),
+        Did::Block { words, around } if words[0] == "if" => (shared.check)(around.as_deref().unwrap_or_default(), words),
         _ => Ok(()),
     };
     if let Err(reason) = checked {
@@ -648,6 +689,8 @@ fn console_line(open: &[String], line: &str, shared: &Shared) -> String {
             Err(Response::Error(reason) | Response::Ok(Some(reason))) if blocks => return wrong(reason),
             Err(refused) => return refused.encode(),
         },
+        // A sub or an `if` block opens with no question to the bot.
+        Did::Block { around: None, .. } => return taken(&reader),
         Did::Closed(Some(command)) => match Request::decode(control::request_line(&command).as_bytes()) {
             Ok(set) => carry(set, false, shared),
             Err(reason) => Response::Error(reason),
@@ -668,12 +711,16 @@ fn carry(command: Request, own: bool, shared: &Shared) -> Response {
         return Response::Error(format!("the bot is busy: {MAX_WAITING} commands wait for their answers; try again"));
     }
     let (reply, answered) = mpsc::channel();
+    // A call and an `if` block are answered when they have ended, however
+    // long that takes.
+    let later = command.answered_later();
     let event = WebEvent::Command {
         request: command,
         reply,
         own,
     };
     let response = match shared.events.send(event) {
+        true if later => answered.recv().unwrap_or_else(|_| Response::Error("the bot did not answer".to_string())),
         true => answered
             .recv_timeout(ANSWER_LIMIT)
             .unwrap_or_else(|_| Response::Error("the bot did not answer".to_string())),

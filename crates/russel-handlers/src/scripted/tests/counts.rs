@@ -315,12 +315,15 @@ fn count_follows_a_variable_that_is_a_list_only() {
     // Changed scenario "A field after a variable" of "A variable as a
     // value", and "A field after it" of "The parameters of the handler
     // depended on".
-    for word in ["$params.spot.x", "$globals.spot.x", "$parent.params.boss.name"] {
+    rig.ok("greet param spot type Vector");
+    rig.global_ok("spot type Vector");
+    for word in ["$params.spot.x", "$globals.spot.x"] {
         let reason = rig.err(&format!("greet filter add {word} > 100"));
         assert!(
-            reason.contains("nothing follows a parameter or a global but `lower()`, `count()` and `into<T>()`"),
+            reason.contains("nothing follows a parameter or a global but `lower()`, `count()`, `into<T>()`, and a field after"),
             "{word}: {reason}"
         );
+        assert!(reason.contains("`Vector`"), "{word}: {reason}");
     }
     // A count is no list on the right of `in`.
     let reason = rig.err("greet filter add $ev.sender in $params.seen.count()");

@@ -62,8 +62,8 @@ fn run_cli(args: Vec<String>) -> i32 {
         if command.is_empty() {
             return shell_command();
         }
-        if let Some((name, whole)) = ctl::body_form(command) {
-            return body_command(name, whole);
+        if let Some((opening, whole)) = ctl::body_form(command) {
+            return body_command(opening, whole);
         }
         return control::client(command, control::address(), &mut std::io::stdout(), &mut std::io::stderr());
     }
@@ -93,19 +93,20 @@ fn run_cli(args: Vec<String>) -> i32 {
     }
 }
 
-/// `rslbot ctl handler NAME action`, with `-` when `whole`: the body
-/// asked for in a terminal, read line by line from a pipe, or read whole.
-fn body_command(name: &str, whole: bool) -> i32 {
+/// `rslbot ctl handler NAME action` or `rslbot ctl sub NAME PARAM...`,
+/// the block `opening` opens, with `-` when `whole`: the body asked for in
+/// a terminal, read line by line from a pipe, or read whole.
+fn body_command(opening: &[String], whole: bool) -> i32 {
     let address = control::address();
     let mut ask = |args: &[String]| control::ask(args, address.clone());
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
     let stdin = std::io::stdin();
     if whole {
-        return ctl::read_body(name, &mut stdin.lock(), &mut ask, &mut out, &mut err);
+        return ctl::read_body(opening, &mut stdin.lock(), &mut ask, &mut out, &mut err);
     }
     if !stdin.is_terminal() {
         let input = ctl::Input::Pipe(&mut stdin.lock());
-        return ctl::write_body(name, input, ctl::step_check(), &mut ask, &mut out, &mut err);
+        return ctl::write_body(opening, input, ctl::step_check(), &mut ask, &mut out, &mut err);
     }
     let mut terminal = match ctl::Terminal::new() {
         Ok(terminal) => terminal,
@@ -115,7 +116,7 @@ fn body_command(name: &str, whole: bool) -> i32 {
         }
     };
     let input = ctl::Input::Terminal(&mut terminal);
-    ctl::write_body(name, input, ctl::step_check(), &mut ask, &mut out, &mut err)
+    ctl::write_body(opening, input, ctl::step_check(), &mut ask, &mut out, &mut err)
 }
 
 /// `rslbot ctl` with no command: the prompt in a terminal, a script

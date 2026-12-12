@@ -40,6 +40,7 @@ mod pay;
 mod requests;
 mod restored;
 mod state;
+mod subs;
 mod templates;
 mod timer;
 mod variables;

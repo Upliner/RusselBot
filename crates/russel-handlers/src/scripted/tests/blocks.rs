@@ -120,7 +120,7 @@ fn a_line_that_is_no_command_of_an_action_is_refused_with_its_line() {
         reason.starts_with("line 2 of the action: the block `handler t1 action`, its line 2: `shutdown` is no command"),
         "{reason}"
     );
-    assert_eq!(rig.named("test").action, []);
+    assert_eq!(*rig.named("test").action, []);
 }
 
 #[test]
@@ -463,4 +463,121 @@ fn a_nested_body_opened_with_dots_shows_in_full() {
         "{}",
         rig.ok("test show")
     );
+}
+
+// ------------------------------------------------------------- if blocks
+
+/// The `if` block of "Three branches".
+const THREE_BRANCHES: &str = "if $ev.text == one\nsay 1\nelif $ev.text == two\nsay 2\nelse\nsay many\nend if";
+
+#[test]
+fn an_if_block_shown() {
+    // Scenarios "An if block shown" of `if-blocks` and "An if block in an
+    // action" of `event-handlers`.
+    let mut rig = Rig::new();
+    rig.ok("greet event im");
+    rig.body_ok("greet", THREE_BRANCHES);
+    let shown = rig.ok("greet show");
+    assert!(
+        shown.ends_with("action:\n  if $ev.text == one\n    say 1\n  elif $ev.text == two\n    say 2\n  else\n    say many\n  end if"),
+        "{shown}"
+    );
+    rig.body_ok("greet", "if $ev.text == hello\nim $ev.sender hi\nend if");
+    assert!(rig.ok("greet show").ends_with("action:\n  if $ev.text == hello\n    im $ev.sender hi\n  end if"));
+}
+
+#[test]
+fn a_condition_is_not_shown_as_written() {
+    // Scenario "Not as written".
+    let mut rig = Rig::new();
+    rig.ok("greet event im");
+    rig.body_ok("greet", "if ! $ev.text == one || $ev.text == two\nsay hi\nend if");
+    let shown = rig.ok("greet show");
+    assert!(shown.contains("\n  if not $ev.text == one or $ev.text == two\n"), "{shown}");
+}
+
+#[test]
+fn an_if_block_on_one_line_and_in_a_nested_block() {
+    // Scenario "On one line" of `handler-bodies`.
+    let mut rig = Rig::new();
+    rig.ok("greet event im");
+    let answer = rig.body_ok("greet", "if $ev.text == hello\nsay hi\nelse\nsay what");
+    assert!(answer.ends_with("if $ev.text == hello; say hi; else; say what; end if"), "{answer}");
+    // Scenario "An if block in a nested block".
+    rig.ok("test event im");
+    rig.body_ok(
+        "test",
+        "handler timer1 action\nif $globals.ticks > 3\nhandler this disable\nend if\nend action",
+    );
+    let shown = rig.ok("test show");
+    assert!(
+        shown.ends_with("action:\n  handler timer1 action\n    if $globals.ticks > 3\n      handler this disable\n    end if\n  end action"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn a_call_is_shown_with_call() {
+    let mut rig = Rig::new();
+    rig.ok("greet event im");
+    rig.body_ok("greet", "call wave $ev.sender\nspawn call twice\ntry call twice");
+    let shown = rig.ok("greet show");
+    assert!(
+        shown.ends_with("action:\n  call wave $ev.sender\n  spawn call twice\n  try call twice"),
+        "{shown}"
+    );
+    // A word that is no command, while there is no such sub.
+    let reason = rig.body("greet", "wave $ev.sender").unwrap_err();
+    assert!(reason.contains("`wave` is no command for an action") && reason.contains("`call NAME ARG...`"), "{reason}");
+}
+
+#[test]
+fn a_sub_is_not_defined_by_an_action() {
+    // Scenario "A sub is not defined by an action".
+    let mut rig = Rig::new();
+    rig.ok("greet event im");
+    let reason = rig.body("greet", "sub inner\nsay hi\nend sub").unwrap_err();
+    assert!(reason.contains("`sub`") && reason.contains("outside every block"), "{reason}");
+    let reason = rig.body("greet", "sub list").unwrap_err();
+    assert!(reason.contains("`sub` is no command for an action"), "{reason}");
+}
+
+#[test]
+fn the_lines_of_a_branch_are_checked_as_lines_of_the_action() {
+    // Scenario "A command for no branch".
+    let mut rig = Rig::new();
+    rig.ok("greet event im");
+    let reason = rig.body("greet", "say one\nif $ev.text == one\nshutdown\nend if").unwrap_err();
+    assert!(reason.starts_with("line 2 of the action: line 2 of the `if` block:"), "{reason}");
+    assert!(reason.contains("`shutdown` is no command for an action"), "{reason}");
+    // Scenario "A bracket not closed".
+    let reason = rig.body("greet", "if ( $ev.text == one\nsay 1").unwrap_err();
+    assert!(reason.contains("a `)` is missing"), "{reason}");
+    // The step check of `rslbot ctl` reads conditions too.
+    assert!(check_step("greet", &split("if ( $ev.text == one").unwrap()).unwrap_err().contains("a `)` is missing"));
+    assert_eq!(check_step("greet", &split("elif $ev.text == two").unwrap()), Ok(()));
+    assert_eq!(check_step("greet", &split("else").unwrap()), Ok(()));
+    assert!(check_step("greet", &split("sub wave").unwrap()).is_err());
+    // In a sub, `this` names no handler.
+    assert!(check_step("", &split("handler this disable").unwrap()).unwrap_err().contains("names no handler"));
+}
+
+#[test]
+fn a_body_of_no_handler_reads_no_event_and_no_parent() {
+    // What a sub's body, or a top-level `if` block, is refused.
+    for line in [
+        "say $ev.text",
+        "say $\"hi ${ev.sender.name}\"",
+        "say $parent.params.greeting",
+        "im ${grid.avatars.by_name($ev.text)} hi",
+    ] {
+        let reason = check_step("", &split(line).unwrap()).expect_err(line);
+        assert!(reason.contains("stands outside every handler"), "{line}: {reason}");
+    }
+    let script = ["if $ev.text == hi\nsay hi\nend if".to_string()];
+    let reason = Handlers::read_action_in(Body { own: "", subs: &[] }, &script).unwrap_err();
+    assert!(reason.contains("`$ev` stands outside every handler"), "{reason}");
+    // In a handler, as before.
+    assert_eq!(check_step("greet", &split("say $ev.text").unwrap()), Ok(()));
+    assert_eq!(check_step("", &split("say $params.greeting").unwrap()), Ok(()));
 }

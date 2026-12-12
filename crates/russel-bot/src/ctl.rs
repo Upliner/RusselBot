@@ -1,15 +1,16 @@
 //! `rslbot ctl` with no command: commands typed at a prompt or read as a
-//! script from standard input. And `rslbot ctl handler NAME action` and
-//! `rslbot ctl handler NAME action -`: the body of an action written in
-//! the terminal one line at a time, read line by line from a pipe, or
-//! read whole from standard input.
+//! script from standard input. And `rslbot ctl handler NAME action`,
+//! `rslbot ctl sub NAME PARAM...` and their forms with `-`: the body of
+//! an action or of a sub written in the terminal one line at a time, read
+//! line by line from a pipe, or read whole from standard input.
 
-use russel_core::body::{LineChecker, Read as Did, Reader, StepCheck};
-use russel_core::control::{request_line, split, Request, Response, CTL_USAGE, MAX_COMMAND};
+use russel_core::body::{is_param, LineChecker, Read as Did, Reader, StepCheck};
+use russel_core::control::{bare_call, request_line, split, unknown_command, Request, Response, CTL_USAGE, MAX_COMMAND};
 use russel_core::startup::Commands;
+use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Asks the bot: the words of one command, and its answer.
@@ -46,31 +47,118 @@ pub enum Input<'a> {
     Pipe(&'a mut dyn BufRead),
 }
 
-/// The forms of `handler` that take a body: the handler's name, and
+/// The forms of `handler` and `sub` that take a body: the words that
+/// open the block, `handler NAME action` or `sub NAME PARAM...`, and
 /// whether it is the form with `-`.
-pub fn body_form(args: &[String]) -> Option<(&str, bool)> {
-    match args {
-        [handler, name, action] if handler == "handler" && action == "action" => Some((name, false)),
-        [handler, name, action, dash] if handler == "handler" && action == "action" && dash == "-" => Some((name, true)),
-        _ => None,
-    }
+pub fn body_form(args: &[String]) -> Option<(&[String], bool)> {
+    let (opening, whole) = match args.split_last() {
+        Some((dash, opening)) if dash == "-" => (opening, true),
+        _ => (args, false),
+    };
+    let texts: Vec<&str> = opening.iter().map(String::as_str).collect();
+    let fits = match texts[..] {
+        ["handler", _, "action"] => true,
+        ["sub", "list"] => false,
+        ["sub", _, ref params @ ..] => params.iter().all(|param| is_param(param)),
+        _ => false,
+    };
+    fits.then_some((opening, whole))
 }
 
 const GAVE_UP: &str = "rslbot: nothing was set";
 
-/// `rslbot ctl handler NAME action`, with `input` as standard input.
-/// Returns the exit status.
-pub fn write_body(name: &str, input: Input, check: StepCheck, ask: &mut Ask, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    // Whether there is such a handler: asked before a line is written.
-    let probe = ["handler", name, "show"].map(str::to_string);
-    match ask(&probe) {
-        Ok(Response::Ok(_)) => {}
-        answer => return russel_core::control::report(answer, out, err),
+/// The subs the bot has, as it said while the lines of one run were read:
+/// a line whose first word is no command is a call where there is a sub
+/// of that name.
+#[derive(Clone, Default)]
+pub struct Subs(Arc<Mutex<HashMap<String, bool>>>);
+
+impl Subs {
+    fn bare(words: &[String]) -> Option<usize> {
+        bare_call(words)
     }
-    let mut checker = LineChecker::new(name, check);
+
+    /// Whether the bot has the sub `name`, asked once in a run.
+    fn has(&self, name: &str, ask: &mut Ask) -> Result<bool, String> {
+        if let Some(known) = self.0.lock().unwrap().get(name) {
+            return Ok(*known);
+        }
+        let known = match ask(&["sub", name, "show"].map(str::to_string)) {
+            Ok(Response::Ok(_)) => true,
+            Ok(Response::Error(_)) => false,
+            Err(reason) => return Err(reason),
+        };
+        self.0.lock().unwrap().insert(name.to_string(), known);
+        Ok(known)
+    }
+
+    /// Asks the bot about the first word of `line` where it may be a
+    /// call; an error where it cannot be asked.
+    fn learn(&self, line: &str, ask: &mut Ask) -> Result<(), String> {
+        let Ok(words) = split(line) else {
+            return Ok(());
+        };
+        match Subs::bare(&words) {
+            Some(at) => self.has(&words[at], ask).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    /// `words` as the bot reads them: with `call` in front of a sub's name
+    /// it has.
+    fn settled(&self, words: &[String]) -> Vec<String> {
+        let mut words = words.to_vec();
+        if let Some(at) = Subs::bare(&words) {
+            if self.0.lock().unwrap().get(&words[at]) == Some(&true) {
+                words.insert(at, "call".to_string());
+            }
+        }
+        words
+    }
+
+    /// The check of a line, `check`, of the line as the bot reads it.
+    fn check(&self, check: StepCheck) -> StepCheck {
+        let subs = self.clone();
+        Arc::new(move |handler: &str, words: &[String]| check(handler, &subs.settled(words)))
+    }
+
+    /// What the bot said is no longer known: a sub was defined or deleted.
+    fn forget(&self) {
+        self.0.lock().unwrap().clear();
+    }
+}
+
+/// `rslbot ctl handler NAME action` or `rslbot ctl sub NAME PARAM...`,
+/// the block `opening` opens, with `input` as standard input. Returns the
+/// exit status.
+pub fn write_body(
+    opening: &[String],
+    input: Input,
+    check: StepCheck,
+    ask: &mut Ask,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let sub = opening[0] == "sub";
+    // Whether there is such a handler: asked before a line is written.
+    if !sub {
+        let probe = ["handler", opening[1].as_str(), "show"].map(str::to_string);
+        match ask(&probe) {
+            Ok(Response::Ok(_)) => {}
+            answer => return russel_core::control::report(answer, out, err),
+        }
+    }
+    let subs = Subs::default();
+    let mut checker = match LineChecker::for_block(opening, subs.check(check)) {
+        Ok(checker) => checker,
+        Err(reason) => {
+            let _ = writeln!(err, "rslbot: {reason}");
+            return 1;
+        }
+    };
     match input {
         Input::Terminal(source) => {
-            let _ = writeln!(err, "write the handler body");
+            let _ = writeln!(err, "write the {} body", if sub { "sub" } else { "handler" });
             let mut initial = String::new();
             while !checker.done() {
                 let prompt = format!("{} ", checker.prompt());
@@ -80,6 +168,10 @@ pub fn write_body(name: &str, input: Input, check: StepCheck, ask: &mut Ask, out
                 };
                 if line.trim() == "cancel" {
                     let _ = writeln!(err, "{GAVE_UP}");
+                    return 1;
+                }
+                if let Err(reason) = subs.learn(&line, ask) {
+                    let _ = writeln!(err, "rslbot: {reason}");
                     return 1;
                 }
                 initial = match checker.feed(&line) {
@@ -100,7 +192,7 @@ pub fn write_body(name: &str, input: Input, check: StepCheck, ask: &mut Ask, out
                         return 1;
                     }
                 };
-                if let Err(reason) = checker.feed(&line) {
+                if let Err(reason) = subs.learn(&line, ask).and_then(|()| checker.feed(&line).map(|_| ())) {
                     let _ = writeln!(err, "rslbot: line {}: {reason}", index + 1);
                     return 1;
                 }
@@ -112,24 +204,23 @@ pub fn write_body(name: &str, input: Input, check: StepCheck, ask: &mut Ask, out
             checker.finish();
         }
     }
-    let command = ["handler", name, "action"].map(str::to_string);
-    send(command, checker.body(), ask, out, err)
+    send(opening, checker.body(), ask, out, err)
 }
 
-/// `rslbot ctl handler NAME action -`: standard input, to its end, as
-/// the body. Returns the exit status.
-pub fn read_body(name: &str, input: &mut dyn Read, ask: &mut Ask, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+/// `rslbot ctl handler NAME action -` or `rslbot ctl sub NAME PARAM...
+/// -`: standard input, to its end, as the body of the block `opening`
+/// opens. Returns the exit status.
+pub fn read_body(opening: &[String], input: &mut dyn Read, ask: &mut Ask, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let mut body = String::new();
     if let Err(e) = input.read_to_string(&mut body) {
         let _ = writeln!(err, "rslbot: cannot read standard input: {e}");
         return 1;
     }
-    let command = ["handler", name, "action"].map(str::to_string);
-    send(command, body, ask, out, err)
+    send(opening, body, ask, out, err)
 }
 
-/// Sends `handler NAME action BODY`, unless it is too long for a command.
-fn send(command: [String; 3], body: String, ask: &mut Ask, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+/// Sends the command `command BODY`, unless it is too long for a command.
+fn send(command: &[String], body: String, ask: &mut Ask, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let mut args = command.to_vec();
     args.push(body);
     if let Err(reason) = fits(&args) {
@@ -157,7 +248,8 @@ pub fn commands_help() -> String {
     let commands = usage.filter_map(|line| {
         let line = line.trim_start_matches("Usage:").trim_start();
         let command = line.strip_prefix("rslbot ctl")?.trim_start();
-        command.starts_with(|first: char| first.is_ascii_lowercase()).then_some(command)
+        // A sub's name stands for itself; `< FILE` is no command.
+        (!command.is_empty() && !command.starts_with('<')).then_some(command)
     });
     commands.collect::<Vec<_>>().join("\n")
 }
@@ -180,9 +272,10 @@ enum Step {
 /// blocks open among them.
 struct Shell<'a, 'b> {
     reader: Reader,
-    /// The line the outer body opened on.
+    /// The line the outer block opened on.
     opened: usize,
     check: StepCheck,
+    subs: Subs,
     ask: &'a mut Ask<'b>,
     sleep: &'a mut dyn Sleep,
     out: &'a mut dyn Write,
@@ -199,10 +292,12 @@ pub fn shell(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    let subs = Subs::default();
     let mut shell = Shell {
         reader: Reader::new(),
         opened: 0,
-        check,
+        check: subs.check(check),
+        subs,
         ask,
         sleep,
         out,
@@ -214,8 +309,10 @@ pub fn shell(
 }
 
 impl Shell<'_, '_> {
+    /// Whether a block is being written that is sent when it closes: a
+    /// body, a sub or an `if` block.
     fn in_body(&self) -> bool {
-        self.reader.inner_body().is_some()
+        self.reader.outer_block().is_some()
     }
 
     /// The prompt: `rslbot> `, or one `>` for each open block.
@@ -326,9 +423,17 @@ impl Shell<'_, '_> {
             Ok(read) => read,
             Err(reason) => return Step::Wrong(reason),
         };
+        // A word that is no command may be a sub's name: the bot says.
+        if let Err(reason) = self.subs.learn(line, self.ask) {
+            return Step::Refused(reason, None);
+        }
         let checked = match &read {
             Did::Line { words, handler } => (self.check)(handler, words),
             Did::Opened { words, around: Some(around) } => (self.check)(around, words),
+            // The line of a branch, or one that opens an `if` block: its
+            // condition.
+            Did::Branch { words, around } => (self.check)(around.as_deref().unwrap_or_default(), words),
+            Did::Block { words, around } if words[0] == "if" => (self.check)(around.as_deref().unwrap_or_default(), words),
             _ => Ok(()),
         };
         if let Err(reason) = checked {
@@ -336,6 +441,10 @@ impl Shell<'_, '_> {
         }
         match read {
             Did::Command(words) => {
+                let words = self.subs.settled(&words);
+                if let Some(at) = Subs::bare(&words) {
+                    return Step::Wrong(unknown_command(&words[at]));
+                }
                 let request = match Request::decode(request_line(&words).as_bytes()) {
                     Ok(request) => request,
                     Err(reason) => return Step::Wrong(reason),
@@ -359,6 +468,11 @@ impl Shell<'_, '_> {
                 self.opened = number;
                 Step::Taken
             }
+            Did::Block { around: None, .. } => {
+                self.reader = next;
+                self.opened = number;
+                Step::Taken
+            }
             Did::Closed(Some(command)) => {
                 self.reader = next;
                 self.send(&command, Some(self.opened))
@@ -375,6 +489,10 @@ impl Shell<'_, '_> {
     fn send(&mut self, args: &[String], opened: Option<usize>) -> Step {
         if let Err(reason) = fits(args) {
             return Step::Refused(reason, opened);
+        }
+        // What the bot said of its subs may change with this.
+        if args[0] == "sub" {
+            self.subs.forget();
         }
         match (self.ask)(args) {
             Ok(Response::Ok(text)) => {
@@ -557,7 +675,7 @@ mod tests {
     fn typed(bot: &mut Bot, name: &str, terminal: &mut Typed) -> Run {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let status = write_body(
-            name,
+            &opening(name),
             Input::Terminal(terminal),
             check(),
             &mut |args| bot.ask(args),
@@ -575,7 +693,7 @@ mod tests {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut reader = text.as_bytes();
         let status = write_body(
-            name,
+            &opening(name),
             Input::Pipe(&mut reader),
             check(),
             &mut |args| bot.ask(args),
@@ -592,7 +710,7 @@ mod tests {
     fn whole(bot: &mut Bot, name: &str, text: &str) -> Run {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut reader = text.as_bytes();
-        let status = read_body(name, &mut reader, &mut |args| bot.ask(args), &mut out, &mut err);
+        let status = read_body(&opening(name), &mut reader, &mut |args| bot.ask(args), &mut out, &mut err);
         Run {
             status,
             out: String::from_utf8(out).unwrap(),
@@ -604,10 +722,23 @@ mod tests {
         text.split(' ').map(str::to_string).collect()
     }
 
+    /// `handler NAME action`.
+    fn opening(name: &str) -> Vec<String> {
+        words(&format!("handler {name} action"))
+    }
+
     #[test]
     fn the_forms_with_a_body() {
-        assert_eq!(body_form(&words("handler test action")), Some(("test", false)));
-        assert_eq!(body_form(&words("handler test action -")), Some(("test", true)));
+        let opening = words("handler test action");
+        assert_eq!(body_form(&words("handler test action")), Some((&opening[..], false)));
+        assert_eq!(body_form(&words("handler test action -")), Some((&opening[..], true)));
+        let opening = words("sub wave who:Avatar");
+        assert_eq!(body_form(&words("sub wave who:Avatar")), Some((&opening[..], false)));
+        assert_eq!(body_form(&words("sub wave who:Avatar -")), Some((&opening[..], true)));
+        assert_eq!(body_form(&words("sub wave")), Some((&opening[..2], false)));
+        assert_eq!(body_form(&words("sub list")), None);
+        assert_eq!(body_form(&words("sub wave show")), None);
+        assert_eq!(body_form(&words("sub wave who:Avatar im $params.who hi")), None);
         assert_eq!(body_form(&words("handler test action say hi")), None);
         assert_eq!(body_form(&words("handler test action - -")), None);
         assert_eq!(body_form(&words("say handler test action")), None);
@@ -749,11 +880,16 @@ mod tests {
         }
     }
 
-    /// The answer of a bot with the handlers `test` and `greet`, in a
-    /// region, standing: what `status` prints, a refusal of `sit`.
+    /// The answer of a bot with the handlers `test` and `greet` and the
+    /// sub `wave`, in a region, standing: what `status` prints, a refusal
+    /// of `sit`.
     fn answer(args: &[String]) -> Result<Response, String> {
         let texts: Vec<&str> = args.iter().map(String::as_str).collect();
         match texts[..] {
+            ["sub", "wave", "show"] => Ok(Response::Ok(Some("sub wave who:Avatar\n  im $params.who hello\nend sub".to_string()))),
+            ["sub", name, "show"] => Ok(Response::Error(format!("there is no sub `{name}`; `sub list` lists the subs"))),
+            ["call", ..] => Ok(Response::Ok(Some("called".to_string()))),
+            ["if", ..] => Ok(Response::Ok(Some("no branch was taken".to_string()))),
             ["status", ..] => Ok(Response::Ok(Some("in Target, standing".to_string()))),
             ["sit", ..] => Ok(Response::Error("there is nothing to sit on".to_string())),
             ["handler", name, "show"] if !["test", "greet"].contains(&name) => {
@@ -853,12 +989,13 @@ mod tests {
         let done = at_prompt(&mut terminal);
         let errors: Vec<&str> = done.run.err.lines().collect();
         assert_eq!(errors.len(), 3, "{errors:?}");
-        assert!(errors[0].contains("`sya`"), "{}", errors[0]);
+        assert!(errors[0].contains("`sya`") && errors[0].contains("`call"), "{}", errors[0]);
         assert!(errors[1].contains("quote"), "{}", errors[1]);
         assert!(errors[2].contains("`soon`") && errors[2].contains("1h30m"), "{}", errors[2]);
         let initial: Vec<&str> = terminal.shown.iter().map(|(_, initial)| initial.as_str()).collect();
         assert_eq!(initial, ["", "sya hello", "say \"hello", "sleep soon", ""]);
-        assert_eq!(done.sent(), ["say hello"]);
+        // The bot was asked whether it has a sub `sya`, and sent nothing.
+        assert_eq!(done.sent(), ["sub sya show", "say hello"]);
     }
 
     #[test]
@@ -1029,6 +1166,150 @@ mod tests {
         assert_eq!((done.run.status, done.sent()), (0, vec!["say one"]));
         let done = script("say one\nexit # done\nsay two\n");
         assert_eq!((done.run.status, done.sent()), (0, vec!["say one"]));
+    }
+
+    #[test]
+    fn a_sub_s_name_at_the_prompt_is_a_call() {
+        // Scenario "A sub's name" of `ctl-shell`; the bot is asked once.
+        let mut terminal = Typed::new(&[Some("wave \"Jane Doe\""), Some("spawn wave John"), None]);
+        let done = at_prompt(&mut terminal);
+        assert_eq!((done.run.status, done.run.err.as_str()), (0, ""));
+        assert_eq!(done.sent(), ["sub wave show", "call wave Jane Doe", "spawn call wave John"]);
+        assert_eq!(done.run.out, "called\n");
+    }
+
+    #[test]
+    fn calls_in_a_body_at_the_prompt() {
+        // Scenarios "Call of a sub that is not there yet" and "Else in the
+        // wrong place" of `handler-bodies`.
+        let mut terminal = Typed::new(&[
+            Some("handler test action"),
+            Some("call later $ev.sender"),
+            Some("wave $ev.sender"),
+            Some("dance $ev.sender"),
+            Some("else"),
+            Some("end"),
+            None,
+        ]);
+        let done = at_prompt(&mut terminal);
+        let errors: Vec<&str> = done.run.err.lines().collect();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("`dance`"), "{}", errors[0]);
+        assert!(errors[1].contains("`else`") && errors[1].contains("`if` block"), "{}", errors[1]);
+        let initial: Vec<&str> = terminal.shown.iter().map(|(_, initial)| initial.as_str()).collect();
+        assert_eq!(initial, ["", "", "", "", "dance $ev.sender", "else", ""]);
+        let sent = done.sent();
+        assert_eq!(sent.last(), Some(&"handler test action call later $ev.sender\nwave $ev.sender"));
+    }
+
+    #[test]
+    fn a_sub_at_the_prompt() {
+        // Scenario "A sub at the prompt" of `ctl-shell`.
+        let mut terminal = Typed::new(&[
+            Some("wave Jane"),
+            Some("sub greet who:Avatar"),
+            Some("im $params.who hello"),
+            Some("end sub"),
+            Some("wave John"),
+            None,
+        ]);
+        let done = at_prompt(&mut terminal);
+        assert_eq!((done.run.status, done.run.err.as_str()), (0, ""));
+        assert_eq!(terminal.prompts(), ["rslbot> ", "rslbot> ", "> ", "> ", "rslbot> ", "rslbot> "]);
+        // What the bot said of its subs is asked again once a sub is sent.
+        assert_eq!(
+            done.sent(),
+            [
+                "sub wave show",
+                "call wave Jane",
+                "sub greet who:Avatar im $params.who hello",
+                "sub wave show",
+                "call wave John"
+            ]
+        );
+    }
+
+    #[test]
+    fn an_if_block_at_the_prompt() {
+        // Scenarios "An if block at the prompt" of `ctl-shell`, and "The
+        // prompts" of `if-blocks`.
+        let mut terminal = Typed::new(&[
+            Some("if $globals.mode == quiet"),
+            Some("say ready"),
+            Some("end if"),
+            Some("if $globals.mode == quiet"),
+            Some("say ready"),
+            Some("cancel"),
+            None,
+        ]);
+        let done = at_prompt(&mut terminal);
+        assert_eq!(terminal.prompts(), ["rslbot> ", "> ", "> ", "rslbot> ", "> ", "> ", "rslbot> "]);
+        assert_eq!(done.sent(), ["if $globals.mode == quiet\nsay ready"]);
+        assert_eq!(done.run.out, "no branch was taken\n");
+        assert_eq!(done.run.err, format!("{GAVE_UP}\n"));
+        // A condition that does not read is refused as it is entered.
+        let mut terminal = Typed::new(&[Some("if $globals.mode =="), None]);
+        let done = at_prompt(&mut terminal);
+        assert!(done.run.err.starts_with("rslbot: "), "{}", done.run.err);
+        assert!(done.events.is_empty());
+        // From a pipe, at its close.
+        let done = script("if $globals.mode == quiet\n  say ready\nelse\n  shout ready\nend if\nsay after\n");
+        assert_eq!((done.run.status, done.run.err.as_str()), (0, ""));
+        assert_eq!(done.sent(), ["if $globals.mode == quiet\nsay ready\nelse\nshout ready", "say after"]);
+    }
+
+    /// `rslbot ctl` with the opening `words` of a block, written at the
+    /// terminal or read from a pipe, with the answers of `answer`.
+    fn block_session(opening: &str, input: Input) -> Session {
+        let events = Events::default();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let log = events.clone();
+        let mut ask = |args: &[String]| {
+            log.borrow_mut().push(args.join(" "));
+            answer(args)
+        };
+        let status = write_body(&words(opening), input, step_check(), &mut ask, &mut out, &mut err);
+        let events = events.borrow().clone();
+        Session {
+            run: Run {
+                status,
+                out: String::from_utf8(out).unwrap(),
+                err: String::from_utf8(err).unwrap(),
+            },
+            events,
+        }
+    }
+
+    #[test]
+    fn a_sub_body_asked_for() {
+        // Scenarios "A sub body asked for" of `control-socket` and
+        // "Written with rslbot ctl" of "Writing a sub at each interface".
+        let mut terminal = Typed::new(&[Some("im $params.who hello"), Some("wave $params.who"), Some("end sub")]);
+        let done = block_session("sub greet who:Avatar", Input::Terminal(&mut terminal));
+        assert_eq!(done.run.status, 0, "{}", done.run.err);
+        assert_eq!(done.run.err, "write the sub body\n");
+        assert_eq!(terminal.prompts(), ["> ", "> ", "> "]);
+        assert_eq!(
+            done.sent(),
+            ["sub wave show", "sub greet who:Avatar im $params.who hello\nwave $params.who"]
+        );
+        // From a pipe, and whole.
+        let done = block_session("sub greet who:Avatar", Input::Pipe(&mut "im $params.who hello\n".as_bytes()));
+        assert_eq!(done.sent().last(), Some(&"sub greet who:Avatar im $params.who hello"));
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut sent = Vec::new();
+        let status = read_body(
+            &words("sub greet who:Avatar"),
+            &mut "im $params.who hello\n".as_bytes(),
+            &mut |args| {
+                sent.push(args.to_vec());
+                Ok(Response::Ok(None))
+            },
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(status, 0);
+        assert_eq!(sent, [words("sub greet who:Avatar").into_iter().chain(["im $params.who hello\n".to_string()]).collect::<Vec<_>>()]);
     }
 
     #[test]

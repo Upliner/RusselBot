@@ -43,6 +43,8 @@ impl Home {
 pub(super) enum Place<'a> {
     Globals,
     Params(&'a str),
+    /// The parameters of the sub of this name.
+    Sub(&'a str),
 }
 
 impl Place<'_> {
@@ -52,6 +54,7 @@ impl Place<'_> {
         match self {
             Place::Globals => "global".to_string(),
             Place::Params(handler) => format!("handler {handler} param"),
+            Place::Sub(sub) => format!("sub {sub}"),
         }
     }
 
@@ -61,6 +64,10 @@ impl Place<'_> {
         match self {
             Place::Globals => format!("there is no global `{name}`; `{prefix} {name} type TYPE` makes one"),
             Place::Params(handler) => format!("the handler `{handler}` has no parameter `{name}`; `{prefix} {name} type TYPE` makes one"),
+            Place::Sub(sub) => format!(
+                "the sub `{sub}` has no parameter `{name}`: its parameters are those of its opening line, `sub {sub} \
+                 NAME:TYPE...`"
+            ),
         }
     }
 
@@ -69,6 +76,7 @@ impl Place<'_> {
         match self {
             Place::Globals => format!("the global `{name}`"),
             Place::Params(handler) => format!("the parameter `{name}` of `{handler}`"),
+            Place::Sub(sub) => format!("the parameter `{name}` of the sub `{sub}`"),
         }
     }
 }
@@ -364,6 +372,23 @@ pub(super) struct Vars {
 }
 
 impl Vars {
+    /// The parameters of a sub, in order, with no value: what its body is
+    /// checked against, and what a call gives values.
+    pub(super) fn typed(params: &[(String, Type)]) -> Vars {
+        Vars {
+            vars: params.iter().map(|(name, ty)| Var::new(name, *ty)).collect(),
+        }
+    }
+
+    /// Gives the variable `name`, which exists, a value read as a command
+    /// read it: an argument of a call.
+    pub(super) fn put(&mut self, name: &str, value: Value) {
+        if let Some(var) = self.get_mut(name) {
+            var.written.clear();
+            var.value = Some(value);
+        }
+    }
+
     pub(super) fn get(&self, name: &str) -> Option<&Var> {
         self.vars.iter().find(|var| var.name == name)
     }

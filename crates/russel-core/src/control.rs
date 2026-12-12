@@ -128,6 +128,14 @@ Usage: rslbot ctl
        rslbot ctl xmpp enable | disable CHANNEL...
        rslbot ctl xmpp objects local | channel | separate
        rslbot ctl xmpp status
+       rslbot ctl sub list
+       rslbot ctl sub NAME [PARAM:TYPE...] BODY
+       rslbot ctl sub NAME [PARAM:TYPE...]
+       rslbot ctl sub NAME [PARAM:TYPE...] - < FILE
+       rslbot ctl sub NAME show | delete
+       rslbot ctl call NAME [ARG...]
+       rslbot ctl NAME [ARG...]
+       rslbot ctl if TEXT
        rslbot ctl shutdown
        rslbot ctl spawn COMMAND...
 
@@ -145,6 +153,15 @@ open at the end of the input close there. `sleep DURATION` waits in
 and a wrong one is offered again; `help` lists the commands, and `exit`,
 `quit`, `end` with no block open and Ctrl-D leave. From standard input the
 first line that is wrong or refused stops `rslbot ctl` with status 1.
+`handler NAME action`, `sub NAME [PARAM:TYPE...]` and `if CONDITION` open
+blocks that are sent as one command at the line that closes them; a first
+word that is no command is a call where the bot has a sub of that name.
+
+`sub NAME [PARAM:TYPE...]` with no body asks for it as `handler NAME
+action` does, and with `-` reads it from standard input. `call NAME` (or
+`NAME`) carries the sub out as your commands, and `if TEXT` the lines of an
+`if` block, the condition first; both are answered when they have ended,
+however long that takes, and `spawn call NAME` answers at once.
 
 `say` speaks in local chat; MESSAGE is read as a viewer's chat bar reads it,
 so `/1 hello` goes to channel 1. `im` sends an instant message. AVATAR is
@@ -425,6 +442,20 @@ objects go: `local` among the local chat, `channel` to the one contact
 all but `groups` on and the mode `local`. None of it is saved; the config's
 startup script sets it at every start.
 
+`sub NAME PARAM:TYPE... BODY` keeps a sub, a body of commands with typed
+parameters, until the bot stops; without BODY, or with `-`, the body is
+asked for or read from standard input, as for `handler NAME action`, and
+at the prompt the lines up to `end sub` are its body. `call
+NAME ARG...` carries it out with one argument for each parameter, as the
+operator's commands, and prints their answers; `call` may be left out
+where no command has the name. `if CONDITION` at the prompt opens a
+block of branches, `elif CONDITION`, `else` and `end if`, with conditions
+written as a filter expression of a handler; it reads `$globals`, `$me`
+and the lists the bot keeps, and carries out the commands of the first
+branch whose condition holds. On the control socket `if TEXT` takes the
+block's lines as one argument, its first line the condition. `call`, a
+sub by its name and `if` are waited for as long as they take.
+
 `spawn` in front of any of these commands carries it out as it is carried
 out without `spawn`, and does not wait for its end: a command that is
 answered at once, because it waits for nothing from the grid, is answered
@@ -561,6 +592,95 @@ pub enum Request {
     /// `spawn COMMAND...`: the command, carried out without its answer
     /// being waited for.
     Spawn(Box<Request>),
+    /// `sub list`, `sub NAME show`, `sub NAME delete` and the definition
+    /// of a sub.
+    Sub(SubRequest),
+    /// `call NAME ARG...`, or `NAME ARG...` where NAME is no command and
+    /// may be a sub's: `explicit` says whether `call` was written. Whoever
+    /// knows the subs settles a call without it.
+    Call { name: String, args: Vec<String>, explicit: bool },
+    /// `if TEXT`: an `if` block, its condition the first line of TEXT and
+    /// the lines of its branches after it.
+    If(String),
+}
+
+/// The `sub` commands.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SubRequest {
+    List,
+    Show(String),
+    Delete(String),
+    /// `sub NAME PARAM... BODY`: the parameters as they are written,
+    /// `NAME:TYPE`, and the body's lines.
+    Define { name: String, params: Vec<String>, body: String },
+}
+
+impl Request {
+    /// Whether the bot answers the command when what it began has ended,
+    /// however long that takes: a call of a sub and an `if` block, which
+    /// nobody waits for with a time limit.
+    pub fn answered_later(&self) -> bool {
+        matches!(self, Request::Call { .. } | Request::If(_))
+    }
+}
+
+impl SubRequest {
+    /// Whether the command changes anything, for the operator log.
+    pub fn changes(&self) -> bool {
+        matches!(self, SubRequest::Delete(_) | SubRequest::Define { .. })
+    }
+}
+
+/// The words that are commands of the bot, which no sub is named.
+pub const COMMANDS: &[&str] = &[
+    "accept", "accepttp", "addfriend", "anim", "attach", "autoreply", "call", "decline", "detach", "dialog", "ding",
+    "friends", "global", "group", "handler", "home", "if", "im", "inventory", "list", "pay", "payees", "perms",
+    "persist", "prices", "profile", "quit", "requesttp", "rlv", "say", "scan", "sendtp", "shout", "shutdown", "sit",
+    "sleep", "sound", "spawn", "stand", "status", "sub", "touch", "tp", "tplm", "unsit", "unwear", "wear", "whisper",
+    "xmpp",
+];
+
+/// The words of blocks and actions, which no sub is named either.
+const BLOCK_WORDS: &[&str] = &["elif", "else", "end", "with", "try", "this", "parent", "chat"];
+
+/// The longest name of a sub.
+pub const MAX_SUB_NAME: usize = 32;
+
+/// Checks the name of a sub: 1 to 32 letters, digits, `_` and `-`, and
+/// no command's or block word's.
+pub fn check_sub_name(name: &str) -> Result<(), String> {
+    let made = (1..=MAX_SUB_NAME).contains(&name.len())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if !made {
+        return Err(format!(
+            "`{name}` cannot be a sub's name: a name is 1 to {MAX_SUB_NAME} letters, digits, `_` and `-`"
+        ));
+    }
+    if COMMANDS.contains(&name) {
+        return Err(format!("`{name}` is a command, and no sub is named as a command is"));
+    }
+    if BLOCK_WORDS.contains(&name) {
+        return Err(format!("`{name}` is a word of blocks and actions, and no sub is named so"));
+    }
+    Ok(())
+}
+
+/// Where the line `words` would be a call written without `call`: the
+/// place of its first word, after `try` and `spawn`, which is no command
+/// and may name a sub.
+pub fn bare_call(words: &[String]) -> Option<usize> {
+    let at = words.iter().position(|word| word != "try" && word != "spawn")?;
+    let word = words[at].as_str();
+    (!COMMANDS.contains(&word) && check_sub_name(word).is_ok()).then_some(at)
+}
+
+/// The error for a word that is no command and no sub's name the bot
+/// has.
+pub fn unknown_command(word: &str) -> String {
+    format!(
+        "unknown command `{word}`: no command and no sub has that name; `call NAME ARG...` calls a sub, and \
+         `sub list` lists the subs"
+    )
 }
 
 impl Request {
@@ -605,6 +725,9 @@ impl Request {
             Request::Shutdown => "shutdown",
             Request::Sleep(_) => "sleep",
             Request::Spawn(_) => "spawn",
+            Request::Sub(_) => "sub",
+            Request::Call { .. } => "call",
+            Request::If(_) => "if",
             Request::Inventory(_) => "inventory",
             Request::Attach { .. } => "attach",
             Request::Wear(_) => "wear",
@@ -1980,10 +2103,72 @@ impl Request {
                 Some("sleep") => Err("a `sleep` is not spawned: it is a wait of the startup script or of an action".to_string()),
                 Some(_) => Request::from_fields(fields).map(|request| Request::Spawn(Box::new(request))),
             },
+            "sub" => sub_request(fields).map(Request::Sub),
+            "call" => match fields.first() {
+                None => Err("`call` takes the name of a sub and its arguments: `call NAME ARG...`".to_string()),
+                Some(name) => {
+                    check_sub_name(name)?;
+                    let name = fields.remove(0);
+                    Ok(Request::Call {
+                        name,
+                        args: fields,
+                        explicit: true,
+                    })
+                }
+            },
+            "if" => match given {
+                0 => Err("`if` takes a condition: `if CONDITION`, written as a filter expression".to_string()),
+                1 => Ok(Request::If(fields.remove(0))),
+                _ => Err("`if` takes one argument on the control socket, the lines of the block with the condition \
+                     first: `rslbot ctl`, the web console and XMPP take an `if` block line by line"
+                    .to_string()),
+            },
             "" => Err("no command given".to_string()),
-            other => Err(format!("unknown command `{other}`")),
+            other => match check_sub_name(other) {
+                Ok(()) => Ok(Request::Call {
+                    name: other.to_string(),
+                    args: fields,
+                    explicit: false,
+                }),
+                Err(_) => Err(unknown_command(other)),
+            },
         }
     }
+}
+
+/// Reads the fields after `sub`.
+fn sub_request(mut fields: Vec<String>) -> Result<SubRequest, String> {
+    let texts: Vec<&str> = fields.iter().map(String::as_str).collect();
+    match texts[..] {
+        [] => return Err("`sub` takes `list`, `NAME show`, `NAME delete` or `NAME PARAM:TYPE... BODY`".to_string()),
+        ["list"] => return Ok(SubRequest::List),
+        [name, "show"] => return Ok(SubRequest::Show(name.to_string())),
+        [name, "delete"] => return Ok(SubRequest::Delete(name.to_string())),
+        _ => {}
+    }
+    let name = fields.remove(0);
+    check_sub_name(&name)?;
+    let no_body = match fields.last() {
+        None => true,
+        Some(last) => last == "-" || crate::body::is_param(last),
+    };
+    if no_body {
+        let params: Vec<&str> = fields.iter().map(String::as_str).filter(|word| *word != "-").collect();
+        let written = std::iter::once(name.as_str()).chain(params).collect::<Vec<_>>().join(" ");
+        return Err(format!(
+            "`sub {name}` has no body: on the control socket the body is the last argument; `rslbot ctl sub \
+             {written}` asks for it, and `rslbot ctl sub {written} -` reads it from standard input"
+        ));
+    }
+    let body = fields.pop().expect("a body");
+    if let Some(word) = fields.iter().find(|word| !crate::body::is_param(word)) {
+        return Err(format!("`{word}` is no parameter of a sub: a parameter is written `NAME:TYPE`"));
+    }
+    Ok(SubRequest::Define {
+        name,
+        params: fields,
+        body,
+    })
 }
 
 impl Response {
@@ -2410,7 +2595,9 @@ fn serve(mut stream: sys::Stream, events: &Sender<Event>) {
     let response = match request {
         Ok(request) => {
             let (reply, answer) = mpsc::channel();
+            let later = request.answered_later();
             match events.send(Event::Control { request, reply }) {
+                Ok(()) if later => answer.recv().unwrap_or_else(|_| Response::Error("the bot did not answer".to_string())),
                 Ok(()) => answer
                     .recv_timeout(ANSWER_LIMIT)
                     .unwrap_or_else(|_| Response::Error("the bot did not answer".to_string())),
@@ -2427,17 +2614,17 @@ fn serve(mut stream: sys::Stream, events: &Sender<Event>) {
 }
 
 /// Sends one request line to the bot at `address` and reads its answer.
-fn exchange(address: &str, line: &str, limit: Duration) -> Result<Response, String> {
+fn exchange(address: &str, line: &str, limit: Option<Duration>) -> Result<Response, String> {
     let failed = |what: &str, e: io::Error| format!("{what} the bot at {address}: {e}");
     let mut stream = sys::connect(address).map_err(|e| failed("cannot reach", e))?;
     stream.write_all(line.as_bytes()).map_err(|e| failed("cannot write to", e))?;
-    stream.set_read_timeout(Some(limit)).map_err(|e| failed("cannot read from", e))?;
+    stream.set_read_timeout(limit).map_err(|e| failed("cannot read from", e))?;
     let mut answer = String::new();
     match stream.read_to_string(&mut answer) {
         Ok(_) if answer.is_empty() => Err(format!("the bot at {address} closed the connection without answering")),
         Ok(_) => Response::decode(&answer),
         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-            Err(format!("no answer from the bot at {address} within {} s", limit.as_secs()))
+            Err(format!("no answer from the bot at {address} within {} s", limit.map_or(0, |limit| limit.as_secs())))
         }
         Err(e) => Err(failed("cannot read from", e)),
     }
@@ -2463,7 +2650,15 @@ pub fn client(args: &[String], address: Result<String, String>, out: &mut dyn Wr
 /// Sends `args` as one command to the bot listening on `address`, and
 /// waits for its answer as `ctl` does.
 pub fn ask(args: &[String], address: Result<String, String>) -> Result<Response, String> {
-    address.and_then(|address| exchange(&address, &request_line(args), CLIENT_LIMIT))
+    let line = request_line(args);
+    address.and_then(|address| exchange(&address, &line, client_limit(&line)))
+}
+
+/// How long `ctl` waits for the answer to `line`: a call and an `if`
+/// block as long as they take.
+fn client_limit(line: &str) -> Option<Duration> {
+    let later = Request::decode(line.as_bytes()).is_ok_and(|request| request.answered_later());
+    (!later).then_some(CLIENT_LIMIT)
 }
 
 /// Prints an answer as `ctl` does: the text of a success on `out`, an
@@ -2485,6 +2680,17 @@ pub fn report(answer: Result<Response, String>, out: &mut dyn Write, err: &mut d
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_and_an_if_block_are_waited_for_as_long_as_they_take() {
+        // Scenario "A call that takes longer than 90 seconds".
+        for line in ["call\tslow", "slow", "if\t$globals.mode == quiet\\nsay ready"] {
+            assert_eq!(client_limit(line), None, "{line}");
+        }
+        for line in ["say\thi", "spawn\tcall\tslow", "sub\tslow\tshow"] {
+            assert_eq!(client_limit(line), Some(CLIENT_LIMIT), "{line}");
+        }
+    }
     use crate::autoreply;
 
     #[test]
@@ -3443,8 +3649,18 @@ mod tests {
 
     #[test]
     fn bad_requests_are_refused_with_a_reason() {
-        assert!(Request::decode(b"dance").unwrap_err().contains("`dance`"));
-        assert!(Request::decode(b"dance\twith\tme").unwrap_err().contains("`dance`"));
+        // A word that is no command is a call that whoever knows the subs
+        // settles; one that is no sub's name is unknown at once.
+        assert_eq!(
+            Request::decode(b"dance\twith\tme"),
+            Ok(Request::Call {
+                name: "dance".to_string(),
+                args: vec!["with".to_string(), "me".to_string()],
+                explicit: false
+            })
+        );
+        let error = Request::decode(b"da.nce").unwrap_err();
+        assert!(error.contains("unknown command `da.nce`") && error.contains("`call"), "{error}");
         assert!(Request::decode(b"").unwrap_err().contains("no command"));
         assert!(Request::decode(b"say").unwrap_err().contains("1 argument,"));
         assert!(Request::decode(b"say\ta\tb").unwrap_err().contains("`say`"));
@@ -3543,8 +3759,9 @@ mod tests {
         // Scenario "Not in its form": the error the command gets alone.
         assert_eq!(from_ctl(&["spawn", "tp", "128"]), from_ctl(&["tp", "128"]));
         assert!(from_ctl(&["tp", "128"]).is_err());
-        assert_eq!(from_ctl(&["spawn", "dance"]), from_ctl(&["dance"]));
-        assert!(from_ctl(&["spawn", "dance"]).unwrap_err().contains("unknown command `dance`"));
+        assert_eq!(from_ctl(&["spawn", "da.nce"]), from_ctl(&["da.nce"]));
+        assert!(from_ctl(&["spawn", "da.nce"]).unwrap_err().contains("unknown command `da.nce`"));
+        assert!(matches!(from_ctl(&["spawn", "dance"]), Ok(Request::Spawn(call)) if matches!(*call, Request::Call { .. })));
     }
 
     #[test]
@@ -4665,6 +4882,8 @@ mod tests {
                 Request::Say(text) if text == "fail" => Response::Error("refused".to_string()),
                 Request::Say(_) => Response::Ok(None),
                 Request::Im { to, text, .. } => Response::Ok(Some(format!("sent to {to}: {text}"))),
+                // The bot has no sub.
+                Request::Call { name, explicit: false, .. } => Response::Error(unknown_command(&name)),
                 other => Response::Ok(Some(format!("{other:?}"))),
             })
         }
@@ -4828,4 +5047,93 @@ mod tests {
             assert_eq!(run(&["say", "hello"], &path).0, 0);
         }
     }
+
+    // ------------------------------------------------------- sub, call, if
+
+    #[test]
+    fn the_forms_of_sub() {
+        assert_eq!(from_ctl(&["sub", "list"]), Ok(Request::Sub(SubRequest::List)));
+        assert_eq!(from_ctl(&["sub", "wave", "show"]), Ok(Request::Sub(SubRequest::Show("wave".into()))));
+        assert_eq!(from_ctl(&["sub", "wave", "delete"]), Ok(Request::Sub(SubRequest::Delete("wave".into()))));
+        // Scenario "One line".
+        assert_eq!(
+            from_ctl(&["sub", "hello", "who:Avatar", "im $params.who hello"]),
+            Ok(Request::Sub(SubRequest::Define {
+                name: "hello".into(),
+                params: vec!["who:Avatar".into()],
+                body: "im $params.who hello".into()
+            }))
+        );
+        assert_eq!(
+            from_ctl(&["sub", "twice", "say one\nsay two"]),
+            Ok(Request::Sub(SubRequest::Define {
+                name: "twice".into(),
+                params: vec![],
+                body: "say one\nsay two".into()
+            }))
+        );
+        // Scenario "No body on the socket".
+        for args in [&["sub", "hello", "who:Avatar"][..], &["sub", "hello", "who:Avatar", "-"]] {
+            let error = from_ctl(args).unwrap_err();
+            assert!(error.contains("`rslbot ctl sub hello who:Avatar`"), "{error}");
+        }
+        assert!(from_ctl(&["sub", "hello"]).unwrap_err().contains("`rslbot ctl sub hello`"));
+        // Scenarios "A command's name" and "Bad name".
+        assert!(from_ctl(&["sub", "say", "text:string", "say hi"]).unwrap_err().contains("`say` is a command"));
+        let error = from_ctl(&["sub", "my sub", "say hi"]).unwrap_err();
+        assert!(error.contains("letters, digits, `_` and `-`"), "{error}");
+        for word in ["call", "if", "elif", "else", "end", "with", "try", "spawn", "this", "parent"] {
+            assert!(from_ctl(&["sub", word, "say hi"]).is_err(), "{word}");
+        }
+        assert!(from_ctl(&["sub", "pair", "a:int", "b", "say hi"]).unwrap_err().contains("`b`"));
+        assert_eq!(Request::Sub(SubRequest::List).name(), "sub");
+    }
+
+    #[test]
+    fn a_call_with_call_or_without() {
+        assert_eq!(
+            from_ctl(&["call", "hello", "Jane Doe"]),
+            Ok(Request::Call {
+                name: "hello".into(),
+                args: vec!["Jane Doe".into()],
+                explicit: true
+            })
+        );
+        assert_eq!(
+            from_ctl(&["hello", "Jane Doe"]),
+            Ok(Request::Call {
+                name: "hello".into(),
+                args: vec!["Jane Doe".into()],
+                explicit: false
+            })
+        );
+        assert!(from_ctl(&["call"]).is_err());
+        assert!(from_ctl(&["call", "say"]).unwrap_err().contains("`say` is a command"));
+        // Scenario "An unknown word": what the bot answers with no sub.
+        let error = unknown_command("helo");
+        assert!(error.contains("`helo`") && error.contains("`call"), "{error}");
+        assert_eq!(from_ctl(&["call", "x"]).unwrap().name(), "call");
+    }
+
+    #[test]
+    fn an_if_block_is_one_argument() {
+        // Scenario "Sent as one argument".
+        let text = "$globals.mode == quiet\nsay ready\nelse\nshout ready";
+        assert_eq!(from_ctl(&["if", text]), Ok(Request::If(text.to_string())));
+        assert_eq!(Request::If(text.to_string()).name(), "if");
+        // Scenario "Words of a condition".
+        let error = Request::decode(b"if\t$globals.mode\t==\tquiet").unwrap_err();
+        assert!(error.contains("`rslbot ctl`"), "{error}");
+        assert!(from_ctl(&["if"]).unwrap_err().contains("takes a condition"));
+    }
+
+    #[test]
+    fn the_usage_names_sub_call_and_if() {
+        for line in ["sub list", "sub NAME show | delete", "call NAME [ARG...]", "if TEXT"] {
+            assert!(CTL_USAGE.contains(&format!("rslbot ctl {line}\n")), "{line}");
+        }
+        let text = help();
+        assert!(text.contains("\ncall NAME [ARG...]\n"), "{text}");
+    }
+
 }

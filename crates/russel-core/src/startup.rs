@@ -4,7 +4,7 @@
 //! script as a task of its own.
 
 use crate::body::{self, Read, Reader};
-use crate::control::{request_line, scan_line, split, Request, RlvRequest, MAX_COMMAND};
+use crate::control::{request_line, scan_line, split, Request, RlvRequest, SubRequest, MAX_COMMAND};
 use std::collections::VecDeque;
 
 /// One command of the script.
@@ -36,6 +36,10 @@ fn code_of(line: &str, quoted: bool) -> (&str, bool) {
 /// One command of a script as it is written: the line it starts on,
 /// its text without the blanks around it, and its arguments.
 pub type Written = (usize, String, Vec<String>);
+
+/// A branch of an `if` block: the words of its condition, none for
+/// `else`, and its commands.
+pub type Branch = (Option<Vec<String>>, Vec<Written>);
 
 /// The commands of a text as they are written, one per line, each with
 /// the line it starts on. A line end inside double quotes belongs to the
@@ -148,6 +152,33 @@ pub fn read_body(text: &str) -> Result<Vec<Written>, ScriptError> {
     read_as(text, Reader::in_body())
 }
 
+/// The branches of an `if` block, from the text a command `if TEXT`
+/// carries: its first line is the condition of the first branch, and the
+/// lines after it the commands of the branches, which `elif CONDITION`
+/// and `else` lines start. Each branch is its condition's words, none for
+/// `else`, and its commands, read as `read_body` reads them; the numbers
+/// are lines of the text, the condition's being 1.
+pub fn read_branches(text: &str) -> Result<Vec<Branch>, ScriptError> {
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let condition = split(first).map_err(|reason| ScriptError { line: 1, reason })?;
+    if condition.is_empty() {
+        return Err(ScriptError {
+            line: 1,
+            reason: "`if` takes a condition: `if CONDITION`, written as a filter expression".to_string(),
+        });
+    }
+    let mut branches = vec![(Some(condition), Vec::new())];
+    for (number, text, words) in read_as(rest, Reader::in_branches())? {
+        let number = number + 1;
+        match words.first().map(String::as_str) {
+            Some("elif") => branches.push((Some(words[1..].to_vec()), Vec::new())),
+            Some("else") => branches.push((None, Vec::new())),
+            _ => branches.last_mut().expect("a branch").1.push((number, text, words)),
+        }
+    }
+    Ok(branches)
+}
+
 /// The text of a command: as it is written, or written out in full when
 /// it had dots in it.
 fn text_of(command: &str, words: &[String]) -> String {
@@ -176,18 +207,20 @@ fn read_as(text: &str, mut reader: Reader) -> Result<Vec<Written>, ScriptError> 
         match reader.feed(&command).map_err(fail)? {
             Read::Nothing => {}
             Read::Command(words) => script.push((number, text_of(&command, &words), words)),
-            Read::Opened { words, around: None } => {
+            Read::Opened { words, around: None } | Read::Block { words, around: None } => {
                 open = Some(Open {
                     number,
                     text: vec![text_of(&command, &words)],
                 })
             }
+            // A branch of the `if` block whose lines are read.
+            Read::Branch { words, around: None } => script.push((number, text_of(&command, &words), words)),
             Read::Closed(Some(words)) => {
                 let mut block = open.take().expect("a body is open");
                 block.text.push(command);
                 close(block, words, &mut script)?;
             }
-            Read::Line { .. } | Read::With | Read::Opened { .. } | Read::Closed(None) => {
+            Read::Line { .. } | Read::With | Read::Opened { .. } | Read::Block { .. } | Read::Branch { .. } | Read::Closed(None) => {
                 if let Some(block) = open.as_mut() {
                     block.text.push(command);
                 }
@@ -204,12 +237,41 @@ fn read_as(text: &str, mut reader: Reader) -> Result<Vec<Written>, ScriptError> 
 /// socket takes, in its form.
 pub fn parse(text: &str) -> Result<Vec<Line>, ScriptError> {
     let mut script = Vec::new();
+    // The subs the lines so far define, which a line may call by name.
+    let mut subs: Vec<String> = Vec::new();
     for (number, text, args) in read(text)? {
         let fail = |reason: String| ScriptError { line: number, reason };
         let request = Request::decode(request_line(&args).as_bytes()).map_err(fail)?;
+        let request = settled(request, &subs).map_err(fail)?;
+        if let Request::Sub(SubRequest::Define { name, .. }) = &request {
+            if !subs.contains(name) {
+                subs.push(name.clone());
+            }
+        }
         script.push(Line { number, text, request });
     }
     Ok(script)
+}
+
+/// A request with a call written without `call` settled against the subs
+/// of `subs`: the call of one of them, and an unknown command otherwise.
+pub fn settled(request: Request, subs: &[String]) -> Result<Request, String> {
+    match request {
+        Request::Spawn(inner) => settled(*inner, subs).map(|inner| Request::Spawn(Box::new(inner))),
+        Request::Call {
+            name,
+            args,
+            explicit: false,
+        } => match subs.contains(&name) {
+            true => Ok(Request::Call {
+                name,
+                args,
+                explicit: true,
+            }),
+            false => Err(crate::control::unknown_command(&name)),
+        },
+        request => Ok(request),
+    }
 }
 
 /// Whether a command is a setting command: one that works in every state
@@ -219,7 +281,12 @@ pub fn parse(text: &str) -> Result<Vec<Line>, ScriptError> {
 pub fn is_setting(request: &Request) -> bool {
     match request {
         Request::Spawn(request) => is_setting(request),
-        Request::Perms(_) | Request::Autoreply(_) | Request::Handler(_) | Request::Global(_) | Request::Xmpp(_) => true,
+        Request::Perms(_)
+        | Request::Autoreply(_)
+        | Request::Handler(_)
+        | Request::Global(_)
+        | Request::Sub(_)
+        | Request::Xmpp(_) => true,
         Request::Rlv(rlv) => !matches!(rlv, RlvRequest::Cmd(_)),
         _ => false,
     }
@@ -924,4 +991,118 @@ end with
         assert_eq!(commands(1), "1 command");
         assert_eq!(commands(3), "3 commands");
     }
+
+    // ------------------------------------------------------- subs and ifs
+
+    #[test]
+    fn a_sub_and_its_call() {
+        // Scenario "A sub and its call".
+        let script = parse("sub wave who:Avatar\nim $params.who hello\nend sub\nwave \"Jane Doe\"\n").unwrap();
+        let lines: Vec<(usize, &Request)> = script.iter().map(|line| (line.number, &line.request)).collect();
+        assert_eq!(
+            lines,
+            [
+                (
+                    1,
+                    &Request::Sub(SubRequest::Define {
+                        name: "wave".to_string(),
+                        params: vec!["who:Avatar".to_string()],
+                        body: "im $params.who hello".to_string()
+                    })
+                ),
+                (
+                    4,
+                    &Request::Call {
+                        name: "wave".to_string(),
+                        args: vec!["Jane Doe".to_string()],
+                        explicit: true
+                    }
+                )
+            ]
+        );
+        // `call` in front, and `spawn` in front of the name.
+        assert_eq!(requests("call wave x").len(), 1);
+        assert!(matches!(
+            &requests("sub wave who:Avatar\nend\nspawn wave x\n")[1],
+            Request::Spawn(call) if matches!(**call, Request::Call { explicit: true, .. })
+        ));
+    }
+
+    #[test]
+    fn a_call_before_the_sub() {
+        // Scenario "A call before the sub".
+        let error = refused("wave \"Jane Doe\"\nsub wave who:Avatar\nim $params.who hello\nend sub\n");
+        assert_eq!(error.line, 1);
+        assert!(error.reason.contains("unknown command `wave`") && error.reason.contains("`call"), "{}", error.reason);
+    }
+
+    #[test]
+    fn an_if_block_in_the_script() {
+        // Scenario "An if block in the script".
+        let text = "say one\nsay two\nsay three\nsay four\nif $globals.mode == quiet\nsay ready\nelse\nshout ready\nend if\n";
+        let script = parse(text).unwrap();
+        assert_eq!(script.len(), 5);
+        assert_eq!(script[4].number, 5);
+        assert_eq!(
+            script[4].request,
+            Request::If("$globals.mode == quiet\nsay ready\nelse\nshout ready".to_string())
+        );
+        assert_eq!(script[4].text, "if $globals.mode == quiet\nsay ready\nelse\nshout ready\nend if");
+    }
+
+    #[test]
+    fn the_dash_form_of_a_sub_is_refused() {
+        let error = refused("sub wave who:Avatar -\n");
+        assert_eq!((error.line, error.reason.as_str()), (1, crate::body::SUB_DASH_FORM));
+    }
+
+    #[test]
+    fn subs_from_the_start() {
+        // Scenario "Subs from the start".
+        let mut script = script(
+            "sub hello who:Avatar\nim $params.who hello\nend sub\nhandler greet event im:avatar\n\
+             handler greet action call hello $ev.sender\nhandler greet enable\n",
+        );
+        assert_eq!(head(&mut script).len(), 4);
+        assert!(!script.waiting());
+    }
+
+    #[test]
+    fn an_if_block_ends_the_head() {
+        // Scenario "An if block ends the head", and a call.
+        let mut script = script("rlv mode on\nif $globals.mode == quiet\nsay ready\nend if\nperms autoaccept tp \"Jane Doe\"\n");
+        assert_eq!(head(&mut script), ["rlv mode on"]);
+        assert!(script.waiting());
+        let mut called = script_of_call();
+        assert_eq!(head(&mut called).len(), 1, "the sub, and not its call");
+    }
+
+    fn script_of_call() -> Script {
+        script("sub twice\nsay one\nend sub\ncall twice\nrlv mode on\n")
+    }
+
+    #[test]
+    fn the_branches_of_an_if_text() {
+        let branches = read_branches("$ev.text == one\nsay 1\nelif $ev.text == two\nsay 2\nelse\nif $ev.text == x\nsay x\nend if\nsay many").unwrap();
+        type Shape = (Option<Vec<String>>, Vec<(usize, Vec<String>)>);
+        let shape: Vec<Shape> = branches
+            .into_iter()
+            .map(|(condition, lines)| (condition, lines.into_iter().map(|(number, _, words)| (number, words)).collect()))
+            .collect();
+        let words = |text: &str| split(text).unwrap();
+        assert_eq!(
+            shape,
+            [
+                (Some(words("$ev.text == one")), vec![(2, words("say 1"))]),
+                (Some(words("$ev.text == two")), vec![(4, words("say 2"))]),
+                (
+                    None,
+                    vec![(6, vec!["if".to_string(), "$ev.text == x\nsay x".to_string()]), (9, words("say many"))]
+                ),
+            ]
+        );
+        assert!(read_branches("").is_err());
+        assert!(read_branches("$ev.text == one\nelse\nelse").is_err());
+    }
+
 }

@@ -1696,8 +1696,9 @@ handler club filter expression $ev.fee == 0 and ( $ev.sender in trusted || $ev.g
   a test of the filter, and its error names the entry's number and the
   test; the lists an expression names are the handler's, which `list NAME
   delete` and `list NAME type` respect.
-- **In a filter only.** A pause key and a command of an action take
-  values, and an expression is none.
+- **In a filter and in a condition.** A pause key and a command of an
+  action take values, and an expression is none; the condition of an
+  `if` block is one (`add-if-and-sub-blocks`, see [If blocks](#if-blocks)).
 
 ## Dependent handlers
 
@@ -1894,6 +1895,15 @@ specifies it.
   `type` that would change the type of a variable an enabled handler
   reads, which name the handler. A test reads a variable as it is when
   the test is read, an action when its command is carried out.
+- **A field after an avatar, an object or a group kept in a variable**
+  (`add-if-and-sub-blocks`). `$params.boss.name` reads the field off what
+  `into<Avatar>()` gives for what `boss` holds, by name or by UUID, a
+  lazy value with its methods; `into<Object>()` and `into<Group>()` for
+  the other two. `uuid` of one kept by UUID needs no lookup. This was
+  asked for by the parameters of a subroutine (`sub NAME av:Avatar`),
+  and holds for parameters, globals and `$parent.params` alike. Any
+  other type still takes no field: the error says what may follow, as
+  the test is added where the variable is there, by `enable` otherwise.
 - **A rule's sets are in its handler.** The rules of `perms` keep their
   entries and exceptions in sets among the parameters of `accept-KIND`
   (`avatars`, `except_objects`, and in `accept-script` with the kind in
@@ -2444,6 +2454,113 @@ should check the new text then.
   a name would then mean one thing or another by what else exists.
 - Globals for the rules (`accept_tp` and the like): they would outlive
   the handler, which is what a parameter of the handler avoids.
+
+## If blocks
+
+Built with `add-if-and-sub-blocks`.
+
+```
+handler greet action
+  if $ev.text == one
+    say 1
+  elif $ev.text == two
+    say 2
+  else
+    say many
+  end if
+end action
+```
+
+### Decided
+
+- **Branches.** `if CONDITION` opens the block, `elif CONDITION` and
+  `else` start the branches after it, `end if` closes it, and the end of
+  the body closes it too. `elif` is one word: `else if` is refused,
+  naming it, and so is `else` with words after it. `try` and `spawn` do
+  not stand in front of `if`: the block is no command whose answer could
+  be waited for or let go.
+- **A condition is a filter expression.** It is read by the reader of
+  `filter expression` and kept as `Expr`; `show` gives it back as an
+  expression is shown, `not`, `and` and `or` in place of `!`, `&&` and
+  `||`, and the branches two blanks further in than their line.
+- **The first branch that holds.** Conditions are read in order, with the
+  three outcomes of a test: one that does not hold or is not decided
+  passes on, and `else` is taken where none holds. A condition is read
+  when the block is reached, with the values a command at that place
+  reads, so a write before it counts; a condition after the one that held
+  is not read, and so asks for no lookup. One that needs a lookup has it
+  made first, as a filter does; the branches whose conditions did not
+  hold are not read again after it. A lookup that fails is read as
+  absent and logged; where `must()` cannot give its value, the firing is
+  given up there, as for a command.
+- **One engine.** The firing's place in its action is a cursor of frames:
+  the action, and a frame for each branch it went into. A branch is
+  carried out as the commands around it are, `try`, `spawn` and `sleep`
+  included, and a refusal ends the action. The block writes no line to
+  the operator log.
+- **Checked by `enable`.** Each condition is checked as a test of the
+  filter, against the handler's event, and every branch as the other
+  commands of the action, so the event's restrictions hold for a branch
+  a firing may never take. A global that a condition names is read by
+  the handler: `global NAME delete` and `type` are refused while it is
+  enabled.
+- **Not taken.** A `switch` over one value, which `elif` does as well;
+  `if` as one line with its commands after a word such as `then`, which
+  would need a second reader of the commands of an action; and reading
+  every condition before the block, which would look up for branches that
+  are not taken.
+
+## Subs
+
+Built with `add-if-and-sub-blocks`.
+
+```
+sub invite_if_name_matches av:Avatar name:string
+    if $params.av.name == $params.name
+        group invite MyGroup $params.av
+end sub
+handler greet action spawn call invite_if_name_matches $ev.sender "Jane Doe"
+```
+
+### Decided
+
+- **Kept by the bot, as handlers are.** `sub list`, `sub NAME show` and
+  `sub NAME delete`, and a block or `sub NAME PARAM... BODY` that defines
+  or replaces one in its place. Nothing is saved: the startup script
+  defines the subs a bot starts with. A sub block stands outside every
+  other block; an action has no `sub`.
+- **Typed parameters, one value each.** `NAME:TYPE`, a type a variable
+  may have but a list or a set; the arguments are read into variables of
+  those types, which the body reads as `$params`, fields after an avatar,
+  an object or a group included.
+- **No event and no handler.** `$ev`, `$parent.params`, `this` and
+  `parent` are refused in a sub's own commands as it is read, and a
+  sub's commands on handlers name them. A body is checked against an
+  event with no field (`events::NO_EVENT`), its parameters and the globals,
+  by the checker `enable` uses.
+- **`call`, or the sub's name.** A word that is no command and names a
+  sub when the line is read is a call. `show` writes `call` always, so an
+  action reads back the same after the sub is gone; `enable` looks for a
+  sub that was not there when the action was set.
+- **One engine.** A call pushes the sub's steps, taken as the call
+  starts, onto the firing's cursor with its arguments; a refusal unwinds
+  to the call, which `try` lets go. `spawn call` is a run of its own in
+  `Handlers.runs`, driven by the same task code, whose commands are the
+  handler's and hold back events as the firing's would.
+- **Checked where it is used.** `enable` walks the calls an action
+  reaches, so the event's restrictions hold for every command of every
+  sub reached, and the globals those read count as the handler's.
+  Replacing a sub checks its callers again, the enabled handlers among
+  them, and deleting one is refused while it is called.
+- **No cycle.** A definition that would let a sub call itself, directly
+  or through others, is refused, naming the subs of the cycle: there is no
+  depth limit to reason about.
+- **Not taken.** Loops, `return` and values a sub gives back, local
+  variables, default arguments and a variable number of them; list and
+  set parameters, which a call would need a written form for; and
+  inlining the sub's commands into the action at `enable`, which would
+  hide which sub a line came from and keep a call from seeing the sub as
+  it is.
 
 ## What the features to be replaced do today
 

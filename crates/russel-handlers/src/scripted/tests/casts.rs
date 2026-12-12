@@ -456,12 +456,15 @@ fn what_follows_a_variable() {
     let reason = rig.err("greet filter add $params.seen.count().x > 1");
     assert!(reason.contains("nothing follows `count()` but `into<T>()`"), "{reason}");
     // Scenario "A field after a variable" and "A field after it".
-    for word in ["$params.spot.x", "$globals.spot.x", "$parent.params.boss.name"] {
+    rig.ok("greet param spot type Vector");
+    rig.global_ok("spot type Vector");
+    for word in ["$params.spot.x", "$globals.spot.x"] {
         let reason = rig.err(&format!("greet filter add {word} > 100"));
         assert!(
-            reason.contains("nothing follows a parameter or a global but `lower()`, `count()` and `into<T>()`"),
+            reason.contains("nothing follows a parameter or a global but `lower()`, `count()`, `into<T>()`, and a field after"),
             "{word}: {reason}"
         );
+        assert!(reason.contains("`Vector`"), "{word}: {reason}");
     }
     // A cast after each root of a variable, and after its method.
     for word in [
@@ -1039,4 +1042,151 @@ fn a_cast_into_a_group_is_the_lookup_of_its_value() {
     let sight = Sight::default();
     assert_eq!(by_hand.value_in(&values, &sight, Scope::bare()), Read::Value(Value::Absent));
     assert_eq!(Value::Text("Builders".to_string()).cast(Type::Group), Value::Absent);
+}
+
+// ------------------------------- a field after an avatar kept in a variable
+
+#[test]
+fn a_name_kept_by_uuid() {
+    // Scenario "A name kept by UUID" of "An avatar, an object or a group
+    // kept in a variable, with a field".
+    let mut rig = handling(
+        "relay",
+        "im:avatar",
+        &[
+            "param boss type Avatar",
+            &format!("param boss set {}", jane()),
+            "action im $ev.sender $params.boss.name",
+        ],
+    );
+    rig.fire(&johns("who is the boss?"));
+    assert_eq!(rig.lookups(), [Lookup::Names(jane())]);
+    let names = Names {
+        legacy: "Jane Doe".to_string(),
+        display: "JD".to_string(),
+    };
+    rig.looked_up(Lookup::Names(jane()), Ok(Found::Names(names)));
+    assert_eq!(sent_to(&mut rig), [(john().to_string(), "Jane Doe".to_string())]);
+}
+
+#[test]
+fn a_uuid_kept_by_name() {
+    // Scenario "A UUID kept by name".
+    let mut rig = handling(
+        "relay",
+        "im:avatar",
+        &[
+            "param boss type Avatar",
+            "param boss set Jane Doe",
+            "action im $ev.sender $params.boss.uuid.into<string>()",
+        ],
+    );
+    rig.fire(&johns("who is the boss?"));
+    assert_eq!(rig.lookups(), [by_name("jane doe")]);
+    rig.looked_up(by_name("jane doe"), jane_found());
+    assert_eq!(sent_to(&mut rig), [(john().to_string(), jane().to_string())]);
+}
+
+#[test]
+fn a_uuid_kept_by_uuid() {
+    // Scenario "A UUID kept by UUID".
+    let mut rig = handling(
+        "relay",
+        "im:avatar",
+        &[
+            "param boss type Avatar",
+            &format!("param boss set {}", jane()),
+            &format!("filter add $params.boss.uuid == {}", jane()),
+        ],
+    );
+    rig.fire(&johns("hello"));
+    assert_eq!(rig.lookups(), [], "the grid is asked nothing");
+    assert_eq!(rig.count(), 1);
+}
+
+#[test]
+fn a_method_after_the_field() {
+    // Scenario "A method after the field".
+    let mut rig = standing_at(25.0);
+    rig.global_ok("boss type Avatar");
+    rig.global_ok(&format!("boss set {}", jane()));
+    rig.making("known", "im:avatar", &["filter add $globals.boss.display_name.quick() is not null"]);
+    rig.ok("known action im jane.doe seen");
+    rig.ok("known enable");
+    rig.sight.names = vec![(
+        jane(),
+        Names {
+            legacy: "Jane Doe".to_string(),
+            display: "JD".to_string(),
+        },
+    )];
+    rig.fire(&johns("hello"));
+    assert_eq!(rig.count(), 1);
+    assert_eq!(rig.lookups(), [], "the grid is asked nothing");
+}
+
+#[test]
+fn a_field_an_avatar_does_not_have() {
+    // Scenario "A field an avatar does not have".
+    let reason = enabling(
+        "relay",
+        "im:avatar",
+        &["param boss type Avatar", "param boss set Jane Doe", "filter add $params.boss.owner is null"],
+    )
+    .unwrap_err();
+    assert!(reason.contains("`owner`") && reason.contains("Avatar"), "{reason}");
+}
+
+#[test]
+fn an_experience_takes_no_field() {
+    // Scenario "An experience".
+    let mut rig = standing_at(25.0);
+    rig.making("greet", "im:avatar", &["param exp type Experience"]);
+    let reason = rig.err("greet filter add $params.exp.name == Club");
+    assert!(reason.contains("nothing follows a parameter or a global but"), "{reason}");
+    assert!(reason.contains("`Experience`"), "{reason}");
+}
+
+#[test]
+fn a_group_kept_by_uuid() {
+    // A field after a group, read as `into<Group>()` reads it.
+    let group = Uuid::from_u128(0x9);
+    let mut rig = handling(
+        "club",
+        "im:avatar",
+        &[
+            "param club type Group",
+            &format!("param club set {group}"),
+            "action im $ev.sender $params.club.name",
+        ],
+    );
+    rig.fire(&johns("which club?"));
+    assert_eq!(rig.lookups(), [Lookup::Group(group)]);
+    rig.looked_up(Lookup::Group(group), Ok(Found::Name("Builders".to_string())));
+    assert_eq!(sent_to(&mut rig), [(john().to_string(), "Builders".to_string())]);
+}
+
+#[test]
+fn a_field_after_a_parameter_of_the_parent() {
+    // Scenarios "A field after an avatar" of "A variable as a value", and
+    // "A field after it" and "A field after a text" of "The parameters of
+    // the handler depended on".
+    let mut rig = standing_at(25.0);
+    rig.making("relay", "im:avatar", &["param boss type Avatar"]);
+    rig.ok("relay filter add $params.boss.name == \"Jane Doe\"");
+    rig.making(
+        "greet",
+        "im:avatar",
+        &["param boss type Avatar", "param boss set Jane Doe", "param word type string"],
+    );
+    rig.making("greet:again", "im:avatar", &["action im jane.doe seen"]);
+    rig.ok("greet:again filter add $parent.params.boss.name == \"Jane Doe\"");
+    let reason = rig.err("greet:again filter add $parent.params.word.name == Jane");
+    assert!(reason.contains("nothing follows a `string` parameter but `lower()` and `into<T>()`"), "{reason}");
+    rig.ok("greet action im jane.doe seen");
+    rig.ok("greet enable");
+    rig.ok("greet:again enable");
+    rig.fire(&johns("hello"));
+    rig.looked_up(by_name("jane doe"), jane_found());
+    assert_eq!(rig.count(), 2, "both act, and `greet:again` read the name `boss` holds");
 }

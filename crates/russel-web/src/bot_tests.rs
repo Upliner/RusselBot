@@ -205,9 +205,13 @@ fn the_pages_commands_are_answered_as_the_control_sockets() {
     assert_eq!(rig.console("sit ground"), refused);
     assert_eq!(rig.console("status"), status);
     // Unknown, and with the wrong arguments: an error, and nothing more.
-    assert!(rig.unread("/api/command", "dance").contains("dance"));
+    assert!(rig.unread("/api/command", "dance!").contains("dance!"));
     assert!(rig.unread("/api/command", "im\tjane").starts_with("error\t"));
-    assert!(rig.unread("/api/console", "dance").contains("dance"));
+    assert!(rig.unread("/api/console", "dance!").contains("dance!"));
+    // A word that could name a sub is the bot's to settle.
+    let unknown = rig.console("dance");
+    assert!(unknown.starts_with("error\t") && unknown.contains("`call NAME ARG...`"), "{unknown}");
+    assert_eq!(unknown, by_socket(&mut rig.bot, "dance"));
 }
 
 #[test]
@@ -1066,7 +1070,7 @@ fn a_body_is_written_on_the_console_one_line_at_a_time() {
     // the line that opened it, and the bot's `show` that found the
     // handler is not logged.
     assert_eq!(rig.console("handler test action"), "more\t1\t1\tbody\thandler test action\n");
-    assert_eq!(rig.console("handler test action -"), "body\ttest\twhole\n");
+    assert_eq!(rig.console("handler test action -"), "body\ttest\twhole\thandler\ttest\taction\n");
     assert_eq!(logged(&mut rig.bot), [] as [&str; 0]);
     // A NAME that is no handler: the error of `show`, and no strip.
     let missing = rig.console("handler other action");
@@ -1085,7 +1089,9 @@ fn a_body_is_written_on_the_console_one_line_at_a_time() {
     // A comment is taken, and kept out of the body.
     assert!(line(&rig, &[opened, "# a comment"]).starts_with("more\t1\t1\tbody\t"));
     // Scenario "A wrong line".
-    let wrong = line(&rig, &[opened, "say hello", "sya hello"]);
+    // A word that is no command: the bot is asked whether it has a sub
+    // of that name, with nothing logged.
+    let wrong = rig.send("/api/console/body", &body_fields(&[opened, "say hello", "sya hello"]), false);
     assert!(wrong.starts_with("refused\t") && wrong.contains("`sya`"), "{wrong}");
     let quote = line(&rig, &[opened, "say \"hello"]);
     assert!(quote.starts_with("refused\t") && quote.contains("double quotes"), "{quote}");
@@ -1112,6 +1118,41 @@ fn a_body_is_written_on_the_console_one_line_at_a_time() {
         refused.starts_with("ran\t0\t0\twith\terror\t") && refused.contains("handler test disable"),
         "{refused}"
     );
+}
+
+#[test]
+fn a_sub_and_an_if_block_on_the_console() {
+    // A sub written line by line, and called without `call`: scenario
+    // "Without call" of `subroutines`.
+    let mut rig = Rig::new(true);
+    assert_eq!(rig.unread("/api/console", "sub greet who:Avatar"), "more\t1\t1\tbody\tsub greet who:Avatar\n");
+    let opened = "sub greet who:Avatar";
+    assert_eq!(
+        rig.unread("/api/console/body", &body_fields(&[opened, "im $params.who hello"])),
+        "more\t1\t1\tbody\tsub greet who:Avatar\tim $params.who hello\n"
+    );
+    let wrong = rig.unread("/api/console/body", &body_fields(&[opened, "im $ev.sender hello"]));
+    assert!(wrong.starts_with("refused\t") && wrong.contains("`$ev`"), "{wrong}");
+    let set = rig.send("/api/console/body", &body_fields(&[opened, "im $params.who hello", "end sub"]), false);
+    assert_eq!(set, "ran\t0\t0\twith\tok\tsub greet: defined, 1 command\n");
+    let called = rig.console(&format!("greet {}", jane()));
+    assert!(called.starts_with("ok\t"), "{called}");
+    assert_eq!(rig.calls(), [Call::Im(jane(), "hello".to_string())]);
+    // The whole body at once.
+    assert_eq!(rig.unread("/api/console", "sub wave who:Avatar -"), "body\twave\twhole\tsub\twave\twho:Avatar\n");
+    // Scenario "Given up on the page" of `if-blocks`: the block is the
+    // page's until it closes, and the page gives it up by itself.
+    rig.console("global mode type string");
+    rig.console("global mode set quiet");
+    let opened = "if $globals.mode == quiet";
+    assert_eq!(rig.unread("/api/console", opened), "more\t1\t1\tbody\tif $globals.mode == quiet\n");
+    let wrong = rig.unread("/api/console/body", &body_fields(&[opened, "else", "else"]));
+    assert!(wrong.starts_with("refused\t") && wrong.contains("`else`"), "{wrong}");
+    assert_eq!(rig.console("say next"), "ok\n");
+    rig.calls();
+    let ran = rig.send("/api/console/body", &body_fields(&[opened, "say ready", "end if"]), false);
+    assert_eq!(ran, "ran\t0\t0\twith\tok\t\n");
+    assert_eq!(rig.calls(), [Call::Say(0, 1, "ready".into())]);
 }
 
 #[test]

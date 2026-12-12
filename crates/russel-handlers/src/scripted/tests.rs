@@ -346,6 +346,8 @@ mod dialogs;
 mod ding;
 mod expressions;
 mod family;
+mod ifs;
+mod subs;
 mod find;
 mod grid;
 mod group_chat;
@@ -702,7 +704,7 @@ fn a_dollar_word_is_one_of_the_forms() {
         "$ev.",
         "$ev..x",
         "$params.",
-        "$params.a.b",
+        "$params.a.b-c",
         "$globals",
         "$globals.",
         "$globals.a-b",

@@ -241,9 +241,11 @@ fn a_root_that_is_none_is_no_value() {
             assert!(reason.contains(root), "{word}: {reason}");
         }
     }
-    // A field after it.
-    let reason = rig.err("greet action im $ev.sender $parent.params.boss.name");
-    assert!(reason.contains("nothing follows a parameter"), "{reason}");
+    // A field after it is read, and `enable` says the handler depends on
+    // none.
+    rig.ok("greet action im $ev.sender $parent.params.boss.name");
+    let reason = rig.err("greet enable");
+    assert!(reason.contains("depends on no handler"), "{reason}");
 }
 
 #[test]

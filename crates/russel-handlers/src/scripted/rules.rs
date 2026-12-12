@@ -569,7 +569,7 @@ impl Handlers {
         self.can_make(name)?;
         let mut handler = super::Handler::new(name, Handlers::event_named(event)?);
         handler.filter = filter;
-        handler.action = Handlers::read_action(name, &["accept".to_string(), "$ev".to_string()])?;
+        handler.action = Handlers::read_action(name, &["accept".to_string(), "$ev".to_string()])?.into();
         self.list.push(handler);
         made.push(format!("the handler {name}"));
         Ok(true)

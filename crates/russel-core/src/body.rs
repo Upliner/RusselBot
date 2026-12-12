@@ -1,13 +1,17 @@
 //! Blocks: the body of a handler, which a line `handler NAME action`
-//! opens, and a `with` block, which a line `with WORDS...` opens and whose
-//! words lines that start with dots repeat. `end` closes the innermost
-//! block, `end action` the innermost body and `end with` the innermost
-//! `with` block, each with every block opened inside it, and the blocks
-//! still open at the end of what is read close there. A body is a scope
-//! of its own: the dots in it count only the `with` blocks opened in it.
-//! This module reads where blocks open and close and what the dots stand
-//! for; what a line of a body may be, the handlers say, through a
-//! `StepCheck` the program hands to whoever checks lines as they come.
+//! opens; a `with` block, which a line `with WORDS...` opens and whose
+//! words lines that start with dots repeat; an `if` block, which a line
+//! `if CONDITION` opens and whose branches `elif CONDITION` and `else`
+//! start; and a sub block, which a line `sub NAME PARAM...` opens outside
+//! every block. `end` closes the innermost block, `end action` the
+//! innermost body, `end with` the innermost `with` block, `end if` the
+//! innermost `if` block and `end sub` the innermost sub block, each with
+//! every block opened inside it, and the blocks still open at the end of
+//! what is read close there. A body and a sub are scopes of their own: the
+//! dots in one count only the `with` blocks opened in it; an `if` block is
+//! no scope. This module reads where blocks open and close and what the
+//! dots stand for; what a line of a body may be, the handlers say, through
+//! a `StepCheck` the program hands to whoever checks lines as they come.
 
 use crate::control::{quoted, split, MAX_COMMAND};
 use std::sync::Arc;
@@ -18,8 +22,18 @@ pub const DASH_FORM: &str = "`handler NAME action -` takes the whole body at onc
      from standard input with `rslbot ctl`, from the field of the web console, or from the next message over XMPP; \
      in a script and inside a body, the body follows the line `handler NAME action` and ends with `end`";
 
+/// Why `sub NAME PARAM... -` is refused where the body follows its
+/// opening line.
+pub const SUB_DASH_FORM: &str = "`sub NAME PARAM... -` takes the whole body at once, and only as a command of its own: \
+     from standard input with `rslbot ctl`, from the field of the web console, or from the next message over XMPP; \
+     in a script, the body follows the line `sub NAME PARAM...` and ends with `end sub`";
+
 /// The words that close a block, as an error names them.
-const END_FORMS: &str = "a block closes with `end`, `end action` or `end with`";
+const END_FORMS: &str = "a block closes with `end`, `end action`, `end with`, `end if` or `end sub`";
+
+/// The lines that open a block, as an error names them.
+const OPEN_FORMS: &str =
+    "a block opens with `handler NAME action`, `with WORDS...`, `if CONDITION` or `sub NAME PARAM...`";
 
 /// The word an action names the handler whose action it is by.
 const THIS: &str = "this";
@@ -28,7 +42,10 @@ const PARENT: &str = "parent";
 
 /// Checks the words of one line of a body: whether an action of the
 /// handler named first may have it as a command, or, for the words
-/// `handler OTHER action`, whether it may open a block for `OTHER`.
+/// `handler OTHER action`, whether it may open a block for `OTHER`. The
+/// words `if CONDITION...` and `elif CONDITION...` ask whether the
+/// condition reads. The name is empty where the line stands in a sub or
+/// in an `if` block outside every body, which have no handler.
 pub type StepCheck = Arc<dyn Fn(&str, &[String]) -> Result<(), String> + Send + Sync>;
 
 /// Which blocks a line that closes closes.
@@ -40,6 +57,17 @@ pub enum Close {
     Action,
     /// `end with`: the innermost `with` block.
     With,
+    /// `end if`: the innermost `if` block.
+    If,
+    /// `end sub`: the innermost sub block.
+    Sub,
+}
+
+/// A line that starts a branch of an `if` block.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Branch {
+    Elif,
+    Else,
 }
 
 /// What a line is, from its words, the dots expanded.
@@ -50,8 +78,20 @@ pub enum Kind {
     /// `handler NAME action`, or `try` in front of it inside a body: it
     /// opens a body for NAME, as it is written.
     Opens(String),
-    /// `end`, `end action` or `end with`.
+    /// `if CONDITION...`: it opens an `if` block.
+    OpensIf,
+    /// `sub NAME PARAM...`: it opens a sub block for NAME.
+    OpensSub(String),
+    /// `elif CONDITION...` or `else`.
+    Branch(Branch),
+    /// `end`, `end action`, `end with`, `end if` or `end sub`.
     Closes(Close),
+}
+
+/// Whether a word reads as a parameter of a sub, `NAME:TYPE`: a word
+/// with a `:` in it and no blank.
+pub fn is_param(word: &str) -> bool {
+    word.split_once(':').is_some_and(|(name, ty)| !name.is_empty() && !ty.is_empty()) && !word.contains([' ', '\t'])
 }
 
 /// What a line is, from its words. `in_body` says whether it stands
@@ -59,11 +99,38 @@ pub enum Kind {
 /// at the top of a script.
 pub fn kind(words: &[String], in_body: bool) -> Result<Kind, String> {
     let texts: Vec<&str> = words.iter().map(String::as_str).collect();
+    // `try` and `spawn` stand in front of a command, and no block.
+    let first = texts.iter().position(|word| *word != "try" && *word != "spawn").unwrap_or(texts.len());
+    if first > 0 && matches!(texts.get(first), Some(&("if" | "elif" | "else" | "sub"))) {
+        return Err(format!(
+            "`{}` is a block, and a block is neither tried nor spawned: `try` and `spawn` stand in front of a command",
+            texts[first]
+        ));
+    }
     let opened = match texts[..] {
         ["end"] => return Ok(Kind::Closes(Close::Any)),
         ["end", "action"] => return Ok(Kind::Closes(Close::Action)),
         ["end", "with"] => return Ok(Kind::Closes(Close::With)),
+        ["end", "if"] => return Ok(Kind::Closes(Close::If)),
+        ["end", "sub"] => return Ok(Kind::Closes(Close::Sub)),
         ["end", ..] => return Err(format!("`{}` closes no block: {END_FORMS}", texts.join(" "))),
+        ["if"] => return Err("`if` takes a condition: `if CONDITION`, written as a filter expression".to_string()),
+        ["if", ..] => return Ok(Kind::OpensIf),
+        ["elif"] => return Err("`elif` takes a condition: `elif CONDITION`, written as a filter expression".to_string()),
+        ["elif", ..] => return Ok(Kind::Branch(Branch::Elif)),
+        ["else"] => return Ok(Kind::Branch(Branch::Else)),
+        ["else", "if", ..] => {
+            return Err("`else if` is written `elif`: `elif CONDITION` starts a branch with a condition".to_string())
+        }
+        ["else", ..] => {
+            return Err("`else` takes no words: it starts the last branch, and `elif CONDITION` one with a condition".to_string())
+        }
+        ["sub", name, ref rest @ ..] if name != "list" && rest.iter().all(|word| is_param(word)) => {
+            // `sub NAME show` and `sub NAME delete` are commands, and so
+            // is `sub NAME PARAM... BODY`.
+            return Ok(Kind::OpensSub(name.to_string()));
+        }
+        ["sub", _, ref rest @ .., "-"] if rest.iter().all(|word| is_param(word)) => return Err(SUB_DASH_FORM.to_string()),
         ["try", ref rest @ ..] if in_body => rest,
         ref all => all,
     };
@@ -104,15 +171,43 @@ enum Frame {
     With(Vec<String>),
     /// A body, with the handler it is the body of.
     Body(String),
+    /// An `if` block, and whether its `else` came.
+    If { has_else: bool },
+    /// A sub block, with the sub's name.
+    Sub(String),
 }
 
-/// The outer body being read: the words that opened it, its lines, and
-/// the line that opened it as it was written.
+impl Frame {
+    /// Whether the dots inside it count only the `with` blocks opened in
+    /// it.
+    fn is_scope(&self) -> bool {
+        matches!(self, Frame::Body(_) | Frame::Sub(_))
+    }
+}
+
+/// The outer block being read: the words that opened it, the condition of
+/// an `if` block, its lines, the line that opened it as it was written,
+/// and where its frame stands.
 #[derive(Debug, Clone, PartialEq)]
 struct Pending {
     head: Vec<String>,
+    /// The condition of an `if` block, as it was written: the first line
+    /// of the block's text.
+    condition: Option<String>,
     lines: Vec<String>,
     text: String,
+    at: usize,
+}
+
+impl Pending {
+    /// The command of the block: its opening words and the text as their
+    /// last.
+    fn command(self) -> Vec<String> {
+        let mut command = self.head;
+        let lines: Vec<String> = self.condition.into_iter().chain(self.lines).collect();
+        command.push(lines.join("\n"));
+        command
+    }
 }
 
 /// What a line did.
@@ -120,18 +215,28 @@ struct Pending {
 pub enum Read {
     /// Nothing: a blank line or a comment.
     Nothing,
-    /// A command outside every body, its dots expanded.
+    /// A command outside every block but `with` blocks, its dots expanded.
     Command(Vec<String>),
-    /// A command of a body, kept as a line of it: its words with the dots
-    /// expanded, and the handler of the innermost body it is in.
+    /// A command of a block, kept as a line of it: its words with the dots
+    /// expanded, and the handler of the innermost body it is in, empty in
+    /// a sub or in an `if` block outside every body.
     Line { words: Vec<String>, handler: String },
     /// A `with` line opened a block.
     With,
     /// A line opened a body: its words with the dots expanded, and the
-    /// handler of the body it stands in, if it stands in one.
+    /// handler of the block it stands in, if it stands in one, empty in a
+    /// sub or in an `if` block outside every body.
     Opened { words: Vec<String>, around: Option<String> },
-    /// A line closed blocks; when the outer body was among them, the
-    /// command it is: its opening words and the body as their last.
+    /// An `if` or a `sub` line opened a block: its words with the dots
+    /// expanded, and as for `Opened` the handler of the block it stands in.
+    Block { words: Vec<String>, around: Option<String> },
+    /// An `elif` or an `else` line started a branch: its words, and as for
+    /// `Line` the handler, none where the `if` block is the one the reader
+    /// started in.
+    Branch { words: Vec<String>, around: Option<String> },
+    /// A line closed blocks; when the outer block was among them, the
+    /// command it is: its opening words and the block's text as their
+    /// last.
     Closed(Option<Vec<String>>),
 }
 
@@ -143,8 +248,11 @@ pub struct Reader {
     /// a body's text, or of the lines of one being written.
     in_body: bool,
     pending: Option<Pending>,
-    /// The `with` lines open outside every body, as they were written.
+    /// The `with` lines open outside every block, as they were written.
     outer: Vec<String>,
+    /// How many frames the lines cannot close: the `if` block whose
+    /// branches `in_branches` reads.
+    floor: usize,
 }
 
 impl Default for Reader {
@@ -161,6 +269,7 @@ impl Reader {
             in_body: false,
             pending: None,
             outer: Vec::new(),
+            floor: 0,
         }
     }
 
@@ -173,19 +282,46 @@ impl Reader {
         }
     }
 
+    /// The lines of an `if` block's text after its condition: inside a
+    /// body, with its `elif` and `else` lines given as `Read::Branch` with
+    /// no handler.
+    pub fn in_branches() -> Reader {
+        Reader {
+            frames: vec![Frame::If { has_else: false }],
+            in_body: true,
+            floor: 1,
+            ..Reader::new()
+        }
+    }
+
+    /// The lines of the block that `words`, a line `handler NAME action`
+    /// or `sub NAME PARAM...`, opens, after that line: the line that
+    /// closes the block gives its command.
+    pub fn opened_by(words: &[String]) -> Result<Reader, String> {
+        let mut reader = Reader::new();
+        match reader.feed(&written(words))? {
+            Read::Opened { .. } | Read::Block { .. } => Ok(reader),
+            _ => Err(format!("`{}` opens no block", written(words))),
+        }
+    }
+
     /// The lines of the body of `handler`, after its opening line: the
     /// line that closes that body gives its command.
     pub fn body_of(handler: &str) -> Reader {
-        Reader {
+        let words = ["handler", handler, "action"].map(str::to_string);
+        Reader::opened_by(&words).unwrap_or_else(|_| Reader {
             frames: vec![Frame::Body(handler.to_string())],
             in_body: false,
             pending: Some(Pending {
-                head: ["handler", handler, "action"].map(str::to_string).to_vec(),
+                head: words.to_vec(),
+                condition: None,
                 lines: Vec::new(),
                 text: format!("handler {} action", quoted(handler)),
+                at: 0,
             }),
             outer: Vec::new(),
-        }
+            floor: 0,
+        })
     }
 
     /// How many blocks are open.
@@ -193,20 +329,35 @@ impl Reader {
         self.frames.len()
     }
 
-    /// The handler of the innermost open body, if one is open.
+    /// The handler of the innermost open body, if one is open inside the
+    /// innermost sub.
     pub fn inner_body(&self) -> Option<&str> {
         self.frames.iter().rev().find_map(|frame| match frame {
-            Frame::Body(handler) => Some(handler.as_str()),
-            Frame::With(_) => None,
-        })
+            Frame::Body(handler) => Some(Some(handler.as_str())),
+            Frame::Sub(_) => Some(None),
+            _ => None,
+        })?
     }
 
     /// The handler of the outer open body, if one is open.
     pub fn outer_body(&self) -> Option<&str> {
         self.frames.iter().find_map(|frame| match frame {
             Frame::Body(handler) => Some(handler.as_str()),
-            Frame::With(_) => None,
+            _ => None,
         })
+    }
+
+    /// The line that opened the outer block, as it was written, while one
+    /// is open: `handler NAME action`, `sub NAME PARAM...` or `if ...`.
+    pub fn outer_block(&self) -> Option<&str> {
+        self.pending.as_ref().map(|pending| pending.text.as_str())
+    }
+
+    /// The handler the lines of the innermost scope are checked for:
+    /// that of the innermost body, or none in a sub or in an `if` block
+    /// outside every body.
+    fn handler(&self) -> String {
+        self.inner_body().unwrap_or_default().to_string()
     }
 
     /// The prompt for the next line: a `>` for each open block, or
@@ -215,14 +366,14 @@ impl Reader {
         ">".repeat(self.depth())
     }
 
-    /// The lines of the outer body read so far, as they were written.
+    /// The lines of the outer block read so far, as they were written.
     pub fn body(&self) -> String {
         self.pending.as_ref().map(|pending| pending.lines.join("\n")).unwrap_or_default()
     }
 
     /// The lines that, read again by a new reader, open the blocks that
-    /// are open: the `with` lines open outside every body, and the line
-    /// that opened the outer body with the lines of it read so far.
+    /// are open: the `with` lines open outside every block, and the line
+    /// that opened the outer block with the lines of it read so far.
     pub fn open_lines(&self) -> Vec<String> {
         let mut lines = self.outer.clone();
         if let Some(pending) = &self.pending {
@@ -232,26 +383,26 @@ impl Reader {
         lines
     }
 
-    /// How many of `open_lines` open a block outside every body: the
-    /// outer `with` lines and the line that opened the outer body.
+    /// How many of `open_lines` open a block outside every block: the
+    /// outer `with` lines and the line that opened the outer block.
     pub fn heads(&self) -> usize {
         self.outer.len() + usize::from(self.pending.is_some())
     }
 
-    /// Whether a body is being read.
+    /// Whether a body or a sub is being read.
     pub fn in_a_body(&self) -> bool {
-        self.in_body || self.inner_body().is_some()
+        self.in_body || self.frames.iter().any(Frame::is_scope)
     }
 
     /// The `with` blocks the dots of the next line count: those opened
-    /// since the innermost body.
+    /// since the innermost body or sub.
     fn scope(&self) -> Vec<&[String]> {
-        let start = self.frames.iter().rposition(|frame| matches!(frame, Frame::Body(_))).map_or(0, |at| at + 1);
+        let start = self.frames.iter().rposition(Frame::is_scope).map_or(0, |at| at + 1);
         self.frames[start..]
             .iter()
             .filter_map(|frame| match frame {
                 Frame::With(words) => Some(words.as_slice()),
-                Frame::Body(_) => None,
+                _ => None,
             })
             .collect()
     }
@@ -303,10 +454,27 @@ impl Reader {
         Ok(read)
     }
 
+    /// Opens a block whose frame is `frame`: the outer one, when no block
+    /// is open, waits for its command.
+    fn open(&mut self, frame: Frame, head: Vec<String>, condition: Option<String>, text: &str) {
+        if self.pending.is_none() {
+            self.pending = Some(Pending {
+                head,
+                condition,
+                lines: Vec::new(),
+                text: text.to_string(),
+                at: self.frames.len(),
+            });
+        }
+        self.frames.push(frame);
+    }
+
     fn take(&mut self, text: &str, words: Vec<String>) -> Result<Read, String> {
-        // Whether the line stands in a body that is being read, and so is
+        // Whether the line stands in a block that is being read, and so is
         // one of its lines.
-        let inside = self.inner_body().is_some();
+        let inside = self.pending.is_some();
+        // The handler of the block a line opened stands in.
+        let around = |reader: &Reader| inside.then(|| reader.handler());
         let read = match words.iter().position(|word| word != "try" && word != "spawn") {
             Some(at) if words[at] == "with" => {
                 if at > 0 {
@@ -326,29 +494,46 @@ impl Reader {
             }
             _ => {
                 let words = self.expand(words)?;
-                match kind(&words, self.in_a_body())? {
-                    Kind::Command => match self.inner_body() {
-                        Some(handler) => Read::Line {
-                            handler: handler.to_string(),
+                let in_body = self.in_body || inside;
+                match kind(&words, in_body)? {
+                    Kind::Command => match inside {
+                        true => Read::Line {
+                            handler: self.handler(),
                             words,
                         },
-                        None => Read::Command(words),
+                        false => Read::Command(words),
                     },
                     Kind::Opens(word) => {
-                        let around = self.inner_body().map(str::to_string);
-                        let handler = match around.as_deref() {
+                        let around = around(self);
+                        let handler = match self.inner_body() {
                             Some(inner) => resolve(&word, inner),
                             None => word,
                         };
-                        if !inside {
-                            self.pending = Some(Pending {
-                                head: words.clone(),
-                                lines: Vec::new(),
-                                text: text.to_string(),
-                            });
-                        }
-                        self.frames.push(Frame::Body(handler));
+                        self.open(Frame::Body(handler), words.clone(), None, text);
                         Read::Opened { words, around }
+                    }
+                    Kind::OpensIf => {
+                        let around = around(self);
+                        let condition = text.trim_start().strip_prefix("if").unwrap_or(text).trim().to_string();
+                        self.open(Frame::If { has_else: false }, vec!["if".to_string()], Some(condition), text);
+                        Read::Block { words, around }
+                    }
+                    Kind::OpensSub(name) => {
+                        if self.in_a_body() || self.frames.iter().any(|frame| !matches!(frame, Frame::With(_))) {
+                            return Err(format!(
+                                "`sub {name}`: `sub` stands in a block here, and a sub is defined outside every \
+                                 block: `sub NAME PARAM...` stands at the top of a script or at the prompt"
+                            ));
+                        }
+                        self.open(Frame::Sub(name), words.clone(), None, text);
+                        Read::Block { words, around: None }
+                    }
+                    Kind::Branch(branch) => {
+                        self.branch(branch)?;
+                        Read::Branch {
+                            around: self.pending.is_some().then(|| self.handler()),
+                            words,
+                        }
                     }
                     Kind::Closes(close) => match self.close(close)? {
                         Some(command) => return Ok(Read::Closed(Some(command))),
@@ -365,43 +550,80 @@ impl Reader {
         Ok(read)
     }
 
+    /// Starts a branch of the innermost `if` block: the `with` blocks of
+    /// the branch before it close.
+    fn branch(&mut self, branch: Branch) -> Result<(), String> {
+        let word = match branch {
+            Branch::Elif => "elif",
+            Branch::Else => "else",
+        };
+        let at = self.frames.iter().rposition(|frame| !matches!(frame, Frame::With(_)));
+        let Some(at) = at.filter(|at| matches!(self.frames[*at], Frame::If { .. })) else {
+            return Err(format!(
+                "`{word}` stands in an `if` block, and no `if` block is open{}",
+                if self.frames.iter().any(|frame| matches!(frame, Frame::If { .. })) {
+                    " in the block it stands in"
+                } else {
+                    ""
+                }
+            ));
+        };
+        if let Frame::If { has_else: true } = self.frames[at] {
+            return Err(format!("`{word}` comes after `else`, and `else` is the last branch of an `if` block"));
+        }
+        self.truncate(at + 1);
+        self.frames[at] = Frame::If {
+            has_else: branch == Branch::Else,
+        };
+        Ok(())
+    }
+
+    /// Closes the frames from `at` on, and the outer `with` lines among
+    /// them.
+    fn truncate(&mut self, at: usize) {
+        let below = self.pending.as_ref().map_or(at, |pending| pending.at.min(at));
+        let outer = self.frames[..below].iter().filter(|frame| matches!(frame, Frame::With(_))).count();
+        self.frames.truncate(at);
+        self.outer.truncate(outer);
+    }
+
     /// Closes the blocks `close` says, and gives the command of the outer
-    /// body when that is among them.
+    /// block when that is among them.
     fn close(&mut self, close: Close) -> Result<Option<Vec<String>>, String> {
         let at = match close {
             Close::Any => self.frames.len().checked_sub(1),
             Close::Action => self.frames.iter().rposition(|frame| matches!(frame, Frame::Body(_))),
             Close::With => self.frames.iter().rposition(|frame| matches!(frame, Frame::With(_))),
+            Close::If => self.frames.iter().rposition(|frame| matches!(frame, Frame::If { .. })),
+            Close::Sub => self.frames.iter().rposition(|frame| matches!(frame, Frame::Sub(_))),
         };
-        let Some(at) = at else {
+        let Some(at) = at.filter(|at| *at >= self.floor) else {
             return Err(match close {
-                Close::Any => {
-                    "`end` closes a block, and no block is open: a block opens with `handler NAME action` or `with WORDS...`"
+                Close::Any if self.floor > 0 => {
+                    "`end` closes a block, and no block is open in the `if` block: its text ends where it closes"
+                        .to_string()
                 }
-                Close::Action => "`end action` closes a body, and no body block is open",
-                Close::With => "`end with` closes a `with` block, and no `with` block is open",
-            }
-            .to_string());
+                Close::Any => format!("`end` closes a block, and no block is open: {OPEN_FORMS}"),
+                Close::Action => "`end action` closes a body, and no body block is open".to_string(),
+                Close::With => "`end with` closes a `with` block, and no `with` block is open".to_string(),
+                Close::If => "`end if` closes an `if` block, and no `if` block is open".to_string(),
+                Close::Sub => "`end sub` closes a sub block, and no sub block is open".to_string(),
+            });
         };
-        self.frames.truncate(at);
-        self.outer.truncate(at.min(self.outer.len()));
+        self.truncate(at);
         Ok(self.settle())
     }
 
-    /// The command of the outer body, once no body is open any longer.
+    /// The command of the outer block, once it is closed.
     fn settle(&mut self) -> Option<Vec<String>> {
-        if self.inner_body().is_some() {
-            return None;
+        match &self.pending {
+            Some(pending) if self.frames.len() <= pending.at => self.pending.take().map(Pending::command),
+            _ => None,
         }
-        self.pending.take().map(|pending| {
-            let mut command = pending.head;
-            command.push(pending.lines.join("\n"));
-            command
-        })
     }
 
     /// Closes every block still open, at the end of what is read: gives
-    /// the command of the outer body when one was open.
+    /// the command of the outer block when one was open.
     pub fn finish(&mut self) -> Option<Vec<String>> {
         self.frames.clear();
         self.outer.clear();
@@ -419,23 +641,24 @@ fn request_length(words: &[String]) -> usize {
     crate::control::request_line(words).len()
 }
 
-/// What a line did to the body being written.
+/// What a line did to the block being written.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Fed {
-    /// A command of the innermost body, or nothing.
+    /// A command of the innermost block, a branch line, or nothing.
     Line,
     /// It opened a nested block; the depth is now this.
     Opened(usize),
     /// It closed a nested block; the depth is now this.
     Closed(usize),
-    /// It closed the outer body.
+    /// It closed the outer block.
     Done,
 }
 
-/// Checks the lines of a body one by one, as they are entered, and keeps
+/// Checks the lines of a block one by one, as they are entered, and keeps
 /// those it took.
 pub struct LineChecker {
     handler: String,
+    opening: String,
     reader: Reader,
     check: StepCheck,
     body: Option<String>,
@@ -446,15 +669,34 @@ impl LineChecker {
     pub fn new(handler: &str, check: StepCheck) -> LineChecker {
         LineChecker {
             handler: handler.to_string(),
+            opening: format!("handler {} action", quoted(handler)),
             reader: Reader::body_of(handler),
             check,
             body: None,
         }
     }
 
-    /// The handler whose body it is.
+    /// The block `words` open is to be written: `handler NAME action` or
+    /// `sub NAME PARAM...`.
+    pub fn for_block(words: &[String], check: StepCheck) -> Result<LineChecker, String> {
+        let reader = Reader::opened_by(words)?;
+        Ok(LineChecker {
+            handler: reader.handler(),
+            opening: written(words),
+            reader,
+            check,
+            body: None,
+        })
+    }
+
+    /// The handler whose body it is; empty for a sub.
     pub fn handler(&self) -> &str {
         &self.handler
+    }
+
+    /// The line that opened the block, written out.
+    pub fn opening(&self) -> &str {
+        &self.opening
     }
 
     /// How many blocks are open: 1 in the outer one, and one more for
@@ -468,13 +710,13 @@ impl LineChecker {
         ">".repeat(self.depth().max(1))
     }
 
-    /// Whether the outer body is closed.
+    /// Whether the outer block is closed.
     pub fn done(&self) -> bool {
         self.body.is_some()
     }
 
     /// The lines taken, as they were written, without the line that
-    /// closed the outer body.
+    /// closed the outer block.
     pub fn body(&self) -> String {
         self.body.clone().unwrap_or_else(|| self.reader.body())
     }
@@ -505,10 +747,14 @@ impl LineChecker {
                 (self.check)(&handler, &words)?;
                 Fed::Line
             }
-            // The words that open it are checked in the body around it.
-            Read::Opened { words, around } => {
+            // The words that open it are checked in the block around it.
+            Read::Opened { words, around } | Read::Block { words, around } => {
                 (self.check)(around.as_deref().unwrap_or(&self.handler), &words)?;
                 Fed::Opened(reader.depth())
+            }
+            Read::Branch { words, around } => {
+                (self.check)(around.as_deref().unwrap_or(&self.handler), &words)?;
+                Fed::Line
             }
             Read::With => Fed::Opened(reader.depth()),
             Read::Closed(Some(mut command)) => {
@@ -516,7 +762,7 @@ impl LineChecker {
                 Fed::Done
             }
             Read::Closed(None) => Fed::Closed(reader.depth()),
-            Read::Command(_) => unreachable!("a body is open"),
+            Read::Command(_) => unreachable!("a block is open"),
         };
         self.reader = reader;
         Ok(fed)
@@ -600,7 +846,7 @@ mod tests {
         // Scenario "Something else after end".
         let refused = kind(&words("end handler"), true).unwrap_err();
         assert!(
-            refused.contains("`end handler`") && refused.contains("`end`, `end action` or `end with`"),
+            refused.contains("`end handler`") && refused.contains("`end`, `end action`, `end with`, `end if` or `end sub`"),
             "{refused}"
         );
         // Scenario "A comment after end".
@@ -935,4 +1181,267 @@ mod tests {
         assert_eq!(written(&words("touch u --prim \"Eyes buttons\" --face 7")), "touch u --prim \"Eyes buttons\" --face 7");
         assert_eq!(written(&words("say \"#\" hi")), "say \"#\" hi");
     }
+
+    // ------------------------------------------------------- if blocks
+
+    /// The lines of a body, read as its text is: the commands and what
+    /// stays in blocks.
+    fn body_commands(lines: &[&str]) -> Vec<Vec<String>> {
+        let mut reader = Reader::in_body();
+        let mut commands = Vec::new();
+        for line in lines {
+            match reader.feed(line).unwrap() {
+                Read::Command(words) | Read::Closed(Some(words)) => commands.push(words),
+                _ => {}
+            }
+        }
+        commands.extend(reader.finish());
+        commands
+    }
+
+    fn body_refused(lines: &[&str]) -> String {
+        let mut reader = Reader::body_of("greet");
+        let (last, before) = lines.split_last().unwrap();
+        for line in before {
+            reader.feed(line).unwrap();
+        }
+        let depth = reader.depth();
+        let reason = reader.feed(last).unwrap_err();
+        assert_eq!(reader.depth(), depth, "a refused line changes nothing");
+        reason
+    }
+
+    fn texts(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| word.to_string()).collect()
+    }
+
+    #[test]
+    fn an_if_block_in_a_body_is_one_command() {
+        // Scenario "An if block in a body".
+        assert_eq!(
+            body_commands(&["if $ev.text == hello", "say hi", "end if"]),
+            [texts(&["if", "$ev.text == hello\nsay hi"])]
+        );
+        // Scenario "Three branches", and "An empty branch".
+        assert_eq!(
+            body_commands(&["if $ev.text == one", "say 1", "elif $ev.text == two", "say 2", "else", "say many", "end if"]),
+            [texts(&["if", "$ev.text == one\nsay 1\nelif $ev.text == two\nsay 2\nelse\nsay many"])]
+        );
+        assert_eq!(
+            body_commands(&["if $ev.text == quiet", "else", "say hello", "end"]),
+            [texts(&["if", "$ev.text == quiet\nelse\nsay hello"])]
+        );
+        // Scenario "Closed by the end of the body".
+        assert_eq!(body_commands(&["if $ev.text == one", "say 1"]), [texts(&["if", "$ev.text == one\nsay 1"])]);
+    }
+
+    #[test]
+    fn if_and_its_branches_alone_or_in_the_wrong_place_are_refused() {
+        // Scenarios "If alone" and "Try in front".
+        assert!(body_refused(&["if"]).contains("`if` takes a condition"));
+        assert!(body_refused(&["try if $ev.text == hello"]).contains("neither tried nor spawned"));
+        assert!(body_refused(&["spawn if $ev.text == hello"]).contains("neither tried nor spawned"));
+        // Scenarios "Else outside an if block", "Elif after else" and
+        // "Else if".
+        assert!(body_refused(&["else"]).contains("`else` stands in an `if` block"));
+        assert!(body_refused(&["if $ev.text == one", "else", "elif $ev.text == two"]).contains("`else` is the last branch"));
+        assert!(body_refused(&["if $ev.text == one", "else", "else"]).contains("`else` is the last branch"));
+        assert!(body_refused(&["if $ev.text == one", "else if $ev.text == two"]).contains("`elif`"));
+        assert!(body_refused(&["if $ev.text == one", "elif"]).contains("`elif` takes a condition"));
+        assert!(body_refused(&["if $ev.text == one", "else say"]).contains("`else` takes no words"));
+        // An `else` in a body inside an `if` block is no branch of it.
+        assert!(body_refused(&["if $ev.text == one", "handler t1 action", "else"]).contains("no `if` block is open"));
+        // Scenario "A comment after else".
+        let mut reader = Reader::body_of("greet");
+        reader.feed("if $ev.text == one").unwrap();
+        assert_eq!(
+            reader.feed("else # anything else"),
+            Ok(Read::Branch {
+                words: texts(&["else"]),
+                around: Some("greet".to_string())
+            })
+        );
+    }
+
+    #[test]
+    fn end_if_closes_the_blocks_opened_in_it() {
+        // Scenario "End if".
+        assert_eq!(
+            body_commands(&["if $ev.text == one", "with say", ". 1", "end if", "say done"]),
+            [texts(&["if", "$ev.text == one\nwith say\n. 1"]), texts(&["say", "done"])]
+        );
+        // Scenario "End action closes an if block inside it".
+        let mut reader = Reader::body_of("greet");
+        reader.feed("if $ev.text == one").unwrap();
+        reader.feed("say 1").unwrap();
+        assert_eq!(
+            reader.feed("end action"),
+            Ok(Read::Closed(Some(texts(&["handler", "greet", "action", "if $ev.text == one\nsay 1"]))))
+        );
+        // Scenario "End if with no if block open".
+        assert!(body_refused(&["end if"]).contains("no `if` block is open"));
+        assert!(body_refused(&["end sub"]).contains("no sub block is open"));
+    }
+
+    #[test]
+    fn a_branch_closes_the_with_blocks_of_the_branch_before() {
+        // Scenario "Else closes the with block of its branch".
+        let reason = body_refused(&["if $ev.text == one", "with say", ". 1", "else", ". many"]);
+        assert!(reason.contains("no `with` block is open in the body"), "{reason}");
+        // Scenario "Dots in a branch count the blocks around the if block".
+        let mut reader = Reader::body_of("greet");
+        reader.feed("with say").unwrap();
+        reader.feed("if $ev.text == one").unwrap();
+        assert_eq!(
+            reader.feed(". 1"),
+            Ok(Read::Line {
+                words: texts(&["say", "1"]),
+                handler: "greet".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn the_branches_of_an_if_text_are_read_as_branches() {
+        let mut reader = Reader::in_branches();
+        assert_eq!(reader.feed("say 1"), Ok(Read::Command(texts(&["say", "1"]))));
+        assert_eq!(
+            reader.feed("elif $ev.text == two"),
+            Ok(Read::Branch {
+                words: texts(&["elif", "$ev.text", "==", "two"]),
+                around: None
+            })
+        );
+        reader.feed("if $ev.text starts !").unwrap();
+        reader.feed("say command").unwrap();
+        assert_eq!(
+            reader.feed("end if"),
+            Ok(Read::Closed(Some(texts(&["if", "$ev.text starts !\nsay command"]))))
+        );
+        assert!(reader.feed("end if").unwrap_err().contains("no `if` block is open"));
+    }
+
+    // ------------------------------------------------------- sub blocks
+
+    #[test]
+    fn a_sub_block_is_one_command() {
+        // Scenario "A sub block".
+        assert_eq!(
+            commands(&["sub wave who:Avatar", "anim play \"Animations/Wave\"", "im $params.who hello", "end sub"]),
+            [texts(&["sub", "wave", "who:Avatar", "anim play \"Animations/Wave\"\nim $params.who hello"])]
+        );
+        // A sub with no parameters, and the forms that are commands.
+        assert_eq!(commands(&["sub twice", "say one", "end"]), [texts(&["sub", "twice", "say one"])]);
+        for line in ["sub list", "sub wave show", "sub wave delete", "sub hello who:Avatar \"im $params.who hello\""] {
+            assert_eq!(commands(&[line]), [words(line)], "{line}");
+        }
+        assert_eq!(refused(&["sub wave who:Avatar -"]), SUB_DASH_FORM);
+        assert_eq!(refused(&["sub twice -"]), SUB_DASH_FORM);
+        // Scenario "End sub closes the if block in it".
+        assert_eq!(
+            commands(&["sub count n:int", "if $params.n > 1", "say many", "end sub", "say after"]),
+            [texts(&["sub", "count", "n:int", "if $params.n > 1\nsay many"]), texts(&["say", "after"])]
+        );
+    }
+
+    #[test]
+    fn a_sub_stands_outside_every_block() {
+        // Scenario "A sub inside a body".
+        assert!(body_refused(&["sub inner"]).contains("a sub is defined outside every block"));
+        assert!(refused(&["if $globals.mode == quiet", "sub inner"]).contains("outside every block"));
+        assert!(refused(&["sub outer", "sub inner"]).contains("outside every block"));
+        // Scenario "Dots inside a sub".
+        let reason = refused(&["with handler", "sub wave", ". list"]);
+        assert!(reason.contains("no `with` block is open in the body"), "{reason}");
+        // Scenario "This in a block inside a sub": the reader takes it.
+        let mut reader = Reader::new();
+        reader.feed("sub tick_off").unwrap();
+        assert_eq!(
+            reader.feed("handler this disable"),
+            Ok(Read::Line {
+                words: texts(&["handler", "this", "disable"]),
+                handler: String::new()
+            })
+        );
+        reader.feed("handler tick action").unwrap();
+        assert_eq!(
+            reader.feed("handler this disable"),
+            Ok(Read::Line {
+                words: texts(&["handler", "this", "disable"]),
+                handler: "tick".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn a_top_level_if_block_is_one_command() {
+        // Scenario "In the startup script", and "The prompts".
+        let mut reader = Reader::new();
+        assert_eq!(
+            reader.feed("if $globals.mode == quiet"),
+            Ok(Read::Block {
+                words: texts(&["if", "$globals.mode", "==", "quiet"]),
+                around: None
+            })
+        );
+        assert_eq!(reader.prompt(), ">");
+        assert_eq!(reader.outer_block(), Some("if $globals.mode == quiet"));
+        reader.feed("say ready").unwrap();
+        assert_eq!(reader.prompt(), ">");
+        reader.feed("else").unwrap();
+        reader.feed("shout ready").unwrap();
+        assert_eq!(reader.open_lines(), ["if $globals.mode == quiet", "say ready", "else", "shout ready"]);
+        assert_eq!(reader.heads(), 1);
+        assert_eq!(
+            reader.feed("end if"),
+            Ok(Read::Closed(Some(texts(&["if", "$globals.mode == quiet\nsay ready\nelse\nshout ready"]))))
+        );
+        assert_eq!(reader.prompt(), "");
+        // The request's example.
+        assert_eq!(
+            commands(&[
+                "sub invite_if_name_matches av:Avatar name:string",
+                "    if $params.av.name == $params.name",
+                "        group invite MyGroup $params.av",
+                "end sub",
+                "spawn call invite_if_name_matches \"RigOwner\" \"RigOwner\"",
+            ]),
+            [
+                texts(&[
+                    "sub",
+                    "invite_if_name_matches",
+                    "av:Avatar",
+                    "name:string",
+                    "if $params.av.name == $params.name\ngroup invite MyGroup $params.av"
+                ]),
+                texts(&["spawn", "call", "invite_if_name_matches", "RigOwner", "RigOwner"])
+            ]
+        );
+    }
+
+    #[test]
+    fn the_checker_writes_a_sub() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let kept = asked.clone();
+        let check: StepCheck = Arc::new(move |name: &str, words: &[String]| {
+            kept.lock().unwrap().push(format!("{name}: {}", words.join(" ")));
+            Ok(())
+        });
+        let mut sub = LineChecker::for_block(&words("sub wave who:Avatar"), check).unwrap();
+        assert_eq!(sub.opening(), "sub wave who:Avatar");
+        assert_eq!(sub.prompt(), ">");
+        sub.feed("if $params.who in $friends").unwrap();
+        assert_eq!(sub.prompt(), ">>");
+        sub.feed("im $params.who hi").unwrap();
+        sub.feed("else").unwrap();
+        assert_eq!(sub.feed("end if"), Ok(Fed::Closed(1)));
+        assert_eq!(sub.feed("end sub"), Ok(Fed::Done));
+        assert_eq!(sub.body(), "if $params.who in $friends\nim $params.who hi\nelse\nend if");
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [": if $params.who in $friends", ": im $params.who hi", ": else"]
+        );
+        assert!(LineChecker::for_block(&words("say hi"), any()).is_err());
+    }
+
 }

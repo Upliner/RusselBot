@@ -78,6 +78,7 @@ fn shown(request: &Request, standing: Standing) -> String {
         Standing::Exempt => format!("{command} (exempt)"),
         Standing::ExemptFrom(Who::Object(holder)) => format!("{command} (but for {holder})"),
         Standing::ExemptFrom(Who::Operator) => format!("{command} (but for the operator)"),
+        Standing::Operator { .. } => format!("{command} (the operator's)"),
     }
 }
 

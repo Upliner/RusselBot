@@ -9,6 +9,7 @@
 use crate::commands::Origin;
 use crate::control::{Request, Response};
 use crate::events::{Avatar, AvatarState, Event, Group, Lookup, Object, ObjectName, Outcome, Reach};
+use crate::payments::Interface;
 use crate::rlv::Who;
 use russel_protocol::surroundings::Location;
 use std::sync::mpsc::Sender;
@@ -25,6 +26,12 @@ pub enum Standing {
     Exempt,
     /// Held to every restriction but those of this sender.
     ExemptFrom(Who),
+    /// A command of what the operator began through `via`, a call of a
+    /// sub or an if block: carried out as the operator's command is, its
+    /// line in the log and the placement mode included; `exempt` where
+    /// what began it was the command `rlv mode override` exempts, `page`
+    /// where the page of the web interface sent it by itself.
+    Operator { exempt: bool, page: bool, via: Interface },
 }
 
 /// A command the bot is to carry out as a handler's, and where its
@@ -231,6 +238,22 @@ pub trait Handler {
     /// `Origin::Operator` for the operator's otherwise.
     fn command(&mut self, request: &Request, origin: Origin, view: &dyn View, now: Instant) -> Option<Result<String, String>>;
 
+    /// A control command the handler carries out over time and answers on
+    /// `reply` when it is done: the operator's call of a sub, or an if
+    /// block. `standing` is what its commands are carried out as. The
+    /// reply comes back where the handler does not take the command.
+    fn command_later(
+        &mut self,
+        request: &Request,
+        standing: Standing,
+        reply: Sender<Response>,
+        view: &dyn View,
+        now: Instant,
+    ) -> Option<Sender<Response>> {
+        let _ = (request, standing, view, now);
+        Some(reply)
+    }
+
     /// When the handler is to be asked for its next step again although
     /// no event came.
     fn deadline(&self) -> Option<Instant> {
@@ -275,6 +298,23 @@ impl Set {
         self.handlers
             .iter_mut()
             .find_map(|handler| handler.command(request, origin, view, now))
+    }
+
+    /// Offers a command answered later to the handlers in their order;
+    /// the reply comes back where none takes it.
+    pub fn command_later(
+        &mut self,
+        request: &Request,
+        standing: Standing,
+        reply: Sender<Response>,
+        view: &dyn View,
+        now: Instant,
+    ) -> Option<Sender<Response>> {
+        let mut reply = reply;
+        for handler in &mut self.handlers {
+            reply = handler.command_later(request, standing, reply, view, now)?;
+        }
+        Some(reply)
     }
 
     /// The earliest moment a handler is to be asked again at, if any

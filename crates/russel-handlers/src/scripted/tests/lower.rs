@@ -84,11 +84,13 @@ fn a_parameter_takes_lower_itself() {
     assert_eq!(rig.count(), 0);
     // Any other step after a parameter is refused.
     rig.ok("help disable");
+    // A field or a lazy method is read, and `enable` refuses it after a
+    // `string`, as "A field after a text" says.
     for word in ["$params.word.get()", "$params.word.x"] {
-        assert_eq!(
-            rig.err(&format!("help action im jane.doe {word}")),
-            format!("`{word}`: nothing follows a parameter or a global but `lower()`, `count()` and `into<T>()`")
-        );
+        rig.ok(&format!("help action im jane.doe {word}"));
+        let reason = rig.err("help enable");
+        let said = format!("`{word}`: nothing follows a `string` parameter but `lower()` and `into<T>()`");
+        assert!(reason.ends_with(&said), "{reason}");
     }
     assert_eq!(
         rig.err("help action im jane.doe $params.word.lower().x"),

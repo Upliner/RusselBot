@@ -1655,3 +1655,51 @@ fn forgotten_with_blocks_close_with_no_word() {
     let refused = told(&mut rig, ". show");
     assert!(refused.contains("no `with` block is open"), "{refused}");
 }
+
+// ------------------------------------------------- subs and if blocks
+
+#[test]
+fn an_if_block_over_xmpp() {
+    // Scenario "Over XMPP" of `if-blocks`.
+    let mut rig = Rig::connected(true);
+    told(&mut rig, "global mode type string");
+    told(&mut rig, "global mode set quiet");
+    assert_eq!(told(&mut rig, "if $globals.mode == quiet"), ">");
+    // A line in the wrong place is refused, and the block stays open.
+    let wrong = told(&mut rig, "elif");
+    assert!(wrong.starts_with("error: ") && wrong.ends_with("\n>"), "{wrong}");
+    assert_eq!(told(&mut rig, "say ready"), ">");
+    rig.calls();
+    assert_eq!(told(&mut rig, "end"), "ok");
+    assert_eq!(rig.calls(), [Call::Say(0, 1, "ready".into())]);
+    // Given up.
+    assert_eq!(told(&mut rig, "if $globals.mode == loud"), ">");
+    assert_eq!(told(&mut rig, "cancel"), "`if $globals.mode == loud` was given up; nothing was set");
+    assert_eq!(told(&mut rig, "status"), rig.bot.status(Interface::Xmpp));
+}
+
+#[test]
+fn a_sub_written_over_xmpp_and_then_called() {
+    let mut rig = Rig::connected(true);
+    assert_eq!(told(&mut rig, "sub greet who:Avatar"), ">");
+    let wrong = told(&mut rig, "im $ev.sender hello");
+    assert!(wrong.starts_with("error: ") && wrong.contains("`$ev`") && wrong.ends_with("\n>"), "{wrong}");
+    assert_eq!(told(&mut rig, "im $params.who hello"), ">");
+    assert_eq!(told(&mut rig, "end sub"), "sub greet: defined, 1 command");
+    // Called without `call`.
+    let called = told(&mut rig, &format!("greet {}", jane()));
+    assert!(!called.starts_with("error: "), "{called}");
+    assert_eq!(rig.calls(), [Call::Im(jane(), "hello".to_string())]);
+    // The whole body, in the next message.
+    assert_eq!(
+        told(&mut rig, "sub wave who:Avatar -"),
+        "send the body of the sub `wave` as the next message; `cancel` gives it up"
+    );
+    assert_eq!(told(&mut rig, "im $params.who hi\nim $params.who bye"), "sub wave: defined, 2 commands");
+    // A sub forgotten while it is written.
+    rig.bot.module::<Gateway>().set_idle_limit(Duration::from_millis(200));
+    told(&mut rig, "sub later");
+    rig.next();
+    let given_up = answer(&mut rig);
+    assert!(given_up.starts_with("`sub later` was given up after "), "{given_up}");
+}

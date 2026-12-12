@@ -20,7 +20,7 @@ use russel_core::commands::{self, Origin, Prefix};
 use russel_core::config::Config;
 use russel_core::control::{
     self, AutoreplyRequest, DialogRequest, FilterOp, GlobalRequest, GroupRequest, HandlerForm, HandlerRequest, ImType, OpKind, PayTo,
-    Request, Response, VarForm,
+    Request, Response, SubRequest, VarForm,
 };
 use russel_core::ding;
 use russel_core::events::{
@@ -38,6 +38,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use template::Template;
 use vars::{Change, Home, Kept, Place as VarPlace, User, Var, Vars};
@@ -71,7 +72,8 @@ const ACTION_COMMANDS: &str = "an action may use `im`, `say`, `shout` and `whisp
      `detach`, `anim play`, `anim stop` and `sound`, `ding`, `sleep`, `accept $ev` and `decline $ev` in a handler for a request, \
      `dialog answer $ev LABEL [INDEX]` and `dialog ignore $ev` in a handler for a dialog, every form of `handler NAME` \
      that changes a handler, on any handler, NAME a handler's name, `this` or `parent`, a block that opens with \
-     `handler NAME action` and closes with `end` among them, and `global NAME` with `set`, `add`, `remove` or `clear`";
+     `handler NAME action` and closes with `end` among them, `global NAME` with `set`, `add`, `remove` or `clear`, \
+     `if` blocks, and calls of subs, `call NAME ARG...`, where `call` may be left out for a sub the bot has";
 
 /// The forms of a variable an action may use, as an error lists them.
 const WRITE_FORMS: &str = "an action may use the forms `set VALUE...`, `add VALUE...`, `remove VALUE...` and `clear` of \
@@ -151,6 +153,106 @@ enum Word {
     /// `$"TEXT"`, a text with values put in, or `$$params.NAME`, the
     /// template a variable holds: a `string`.
     Template(Box<Template>),
+    /// A field, or a method of a lazy value, after a variable that is an
+    /// `Avatar`, an `Object` or a `Group`: what the variable holds, looked
+    /// up as the cast into its type looks it up.
+    Held(Box<Held>),
+}
+
+/// A variable of an `Avatar`, an `Object` or a `Group` read through its
+/// lookup: the variable, the method the lookup is read with, and the
+/// steps after it. Which collection it is looked up in, its type says.
+#[derive(Debug, Clone, PartialEq)]
+struct Held {
+    home: Home,
+    name: String,
+    method: Option<PathStep>,
+    path: Vec<PathStep>,
+}
+
+impl Held {
+    /// The collection a variable of the type `ty` is looked up in.
+    fn collection(ty: Type) -> Option<Collection> {
+        match ty {
+            Type::Avatar => Some(Collection::Avatars),
+            Type::Group => Some(Collection::Groups),
+            Type::Object => Some(Collection::Objects),
+            _ => None,
+        }
+    }
+
+    /// What may follow a variable of `home` of the type `ty`, as an error
+    /// says it.
+    fn follows(home: Home, ty: Type) -> String {
+        let what = match home {
+            Home::Globals => "global",
+            Home::Params | Home::Parent => "parameter",
+        };
+        match ty {
+            Type::String => format!("nothing follows a `string` {what} but `{}` and `into<T>()`", events::LOWER),
+            ty => format!(
+                "nothing follows a parameter or a global but `{}`, `{}`, `into<T>()`, and a field after an `Avatar`, an \
+                 `Object` or a `Group`, and this {what} is {}",
+                events::LOWER,
+                events::COUNT,
+                a_type(ty)
+            ),
+        }
+    }
+
+    /// Its steps, the method first.
+    fn steps(&self) -> Vec<PathStep> {
+        self.method.iter().chain(&self.path).cloned().collect()
+    }
+
+    fn ty(&self, shown: &Word, scope: Scope) -> Result<Type, String> {
+        let var = scope.var(self.home, &self.name).map_err(|reason| format!("`{shown}`: {reason}"))?;
+        let ty = var.ty();
+        let Some(of) = Held::collection(ty) else {
+            return Err(format!("`{shown}`: {}", Held::follows(self.home, ty)));
+        };
+        events::resolve_after(&self.name, of.lazy(), &self.steps())
+            .map(Type::read_as)
+            .map_err(|reason| format!("`{shown}`: {reason}"))
+    }
+
+    /// Reads what the variable holds through its lookup: by its UUID, or
+    /// by the name an avatar was written with. The `uuid` of one kept by
+    /// UUID is read off it, with no lookup.
+    fn value_in(&self, values: &Values, view: &dyn View, scope: Scope) -> Read {
+        let outcome = |lookup: &Lookup| values.outcome(lookup);
+        let Ok(var) = scope.var(self.home, &self.name) else {
+            return Read::Value(Value::Absent);
+        };
+        let Some(of) = Held::collection(var.ty()) else {
+            return Read::Value(Value::Absent);
+        };
+        let held = var.value().cloned().unwrap_or(Value::Absent);
+        let key = match &held {
+            Value::Name(name) => name.clone(),
+            Value::Absent => return Read::Value(Value::Absent),
+            record => match record.read(&[PathStep::field("uuid")], &outcome) {
+                Read::Value(Value::Uuid(id)) => {
+                    let ready = matches!(self.method, None | Some(PathStep::Get | PathStep::Quick | PathStep::Must));
+                    if ready && self.path.first() == Some(&PathStep::field("uuid")) {
+                        return Value::Uuid(id).read(&self.path[1..], &outcome);
+                    }
+                    id.to_string()
+                }
+                _ => return Read::Value(Value::Absent),
+            },
+        };
+        let root = GridRoot {
+            of,
+            scan: Scan::Region,
+            lookup: GridLookup::Either,
+            arg: Arg::Written(key),
+            method: self.method.clone(),
+            path: self.path.clone(),
+            cast: false,
+        };
+        root.value_in(values, view, scope)
+    }
 }
 
 /// What is read of a list the bot keeps.
@@ -922,7 +1024,7 @@ impl GridRoot {
                     let _ = values.keep(lookup, Err(reason.to_string()));
                     if !must {
                         let word = Word::Grid(Box::new(self.clone()));
-                        let line = format!("handler {}: lookup of `{word}` failed: {reason}", scope.handler);
+                        let line = format!("{}: lookup of `{word}` failed: {reason}", whose(scope.handler));
                         scope.log.borrow_mut().push(line);
                     }
                 }
@@ -1567,14 +1669,34 @@ impl Word {
         // Nothing but `lower()`, `count()` and `into<T>()` follows the
         // name, and nothing follows the first two but `into<T>()`; what
         // follows a cast is said by its type. A search is written, and
-        // `enable` refuses it.
+        // `enable` refuses it. A field, or a method of a lazy value, reads
+        // a variable that is an `Avatar`, an `Object` or a `Group` through
+        // its lookup, and the variable's type says whether it is one.
         let method = |step: &str| step == events::LOWER || step == events::COUNT || is_cast(step) || is_search(step);
-        if after.first().is_some_and(|first| !method(first)) {
-            return Some(Err(format!(
-                "`{shown}`: nothing follows a parameter or a global but `{}`, `{}` and `into<T>()`",
-                events::LOWER,
-                events::COUNT
-            )));
+        if let Some(first) = after.first().filter(|first| !method(first)) {
+            let lazy = lazy_method(first);
+            if lazy.is_none() && !named(first) {
+                return Some(Err(format!(
+                    "`{shown}`: nothing follows a parameter or a global but `{}`, `{}`, `into<T>()`, and a field \
+                     after an `Avatar`, an `Object` or a `Group`",
+                    events::LOWER,
+                    events::COUNT
+                )));
+            }
+            let rest = match lazy {
+                Some(_) => &after[1..],
+                None => after,
+            };
+            let read = read_path(shown, rest, braced);
+            return Some(read.map(|(path, search)| {
+                let held = Word::Held(Box::new(Held {
+                    home,
+                    name: name.to_string(),
+                    method: lazy,
+                    path,
+                }));
+                found(held, search)
+            }));
         }
         for pair in after.windows(2) {
             let gives = match pair[0] {
@@ -1650,6 +1772,7 @@ impl Word {
             Word::Kept(ListRoot { of: Of::Count(path), .. }) => Some(path),
             Word::Kept(ListRoot { of: Of::Find(search), .. }) | Word::Find { search, .. } => Some(&mut search.path),
             Word::Grid(root) => Some(&mut root.path),
+            Word::Held(held) => Some(&mut held.path),
             Word::Literal(_) | Word::Kept(_) | Word::Template(_) => None,
         }
     }
@@ -1662,6 +1785,7 @@ impl Word {
             Word::Kept(ListRoot { of: Of::Count(path), .. }) => path.last() == Some(&PathStep::Lower),
             Word::Kept(ListRoot { of: Of::Find(search), .. }) | Word::Find { search, .. } => search.path.last() == Some(&PathStep::Lower),
             Word::Grid(root) => root.path.last() == Some(&PathStep::Lower),
+            Word::Held(held) => held.path.last() == Some(&PathStep::Lower),
             Word::Literal(_) | Word::Kept(_) | Word::Template(_) => false,
         }
     }
@@ -1689,6 +1813,7 @@ impl Word {
             Word::Kept(kept) => kept.ty(event, scope).map_err(|reason| format!("`{self}`: {reason}")),
             Word::Grid(root) => root.ty(event, scope).map_err(|reason| format!("`{self}`: {reason}")),
             Word::Template(template) => template.ty(event, scope),
+            Word::Held(held) => held.ty(self, scope),
             Word::Find { base, search } => {
                 let ty = base.ty(event, scope)?;
                 let name = search.name();
@@ -1740,6 +1865,7 @@ impl Word {
             Word::Kept(kept) => kept.value_in(values, view, scope),
             Word::Grid(root) => root.value_in(values, view, scope),
             Word::Template(template) => template.value_in(values, view, scope),
+            Word::Held(held) => held.value_in(values, view, scope),
             // `enable` refuses it.
             Word::Find { .. } => Read::Value(Value::Absent),
         }
@@ -1759,6 +1885,7 @@ impl Word {
     fn reads(&self, home: Home, name: &str) -> bool {
         match self {
             Word::Var { home: at, name: named, .. } => *at == home && named == name,
+            Word::Held(held) => held.home == home && held.name == name,
             Word::Kept(ListRoot { list, of, .. }) => list.reads(home, name) || matches!(of, Of::Find(search) if search.reads(home, name)),
             Word::Find { base, search } => base.reads(home, name) || search.reads(home, name),
             Word::Grid(root) => {
@@ -1768,6 +1895,63 @@ impl Word {
             Word::Template(template) => template.reads(home, name),
             _ => false,
         }
+    }
+
+    /// The values written in it: the argument of a method, a value to
+    /// search for, the distance of a `scan()` and a template's values.
+    fn inner(&self) -> Vec<&Word> {
+        fn arg(arg: &Arg) -> Option<&Word> {
+            match arg {
+                Arg::Value(word) => Some(word),
+                _ => None,
+            }
+        }
+        let mut inner: Vec<&Word> = Vec::new();
+        match self {
+            Word::Kept(ListRoot { list, of, .. }) => {
+                inner.extend(list.word());
+                if let Of::Find(search) = of {
+                    inner.extend(arg(&search.value));
+                }
+            }
+            Word::Find { base, search } => {
+                inner.push(base);
+                inner.extend(arg(&search.value));
+            }
+            Word::Grid(root) => {
+                inner.extend(arg(&root.arg));
+                if let Scan::Value(word) = &root.scan {
+                    inner.push(word);
+                }
+            }
+            Word::Template(template) => inner.extend(template.words()),
+            Word::Literal(_) | Word::Ev(_) | Word::Var { .. } | Word::Me(_) | Word::Held(_) => {}
+        }
+        inner
+    }
+
+    /// `$ev` or `$parent.params` where it or a value written in it reads
+    /// one: what a body that is no handler's has none of.
+    fn outside(&self) -> Option<&'static str> {
+        self.outside_of(&[Home::Parent])
+    }
+
+    /// `$ev`, or the root of one of `homes`, where it or a value written
+    /// in it reads one.
+    fn outside_of(&self, homes: &[Home]) -> Option<&'static str> {
+        let home = |home: Home| homes.contains(&home).then(|| home.root());
+        let own = match self {
+            Word::Ev(_) => Some("$ev"),
+            Word::Var { home: at, .. } => home(*at),
+            Word::Held(held) => home(held.home),
+            Word::Kept(ListRoot { list, .. }) => list.outside_of(homes),
+            Word::Template(template) => match &**template {
+                Template::Var { home: at, .. } => home(*at),
+                Template::Written(_) => None,
+            },
+            _ => None,
+        };
+        own.or_else(|| self.inner().into_iter().find_map(|word| word.outside_of(homes)))
     }
 
     /// Whether it is a template or holds one: as the argument of a
@@ -1782,7 +1966,7 @@ impl Word {
             }
             Word::Find { base, search } => base.holds_template() || arg(&search.value),
             Word::Grid(root) => arg(&root.arg) || scan(&root.scan),
-            Word::Literal(_) | Word::Ev(_) | Word::Var { .. } | Word::Me(_) => false,
+            Word::Literal(_) | Word::Ev(_) | Word::Var { .. } | Word::Me(_) | Word::Held(_) => false,
         }
     }
 
@@ -1808,6 +1992,7 @@ impl Word {
             Word::Ev(path) => rooted(f, "$ev", path),
             Word::Var { home, name, path } => rooted(f, &format!("{}.{name}", home.root()), path),
             Word::Me(path) => rooted(f, "$me", path),
+            Word::Held(held) => rooted(f, &format!("{}.{}", held.home.root(), held.name), &held.steps()),
             Word::Kept(kept) => write!(f, "{kept}"),
             Word::Grid(root) => root.write(f),
             Word::Template(template) => write!(f, "{template}"),
@@ -2003,6 +2188,9 @@ struct Scope<'a> {
     /// The handlers' lines for the operator log, which a lookup that fails
     /// at once as the value is read writes its line to.
     log: &'a RefCell<Vec<String>>,
+    /// The sub whose parameters `params` are, where it is a sub's body
+    /// that is read.
+    sub: Option<&'a str>,
 }
 
 impl<'a> Scope<'a> {
@@ -2018,11 +2206,15 @@ impl<'a> Scope<'a> {
             parent: None,
             globals: none,
             log: Box::leak(Box::default()),
+            sub: None,
         }
     }
 
     /// How the place of a variable of `home` is said.
     fn place(&self, home: Home) -> VarPlace<'a> {
+        if let (Home::Params, Some(sub)) = (home, self.sub) {
+            return VarPlace::Sub(sub);
+        }
         match (home, self.parent) {
             (Home::Params, _) | (Home::Parent, None) => VarPlace::Params(self.handler),
             (Home::Parent, Some((parent, _))) => VarPlace::Params(parent),
@@ -2230,6 +2422,24 @@ impl Listed {
             Listed::Var { home: at, name: named } => *at == home && named == name,
             Listed::Objects(Scan::Value(word)) => word.reads(home, name),
             _ => false,
+        }
+    }
+
+    /// The distance of a `scan()` that is a `$` value.
+    fn word(&self) -> Option<&Word> {
+        match self {
+            Listed::Objects(Scan::Value(word)) => Some(word),
+            _ => None,
+        }
+    }
+
+    /// `$parent.params`, or another root of `homes`, where it is a list of
+    /// such a variable, or what `Word::outside_of` finds in the distance
+    /// of its `scan()`.
+    fn outside_of(&self, homes: &[Home]) -> Option<&'static str> {
+        match self {
+            Listed::Var { home, .. } if homes.contains(home) => Some(home.root()),
+            _ => self.word().and_then(|word| word.outside_of(homes)),
         }
     }
 
@@ -2567,6 +2777,25 @@ impl Test {
 
     /// Whether the test reads the variable `name` of `home`, on either
     /// side.
+    /// What `Word::outside` finds in either side.
+    fn outside(&self) -> Option<&'static str> {
+        self.outside_of(&[Home::Parent])
+    }
+
+    /// What `Word::outside_of` finds in either side.
+    fn outside_of(&self, homes: &[Home]) -> Option<&'static str> {
+        let left = match &self.left {
+            Left::Value(word) => word.outside_of(homes),
+            Left::Kept(side) => side.list.outside_of(homes),
+        };
+        let right = match &self.right {
+            Right::Word(word) => word.outside_of(homes),
+            Right::List(side) => side.list.outside_of(homes),
+            Right::Is(_) => None,
+        };
+        left.or(right)
+    }
+
     fn reads(&self, home: Home, name: &str) -> bool {
         let left = match &self.left {
             Left::Value(word) => word.reads(home, name),
@@ -2968,6 +3197,15 @@ enum Command {
         words: Vec<String>,
         steps: Vec<Step>,
     },
+    /// An `if` block: the branches with their conditions, in order, and
+    /// the steps of `else`.
+    If {
+        branches: Vec<(Expr, Arc<[Step]>)>,
+        otherwise: Option<Arc<[Step]>>,
+    },
+    /// `call NAME ARG...`, written with `call` or without: the sub and the
+    /// words of its arguments.
+    Call { sub: String, args: Vec<Word> },
 }
 
 impl Command {
@@ -3002,7 +3240,9 @@ impl Command {
             | Command::Home
             | Command::Sit(Seat::Ground(_))
             | Command::Handler { .. }
-            | Command::Block { .. } => {}
+            | Command::Block { .. }
+            | Command::If { .. } => {}
+            Command::Call { args, .. } => words.extend(args),
             Command::Accept(word)
             | Command::Decline(word)
             | Command::DialogIgnore(word)
@@ -3083,6 +3323,10 @@ impl Target {
     /// one, as `parent`.
     fn read(word: &str, own: &str) -> Result<Target, String> {
         match word {
+            THIS | PARENT if own.is_empty() => Err(format!(
+                "`{word}` names no handler here: a sub has no event and no handler, and nor has an `if` block outside \
+                 every body; a handler is named by its name"
+            )),
             THIS => Ok(Target::This),
             PARENT if base(own) == own => Err(format!(
                 "`{PARENT}` is the handler that `{own}` depends on, and `{own}` depends on no handler: `{PARENT}` \
@@ -3200,7 +3444,7 @@ fn written(word: &str) -> String {
 
 /// One command of an action, with whether its refusal ends the action
 /// and whether its answer is waited for.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct Step {
     /// Marked with `try`: a refusal does not end the action.
     attempt: bool,
@@ -3208,12 +3452,67 @@ struct Step {
     /// waited for.
     spawned: bool,
     command: Command,
+    /// Its line in the body it was written in, from 1; 0 for an action
+    /// written as one command.
+    line: u32,
+}
+
+/// Two steps are the same command where they are written alike, on
+/// whichever line.
+impl PartialEq for Step {
+    fn eq(&self, other: &Step) -> bool {
+        (self.attempt, self.spawned, &self.command) == (other.attempt, other.spawned, &other.command)
+    }
 }
 
 impl Step {
+    /// Its first line, as `lines` gives it: the step itself, or the
+    /// opening line of a block.
+    fn head(&self) -> String {
+        self.lines().into_iter().next().unwrap_or_default()
+    }
+
+    /// It and the steps of its `if` blocks, at any depth, in the order
+    /// they are written; not the steps of a block for another action.
+    fn deep(&self) -> Vec<&Step> {
+        let mut steps = vec![self];
+        if let Command::If { branches, otherwise } = &self.command {
+            for inner in branches.iter().map(|(_, steps)| steps).chain(otherwise) {
+                steps.extend(inner.iter().flat_map(Step::deep));
+            }
+        }
+        steps
+    }
+
+    /// The tests of the conditions of its `if` block, none for another
+    /// step.
+    fn tests(&self) -> Vec<&Test> {
+        match &self.command {
+            Command::If { branches, .. } => branches.iter().flat_map(|(expr, _)| expr.tests()).collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// The lines it is shown in: one, or for a block its opening line,
-    /// its commands two blanks further in, and `end action`.
+    /// its commands two blanks further in, and `end action`; for an `if`
+    /// block each branch's line, its commands two blanks further in, and
+    /// `end if`.
     fn lines(&self) -> Vec<String> {
+        let indented = |steps: &[Step]| steps.iter().flat_map(Step::lines).map(|line| format!("  {line}")).collect::<Vec<_>>();
+        if let Command::If { branches, otherwise } = &self.command {
+            let mut lines = Vec::new();
+            for (number, (expr, steps)) in branches.iter().enumerate() {
+                let word = if number == 0 { "if" } else { "elif" };
+                lines.push(format!("{word} {expr}"));
+                lines.extend(indented(steps));
+            }
+            if let Some(steps) = otherwise {
+                lines.push("else".to_string());
+                lines.extend(indented(steps));
+            }
+            lines.push("end if".to_string());
+            return lines;
+        }
         let Command::Block { handler, words, steps } = &self.command else {
             return vec![self.to_string()];
         };
@@ -3241,7 +3540,7 @@ impl Step {
 
 impl fmt::Display for Step {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Command::Block { .. } = &self.command {
+        if let Command::Block { .. } | Command::If { .. } = &self.command {
             return f.write_str(&self.lines().join("\n"));
         }
         if self.attempt {
@@ -3331,7 +3630,11 @@ impl fmt::Display for Step {
                 let words: Vec<String> = words.iter().map(|word| written(word)).collect();
                 write!(f, "handler {handler} {}", words.join(" "))
             }
-            Command::Block { .. } => unreachable!("written above"),
+            Command::Call { sub, args } => match args.is_empty() {
+                true => write!(f, "call {sub}"),
+                false => write!(f, "call {sub} {}", words(args)),
+            },
+            Command::Block { .. } | Command::If { .. } => unreachable!("written above"),
         }
     }
 }
@@ -3391,6 +3694,162 @@ struct Firing {
     flight: Option<&'static [&'static str]>,
     /// It is in a `sleep`, or waits for a lookup, which `disable` ends.
     sleeping: bool,
+    /// Where it is in its action.
+    cursor: Cursor,
+}
+
+/// Which run a step is carried out for: the firing of the handler at
+/// this index, or the run of `Handlers.runs` with this number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum At {
+    Firing(usize),
+    Run(u64),
+}
+
+/// A run of steps that is no firing: a spawned call, which goes on by
+/// itself as the handler's, or the operator's call or if block.
+struct Run {
+    id: u64,
+    owner: Owner,
+    firing: Firing,
+}
+
+/// Whose a run is.
+enum Owner {
+    /// The handler of this name spawned the call.
+    Spawned(String),
+    /// The operator: what its commands are carried out as, where its
+    /// answer goes when it ends, the texts of the answers of its commands
+    /// so far, how many of them were carried out, and whether it is an if
+    /// block, which says so where it carried out none.
+    Operator {
+        standing: Standing,
+        reply: mpsc::Sender<Response>,
+        answers: Vec<String>,
+        carried: usize,
+        block: bool,
+    },
+}
+
+/// A list of commands being carried out: the steps, the one it is at,
+/// the arguments its `$params` read where it is a sub's, and the sub's
+/// name.
+#[derive(Debug, Clone)]
+struct Frame {
+    steps: Arc<[Step]>,
+    at: usize,
+    args: Option<Arc<Vars>>,
+    sub: Option<String>,
+    /// A call pushed it, and not a branch: a refusal in it ends the call.
+    called: bool,
+}
+
+/// Where a run is in what it carries out: the frames, the outer one
+/// first. A frame pushed for a step stands on that step of the frame
+/// under it, and once it ends that frame goes on after the step.
+#[derive(Debug, Clone)]
+struct Cursor {
+    frames: Vec<Frame>,
+    /// How many branches of the `if` block it is at did not hold; their
+    /// conditions are not read again.
+    tried: usize,
+}
+
+impl Cursor {
+    /// At the first of `steps`.
+    fn new(steps: Arc<[Step]>) -> Cursor {
+        Cursor {
+            frames: vec![Frame {
+                steps,
+                at: 0,
+                args: None,
+                sub: None,
+                called: false,
+            }],
+            tried: 0,
+        }
+    }
+
+    /// Goes into the sub `sub`, which the step it is at calls: its steps,
+    /// with `args` as its `$params`.
+    fn call(&mut self, sub: &Sub, args: Vars) {
+        self.tried = 0;
+        self.frames.push(Frame {
+            steps: sub.steps.clone(),
+            at: 0,
+            args: Some(Arc::new(args)),
+            sub: Some(sub.name.clone()),
+            called: true,
+        });
+    }
+
+    /// A step of the sub it is in was refused: out of the sub's frames.
+    /// The sub's name, and whether its call is tried, which lets the
+    /// refusal go; none where it is in no sub.
+    fn unwind(&mut self) -> Option<(String, bool)> {
+        let at = self.frames.iter().rposition(|frame| frame.called)?;
+        let sub = self.frames[at].sub.clone().unwrap_or_default();
+        self.frames.truncate(at);
+        self.tried = 0;
+        let tried = self.step().is_some_and(|step| step.attempt);
+        Some((sub, tried))
+    }
+
+    /// The sub it is in, with the line of the step it is at; none in no
+    /// sub.
+    fn in_sub(&self) -> Option<(&str, u32)> {
+        let frame = self.frames.last()?;
+        let sub = frame.sub.as_deref()?;
+        Some((sub, self.step().map_or(0, |step| step.line)))
+    }
+
+    /// Goes into `steps`, a branch of the step it is at, with the
+    /// arguments of the frame it is in.
+    fn enter(&mut self, steps: Arc<[Step]>) {
+        self.tried = 0;
+        let (args, sub) = match self.frames.last() {
+            Some(frame) => (frame.args.clone(), frame.sub.clone()),
+            None => (None, None),
+        };
+        self.frames.push(Frame {
+            steps,
+            at: 0,
+            args,
+            sub,
+            called: false,
+        });
+    }
+
+    /// The step it is at; none once the run is over.
+    fn step(&self) -> Option<&Step> {
+        let frame = self.frames.last()?;
+        frame.steps.get(frame.at)
+    }
+
+    /// Goes on to the next step, out of every frame that ends.
+    fn advance(&mut self) {
+        let Some(frame) = self.frames.last_mut() else {
+            return;
+        };
+        frame.at += 1;
+        self.tried = 0;
+        while self.frames.len() > 1 && self.frames.last().is_some_and(|frame| frame.at >= frame.steps.len()) {
+            self.frames.pop();
+            if let Some(frame) = self.frames.last_mut() {
+                frame.at += 1;
+            }
+        }
+    }
+
+    /// Whether a step follows the one it is at.
+    fn more(&self) -> bool {
+        self.frames.iter().any(|frame| frame.at + 1 < frame.steps.len())
+    }
+
+    /// The number of the step it is at in its frame, from 1.
+    fn number(&self) -> usize {
+        self.frames.last().map_or(0, |frame| frame.at + 1)
+    }
 }
 
 struct Handler {
@@ -3414,7 +3873,7 @@ struct Handler {
     /// When the current rate period started, and the firings counted
     /// in it.
     rate: Option<(Instant, u64)>,
-    action: Vec<Step>,
+    action: Arc<[Step]>,
     /// The events whose firings wait their turn.
     waiting: VecDeque<Fired>,
     /// The events whose filter waits for a lookup, and those that came
@@ -3464,7 +3923,7 @@ impl Handler {
             rate_limit: DEFAULT_RATE_LIMIT,
             rate_period: DEFAULT_RATE_PERIOD,
             rate: None,
-            action: Vec::new(),
+            action: Arc::from(Vec::new()),
             waiting: VecDeque::new(),
             filtering: VecDeque::new(),
             sifter: None,
@@ -3593,8 +4052,8 @@ impl Handler {
     /// key and the action.
     fn words(&self) -> Vec<&Word> {
         let mut words = Vec::new();
-        for entry in &self.filter {
-            for test in entry.tests() {
+        for test in self.all_tests() {
+            {
                 if let Left::Value(word) = &test.left {
                     words.push(word);
                 }
@@ -3604,10 +4063,17 @@ impl Handler {
             }
         }
         words.extend(&self.key);
-        for step in &self.action {
+        for step in self.action.iter().flat_map(Step::deep) {
             words.extend(step.command.words());
         }
         words
+    }
+
+    /// The tests of its filter, and those of the conditions of its
+    /// action's `if` blocks.
+    fn all_tests(&self) -> Vec<&Test> {
+        let filter = self.filter.iter().flat_map(Entry::tests);
+        filter.chain(self.action.iter().flat_map(Step::deep).flat_map(Step::tests)).collect()
     }
 
     /// The variables the handler reads, each once, in the order it names
@@ -3621,15 +4087,17 @@ impl Handler {
             };
             let mut vars = Vec::new();
             for word in words {
-                if let Word::Var { home, name, .. } = word {
-                    vars.push((*home, name));
+                match word {
+                    Word::Var { home, name, .. } => vars.push((*home, name)),
+                    Word::Held(held) => vars.push((held.home, &held.name)),
+                    _ => {}
                 }
             }
             vars
         }
         let mut named_in_order: Vec<(Home, &String)> = Vec::new();
-        for entry in &self.filter {
-            for test in entry.tests() {
+        for test in self.all_tests() {
+            {
                 if let Left::Value(word) = &test.left {
                     named_in_order.extend(named(word));
                 }
@@ -3643,7 +4111,7 @@ impl Handler {
                 }
             }
         }
-        for word in self.key.iter().chain(self.action.iter().flat_map(|step| step.command.words())) {
+        for word in self.key.iter().chain(self.action.iter().flat_map(Step::deep).flat_map(|step| step.command.words())) {
             named_in_order.extend(named(word));
         }
         let mut read: Vec<(Home, String)> = Vec::new();
@@ -3659,7 +4127,7 @@ impl Handler {
     /// global, or a parameter of the handler `place` names, by its name,
     /// as `this` or as `parent`.
     fn writes(&self, place: VarPlace, name: &str) -> bool {
-        self.action.iter().any(|step| match (&step.command, place) {
+        self.action.iter().flat_map(Step::deep).any(|step| match (&step.command, place) {
             (
                 Command::Write {
                     place: WritePlace::Global,
@@ -3683,8 +4151,7 @@ impl Handler {
     /// Whether the handler reads the variable `name` of `home`, in a
     /// test, its pause key or its action.
     fn reads(&self, home: Home, name: &str) -> bool {
-        let tests = self.filter.iter().flat_map(Entry::tests);
-        tests.into_iter().any(|test| test.reads(home, name)) || self.words().iter().any(|word| word.reads(home, name))
+        self.all_tests().into_iter().any(|test| test.reads(home, name)) || self.words().iter().any(|word| word.reads(home, name))
     }
 
     /// The pause key as it was written.
@@ -3802,6 +4269,15 @@ fn base(name: &str) -> &str {
     name.split(':').next().unwrap_or(name)
 }
 
+/// What the commands of a body are read for: the handler whose action
+/// it is, none in a sub or in an `if` block outside every body, and the
+/// subs a call may name without `call`.
+#[derive(Debug, Clone, Copy)]
+struct Body<'a> {
+    own: &'a str,
+    subs: &'a [String],
+}
+
 /// The words that stand for a handler in an action's `handler` command.
 const THIS: &str = "this";
 const PARENT: &str = "parent";
@@ -3825,6 +4301,12 @@ fn no_action_word(name: &str) -> Result<(), String> {
 /// with `try` in front or not, whether it may open a block for `OTHER`.
 pub fn check_step(name: &str, words: &[String]) -> Result<(), String> {
     let texts: Vec<&str> = words.iter().map(String::as_str).collect();
+    // The line of a branch: its condition reads as a filter expression.
+    match texts[..] {
+        ["if" | "elif", ..] => return Reader::read(&words[1..]).map(|_| ()),
+        ["else"] => return Ok(()),
+        _ => {}
+    }
     let opener = match texts[..] {
         ["try", "handler", target, "action"] | ["handler", target, "action"] => Some(target),
         _ => None,
@@ -3864,11 +4346,66 @@ pub struct State {
     pub paused: usize,
 }
 
+/// A sub the bot keeps: its name, its parameters in order, and the
+/// commands of its body.
+#[derive(Debug, Clone)]
+struct Sub {
+    name: String,
+    params: Vec<(String, Type)>,
+    /// The parameters with no value: what its body is checked against,
+    /// and what a call gives values.
+    vars: Vars,
+    steps: Arc<[Step]>,
+}
+
+impl Sub {
+    /// Its opening line without `sub`: its name and its parameters.
+    fn opening(&self) -> String {
+        let mut words = vec![self.name.clone()];
+        words.extend(self.params.iter().map(|(name, ty)| format!("{name}:{ty}")));
+        words.join(" ")
+    }
+
+    /// The subs that `steps` call, those of their `if` blocks included, in
+    /// the order they are written: not those of a block for a handler.
+    fn calls_in(steps: &[Step]) -> Vec<&str> {
+        let calls = steps.iter().flat_map(Step::deep).filter_map(|step| match &step.command {
+            Command::Call { sub, .. } => Some(sub.as_str()),
+            _ => None,
+        });
+        calls.collect()
+    }
+
+    /// Whether its body reads the variable `name` of `home`.
+    fn reads(&self, home: Home, name: &str) -> bool {
+        self.steps.iter().flat_map(Step::deep).any(|step| {
+            step.tests().iter().any(|test| test.reads(home, name)) || step.command.words().iter().any(|word| word.reads(home, name))
+        })
+    }
+
+    /// Whether its body writes the global `name`.
+    fn writes_global(&self, name: &str) -> bool {
+        self.steps.iter().flat_map(Step::deep).any(|step| {
+            matches!(&step.command, Command::Write { place: WritePlace::Global, name: written, .. } if written == name)
+        })
+    }
+}
+
 /// The handlers, in the order they were made, and the global variables
 /// they read.
 #[derive(Default)]
 pub struct Handlers {
     list: Vec<Handler>,
+    /// The subs, in the order they were made.
+    subs: Vec<Sub>,
+    /// The spawned calls under way, and the number the last one was given.
+    runs: Vec<Run>,
+    ran: u64,
+    /// The text of the answer of the command `settle` settles next, for a
+    /// run of the operator's.
+    answered: Option<String>,
+    /// No variables: the parameters of a run that has no handler.
+    no_params: Vars,
     /// The global variables.
     globals: Vars,
     /// Lines for the operator log, until the bot takes them. A value read
@@ -3908,6 +4445,8 @@ struct Lent<'a> {
     view: &'a dyn View,
     now: Instant,
     index: usize,
+    /// The run a firing's task is of; for a filter's, the handler's firing.
+    at: At,
 }
 
 /// How far a command of an action got where it is read.
@@ -3924,12 +4463,20 @@ enum Stepped {
     Job(Job, Flight),
     /// A `sleep` of this length.
     Sleep(Duration),
+    /// It went into the steps of a branch, whose first is next.
+    Entered,
+    /// A condition needs this lookup before the step is read again.
+    Needs(Need),
 }
 
 /// What a firing's task does after a command of its action was read.
 enum Turn {
     Over,
     Next,
+    /// The next step is the first of a branch it went into.
+    Entered,
+    /// Make this lookup, and read the step again.
+    Needs(Need),
     /// Wait for the answer of the command that was handed over; only for
     /// one that comes at once where it was spawned.
     Answer(Flight, bool),
@@ -3939,9 +4486,9 @@ enum Turn {
 
 /// The answer that has come on `answer`, as a command of an action reads
 /// it; none while it may still come.
-fn answer_of(answer: &Receiver<Response>) -> Option<Result<(), String>> {
+fn answer_of(answer: &Receiver<Response>) -> Option<Result<Option<String>, String>> {
     match answer.try_recv() {
-        Ok(Response::Ok(_)) => Some(Ok(())),
+        Ok(Response::Ok(text)) => Some(Ok(text)),
         Ok(Response::Error(reason)) => Some(Err(reason)),
         Err(TryRecvError::Empty) => None,
         Err(TryRecvError::Disconnected) => Some(Err("the command got no answer".to_string())),
@@ -3952,48 +4499,58 @@ fn answer_of(answer: &Receiver<Response>) -> Option<Result<(), String>> {
 /// its event, carried out here or handed to the bot and its answer
 /// awaited, and settled.
 async fn firing(cx: rt::Cx<ForHandlers>) {
-    resolve(&cx, None).await;
-    if !cx.with(|lent| lent.handlers.start(lent.index, lent.view, lent.now)).await {
+    resolve(&cx, false).await;
+    if !cx.with(|lent| lent.handlers.start(lent.at, lent.view, lent.now)).await {
         return;
     }
-    let mut at = 0;
     loop {
-        resolve(&cx, Some(at)).await;
+        resolve(&cx, true).await;
         // A `tp` waits for a teleport under way to end, whoever began it:
         // handed over meanwhile, it would be refused while the avatar is
         // between regions, or take the place of that teleport.
         while cx
-            .with(move |lent| lent.handlers.waits_for_teleport(lent.index, at, lent.view))
+            .with(move |lent| lent.handlers.waits_for_teleport(lent.at, lent.view))
             .await
         {
             cx.later().await;
         }
-        let turn = cx.with(move |lent| lent.handlers.turn(lent.index, at, lent.view, lent.now)).await;
+        let turn = cx.with(move |lent| lent.handlers.turn(lent.at, lent.view, lent.now)).await;
         let go_on = match turn {
             Turn::Over => return,
             Turn::Next => true,
+            Turn::Entered => continue,
+            Turn::Needs(need) => {
+                cx.with(|lent| lent.handlers.firing_waits(lent.at, true)).await;
+                let outcome = looked_up(&cx, need.lookup).await;
+                cx.with(move |lent| {
+                    lent.handlers.firing_waits(lent.at, false);
+                    lent.handlers.firing_looked(lent.at, need, outcome)
+                })
+                .await;
+                continue;
+            }
             Turn::Answer(flight, false) => {
                 let outcome = rt::ready(|| answer_of(&flight.answer)).await;
-                cx.with(move |lent| lent.handlers.landed(lent.index, at, flight, outcome)).await
+                cx.with(move |lent| lent.handlers.landed(lent.at, flight, outcome)).await
             }
             // Looked at when the handlers are next asked, which is right
             // after the bot carried the command out.
             Turn::Answer(flight, true) => {
                 cx.later().await;
                 match answer_of(&flight.answer) {
-                    Some(outcome) => cx.with(move |lent| lent.handlers.landed(lent.index, at, flight, outcome)).await,
-                    None => cx.with(move |lent| lent.handlers.detach(lent.index, at, flight)).await,
+                    Some(outcome) => cx.with(move |lent| lent.handlers.landed(lent.at, flight, outcome)).await,
+                    None => cx.with(move |lent| lent.handlers.detach(lent.at, flight)).await,
                 }
             }
             Turn::Sleep(length) => {
                 cx.sleep(length).await;
-                cx.with(move |lent| lent.handlers.slept(lent.index, at)).await
+                cx.with(move |lent| lent.handlers.slept(lent.at)).await
             }
         };
         if !go_on {
             return;
         }
-        at += 1;
+        cx.with(|lent| lent.handlers.next_step(lent.at)).await;
     }
 }
 
@@ -4016,18 +4573,19 @@ async fn looked_up(cx: &rt::Cx<ForHandlers>, lookup: Lookup) -> Outcome {
     }
 }
 
-/// Makes the lookups that the pause key of a firing needs, or the words
-/// of its `at`-th command, one after the other, until each can be read.
-async fn resolve(cx: &rt::Cx<ForHandlers>, at: Option<usize>) {
+/// Makes the lookups that the pause key of a firing needs, or with
+/// `step` the words of the command it is at, one after the other, until
+/// each can be read.
+async fn resolve(cx: &rt::Cx<ForHandlers>, step: bool) {
     loop {
-        let Some(need) = cx.with(move |lent| lent.handlers.firing_needs(lent.index, lent.view, at)).await else {
+        let Some(need) = cx.with(move |lent| lent.handlers.firing_needs(lent.at, lent.view, step)).await else {
             return;
         };
-        cx.with(|lent| lent.handlers.firing_waits(lent.index, true)).await;
+        cx.with(|lent| lent.handlers.firing_waits(lent.at, true)).await;
         let outcome = looked_up(cx, need.lookup).await;
         cx.with(move |lent| {
-            lent.handlers.firing_waits(lent.index, false);
-            lent.handlers.firing_looked(lent.index, need, outcome)
+            lent.handlers.firing_waits(lent.at, false);
+            lent.handlers.firing_looked(lent.at, need, outcome)
         })
         .await;
     }
@@ -4104,7 +4662,195 @@ impl Handlers {
             parent: parent.map(|parent| (parent.name.as_str(), &parent.params)),
             globals: &self.globals,
             log: &self.log,
+            sub: None,
         }
+    }
+
+    /// The firing or the run at `at`.
+    fn firing_at(&self, at: At) -> Option<&Firing> {
+        match at {
+            At::Firing(index) => self.list.get(index)?.firing.as_ref(),
+            At::Run(id) => self.runs.iter().find(|run| run.id == id).map(|run| &run.firing),
+        }
+    }
+
+    fn firing_at_mut(&mut self, at: At) -> Option<&mut Firing> {
+        match at {
+            At::Firing(index) => self.list.get_mut(index)?.firing.as_mut(),
+            At::Run(id) => self.runs.iter_mut().find(|run| run.id == id).map(|run| &mut run.firing),
+        }
+    }
+
+    /// Ends the firing or the run at `at`, as `outcome` says it went: a
+    /// run of the operator's is answered so.
+    fn end_at(&mut self, at: At, outcome: Result<(), String>) {
+        let id = match at {
+            At::Firing(index) => {
+                self.list[index].firing = None;
+                return;
+            }
+            At::Run(id) => id,
+        };
+        let Some(place) = self.runs.iter().position(|run| run.id == id) else {
+            return;
+        };
+        let run = self.runs.remove(place);
+        if let Owner::Operator {
+            reply,
+            answers,
+            carried,
+            block,
+            ..
+        } = run.owner
+        {
+            let answer = match outcome {
+                Err(reason) => Response::Error(reason),
+                Ok(()) if block && carried == 0 => Response::Ok(Some("no branch was taken".to_string())),
+                Ok(()) if answers.is_empty() => Response::Ok(None),
+                Ok(()) => Response::Ok(Some(answers.join("\n"))),
+            };
+            let _ = reply.send(answer);
+        }
+    }
+
+    /// The handler whose commands those of `at` are.
+    fn owner_name(&self, at: At) -> String {
+        match at {
+            At::Firing(index) => self.list[index].name.clone(),
+            At::Run(id) => match self.runs.iter().find(|run| run.id == id).map(|run| &run.owner) {
+                Some(Owner::Spawned(handler)) => handler.clone(),
+                _ => String::new(),
+            },
+        }
+    }
+
+    /// Whether `at` is a run of the operator's, which writes no handler's
+    /// lines: its answer says how it went.
+    fn operators(&self, at: At) -> bool {
+        matches!(at, At::Run(id) if self.runs.iter().any(|run| run.id == id && matches!(run.owner, Owner::Operator { .. })))
+    }
+
+    /// What the commands of `at` are carried out as.
+    fn standing_at(&self, at: At) -> Standing {
+        match at {
+            At::Run(id) => match self.runs.iter().find(|run| run.id == id).map(|run| &run.owner) {
+                Some(Owner::Operator { standing, .. }) => *standing,
+                _ => Standing::Held,
+            },
+            At::Firing(_) => Standing::Held,
+        }
+    }
+
+    /// The operator's run at `at` carried out a command, which answered
+    /// with `text` where it is the bot's: counted, and its text kept.
+    fn carried(&mut self, at: At, text: Option<String>) {
+        if let At::Run(id) = at {
+            if let Some(Run {
+                owner: Owner::Operator { answers, carried, .. },
+                ..
+            }) = self.runs.iter_mut().find(|run| run.id == id)
+            {
+                *carried += 1;
+                answers.extend(text);
+            }
+        }
+    }
+
+    /// Whether what `at` carries out goes on after a command: a firing
+    /// while its handler is active, a spawned call to its end.
+    fn active_at(&self, at: At) -> bool {
+        match at {
+            At::Firing(index) => self.active(index),
+            At::Run(_) => true,
+        }
+    }
+
+    /// The scope `at` reads values in where it is: its handler's, and in
+    /// a sub the sub's arguments as `$params`.
+    fn scope_in(&self, at: At) -> Scope<'_> {
+        let (base, firing) = match at {
+            At::Firing(index) => (self.scope_of(&self.list[index]), self.list[index].firing.as_ref()),
+            At::Run(id) => {
+                let run = self.runs.iter().find(|run| run.id == id);
+                let handler = match run.map(|run| &run.owner) {
+                    Some(Owner::Spawned(name)) => self.list.iter().find(|handler| &handler.name == name),
+                    _ => None,
+                };
+                let base = match handler {
+                    Some(handler) => self.scope_of(handler),
+                    None => Scope {
+                        handler: "",
+                        event: &events::NO_EVENT,
+                        params: &self.no_params,
+                        parent: None,
+                        globals: &self.globals,
+                        log: &self.log,
+                        sub: None,
+                    },
+                };
+                (base, run.map(|run| &run.firing))
+            }
+        };
+        let frame = firing.and_then(|firing| firing.cursor.frames.last());
+        match frame.and_then(|frame| Some((frame.args.as_deref()?, frame.sub.as_deref()?))) {
+            Some((args, sub)) => Scope {
+                params: args,
+                parent: None,
+                sub: Some(sub),
+                ..base
+            },
+            None => base,
+        }
+    }
+
+    /// The scope the body of `sub` is checked in: no event, no handler, and
+    /// its parameters as `$params`.
+    fn scope_of_sub<'a>(&'a self, sub: &'a Sub) -> Scope<'a> {
+        Scope {
+            handler: &sub.name,
+            event: &events::NO_EVENT,
+            params: &sub.vars,
+            parent: None,
+            globals: &self.globals,
+            log: &self.log,
+            sub: Some(&sub.name),
+        }
+    }
+
+    /// The sub `name`, or the error that there is none.
+    fn sub(&self, name: &str) -> Result<&Sub, String> {
+        let found = self.subs.iter().find(|sub| sub.name == name);
+        found.ok_or_else(|| format!("there is no sub `{name}`; `sub list` lists the subs"))
+    }
+
+    /// The subs `steps` call, and those they call in turn.
+    fn reached(&self, steps: &[Step]) -> Vec<&Sub> {
+        Handlers::reached_in(&self.subs, steps)
+    }
+
+    /// `reached` among `subs`.
+    fn reached_in<'a>(subs: &'a [Sub], steps: &[Step]) -> Vec<&'a Sub> {
+        let mut reached: Vec<&Sub> = Vec::new();
+        let mut next: Vec<&str> = Sub::calls_in(steps);
+        while let Some(name) = next.pop() {
+            if reached.iter().any(|sub| sub.name == name) {
+                continue;
+            }
+            if let Some(sub) = subs.iter().find(|sub| sub.name == name) {
+                next.extend(Sub::calls_in(&sub.steps));
+                reached.push(sub);
+            }
+        }
+        reached
+    }
+
+    /// The enabled handler that calls the sub `name`, directly or through
+    /// other subs, if there is one.
+    fn enabled_caller(&self, name: &str) -> Option<usize> {
+        (0..self.list.len()).find(|&index| {
+            let handler = &self.list[index];
+            handler.enabled && self.reached(&handler.action).iter().any(|sub| sub.name == name)
+        })
     }
 
     fn find(&self, name: &str) -> Result<usize, String> {
@@ -4219,17 +4965,189 @@ impl Handlers {
             GlobalRequest::All => return Ok(self.globals.all("there are no globals")),
             GlobalRequest::On { name, form } => (name, form),
         };
-        let handlers = &self.list;
+        let (handlers, subs) = (&self.list, &self.subs);
         let user = |name: &str| {
             handlers.iter().filter(|handler| handler.enabled).find_map(|handler| {
-                let writes = handler.writes(VarPlace::Globals, name);
-                (writes || handler.reads(Home::Globals, name)).then(|| User {
+                // What the subs it calls read and write is its own.
+                let subs = Handlers::reached_in(subs, &handler.action);
+                let writes = handler.writes(VarPlace::Globals, name) || subs.iter().any(|sub| sub.writes_global(name));
+                let reads = handler.reads(Home::Globals, name) || subs.iter().any(|sub| sub.reads(Home::Globals, name));
+                (writes || reads).then(|| User {
                     handler: handler.name.clone(),
                     writes,
                 })
             })
         };
         self.globals.command(VarPlace::Globals, &name, form, &user)
+    }
+
+    /// Carries out a `sub` command: lists, shows, deletes or defines a
+    /// sub. Nothing changes where it is refused.
+    pub fn sub_command(&mut self, request: SubRequest) -> Result<String, String> {
+        match request {
+            SubRequest::List => Ok(match self.subs.is_empty() {
+                true => "there are no subs; `sub NAME PARAM... BODY` defines one".to_string(),
+                false => self.subs.iter().map(Sub::opening).collect::<Vec<_>>().join("\n"),
+            }),
+            SubRequest::Show(name) => {
+                let sub = self.sub(&name)?;
+                let mut lines = vec![format!("sub {}", sub.opening())];
+                lines.extend(sub.steps.iter().flat_map(Step::lines).map(|line| format!("  {line}")));
+                lines.push("end sub".to_string());
+                Ok(lines.join("\n"))
+            }
+            SubRequest::Delete(name) => {
+                self.sub(&name)?;
+                if let Some(caller) = self.subs.iter().find(|sub| sub.name != name && Sub::calls_in(&sub.steps).contains(&name.as_str())) {
+                    return Err(format!(
+                        "the sub `{}` calls `{name}`, which is deleted only while no sub calls it: `sub {} delete` or \
+                         a definition of `{}` without the call first",
+                        caller.name, caller.name, caller.name
+                    ));
+                }
+                if let Some(index) = self.enabled_caller(&name) {
+                    let caller = &self.list[index].name;
+                    return Err(format!(
+                        "the enabled handler `{caller}` calls `{name}`, which is deleted only while no enabled handler \
+                         calls it: `handler {caller} disable` first"
+                    ));
+                }
+                self.subs.retain(|sub| sub.name != name);
+                Ok(format!("sub {name}: deleted"))
+            }
+            SubRequest::Define { name, params, body } => self.define(name, &params, &body),
+        }
+    }
+
+    /// Defines the sub `name`, or replaces the one of that name in its
+    /// place: its parameters as they are written, `NAME:TYPE`, and its
+    /// body. The sub is checked, and so are the subs and the enabled
+    /// handlers that call it, against the subs as they would be.
+    fn define(&mut self, name: String, params: &[String], body: &str) -> Result<String, String> {
+        let mut typed: Vec<(String, Type)> = Vec::new();
+        for param in params {
+            let Some((param_name, written)) = param.split_once(':') else {
+                return Err(format!("`{param}` is no parameter of a sub: a parameter is written `NAME:TYPE`"));
+            };
+            vars::check_name(param_name).map_err(|reason| format!("`{param}`: {reason}"))?;
+            let ty = Type::variable(written).map_err(|reason| format!("`{param}`: {reason}"))?;
+            if ty.element().is_some() {
+                return Err(format!(
+                    "`{param}`: a parameter of a sub is neither a list nor a set: a call hands it one value"
+                ));
+            }
+            if typed.iter().any(|(other, _)| other == param_name) {
+                return Err(format!("`{param_name}` names two parameters of `{name}`: each has a name of its own"));
+            }
+            typed.push((param_name.to_string(), ty));
+        }
+        // A bare call of a sub reads as one where the sub is there when
+        // the line is read; this one counts, so that calling itself is
+        // refused as a cycle.
+        let mut known: Vec<String> = self.subs.iter().map(|sub| sub.name.clone()).collect();
+        if !known.contains(&name) {
+            known.push(name.clone());
+        }
+        let own = format!(" of the sub `{name}`: ");
+        let steps = Handlers::read_action_in(Body { own: "", subs: &known }, &[body.to_string()]).map_err(|reason| {
+            match reason == "the action has no command" {
+                true => format!("the sub `{name}` has no command: a sub holds one command or more"),
+                false => reason.replacen(" of the action: ", &own, 1),
+            }
+        })?;
+        let sub = Sub {
+            name: name.clone(),
+            vars: Vars::typed(&typed),
+            params: typed,
+            steps: steps.into(),
+        };
+        let count = sub.steps.len();
+        let mut tentative = self.subs.clone();
+        let replaced = match tentative.iter().position(|other| other.name == name) {
+            Some(at) => {
+                tentative[at] = sub;
+                true
+            }
+            None => {
+                tentative.push(sub);
+                false
+            }
+        };
+        let kept = std::mem::replace(&mut self.subs, tentative);
+        if let Err(reason) = self.check_definition(&name) {
+            self.subs = kept;
+            return Err(reason);
+        }
+        let commands = counted(count, "command", "commands");
+        Ok(match replaced {
+            true => format!("sub {name}: replaced, {commands}"),
+            false => format!("sub {name}: defined, {commands}"),
+        })
+    }
+
+    /// Checks the sub `name` as it is now among the subs: no cycle of
+    /// calls, its body against its parameters and the globals, and every
+    /// sub and enabled handler that calls it.
+    fn check_definition(&self, name: &str) -> Result<(), String> {
+        if let Some(cycle) = self.cycle(name) {
+            let mut text = format!("`{}` calls `{}`", cycle[0], cycle[1]);
+            for next in &cycle[2..] {
+                text.push_str(&format!(", which calls `{next}`"));
+            }
+            return Err(format!(
+                "{text}: no sub calls itself, directly or through the subs it calls"
+            ));
+        }
+        let sub = self.sub(name)?;
+        self.check_sub(sub).map_err(|reason| format!("the sub `{name}`: {reason}"))?;
+        for caller in self.subs.iter().filter(|other| other.name != name && Sub::calls_in(&other.steps).contains(&name)) {
+            self.check_sub(caller).map_err(|reason| format!("the sub `{}`, which calls `{name}`: {reason}", caller.name))?;
+        }
+        for index in (0..self.list.len()).filter(|&index| self.list[index].enabled) {
+            let handler = &self.list[index];
+            if !self.reached(&handler.action).iter().any(|reached| reached.name == name) {
+                continue;
+            }
+            self.check(index).map_err(|reason| {
+                format!(
+                    "the enabled handler `{}` calls `{name}`: {reason}; `handler {} disable` lets `{name}` change",
+                    handler.name, handler.name
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Checks the body of a sub against its parameters and the globals as
+    /// they are: the commands on handlers are looked at when they are
+    /// carried out.
+    fn check_sub(&self, sub: &Sub) -> Result<(), String> {
+        let fail = |step: &Step, reason: String| format!("line {}: `{}`: {reason}", step.line, step.head());
+        self.check_steps(&sub.steps, self.scope_of_sub(sub), &fail)
+    }
+
+    /// The calls from the sub `name` back to itself, as the names along
+    /// them, `name` first and last; none where there is no such cycle.
+    fn cycle(&self, name: &str) -> Option<Vec<String>> {
+        let mut paths: Vec<Vec<String>> = vec![vec![name.to_string()]];
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(path) = paths.pop() {
+            let last = path.last().expect("a path has a name");
+            let Some(sub) = self.subs.iter().find(|sub| &sub.name == last) else {
+                continue;
+            };
+            for called in Sub::calls_in(&sub.steps) {
+                let mut longer = path.clone();
+                longer.push(called.to_string());
+                if called == name {
+                    return Some(longer);
+                }
+                if seen.insert(called.to_string()) {
+                    paths.push(longer);
+                }
+            }
+        }
+        None
     }
 
     fn event_named(event: &str) -> Result<&'static EventDef, String> {
@@ -4274,9 +5192,20 @@ impl Handlers {
     /// Reads the words of an action for the handler `name`: one command,
     /// or with one argument the lines of a script.
     fn read_action(name: &str, words: &[String]) -> Result<Vec<Step>, String> {
+        Handlers::read_action_in(Body { own: name, subs: &[] }, words)
+    }
+
+    /// Reads an action as `read_action` does, for `body`.
+    fn read_action_in(body: Body, words: &[String]) -> Result<Vec<Step>, String> {
         let commands: Vec<(usize, Vec<String>)> = match words {
             [script] => {
-                let lines = startup::read_body(script).map_err(|e| format!("line {} of the action: {}", e.line, e.reason))?;
+                let lines = startup::read_body(script).map_err(|e| {
+                    let reason = match e.reason.contains("a sub is defined outside every block") {
+                        true => format!("{}; {ACTION_COMMANDS}", e.reason),
+                        false => e.reason,
+                    };
+                    format!("line {} of the action: {reason}", e.line)
+                })?;
                 lines.into_iter().map(|(number, _, args)| (number, args)).collect()
             }
             words => vec![(0, words.to_vec())],
@@ -4288,7 +5217,7 @@ impl Handlers {
         commands
             .iter()
             .map(|(number, words)| {
-                Handlers::read_step(name, words).map_err(|reason| match lined {
+                Handlers::read_step_at(body, words, *number as u32).map_err(|reason| match lined {
                     true => format!("line {number} of the action: {reason}"),
                     false => reason,
                 })
@@ -4297,6 +5226,12 @@ impl Handlers {
     }
 
     fn read_step(name: &str, words: &[String]) -> Result<Step, String> {
+        Handlers::read_step_at(Body { own: name, subs: &[] }, words, 0)
+    }
+
+    /// Reads one command of `body` written on the line `line`.
+    fn read_step_at(body: Body, words: &[String], line: u32) -> Result<Step, String> {
+        let name = body.own;
         let (attempt, words) = match words.split_first() {
             Some((first, rest)) if first == "try" => (true, rest),
             _ => (false, words),
@@ -4393,7 +5328,8 @@ impl Handlers {
                         }
                         let words: Vec<String> = rest.iter().map(|word| word.to_string()).collect();
                         let of = target.of(name).to_string();
-                        let steps = Handlers::read_action(&of, &words).map_err(|reason| {
+                        let inner = Body { own: &of, subs: body.subs };
+                        let steps = Handlers::read_action_in(inner, &words).map_err(|reason| {
                             let lined = reason.strip_prefix("line ").and_then(|rest| rest.split_once(" of the action: "));
                             match lined {
                                 Some((number, reason)) => {
@@ -4581,9 +5517,80 @@ impl Handlers {
                     ))
                 }
             },
+            ["if", text] if !spawned => Handlers::read_if(body, text, line)?,
+            ["if", ..] if spawned => {
+                return Err("an `if` block is neither tried nor spawned: `spawn` stands in front of a command".to_string())
+            }
+            ["if", ..] => {
+                return Err("an `if` block is written on lines of its own: `if CONDITION`, its commands, and `end if`".to_string())
+            }
+            ["sub", ..] => {
+                return Err(
+                    "`sub` is no command for an action: a sub is defined outside every block, with `sub NAME PARAM...`"
+                        .to_string(),
+                )
+            }
+            ["call", ref rest @ ..] => match rest {
+                [] => return Err("`call` takes the name of a sub and its arguments: `call NAME ARG...`".to_string()),
+                [sub, args @ ..] => {
+                    control::check_sub_name(sub)?;
+                    Command::Call {
+                        sub: sub.to_string(),
+                        args: values(args)?,
+                    }
+                }
+            },
+            [sub, ref args @ ..] if body.subs.iter().any(|known| known == sub) => Command::Call {
+                sub: sub.to_string(),
+                args: values(args)?,
+            },
             [other, ..] => return Err(format!("`{other}` is no command for an action; {ACTION_COMMANDS}")),
         };
-        Ok(Step { attempt, spawned, command })
+        let step = Step {
+            attempt,
+            spawned,
+            command,
+            line,
+        };
+        // A sub, or an `if` block outside a body, has no event and no
+        // parent; the steps of its branches were looked at as they were
+        // read.
+        if name.is_empty() {
+            let words = step.command.words().into_iter().find_map(Word::outside);
+            if let Some(read) = words.or_else(|| step.tests().into_iter().find_map(Test::outside)) {
+                return Err(format!(
+                    "`{read}` stands outside every handler here: a sub, or an `if` block outside a body, has no \
+                     event and no parent; a sub is handed what it needs as its parameters"
+                ));
+            }
+        }
+        Ok(step)
+    }
+
+    /// Reads the text of an `if` block, its condition first: the
+    /// conditions as filter expressions, and the commands of each branch
+    /// as those of `body`, numbered from `line`, the line of `if`.
+    fn read_if(body: Body, text: &str, line: u32) -> Result<Command, String> {
+        let branches = startup::read_branches(text).map_err(|e| format!("line {} of the `if` block: {}", e.line, e.reason))?;
+        let mut read = Vec::new();
+        let mut otherwise = None;
+        for (condition, lines) in branches {
+            let mut steps = Vec::new();
+            for (number, _, words) in lines {
+                let at = line + number as u32 - 1;
+                let step = Handlers::read_step_at(body, &words, at)
+                    .map_err(|reason| format!("line {number} of the `if` block: {reason}"))?;
+                steps.push(step);
+            }
+            match condition {
+                Some(words) => {
+                    let expr = Reader::read(&words).map_err(|reason| format!("the condition `{}`: {reason}", words.join(" ")))?;
+                    read.push((expr, steps.into()));
+                }
+                None => otherwise = Some(steps.into()),
+            }
+        }
+        Ok(Command::If { branches: read, otherwise })
     }
 
     /// Reads words that are written out, the words of `what`: a value is
@@ -4962,9 +5969,12 @@ impl Handlers {
 
     /// `handler NAME action COMMAND...`
     fn set_action(&mut self, index: usize, words: &[String]) -> Result<String, String> {
+        // A word that is no command is a call where there is a sub of
+        // that name as the action is read.
+        let subs: Vec<String> = self.subs.iter().map(|sub| sub.name.clone()).collect();
         let handler = &mut self.list[index];
         handler.open("its action")?;
-        handler.action = Handlers::read_action(&handler.name, words)?;
+        handler.action = Handlers::read_action_in(Body { own: &handler.name, subs: &subs }, words)?.into();
         let steps: Vec<String> = handler.action.iter().map(Step::one_line).collect();
         Ok(format!("handler {}: action: {}", handler.name, steps.join("; ")))
     }
@@ -5007,18 +6017,47 @@ impl Handlers {
     /// `in` and `not in`, a word or a value on the right of every other
     /// operator.
     fn filter_add(&mut self, index: usize, left: &str, op: FilterOp, right: &str) -> Result<String, String> {
-        let handler = &mut self.list[index];
-        handler.open("its filter")?;
+        self.list[index].open("its filter")?;
         let test = Test::read(left, op, right)?;
-        Handlers::add_entry(handler, Entry::Test(test))
+        self.held_fit(index, &[&test])?;
+        Handlers::add_entry(&mut self.list[index], Entry::Test(test))
     }
 
     /// `handler NAME filter expression EXPRESSION...`
     fn filter_expression(&mut self, index: usize, words: &[String]) -> Result<String, String> {
-        let handler = &mut self.list[index];
-        handler.open("its filter")?;
+        self.list[index].open("its filter")?;
         let expr = Reader::read(words)?;
-        Handlers::add_entry(handler, Entry::Expression(expr))
+        self.held_fit(index, &expr.tests())?;
+        Handlers::add_entry(&mut self.list[index], Entry::Expression(expr))
+    }
+
+    /// That a field after a variable in `tests` follows one that is an
+    /// `Avatar`, an `Object` or a `Group`, where the variable is there to
+    /// say; `enable` checks those that are not there yet.
+    fn held_fit(&self, index: usize, tests: &[&Test]) -> Result<(), String> {
+        let scope = self.scope(index);
+        for test in tests {
+            let words = [
+                match &test.left {
+                    Left::Value(word) => Some(word),
+                    Left::Kept(_) => None,
+                },
+                match &test.right {
+                    Right::Word(word) => Some(word),
+                    _ => None,
+                },
+            ];
+            for word in words.into_iter().flatten() {
+                if let Word::Held(held) = word {
+                    if let Ok(var) = scope.var(held.home, &held.name) {
+                        if Held::collection(var.ty()).is_none() {
+                            return Err(format!("`{word}`: {}", Held::follows(held.home, var.ty())));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn add_entry(handler: &mut Handler, entry: Entry) -> Result<String, String> {
@@ -5156,7 +6195,7 @@ impl Handlers {
         let mut words: Vec<String> = ["handler", PARENT, "pause", "start"].map(str::to_string).to_vec();
         words.extend(keys.iter().cloned());
         let mut handler = Handler::new(&made, event);
-        handler.action = vec![Handlers::read_step(&made, &words)?];
+        handler.action = vec![Handlers::read_step(&made, &words)?].into();
         let action = handler.action[0].to_string();
         self.list.push(handler);
         let last = self.list.len() - 1;
@@ -5240,17 +6279,16 @@ impl Handlers {
                 "the handler `{name}` is for `{TIMED}` and has no pace; `handler {name} rate pace DURATION` gives it one"
             ));
         }
-        let ty = |word: &Word| word.ty(handler.event, self.scope_of(handler));
         let mut checks = Vec::new();
         for (place, entry) in handler.filter.iter().enumerate() {
             let checked = match entry {
                 Entry::Test(test) => {
                     let fail = |reason: String| format!("test {} of `{name}`: {reason}", place + 1);
-                    Reading::Test(self.check_test(handler, test).map_err(fail)?)
+                    Reading::Test(self.check_test(self.scope_of(handler), test).map_err(fail)?)
                 }
                 Entry::Expression(expr) => {
                     let fail = |reason: String| format!("expression {} of `{name}`: {reason}", place + 1);
-                    self.check_expr(handler, expr).map_err(fail)?
+                    self.check_expr(self.scope_of(handler), expr).map_err(fail)?
                 }
             };
             checks.push(checked);
@@ -5258,9 +6296,21 @@ impl Handlers {
         handler
             .key_types(self.scope(index))
             .map_err(|reason| format!("the pause key of `{name}`: {reason}"))?;
-        for step in &handler.action {
-            let fail = |reason: String| format!("the action of `{name}`: `{step}`: {reason}");
-            if step.command.moves() && events::covers("moved", handler.event.name) {
+        let fail = |step: &Step, reason: String| format!("the action of `{name}`: `{}`: {reason}", step.head());
+        self.check_steps(&handler.action, self.scope_of(handler), &fail)?;
+        Ok(checks)
+    }
+
+    /// Checks the steps of an action, or of a branch, against the event
+    /// and the variables of `scope`, as `enable` does: values that fit,
+    /// and the commands the event allows. `fail` says which step failed.
+    fn check_steps(&self, steps: &[Step], scope: Scope, fail: &dyn Fn(&Step, String) -> String) -> Result<(), String> {
+        let name = scope.handler;
+        let event = scope.event;
+        let ty = |word: &Word| word.ty(event, scope);
+        for step in steps {
+            let fail = |reason: String| fail(step, reason);
+            if step.command.moves() && events::covers("moved", event.name) {
                 return Err(fail(
                     "a handler for `moved` does not move the avatar: its movement would fire it, or another handler \
                      for `moved`, again"
@@ -5269,7 +6319,7 @@ impl Handlers {
             }
             match &step.command {
                 Command::Im { to, text, .. } => {
-                    if events::covers("sent", handler.event.name) {
+                    if events::covers("sent", event.name) {
                         return Err(fail(
                             "a handler for `sent` sends no instant message: what it sent would fire it, or another \
                              handler for `sent`, again"
@@ -5284,7 +6334,7 @@ impl Handlers {
                     }
                 }
                 Command::Say { text, .. } => {
-                    if events::covers("sent", handler.event.name) {
+                    if events::covers("sent", event.name) {
                         return Err(fail(
                             "a handler for `sent` says nothing: what it said would fire it, or another handler for \
                              `sent`, again"
@@ -5296,7 +6346,7 @@ impl Handlers {
                     }
                 }
                 Command::GroupChat { group, text } => {
-                    if events::covers("sent", handler.event.name) {
+                    if events::covers("sent", event.name) {
                         return Err(fail(
                             "a handler for `sent` says nothing: what it said would fire it, or another handler for \
                              `sent`, again"
@@ -5315,17 +6365,51 @@ impl Handlers {
                 // A handler outside the family is looked at when the
                 // command is carried out: an action may make it first.
                 Command::PauseStart { handler: target, .. } | Command::PauseReset { handler: target } => {
-                    if target.in_family(name) {
+                    if scope.sub.is_none() && target.in_family(name) {
                         self.find(target.of(name)).map_err(fail)?;
                     }
                 }
                 Command::Write {
                     place: WritePlace::Param(target),
                     ..
-                } if !target.in_family(name) => {}
+                } if scope.sub.is_some() || !target.in_family(name) => {}
                 // A block's lines are checked against their event when
                 // their handler is enabled.
                 Command::Handler { .. } | Command::Block { .. } => {}
+                // Each condition as a filter expression, and each branch
+                // as the steps around it.
+                Command::If { branches, otherwise } => {
+                    for (expr, _) in branches {
+                        self.check_expr(scope, expr)
+                            .map_err(|reason| fail(format!("the condition `{expr}`: {reason}")))?;
+                    }
+                    for steps in branches.iter().map(|(_, steps)| steps).chain(otherwise) {
+                        self.check_steps(steps, scope, &|inner: &Step, reason: String| {
+                            format!("line {}: `{}`: {reason}", inner.line, inner.head())
+                        })
+                        .map_err(fail)?;
+                    }
+                }
+                // The sub is there and its arguments fit; for a handler the
+                // commands it reaches are checked against the event too.
+                Command::Call { sub, args } => {
+                    let called = self.sub(sub).map_err(fail)?;
+                    Handlers::check_args(called, args, &ty).map_err(fail)?;
+                    // A sub's own definition has no event: what it calls was
+                    // checked as that was defined.
+                    if !scope.event.name.is_empty() {
+                        let inner = Scope {
+                            params: &called.vars,
+                            parent: None,
+                            sub: Some(&called.name),
+                            ..scope
+                        };
+                        let named = |inner: &Step, reason: String| {
+                            format!("the sub `{}`: line {}: `{}`: {reason}", called.name, inner.line, inner.head())
+                        };
+                        self.check_steps(&called.steps, inner, &named).map_err(fail)?;
+                    }
+                }
                 Command::Write {
                     place,
                     name: written,
@@ -5345,7 +6429,7 @@ impl Handlers {
                     Handlers::fits(request, ty(request).map_err(fail)?, Type::Request).map_err(fail)?;
                 }
                 Command::Pay { amount, to, description } => {
-                    if events::covers("money", handler.event.name) && handler.event.name != "money:received" {
+                    if events::covers("money", event.name) && event.name != "money:received" {
                         return Err(fail(
                             "only a handler for `money:received` pays among the handlers for `money`: a payment of \
                              the bot fires the others, which would fire it, or another such handler, again"
@@ -5368,7 +6452,7 @@ impl Handlers {
                     }
                 }
                 Command::DialogAnswer { dialog, .. } | Command::DialogIgnore(dialog) => {
-                    if events::covers("dialog_closed", handler.event.name) {
+                    if events::covers("dialog_closed", event.name) {
                         return Err(fail(
                             "a handler for `dialog_closed` answers no dialog: the dialog it tells of is closed".to_string(),
                         ));
@@ -5439,7 +6523,32 @@ impl Handlers {
                 }
             }
         }
-        Ok(checks)
+        Ok(())
+    }
+
+    /// Checks the arguments of a call of `sub`: one for each parameter, in
+    /// their order, each a written value of its type or a `$` value that
+    /// fits it.
+    fn check_args(sub: &Sub, args: &[Word], ty: &dyn Fn(&Word) -> Result<Type, String>) -> Result<(), String> {
+        if args.len() != sub.params.len() {
+            let given = match sub.params.get(args.len()) {
+                Some((missing, _)) => format!("`{missing}` is not given"),
+                None => format!("{} more are given", args.len() - sub.params.len()),
+            };
+            let takes = match sub.params.len() {
+                0 => "no argument".to_string(),
+                count => format!("{}, `{}`", counted(count, "argument", "arguments"), sub.opening()),
+            };
+            return Err(format!("`{}` takes {takes}: {given}", sub.name));
+        }
+        for ((param, wanted), arg) in sub.params.iter().zip(args) {
+            let fits = match arg {
+                Word::Literal(text) => events::read(*wanted, text).map(|_| ()),
+                word => ty(word).and_then(|got| Handlers::fits(word, got, *wanted)),
+            };
+            fits.map_err(|reason| format!("the parameter `{param}` of `{}` is a `{wanted}`: {reason}", sub.name))?;
+        }
+        Ok(())
     }
 
     /// Checks a write of an action against the variable it writes, which
@@ -5536,13 +6645,13 @@ impl Handlers {
     }
 
     /// Checks a test of the handler's filter; returns it as it is read.
-    fn check_test(&self, handler: &Handler, test: &Test) -> Result<Check, String> {
+    fn check_test(&self, scope: Scope, test: &Test) -> Result<Check, String> {
         let word = match &test.left {
             // Every list the bot keeps holds something or nothing: there
             // is nothing to check. `Test::read` reads one only before
             // `is empty` and `is not empty`.
             Left::Kept(side) => {
-                side.list.check_scan(handler.event, self.scope_of(handler))?;
+                side.list.check_scan(scope.event, scope)?;
                 return Ok(Check {
                     left: Left::Kept(side.clone()),
                     op: test.op,
@@ -5551,18 +6660,18 @@ impl Handlers {
             }
             Left::Value(word) => word,
         };
-        let ty = |word: &Word| word.ty(handler.event, self.scope_of(handler));
+        let ty = |word: &Word| word.ty(scope.event, scope);
         let left = ty(word)?;
         let right = match &test.right {
             Right::List(side) => {
-                self.check_member(handler, word, left, &side.list)?;
+                self.check_member(scope, word, left, &side.list)?;
                 Against::List(side.clone())
             }
             // Any value may be absent, or not: nothing is asked of its
             // type. A type has to be one the value can be.
             Right::Is(Is::Null) => Against::Is(Is::Null),
             Right::Is(Is::Type(ty)) => {
-                let of = word.narrowed_from(handler.event);
+                let of = word.narrowed_from(scope.event);
                 Handlers::check_is(word, left, of, *ty)?;
                 Against::Is(Is::Type(*ty))
             }
@@ -5591,22 +6700,22 @@ impl Handlers {
 
     /// Checks every test of an expression, as a test of the filter is
     /// checked; the error names the test.
-    fn check_expr(&self, handler: &Handler, expr: &Expr) -> Result<Reading, String> {
+    fn check_expr(&self, scope: Scope, expr: &Expr) -> Result<Reading, String> {
         let parts = |parts: &[Expr]| {
             parts
                 .iter()
-                .map(|part| self.check_expr(handler, part))
+                .map(|part| self.check_expr(scope, part))
                 .collect::<Result<Vec<_>, _>>()
         };
         match expr {
             Expr::Test(test) => self
-                .check_test(handler, test)
+                .check_test(scope, test)
                 .map(Reading::Test)
                 .map_err(|reason| format!("`{test}`: {reason}")),
             Expr::And(all) => parts(all).map(Reading::All),
             Expr::Or(any) => parts(any).map(Reading::Any),
-            Expr::Bracket(inner) => self.check_expr(handler, inner),
-            Expr::Not(inner) => self.check_expr(handler, inner).map(|part| Reading::Not(Box::new(part))),
+            Expr::Bracket(inner) => self.check_expr(scope, inner),
+            Expr::Not(inner) => self.check_expr(scope, inner).map(|part| Reading::Not(Box::new(part))),
         }
     }
 
@@ -5785,14 +6894,14 @@ impl Handlers {
     /// list or a set, and the left side is a value of the type of its
     /// elements, of a union that has it as a member, or a list of such
     /// values.
-    fn check_member(&self, handler: &Handler, word: &Word, left: Type, list: &Listed) -> Result<(), String> {
-        list.check_scan(handler.event, self.scope_of(handler))?;
+    fn check_member(&self, scope: Scope, word: &Word, left: Type, list: &Listed) -> Result<(), String> {
+        list.check_scan(scope.event, scope)?;
         let holds = match list {
             Listed::Friends | Listed::Nearby => Type::Avatar,
             Listed::Groups => Type::Group,
             Listed::Objects(_) => Type::Object,
             Listed::Var { home, name } => {
-                let var = self.scope_of(handler).var(*home, name)?;
+                let var = scope.var(*home, name)?;
                 match var.ty().element() {
                     Some(element) => element,
                     None => {
@@ -5826,7 +6935,7 @@ impl Handlers {
     /// against the pause keys of the handlers they name.
     fn check_pause_starts(&self, index: usize) -> Result<(), String> {
         let handler = &self.list[index];
-        for step in &handler.action {
+        for step in handler.action.iter() {
             let Command::PauseStart { handler: target, keys } = &step.command else {
                 continue;
             };
@@ -6260,7 +7369,7 @@ impl Handlers {
             // An entry holds only where it comes out as holding: one that
             // is not decided turns the event away as one that does not
             // hold.
-            match self.entry_holds(handler, reading, true, values, view) {
+            match self.entry_holds(self.scope_of(handler), reading, true, values, view) {
                 Got::Is(Some(true)) => {}
                 Got::Is(_) => return Got::Is(false),
                 Got::Needs(need) => return Got::Needs(need),
@@ -6305,14 +7414,15 @@ impl Handlers {
             return;
         };
         let kept = fired.values.keep(need.lookup, outcome);
-        self.lookup_line(index, &need, &kept);
+        let name = self.list[index].name.clone();
+        self.lookup_line(&name, &need, &kept);
     }
 
     /// The line for a lookup that failed, where it was made for `get()`
     /// or for a lazy field read without a method.
-    fn lookup_line(&mut self, index: usize, need: &Need, outcome: &Outcome) {
+    fn lookup_line(&mut self, name: &str, need: &Need, outcome: &Outcome) {
         if let (Err(reason), false) = (outcome, need.must) {
-            let line = format!("handler {}: lookup of `{}` failed: {reason}", self.list[index].name, need.word);
+            let line = format!("{}: lookup of `{}` failed: {reason}", whose(name), need.word);
             self.log.get_mut().push(line);
         }
     }
@@ -6353,15 +7463,15 @@ impl Handlers {
     /// or looked up that cannot change it. Asked whether it holds, a part
     /// that is not decided answers as one that does not hold, so an entry
     /// without `not` reads what it read with two outcomes.
-    fn entry_holds(&self, handler: &Handler, reading: &Reading, holds: bool, values: &Values, view: &dyn View) -> Got<Option<bool>> {
+    fn entry_holds(&self, scope: Scope, reading: &Reading, holds: bool, values: &Values, view: &dyn View) -> Got<Option<bool>> {
         match reading {
-            Reading::Test(check) => self.test_holds(handler, check, holds, values, view),
+            Reading::Test(check) => self.test_holds(scope, check, holds, values, view),
             // "Not decided" stays as it is.
             Reading::Not(part) => self
-                .entry_holds(handler, part, !holds, values, view)
+                .entry_holds(scope, part, !holds, values, view)
                 .map(|outcome| outcome.map(|outcome| !outcome)),
-            Reading::All(parts) => self.parts_hold(handler, parts, false, holds, values, view),
-            Reading::Any(parts) => self.parts_hold(handler, parts, true, holds, values, view),
+            Reading::All(parts) => self.parts_hold(scope, parts, false, holds, values, view),
+            Reading::Any(parts) => self.parts_hold(scope, parts, true, holds, values, view),
         }
     }
 
@@ -6374,7 +7484,7 @@ impl Handlers {
     /// what is asked can then no longer be so.
     fn parts_hold(
         &self,
-        handler: &Handler,
+        scope: Scope,
         parts: &[Reading],
         any: bool,
         holds: bool,
@@ -6385,7 +7495,7 @@ impl Handlers {
         let settles = any;
         let mut undecided = false;
         for part in parts {
-            match self.entry_holds(handler, part, holds, values, view) {
+            match self.entry_holds(scope, part, holds, values, view) {
                 Got::Is(Some(outcome)) if outcome == settles => return Got::Is(Some(outcome)),
                 Got::Is(Some(_)) => {}
                 Got::Is(None) if holds != any => return Got::Is(None),
@@ -6403,19 +7513,19 @@ impl Handlers {
     /// the lookup it needs first. `holds` is what is asked of it, as for
     /// a part of an expression: a membership test of a list of values
     /// reads its elements no further than the answer to that is known.
-    fn test_holds(&self, handler: &Handler, check: &Check, holds: bool, values: &Values, view: &dyn View) -> Got<Option<bool>> {
+    fn test_holds(&self, scope: Scope, check: &Check, holds: bool, values: &Values, view: &dyn View) -> Got<Option<bool>> {
         let word = match &check.left {
-            Left::Kept(side) => return Handlers::kept_empty(side, check.op == FilterOp::Is, values, view, self.scope_of(handler)),
+            Left::Kept(side) => return Handlers::kept_empty(side, check.op == FilterOp::Is, values, view, scope),
             Left::Value(word) => word,
         };
-        let left = match Handlers::test_word(word, values, view, self.scope_of(handler)) {
+        let left = match Handlers::test_word(word, values, view, scope) {
             Got::Is(value) => value,
             Got::Needs(need) => return Got::Needs(need),
             Got::Must(word) => return Got::Must(word),
         };
         let right = match &check.right {
             Against::Written(value) => value.clone(),
-            Against::Value(word) => match Handlers::test_word(word, values, view, self.scope_of(handler)) {
+            Against::Value(word) => match Handlers::test_word(word, values, view, scope) {
                 Got::Is(value) => value,
                 Got::Needs(need) => return Got::Needs(need),
                 Got::Must(word) => return Got::Must(word),
@@ -6426,7 +7536,6 @@ impl Handlers {
                 if left.is_absent() {
                     return Got::Is(None);
                 }
-                let scope = self.scope_of(handler);
                 let list = match Handlers::kept_list(side, values, view, scope) {
                     Ok(list) => list,
                     Err(got) => return got,
@@ -6471,7 +7580,8 @@ impl Handlers {
             let detached = handler.detached.iter().map(|flight| flight.holds);
             flight.into_iter().chain(detached).any(|holds| holds.contains(&family))
         };
-        if self.list.iter().any(holding) {
+        let runs = self.runs.iter().filter_map(|run| run.firing.flight);
+        if self.list.iter().any(holding) || runs.into_iter().any(|holds| holds.contains(&family)) {
             // A stand-up within the movement is the one that was owed.
             if name == "sit:stood" {
                 self.stood_owed = false;
@@ -6691,8 +7801,41 @@ impl Handlers {
                 }
             }
         }
+        // The spawned calls, each as far as it gets.
+        let ids: Vec<u64> = self.runs.iter().map(|run| run.id).collect();
+        for id in ids {
+            if let Some(job) = self.advance_run(id, view, now) {
+                return Some(Act::Command(job));
+            }
+            if let Some(lookup) = self.asked.pop_front() {
+                return Some(Act::Lookup(lookup));
+            }
+        }
         self.given.clear();
         None
+    }
+
+    /// Drives the task of the run `id` until it hands the bot a command or
+    /// waits; a run whose task has ended is over.
+    fn advance_run(&mut self, id: u64, view: &dyn View, now: Instant) -> Option<Job> {
+        let run = self.runs.iter_mut().find(|run| run.id == id)?;
+        let mut task = run.firing.task.take();
+        let mailbox = self.mailbox.clone();
+        let mut lent = Lent {
+            handlers: self,
+            view,
+            now,
+            index: usize::MAX,
+            at: At::Run(id),
+        };
+        mailbox.drive_one(&mut task, &mut lent);
+        let handed = self.handed.take();
+        match (self.runs.iter_mut().find(|run| run.id == id), task) {
+            (Some(run), Some(task)) => run.firing.task = Some(task),
+            (Some(_), None) => self.runs.retain(|run| run.id != id),
+            (None, _) => {}
+        }
+        handed
     }
 
     /// When the handlers are to go on by themselves: the end of the
@@ -6733,6 +7876,7 @@ impl Handlers {
             view,
             now,
             index,
+            at: At::Firing(index),
         };
         mailbox.drive_one(&mut task, &mut lent);
         let handler = &mut self.list[index];
@@ -6744,7 +7888,7 @@ impl Handlers {
     /// Whether a command of an action waits for its answer.
     pub fn in_flight(&self) -> bool {
         let flying = |handler: &Handler| handler.firing.as_ref().is_some_and(|firing| firing.flight.is_some());
-        self.list.iter().any(flying)
+        self.list.iter().any(flying) || self.runs.iter().any(|run| run.firing.flight.is_some())
     }
 
     /// Goes on with the handler at `index` as far as it gets without the
@@ -6765,6 +7909,7 @@ impl Handlers {
                 view,
                 now,
                 index,
+                at: At::Firing(index),
             };
             mailbox.drive_one(&mut task, &mut lent);
             let handed = self.handed.take();
@@ -6806,12 +7951,17 @@ impl Handlers {
             task: Some(task),
             flight: None,
             sleeping: false,
+            cursor: Cursor::new(self.list[index].action.clone()),
         });
     }
 
     /// The pause key of the firing at `index` can be read: the pause,
     /// then the rate limit, and then the action starts. Whether it does.
-    fn start(&mut self, index: usize, view: &dyn View, now: Instant) -> bool {
+    fn start(&mut self, at: At, view: &dyn View, now: Instant) -> bool {
+        // A run has no pause key, no pause and no rate limit.
+        let At::Firing(index) = at else {
+            return true;
+        };
         let handler = &self.list[index];
         let Some(firing) = handler.firing.as_ref() else {
             return false;
@@ -6869,15 +8019,15 @@ impl Handlers {
     /// needs, or the words of its `at`-th command; none where every one
     /// can be read, or where a `must()` cannot give its value, which
     /// gives the firing up.
-    fn firing_needs(&self, index: usize, view: &dyn View, at: Option<usize>) -> Option<Need> {
-        let handler = &self.list[index];
-        let firing = handler.firing.as_ref()?;
-        let words: Vec<&Word> = match at {
-            None => handler.key.iter().collect(),
-            Some(at) => handler.action.get(at)?.command.words(),
+    fn firing_needs(&self, index: At, view: &dyn View, step: bool) -> Option<Need> {
+        let firing = self.firing_at(index)?;
+        let words: Vec<&Word> = match (step, index) {
+            (false, At::Firing(at)) => self.list[at].key.iter().collect(),
+            (false, At::Run(_)) => Vec::new(),
+            (true, _) => firing.cursor.step()?.command.words(),
         };
         for word in words {
-            match word.value_in(&firing.event.values, view, self.scope_of(handler)) {
+            match word.value_in(&firing.event.values, view, self.scope_in(index)) {
                 Read::Needs { lookup, must } => {
                     return Some(Need {
                         lookup,
@@ -6893,37 +8043,37 @@ impl Handlers {
     }
 
     /// The firing at `index` waits for a lookup, or no longer does.
-    fn firing_waits(&mut self, index: usize, waits: bool) {
-        if let Some(firing) = self.list[index].firing.as_mut() {
+    fn firing_waits(&mut self, index: At, waits: bool) {
+        if let Some(firing) = self.firing_at_mut(index) {
             firing.sleeping = waits;
         }
     }
 
     /// What a lookup the firing at `index` waited for came to: kept with
     /// the event, and a line where it failed for `get()`.
-    fn firing_looked(&mut self, index: usize, need: Need, outcome: Outcome) {
-        let Some(firing) = self.list[index].firing.as_ref() else {
+    fn firing_looked(&mut self, index: At, need: Need, outcome: Outcome) {
+        let Some(firing) = self.firing_at(index) else {
             return;
         };
         let kept = firing.event.values.keep(need.lookup, outcome);
-        self.lookup_line(index, &need, &kept);
+        let name = self.owner_name(index);
+        self.lookup_line(&name, &need, &kept);
     }
 
     /// Whether the `at`-th command of the firing at `index` is a `tp`
     /// that waits for a teleport under way to end. While it waits, the
     /// firing is one that `disable` ends at once, as in a `sleep`.
-    fn waits_for_teleport(&mut self, index: usize, at: usize, view: &dyn View) -> bool {
-        let handler = &mut self.list[index];
+    fn waits_for_teleport(&mut self, index: At, view: &dyn View) -> bool {
+        let Some(firing) = self.firing_at_mut(index) else {
+            return false;
+        };
         let is_tp = matches!(
-            handler.action.get(at),
+            firing.cursor.step(),
             Some(Step {
                 command: Command::Tp(_),
                 ..
             })
         );
-        let Some(firing) = handler.firing.as_mut() else {
-            return false;
-        };
         let waits = is_tp && view.teleporting();
         firing.sleeping = waits;
         waits
@@ -6932,20 +8082,25 @@ impl Handlers {
     /// The `at`-th command of the action of the firing at `index`, as
     /// far as it gets here: one for the bot is put where `next` takes it,
     /// and the firing waits for its answer.
-    fn turn(&mut self, index: usize, at: usize, view: &dyn View, now: Instant) -> Turn {
-        match self.step(index, at, view, now) {
+    fn turn(&mut self, index: At, view: &dyn View, now: Instant) -> Turn {
+        let spawned = self
+            .firing_at(index)
+            .and_then(|firing| firing.cursor.step())
+            .is_some_and(|step| step.spawned);
+        match self.step(index, view, now) {
             Stepped::Over => Turn::Over,
             Stepped::Next => Turn::Next,
+            Stepped::Entered => Turn::Entered,
+            Stepped::Needs(need) => Turn::Needs(need),
             Stepped::Job(job, flight) => {
-                if let Some(firing) = self.list[index].firing.as_mut() {
+                if let Some(firing) = self.firing_at_mut(index) {
                     firing.flight = Some(flight.holds);
                 }
                 self.handed = Some(job);
-                let spawned = self.list[index].action.get(at).is_some_and(|step| step.spawned);
                 Turn::Answer(flight, spawned)
             }
             Stepped::Sleep(length) => {
-                if let Some(firing) = self.list[index].firing.as_mut() {
+                if let Some(firing) = self.firing_at_mut(index) {
                     firing.sleeping = true;
                 }
                 Turn::Sleep(length)
@@ -6956,15 +8111,19 @@ impl Handlers {
     /// The spawned `at`-th command of the firing at `index` was not
     /// answered at once: it goes on by itself, and the firing with its
     /// next command. Whether the firing goes on.
-    fn detach(&mut self, index: usize, at: usize, flight: Flight) -> bool {
-        let handler = &mut self.list[index];
-        let Some(firing) = handler.firing.as_mut() else {
+    fn detach(&mut self, index: At, flight: Flight) -> bool {
+        let Some(firing) = self.firing_at_mut(index) else {
             return false;
         };
         firing.flight = None;
         let described = flight.described.clone();
-        handler.detached.push(flight);
-        self.settle(index, at, &described, true, Ok(()))
+        // A spawned call's goes on as its handler's; it is let go where
+        // the handler is gone.
+        let owner = self.owner_name(index);
+        if let Some(handler) = self.list.iter_mut().find(|handler| handler.name == owner) {
+            handler.detached.push(flight);
+        }
+        self.settle(index, &described, true, Ok(()))
     }
 
     /// Looks at the spawned commands that went on by themselves: one that
@@ -6975,7 +8134,7 @@ impl Handlers {
             for flight in std::mem::take(&mut self.list[index].detached) {
                 match answer_of(&flight.answer) {
                     None => self.list[index].detached.push(flight),
-                    Some(Ok(())) => {
+                    Some(Ok(_)) => {
                         if let Some(answered) = &flight.answered {
                             self.log.get_mut().push(format!("handler {name}: {answered}"));
                         }
@@ -6996,18 +8155,24 @@ impl Handlers {
 
     /// The `sleep` that is the `at`-th command of the firing at `index`
     /// is over; whether the firing goes on. It writes no line.
-    fn slept(&mut self, index: usize, at: usize) -> bool {
-        if let Some(firing) = self.list[index].firing.as_mut() {
-            firing.sleeping = false;
-        }
-        let described = format!("sleep (command {})", at + 1);
-        self.settle(index, at, &described, true, Ok(()))
+    fn slept(&mut self, index: At) -> bool {
+        let Some(firing) = self.firing_at_mut(index) else {
+            return false;
+        };
+        firing.sleeping = false;
+        let described = format!("sleep (command {})", firing.cursor.number());
+        self.settle(index, &described, true, Ok(()))
     }
 
     /// The command handed to the bot for the `at`-th command of the
     /// firing at `index` was answered; whether the firing goes on.
-    fn landed(&mut self, index: usize, at: usize, flight: Flight, outcome: Result<(), String>) -> bool {
-        if let Some(firing) = self.list[index].firing.as_mut() {
+    fn landed(&mut self, index: At, flight: Flight, outcome: Result<Option<String>, String>) -> bool {
+        let (outcome, text) = match outcome {
+            Ok(text) => (Ok(()), text),
+            Err(reason) => (Err(reason), None),
+        };
+        self.answered = text;
+        if let Some(firing) = self.firing_at_mut(index) {
             firing.flight = None;
         }
         // A command that was refused or failed took the avatar off no
@@ -7016,37 +8181,51 @@ impl Handlers {
             self.stood_owed = false;
         }
         if let (Ok(()), Some(answered)) = (&outcome, &flight.answered) {
-            let line = format!("handler {}: {answered}", self.list[index].name);
+            let line = format!("handler {}: {answered}", self.owner_name(index));
             self.log.get_mut().push(line);
         }
-        self.settle(index, at, &flight.described, flight.attempt, outcome)
+        self.settle(index, &flight.described, flight.attempt, outcome)
+    }
+
+    /// The firing at `index` goes on to its next command.
+    fn next_step(&mut self, index: At) {
+        if let Some(firing) = self.firing_at_mut(index) {
+            firing.cursor.advance();
+        }
     }
 
     /// The `at`-th command of the firing the handler at `index` is
     /// carrying out: handed to the bot, or carried out here. With no command left
     /// the action has succeeded and the pause starts.
-    fn step(&mut self, index: usize, at: usize, view: &dyn View, now: Instant) -> Stepped {
-        let handler = &mut self.list[index];
-        let Some(firing) = handler.firing.as_mut() else {
+    fn step(&mut self, index: At, view: &dyn View, now: Instant) -> Stepped {
+        let Some(firing) = self.firing_at_mut(index) else {
             return Stepped::Over;
         };
-        let Some(step) = handler.action.get(at).cloned() else {
+        let Some(step) = firing.cursor.step().cloned() else {
             let keys = std::mem::take(&mut firing.keys);
-            handler.firing = None;
-            handler.start_pause(keys, now);
+            self.end_at(index, Ok(()));
+            if let At::Firing(at) = index {
+                self.list[at].start_pause(keys, now);
+            }
             return Stepped::Over;
         };
         let values = firing.event.values.clone();
+        if let Command::If { branches, otherwise } = &step.command {
+            return self.step_if(index, branches, otherwise.as_ref(), &values, view);
+        }
+        if let Command::Call { sub, args } = &step.command {
+            return self.step_call(index, &step, sub, args, &values, view);
+        }
         // Nothing of the handler is changed from here on but by the
         // methods that end a command.
-        let handler = &self.list[index];
-        let Some(firing) = handler.firing.as_ref() else {
+        let own = self.owner_name(index);
+        let Some(firing) = self.firing_at(index) else {
             return Stepped::Over;
         };
         let absent = |word: &Word| format!("`{word}` is absent");
         match &step.command {
             Command::Im { kind, to, text } => {
-                let scope = self.scope_of(handler);
+                let scope = self.scope_in(index);
                 let (to, shown) = match to {
                     Word::Literal(word) => (word.clone(), word.clone()),
                     // An avatar a variable keeps by name goes as the name
@@ -7065,7 +8244,7 @@ impl Handlers {
                 };
                 let mut parts = Vec::new();
                 for word in text {
-                    match word.get(&values, view, self.scope_of(handler)) {
+                    match word.get(&values, view, self.scope_in(index)) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -7086,10 +8265,10 @@ impl Handlers {
                 };
                 Stepped::Job(
                     Job {
-                        handler: handler.name.clone(),
+                        handler: own.clone(),
                         request: Request::Im { to, text, kind: *kind },
                         reply,
-                        standing: Standing::Held,
+                        standing: self.standing_at(index),
                     },
                     flight,
                 )
@@ -7105,7 +8284,7 @@ impl Handlers {
                 // is: nothing of it is read for a channel.
                 let mut parts = Vec::new();
                 for word in text {
-                    match word.get(&values, view, self.scope_of(handler)) {
+                    match word.get(&values, view, self.scope_in(index)) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -7126,14 +8305,14 @@ impl Handlers {
                 };
                 Stepped::Job(
                     Job {
-                        handler: handler.name.clone(),
+                        handler: own.clone(),
                         request: Request::Chat {
                             channel: *channel,
                             volume: *volume,
                             text,
                         },
                         reply,
-                        standing: Standing::Held,
+                        standing: self.standing_at(index),
                     },
                     flight,
                 )
@@ -7144,7 +8323,7 @@ impl Handlers {
                 // names its group by the UUID.
                 let (group, shown) = match group {
                     Word::Literal(word) => (word.clone(), quote(word)),
-                    word => match word.get(&values, view, self.scope_of(handler)) {
+                    word => match word.get(&values, view, self.scope_in(index)) {
                         value @ Value::Record(_) => match events::key(&value) {
                             Some(Key::Uuid(uuid)) => (uuid.to_string(), value.show()),
                             _ => return self.give_up(index, &absent(word)),
@@ -7156,7 +8335,7 @@ impl Handlers {
                 // nothing else: none of it is read for a group.
                 let mut parts = Vec::new();
                 for word in text {
-                    match word.get(&values, view, self.scope_of(handler)) {
+                    match word.get(&values, view, self.scope_in(index)) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -7173,33 +8352,33 @@ impl Handlers {
                 };
                 Stepped::Job(
                     Job {
-                        handler: handler.name.clone(),
+                        handler: own.clone(),
                         request: Request::Group(GroupRequest::Chat { group, text }),
                         reply,
-                        standing: Standing::Held,
+                        standing: self.standing_at(index),
                     },
                     flight,
                 )
             }
             Command::PauseStart { handler: target, keys } => {
-                let values: Vec<Value> = keys.iter().map(|word| word.get(&values, view, self.scope_of(handler))).collect();
+                let values: Vec<Value> = keys.iter().map(|word| word.get(&values, view, self.scope_in(index))).collect();
                 if let Some(place) = values.iter().position(Value::is_absent) {
                     return self.give_up(index, &absent(&keys[place]));
                 }
-                let target = target.of(&handler.name).to_string();
+                let target = target.of(&own).to_string();
                 let outcome = self.start_from_action(&target, keys, &values, now);
-                self.next_or_over(index, at, &step.to_string(), step.attempt, outcome)
+                self.next_or_over(index, &step.to_string(), step.attempt, outcome)
             }
             Command::PauseReset { handler: target } => {
-                let outcome = self.find(target.of(&handler.name)).map(|target| {
+                let outcome = self.find(target.of(&own)).map(|target| {
                     self.pause_reset(target, now);
                 });
-                self.next_or_over(index, at, &step.to_string(), step.attempt, outcome)
+                self.next_or_over(index, &step.to_string(), step.attempt, outcome)
             }
             Command::Write { place, name, form } => {
                 // The values are read before any variable is changed: the
                 // handler written may be the one whose step it is.
-                let scope = self.scope_of(handler);
+                let scope = self.scope_in(index);
                 let mut given = Vec::new();
                 for word in form.words() {
                     let value = match word {
@@ -7224,11 +8403,11 @@ impl Handlers {
                     given.push(value);
                 }
                 let target = match place {
-                    WritePlace::Param(target) => Some(target.of(&handler.name).to_string()),
+                    WritePlace::Param(target) => Some(target.of(&own).to_string()),
                     WritePlace::Global => None,
                 };
                 let outcome = self.write_from_action(target.as_deref(), name, form, given);
-                self.next_or_over(index, at, &step.to_string(), step.attempt, outcome)
+                self.next_or_over(index, &step.to_string(), step.attempt, outcome)
             }
             Command::Accept(word) | Command::Decline(word) => {
                 // The request is the event itself: what answers it was
@@ -7278,14 +8457,14 @@ impl Handlers {
                         Ok(amount) => amount,
                         Err(_) => return self.give_up(index, &absent(amount)),
                     },
-                    word => match word.get(&values, view, self.scope_of(handler)) {
+                    word => match word.get(&values, view, self.scope_in(index)) {
                         Value::Amount(amount) => amount,
                         _ => return self.give_up(index, &absent(word)),
                     },
                 };
                 // An avatar written out goes as it is, a name or a UUID,
                 // and a value as its UUID; an object by its UUID always.
-                let scope = self.scope_of(handler);
+                let scope = self.scope_in(index);
                 let uuid_of = |word: &Word| match word.get(&values, view, scope) {
                     value @ Value::Record(_) => match value.at(&["uuid".to_string()]) {
                         Value::Uuid(uuid) => Some((uuid, value.show())),
@@ -7313,14 +8492,14 @@ impl Handlers {
                     },
                     PayWord::Object(word) => match uuid_of(word) {
                         Some((uuid, shown)) => (PayTo::Object(uuid), format!("object {shown}")),
-                        None if word.get(&values, view, self.scope_of(handler)).is_absent() => return self.give_up(index, &absent(word)),
+                        None if word.get(&values, view, self.scope_in(index)).is_absent() => return self.give_up(index, &absent(word)),
                         None => return self.give_up(index, &format!("`{word}` does not say which object it is: it has no UUID")),
                     },
                 };
                 // The words joined into one line, as `pay -d` joins them.
                 let mut parts = Vec::new();
                 for word in description.iter().flat_map(|(_, text)| text) {
-                    match word.get(&values, view, self.scope_of(handler)) {
+                    match word.get(&values, view, self.scope_in(index)) {
                         Value::Text(part) => parts.push(part),
                         _ => return self.give_up(index, &absent(word)),
                     }
@@ -7341,21 +8520,21 @@ impl Handlers {
                 };
                 Stepped::Job(
                     Job {
-                        handler: handler.name.clone(),
+                        handler: own.clone(),
                         request: Request::Pay {
                             amount,
                             payee,
                             description,
                         },
                         reply,
-                        standing: Standing::Held,
+                        standing: self.standing_at(index),
                     },
                     flight,
                 )
             }
             Command::DialogAnswer { dialog, .. } | Command::DialogIgnore(dialog) => {
                 // The dialog by its number in digits, which names no other.
-                let number = match dialog.get(&values, view, self.scope_of(handler)) {
+                let number = match dialog.get(&values, view, self.scope_in(index)) {
                     Value::Record(record) if record.ty == Type::Dialog => match record.at(&["number".to_string()]) {
                         Value::Int(number) => number,
                         _ => return self.give_up(index, &absent(dialog)),
@@ -7367,7 +8546,7 @@ impl Handlers {
                     Command::DialogAnswer { label, index: place, .. } => {
                         let label = match label {
                             Word::Literal(text) => text.clone(),
-                            word => match word.get(&values, view, self.scope_of(handler)) {
+                            word => match word.get(&values, view, self.scope_in(index)) {
                                 Value::Text(text) => text,
                                 _ => return self.give_up(index, &absent(word)),
                             },
@@ -7375,7 +8554,7 @@ impl Handlers {
                         let place = match place {
                             None => None,
                             Some(Word::Literal(digits)) => Some(digits.clone()),
-                            Some(word) => match word.get(&values, view, self.scope_of(handler)) {
+                            Some(word) => match word.get(&values, view, self.scope_in(index)) {
                                 Value::Int(place) => Some(place.to_string()),
                                 _ => return self.give_up(index, &absent(word)),
                             },
@@ -7404,10 +8583,10 @@ impl Handlers {
                 };
                 Stepped::Job(
                     Job {
-                        handler: handler.name.clone(),
+                        handler: own.clone(),
                         request: Request::Dialog(request),
                         reply,
-                        standing: Standing::Held,
+                        standing: self.standing_at(index),
                     },
                     flight,
                 )
@@ -7415,7 +8594,7 @@ impl Handlers {
             Command::Tp(words) => {
                 // The form, as `enable` read it: the event and the
                 // parameters have not changed since.
-                let place = match Handlers::tp_place(words, |word| word.ty(handler.event, self.scope_of(handler))) {
+                let place = match Handlers::tp_place(words, |word| word.ty(self.scope_in(index).event, self.scope_in(index))) {
                     Ok(place) => place,
                     Err(reason) => return self.give_up(index, &reason),
                 };
@@ -7433,7 +8612,7 @@ impl Handlers {
                 let joined = |region: &[Word]| -> Result<String, String> {
                     let mut parts = Vec::new();
                     for word in region {
-                        match word.get(&values, view, self.scope_of(handler)) {
+                        match word.get(&values, view, self.scope_in(index)) {
                             Value::Text(part) => parts.push(part),
                             _ => return Err(absent(word)),
                         }
@@ -7442,7 +8621,7 @@ impl Handlers {
                 };
                 let args = match place {
                     TpPlace::Location(word) => {
-                        let value = word.get(&values, view, self.scope_of(handler));
+                        let value = word.get(&values, view, self.scope_in(index));
                         match (xyz(&value), field(&value, "region")) {
                             (Some(mut args), Value::Text(region)) => {
                                 args.push(region);
@@ -7452,7 +8631,7 @@ impl Handlers {
                         }
                     }
                     TpPlace::Position { at, region } => {
-                        let Some(mut args) = xyz(&at.get(&values, view, self.scope_of(handler))) else {
+                        let Some(mut args) = xyz(&at.get(&values, view, self.scope_in(index))) else {
                             return self.give_up(index, &absent(at));
                         };
                         let region = match joined(region) {
@@ -7469,7 +8648,7 @@ impl Handlers {
                         for word in [Some(x), Some(y), z].into_iter().flatten() {
                             match word {
                                 Word::Literal(text) => args.push(text.clone()),
-                                value => match number(value.get(&values, view, self.scope_of(handler))) {
+                                value => match number(value.get(&values, view, self.scope_in(index))) {
                                     Some(text) => args.push(text),
                                     None => return self.give_up(index, &absent(value)),
                                 },
@@ -7517,7 +8696,7 @@ impl Handlers {
                 // object's UUID.
                 let (uuid, shown) = match object {
                     Word::Literal(text) => (text.clone(), text.clone()),
-                    word => match word.get(&values, view, self.scope_of(handler)) {
+                    word => match word.get(&values, view, self.scope_in(index)) {
                         value @ Value::Record(_) => match value.at(&["uuid".to_string()]) {
                             Value::Uuid(uuid) => (uuid.to_string(), value.show()),
                             _ => {
@@ -7556,23 +8735,23 @@ impl Handlers {
             // A change of a handler, carried out here as the operator's.
             Command::Handler { handler: target, form, .. } => {
                 let request = HandlerRequest::On {
-                    name: target.of(&handler.name).to_string(),
+                    name: target.of(&own).to_string(),
                     form: form.clone(),
                 };
-                let own = handler.name.clone();
+                let own = own.clone();
                 let outcome = self.change_from_action(&own, request, now);
-                self.next_or_over(index, at, &step.one_line(), step.attempt, outcome)
+                self.next_or_over(index, &step.one_line(), step.attempt, outcome)
             }
             Command::Block {
                 handler: target, words, ..
             } => {
                 let request = HandlerRequest::On {
-                    name: target.of(&handler.name).to_string(),
+                    name: target.of(&own).to_string(),
                     form: HandlerForm::Action(words.clone()),
                 };
-                let own = handler.name.clone();
+                let own = own.clone();
                 let outcome = self.change_from_action(&own, request, now);
-                self.next_or_over(index, at, &step.one_line(), step.attempt, outcome)
+                self.next_or_over(index, &step.one_line(), step.attempt, outcome)
             }
             // Carried out by the firing itself: no grid, no restriction.
             Command::Sleep(length) => match length {
@@ -7580,13 +8759,13 @@ impl Handlers {
                     Ok(length) => Stepped::Sleep(length),
                     Err(_) => self.give_up(index, &absent(length)),
                 },
-                word => match word.get(&values, view, self.scope_of(handler)) {
+                word => match word.get(&values, view, self.scope_in(index)) {
                     Value::Duration(length) => Stepped::Sleep(length),
                     _ => self.give_up(index, &absent(word)),
                 },
             },
             command => {
-                let scope = self.scope_of(handler);
+                let scope = self.scope_in(index);
                 let (request, described, holds, unseats) = match Handlers::request(command, &values, view, scope) {
                     Ok(request) => request,
                     Err(why) => return self.give_up(index, &why),
@@ -7731,7 +8910,8 @@ impl Handlers {
                 Step {
                     attempt: false,
                     spawned: false,
-                    command: other.clone()
+                    command: other.clone(),
+                    line: 0,
                 }
             ),
         })
@@ -7741,17 +8921,17 @@ impl Handlers {
     /// out to the bot, as the handler's: the firing waits for its answer.
     /// One that may take the avatar off the seat it sits on now is owed
     /// the `sit:stood` that follows.
-    fn fly(&mut self, index: usize, request: Request, view: &dyn View, flight: impl FnOnce(Receiver<Response>) -> Flight) -> Stepped {
+    fn fly(&mut self, index: At, request: Request, view: &dyn View, flight: impl FnOnce(Receiver<Response>) -> Flight) -> Stepped {
         let (reply, answer) = mpsc::channel();
         let flight = flight(answer);
         if flight.unseats && seated(view) {
             self.stood_owed = true;
         }
         let job = Job {
-            handler: self.list[index].name.clone(),
+            handler: self.owner_name(index),
             request,
             reply,
-            standing: Standing::Held,
+            standing: self.standing_at(index),
         };
         Stepped::Job(job, flight)
     }
@@ -7883,31 +9063,192 @@ impl Handlers {
     /// action unless the command is marked with `try`; a handler that was
     /// disabled meanwhile ends its firing after this command. Whether the
     /// firing goes on.
-    fn settle(&mut self, index: usize, at: usize, described: &str, attempt: bool, outcome: Result<(), String>) -> bool {
-        let active = self.active(index);
-        let handler = &mut self.list[index];
-        if handler.firing.is_none() {
+    fn settle(&mut self, index: At, described: &str, attempt: bool, outcome: Result<(), String>) -> bool {
+        let active = self.active_at(index);
+        let name = self.owner_name(index);
+        let operators = self.operators(index);
+        let text = self.answered.take();
+        self.carried(index, text);
+        let Some(firing) = self.firing_at_mut(index) else {
             return false;
-        }
+        };
+        // What ends the operator's run is its answer: the error names the
+        // sub and the line, or the line of the block.
+        let mut error = None;
         if let Err(reason) = &outcome {
-            self.log
-                .get_mut()
-                .push(format!("handler {}: {described} refused: {reason}", handler.name));
+            let line = match firing.cursor.in_sub() {
+                Some((sub, line)) => format!("{sub}: line {line}: {described} refused: {reason}"),
+                None if operators => {
+                    let line = firing.cursor.step().map_or(0, |step| step.line);
+                    format!("line {line} of the block: {described} refused: {reason}")
+                }
+                None => format!("{described} refused: {reason}"),
+            };
+            match operators {
+                true => error = Some(line),
+                false => self.log.get_mut().push(format!("handler {name}: {line}")),
+            }
         }
+        // A refusal ends the sub it is in and refuses its call, which may
+        // be tried; out of every call that is not, it ends the firing.
         if outcome.is_err() && !attempt {
-            handler.firing = None;
-            return false;
+            loop {
+                match self.firing_at_mut(index).and_then(|firing| firing.cursor.unwind()) {
+                    Some((_, true)) => break,
+                    Some((_, false)) => continue,
+                    None => {
+                        let reason = error.unwrap_or_else(|| format!("{described} refused"));
+                        self.end_at(index, Err(reason));
+                        return false;
+                    }
+                }
+            }
         }
-        if !active && at + 1 < handler.action.len() {
-            handler.firing = None;
+        if !active && self.firing_at(index).is_some_and(|firing| firing.cursor.more()) {
+            self.end_at(index, Ok(()));
             return false;
         }
         true
     }
 
+    /// The `if` block the firing at `index` is at: the conditions not yet
+    /// read, in order, until one holds, whose branch it goes into; `else`
+    /// where none holds. A condition that does not hold or is not decided
+    /// passes on; one that needs a lookup has it made first, and one whose
+    /// `must()` cannot give its value gives the firing up.
+    fn step_if(
+        &mut self,
+        index: At,
+        branches: &[(Expr, Arc<[Step]>)],
+        otherwise: Option<&Arc<[Step]>>,
+        values: &Values,
+        view: &dyn View,
+    ) -> Stepped {
+        let Some(firing) = self.firing_at(index) else {
+            return Stepped::Over;
+        };
+        let scope = self.scope_in(index);
+        let mut tried = firing.cursor.tried;
+        let mut chosen = otherwise;
+        let mut stopped = None;
+        for (expr, steps) in branches.iter().skip(tried) {
+            let reading = match self.check_expr(scope, expr) {
+                Ok(reading) => reading,
+                Err(reason) => {
+                    stopped = Some(Err(format!("the condition `{expr}`: {reason}")));
+                    break;
+                }
+            };
+            match self.entry_holds(scope, &reading, true, values, view) {
+                Got::Is(Some(true)) => {
+                    chosen = Some(steps);
+                    break;
+                }
+                Got::Is(_) => tried += 1,
+                Got::Needs(need) => {
+                    stopped = Some(Ok(need));
+                    break;
+                }
+                Got::Must(word) => {
+                    stopped = Some(Err(format!("`{word}` is absent")));
+                    break;
+                }
+            }
+        }
+        let chosen = chosen.cloned();
+        let Some(firing) = self.firing_at_mut(index) else {
+            return Stepped::Over;
+        };
+        firing.cursor.tried = tried;
+        match (stopped, chosen) {
+            (Some(Ok(need)), _) => Stepped::Needs(need),
+            (Some(Err(why)), _) => self.give_up(index, &why),
+            (None, Some(steps)) if !steps.is_empty() => {
+                firing.cursor.enter(steps);
+                Stepped::Entered
+            }
+            (None, _) => Stepped::Next,
+        }
+    }
+
+    /// A call the firing or the run at `index` is at: the sub as it is
+    /// now, its arguments read as the command's values are, and its first
+    /// step next; spawned, a run of its own, which goes on by itself while
+    /// the firing goes on with its next step. A sub that is gone, or an
+    /// argument its type does not read, refuses the call.
+    fn step_call(&mut self, index: At, step: &Step, name: &str, args: &[Word], values: &Values, view: &dyn View) -> Stepped {
+        let described = step.one_line();
+        let sub = match self.sub(name) {
+            Ok(sub) => sub.clone(),
+            Err(reason) => return self.next_or_over(index, &described, step.attempt, Err(reason)),
+        };
+        if sub.params.len() != args.len() {
+            let reason = format!("`{name}` takes {}", counted(sub.params.len(), "argument", "arguments"));
+            return self.next_or_over(index, &described, step.attempt, Err(reason));
+        }
+        let scope = self.scope_in(index);
+        let mut vars = sub.vars.clone();
+        for ((param, ty), arg) in sub.params.iter().zip(args) {
+            let read = match arg {
+                Word::Literal(text) => Kept::read(*ty, text).and_then(|kept| {
+                    vars.write(VarPlace::Sub(&sub.name), param, Change::Set(vec![kept])).map(|_| ())
+                }),
+                word => match word.get(values, view, scope) {
+                    Value::Absent => return self.give_up(index, &format!("`{word}` is absent")),
+                    value => {
+                        vars.put(param, value);
+                        Ok(())
+                    }
+                },
+            };
+            if let Err(reason) = read {
+                let reason = format!("the parameter `{param}` of `{name}`: {reason}");
+                return self.next_or_over(index, &described, step.attempt, Err(reason));
+            }
+        }
+        if step.spawned {
+            let Some(current) = self.firing_at(index) else {
+                return Stepped::Over;
+            };
+            let mut cursor = Cursor::new(Arc::from(Vec::new()));
+            cursor.frames.clear();
+            cursor.call(&sub, vars);
+            // What the sub reads it was handed as its arguments; the event
+            // names it in the log.
+            let event = Fired {
+                name: current.event.name,
+                values: current.event.values.clone(),
+                request: None,
+                dialog: None,
+            };
+            self.ran += 1;
+            let run = Run {
+                id: self.ran,
+                owner: Owner::Spawned(self.owner_name(index)),
+                firing: Firing {
+                    event,
+                    keys: Vec::new(),
+                    task: Some(Task::new(firing(self.mailbox.cx()))),
+                    flight: None,
+                    sleeping: false,
+                    cursor,
+                },
+            };
+            self.runs.push(run);
+            return Stepped::Next;
+        }
+        match self.firing_at_mut(index) {
+            Some(firing) => {
+                firing.cursor.call(&sub, vars);
+                Stepped::Entered
+            }
+            None => Stepped::Over,
+        }
+    }
+
     /// `settle` for a command carried out here.
-    fn next_or_over(&mut self, index: usize, at: usize, described: &str, attempt: bool, outcome: Result<(), String>) -> Stepped {
-        match self.settle(index, at, described, attempt, outcome) {
+    fn next_or_over(&mut self, index: At, described: &str, attempt: bool, outcome: Result<(), String>) -> Stepped {
+        match self.settle(index, described, attempt, outcome) {
             true => Stepped::Next,
             false => Stepped::Over,
         }
@@ -7915,12 +9256,14 @@ impl Handlers {
 
     /// Gives up the firing the handler at `index` is carrying out: a
     /// value it needs is absent.
-    fn give_up(&mut self, index: usize, why: &str) -> Stepped {
-        let handler = &mut self.list[index];
-        if let Some(firing) = handler.firing.take() {
-            self.log
-                .get_mut()
-                .push(format!("handler {}: gave up on {}: {why}", handler.name, firing.event.name));
+    fn give_up(&mut self, index: At, why: &str) -> Stepped {
+        let name = self.owner_name(index);
+        if let Some(firing) = self.firing_at(index) {
+            if !self.operators(index) {
+                let line = format!("handler {name}: gave up on {}: {why}", firing.event.name);
+                self.log.get_mut().push(line);
+            }
+            self.end_at(index, Err(why.to_string()));
         }
         Stepped::Over
     }
@@ -8078,13 +9421,133 @@ impl russel_core::handler::Handler for Handlers {
             Request::Handler(request) => Some(Handlers::command(self, request.clone(), now)),
             Request::Autoreply(request) => Some(self.autoreply(request.clone(), now)),
             Request::Global(request) => Some(self.global_command(request.clone())),
+            Request::Sub(request) => Some(self.sub_command(request.clone())),
             Request::Perms(request) => self.perms(request),
             _ => None,
         }
     }
 
+    fn command_later(
+        &mut self,
+        request: &Request,
+        standing: Standing,
+        reply: mpsc::Sender<Response>,
+        view: &dyn View,
+        _now: Instant,
+    ) -> Option<mpsc::Sender<Response>> {
+        let block = matches!(request, Request::If(_));
+        let step = match request {
+            // A word that is no command and no sub's name is the bot's to
+            // answer, as an unknown command.
+            Request::Call { name, explicit: false, .. } if self.sub(name).is_err() => return Some(reply),
+            Request::Call { .. } | Request::If(_) => self.operator_step(request),
+            _ => return Some(reply),
+        };
+        match step {
+            Ok(step) => self.start_run(step, standing, reply, block, view),
+            Err(reason) => {
+                let _ = reply.send(Response::Error(reason));
+            }
+        }
+        None
+    }
+
     fn take_log(&mut self) -> Vec<String> {
         Handlers::take_log(self)
+    }
+}
+
+/// Who a line of the operator log is written for: the handler `name`, or
+/// the operator where no handler carries it out.
+fn whose(name: &str) -> String {
+    match name {
+        "" => "control".to_string(),
+        name => format!("handler {name}"),
+    }
+}
+
+/// The operator's calls of subs and if blocks, carried out as runs of
+/// their own.
+impl Handlers {
+    /// The one step the operator's `call` or if block is, read and
+    /// checked: it reads no event and no parameters, and its commands and
+    /// conditions fit their types as they would in a sub.
+    fn operator_step(&self, request: &Request) -> Result<Step, String> {
+        let known: Vec<String> = self.subs.iter().map(|sub| sub.name.clone()).collect();
+        let body = Body { own: "", subs: &known };
+        let step = match request {
+            Request::Call { name, args, .. } => {
+                let mut words = vec!["call".to_string(), name.clone()];
+                words.extend(args.iter().cloned());
+                Handlers::read_step_at(body, &words, 1)?
+            }
+            Request::If(text) => {
+                let lines = Handlers::read_action_in(body, &[format!("if {text}\nend if")])
+                    .map_err(|reason| reason.replacen(" of the action: ", " of the block: ", 1))?;
+                let [step] = <[Step; 1]>::try_from(lines).map_err(|_| "an if block is one command".to_string())?;
+                step
+            }
+            _ => unreachable!("only a call and an if block are carried out later"),
+        };
+        let homes = [Home::Params, Home::Parent];
+        for inner in step.deep() {
+            let words = inner.command.words().into_iter().find_map(|word| word.outside_of(&homes));
+            if let Some(read) = words.or_else(|| inner.tests().into_iter().find_map(|test| test.outside_of(&homes))) {
+                let what = match request {
+                    Request::If(_) => "an if block outside a body",
+                    _ => "a call outside a body",
+                };
+                return Err(format!(
+                    "`{read}` stands outside every handler here: {what} has no event and no parameters; `$globals`, \
+                     `$me`, the lists the bot keeps and lookups of the grid may stand there"
+                ));
+            }
+        }
+        let scope = Scope {
+            handler: "",
+            event: &events::NO_EVENT,
+            params: &self.no_params,
+            parent: None,
+            globals: &self.globals,
+            log: &self.log,
+            sub: None,
+        };
+        let fail = |step: &Step, reason: String| match step.line {
+            0 | 1 => format!("`{}`: {reason}", step.head()),
+            line => format!("line {line} of the block: `{}`: {reason}", step.head()),
+        };
+        self.check_steps(std::slice::from_ref(&step), scope, &fail)?;
+        Ok(step)
+    }
+
+    /// Starts the operator's run of `step`, which answers on `reply` when
+    /// it ends; `block` for an if block.
+    fn start_run(&mut self, step: Step, standing: Standing, reply: mpsc::Sender<Response>, block: bool, view: &dyn View) {
+        self.ran += 1;
+        let run = Run {
+            id: self.ran,
+            owner: Owner::Operator {
+                standing,
+                reply,
+                answers: Vec::new(),
+                carried: 0,
+                block,
+            },
+            firing: Firing {
+                event: Fired {
+                    name: "control",
+                    values: Handlers::values(Record::none(), Outcomes::default(), view),
+                    request: None,
+                    dialog: None,
+                },
+                keys: Vec::new(),
+                task: Some(Task::new(firing(self.mailbox.cx()))),
+                flight: None,
+                sleeping: false,
+                cursor: Cursor::new(vec![step].into()),
+            },
+        };
+        self.runs.push(run);
     }
 }
 

@@ -667,7 +667,7 @@ fn commands_are_answered_as_the_control_socket_answers() {
         "ok\tscan 20 -n Joe's \"Blue\" Lagoon own: false\n"
     );
     // What the control socket cannot read is answered and goes nowhere.
-    for (line, part) in [("dance", "dance"), ("im\tjane", "im"), ("quit", "`shutdown`"), ("", "")] {
+    for (line, part) in [("dance!", "dance!"), ("im\tjane", "im"), ("quit", "`shutdown`"), ("", "")] {
         let answer = command(line);
         assert!(answer.starts_with("error\t") && answer.contains(part), "{line}: {answer}");
     }
@@ -705,7 +705,7 @@ fn console_lines_are_read_as_the_control_contact_reads_them() {
     assert!(unclosed.starts_with("error\t") && unclosed.contains("double quotes"), "{unclosed}");
     assert!(console("").contains("there is no command"));
     assert!(console("   ").contains("there is no command"));
-    assert!(console("dance").contains("dance"));
+    assert!(console("dance!").contains("dance!"));
     let long = console(&format!("say {}", "x".repeat(9000)));
     assert!(long.starts_with("error\t") && long.contains("8192"), "{long}");
     // What was said is what the lines said, joined as `rslbot ctl` joins.

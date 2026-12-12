@@ -211,7 +211,8 @@
     var head = tab < 0 ? line : line.slice(0, tab);
     var fields = line.split('\t').map(unescapeField);
     if (head === 'body') {
-      return { ok: true, head: head, text: '', body: { handler: fields[1] || '', whole: fields[2] === 'whole' } };
+      var opening = fields.length > 3 ? fields.slice(3) : ['handler', fields[1] || '', 'action'];
+      return { ok: true, head: head, text: '', body: { handler: fields[1] || '', whole: fields[2] === 'whole', opening: opening } };
     }
     var blocks = function (rest) {
       return { depth: Number(fields[1]) || 0, heads: Number(fields[2]) || 0, inBody: fields[3] === 'body', lines: rest };
@@ -3642,11 +3643,12 @@
     return new Array(Math.max(1, depth) + 1).join('>');
   }
 
-  // A console line `handler NAME action -` found the handler: the strip
-  // goes above the box, and the box becomes a field for the whole body.
+  // A console line `handler NAME action -` found the handler, or one
+  // `sub NAME PARAM... -` was entered: the strip goes above the box, and
+  // the box becomes a field for the whole body.
   function beginBody(body, out) {
-    state.body = { handler: body.handler, whole: true, out: out, busy: false, error: null };
-    $('console-strip-line').textContent = 'handler ' + body.handler + ' action -';
+    state.body = { handler: body.handler, opening: body.opening, whole: true, out: out, busy: false, error: null };
+    $('console-strip-line').textContent = body.opening.join(' ') + ' -';
     $('console-cancel').title = 'Give up the body; nothing is set';
     show($('console-strip'), true);
     show($('console-line'), false);
@@ -3742,8 +3744,8 @@
     });
   }
 
-  // The field of a whole body: sent with the button only, as the one
-  // argument of `handler NAME action`.
+  // The field of a whole body: sent with the button only, as the last
+  // argument of `handler NAME action` or `sub NAME PARAM...`.
   function sendWholeBody() {
     var body = state.body;
     var field = $('console-field');
@@ -3751,7 +3753,7 @@
     var text = field.value;
     if (text.trim() === '') { return; }
     body.busy = true;
-    run(['handler', body.handler, 'action', text], false).then(function (result) {
+    run(body.opening.concat([text]), false).then(function (result) {
       body.busy = false;
       if (state.body !== body) { return; }
       var end = atEnd(out);

@@ -1177,6 +1177,7 @@ impl Bot {
                 | Request::Autoreply(_)
                 | Request::Handler(_)
                 | Request::Global(_)
+                | Request::Sub(_)
                 | Request::Xmpp(_)
                 | Request::Friends
                 | Request::Profile(_)
@@ -1315,6 +1316,39 @@ impl Bot {
                         Response::Error(reason)
                     }
                 });
+            }
+            // The subs are the handlers' too, and changing one is in the
+            // log as changing a handler is.
+            request @ Request::Sub(_) => {
+                let changes = matches!(&request, Request::Sub(request) if request.changes());
+                let _ = reply.send(match self.handler_command(&request, own, false, now) {
+                    Ok(answer) => {
+                        if changes && !own {
+                            info!("control: {}", answer.replace('\n', "; "));
+                        }
+                        Response::Ok(Some(answer))
+                    }
+                    Err(reason) => {
+                        if !own {
+                            info!("control: sub refused: {reason}");
+                        }
+                        Response::Error(reason)
+                    }
+                });
+            }
+            // A call of a sub and an if block are carried out by the
+            // handlers over time, as the operator's commands, and answered
+            // when they end.
+            request @ (Request::Call { .. } | Request::If(_)) => {
+                self.look_at_state(now);
+                let standing = Standing::Operator { exempt, page: own, via };
+                let unanswered = self.with_handlers(|handlers, bot| handlers.command_later(&request, standing, reply, bot, now));
+                if let Some(reply) = unanswered {
+                    let _ = reply.send(Response::Error(match &request {
+                        Request::Call { name, .. } => crate::control::unknown_command(name),
+                        _ => no_handler_answers(&request),
+                    }));
+                }
             }
             Request::Xmpp(request) => {
                 let _ = reply.send(match self.xmpp_command(request) {
@@ -2581,6 +2615,7 @@ impl Bot {
     /// command of an override, which stays in place.
     fn handler_job(&mut self, job: Job, now: Instant) {
         let handler = job.handler.clone();
+        let operators = matches!(job.standing, Standing::Operator { .. });
         match job.request {
             // Carried out as the command itself.
             Request::Spawn(request) => {
@@ -2597,7 +2632,7 @@ impl Bot {
             _ => self.carry_out_job(job, now),
         }
         // A command that moves the avatar says so whoever gave it.
-        self.fire_moves(Some(&handler), now);
+        self.fire_moves((!operators).then_some(handler.as_str()), now);
         // A dialog it answered or ignored is an event too.
         self.fire_dialogs(now);
         // And so does one that says a line in a group.
@@ -2628,8 +2663,14 @@ impl Bot {
             standing,
         } = job;
         // A handler pays, and pays a group's fee, only as `handler` in
-        // `payments.perms` allows.
-        let (origin, via) = (commands::Origin::Handler(standing), Interface::Handler);
+        // `payments.perms` allows. A command of a run the operator began
+        // is the operator's.
+        let (origin, via) = match standing {
+            Standing::Operator { page: true, via, .. } => (commands::Origin::Page, via),
+            Standing::Operator { exempt: true, via, .. } => (commands::Origin::Exempt, via),
+            Standing::Operator { via, .. } => (commands::Origin::Operator, via),
+            standing => (commands::Origin::Handler(standing), Interface::Handler),
+        };
         // A command a handler answers is offered to the handlers first,
         // as the operator's is, told that it is a handler's. The one
         // that gave it is among them, and declines.

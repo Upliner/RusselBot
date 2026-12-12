@@ -249,16 +249,22 @@ fn nothing_follows_a_variable_but_lower() {
     // Scenario "A field after a variable" of "A variable as a value".
     let mut rig = Rig::new();
     rig.ok("club event im:avatar");
-    let reason = rig.err("club filter add $params.spot.x > 100");
-    assert!(
-        reason.contains("nothing follows a parameter or a global but `lower()`, `count()` and `into<T>()`"),
-        "{reason}"
-    );
-    let reason = rig.err("club filter add $globals.spot.x > 100");
-    assert!(
-        reason.contains("nothing follows a parameter or a global but `lower()`, `count()` and `into<T>()`"),
-        "{reason}"
-    );
+    rig.ok("club param spot type Vector");
+    rig.global_ok("spot type Vector");
+    for word in ["$params.spot.x", "$globals.spot.x"] {
+        let reason = rig.err(&format!("club filter add {word} > 100"));
+        assert!(
+            reason.contains(
+                "nothing follows a parameter or a global but `lower()`, `count()`, `into<T>()`, and a field after an \
+                 `Avatar`, an `Object` or a `Group`"
+            ),
+            "{reason}"
+        );
+    }
+    // Where the variable is not there yet, `enable` says so.
+    rig.ok("club filter add $params.other.x > 100");
+    rig.ok("club action say hi");
+    assert!(rig.err("club enable").contains("`other`"));
     // `lower()` after a global, in a test and in an action.
     let mut rig = Rig::new();
     rig.global_ok("word type string");

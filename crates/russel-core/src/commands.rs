@@ -324,7 +324,10 @@ impl Origin {
     /// own, and for a handler what the standing of its command says.
     pub fn limits(self, kept: Option<&Restrictions>) -> Limits<'_> {
         match self {
-            Origin::Exempt | Origin::Handler(Standing::Exempt) => Limits::none(),
+            // The bot carries a command of the operator's run out as the
+            // operator's, and these are those it would be held to.
+            Origin::Exempt | Origin::Handler(Standing::Exempt | Standing::Operator { exempt: true, .. }) => Limits::none(),
+            Origin::Handler(Standing::Operator { exempt: false, .. }) => Limits::new(kept, None),
             Origin::Rlv(who) | Origin::Handler(Standing::ExemptFrom(who)) => Limits::new(kept, Some(who)),
             Origin::Operator | Origin::Bot | Origin::Page | Origin::Handler(Standing::Held) => Limits::new(kept, None),
         }
@@ -1252,7 +1255,10 @@ impl Commands {
                 | Request::Pay { .. }
                 | Request::Prices(_)
                 | Request::Payees
-                | Request::Ding { .. } => Err("not a command for the grid".to_string()),
+                | Request::Ding { .. }
+                | Request::Sub(_)
+                | Request::Call { .. }
+                | Request::If(_) => Err("not a command for the grid".to_string()),
                 Request::Sleep(_) => Err(SLEEP_WHERE.to_string()),
                 Request::Spawn(_) => Err("a spawned command is carried out as the command itself".to_string()),
                 Request::Inventory(args) => Ok(self.begin_task(inventory(self.mailbox.cx(), origin, args, reply.clone()))),

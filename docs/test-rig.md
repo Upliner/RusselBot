@@ -4911,3 +4911,77 @@ Not covered on this rig: XMPP, as the rig had no XMPP server running;
 server. Ctrl-C during a `sleep` at the prompt was not tried. Nothing of
 this has been tried on Second Life. The bot and the simulator were
 stopped at the end of the run.
+
+## If blocks, subs and calls
+
+Run on 2026-12-12 after `add-if-and-sub-blocks`: `if`/`elif`/`else`
+blocks in actions and at top level, subs with typed parameters, calls of
+subs from an action, by the operator and spawned, and both written line by
+line with `rslbot ctl`, at its prompt and on the web console. The debug
+build was used on a simulator started fresh on a pipe, with `Rig Owner`
+(`7e570000-0000-4000-8000-0000000000aa`) as the second avatar through
+`listen.py`, and the group `Riggers` made by `group.py as=bot create
+Riggers` before the bot's login, so that `Sit Bot` owns it. The config is
+`login_url`, `user`, `password`, `region = "Target"`, `position = [128.0,
+128.0, 25.0]`, `socket = true`, `[web]` with `listen = "127.0.0.1:8091"`
+and `startup_file` naming this script:
+
+```
+global mode type string
+global mode set quiet
+sub invite_if_name_matches av:Avatar name:string
+    if $params.av.name == $params.name
+        group invite Riggers $params.av
+end sub
+sub twice
+  say one
+  say two
+end sub
+sub slow
+  sleep 100s
+  say done
+end sub
+handler inv event im:avatar
+handler inv action
+  if $ev.text == join
+    call invite_if_name_matches $ev.sender "Rig Owner"
+    im $ev.sender invited
+  else
+    im $ev.sender send join
+  end if
+end action
+handler inv enable
+if $globals.mode == quiet
+  say ready
+else
+  shout ready
+end if
+```
+
+The interactive `rslbot ctl` was driven through a pseudo-terminal
+(Python's `pty`).
+
+| # | Inject | Expected | Result (2026-12-12, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 1092 | `cargo test --workspace`, `cargo clippy --workspace --all-targets`, `openspec validate add-if-and-sub-blocks --strict` | All pass, more tests than the 3997 of before | Pass: 4103 tests; no warning of `clippy`; the change is valid. `a_forgotten_body_is_given_up` of `russel-xmpp` failed once in a full run under load, and passes alone |
+| 1093 | The bot started with the script above | Each sub one command on the line it opens on, its `end sub` closing the `if` block too; `inv` enabled before the login; the top-level `if` carried out after it | Pass: `startup: line 4: sub invite_if_name_matches av:Avatar name:string\nif $params.av.name == $params.name\ngroup invite Riggers $params.av\nend sub`, answered `sub invite_if_name_matches: defined, 1 command`; `handler inv: enabled` before `logging in`; `startup: line 26: if $globals.mode == quiet…`, `control: said on channel 0: ready` and `startup: the script is done` after the avatar was in place |
+| 1094 | `ctl sub list`; `ctl sub invite_if_name_matches show`; `ctl handler inv show` | The three subs; the sub with its `if` block closed by `end if`; the action as blocks, the call written with `call` | Pass: `invite_if_name_matches av:Avatar name:string`, `twice`, `slow`; the sub with `end if` and `end sub`; `if $ev.text == join` … `else` … `end if` |
+| 1095 | `ctl sub invite_if_name_matches delete` while `inv` is enabled | Refused naming `inv` | Pass: status 1, ``the enabled handler `inv` calls `invite_if_name_matches`, which is deleted only while no enabled handler calls it: `handler inv disable` first`` |
+| 1096 | `listen.py 12 im=3 text=join`; `listen.py 10 im=3 text=hello` | `Rig Owner`'s two-word name matches: the invitation, then `invited`; `send join` for the other text | Pass: `group invitation from Sit Bot: … Riggers …` and `autoresponse Sit Bot …: invited` at 20:34:43; `send join` at 20:34:57 |
+| 1097 | With `listen.py` logged in: `ctl spawn call invite_if_name_matches 7e57…aa "Rig Owner"`; `ctl invite_if_name_matches 7e57…aa "Rig Owner"` (no `call`); the same with `"Rig Alt"` | `spawned` at once and the invitation; the bare call answered with the answer of `group invite`; nothing for `Rig Alt` | Pass: `spawned`; two invitations at the helper; `invited 7e570000-… into "Riggers" <ffbe9fca-…>; the grid does not report whether the invitation arrived` and `control: group invite … sent` twice; status 0 and no text for `Rig Alt` |
+| 1098 | `ctl call twice`; `ctl twice`; `ctl call nosuch` | `one` and `two` said each time; the unknown sub refused | Pass: `control: said on channel 0: one` and `two`, twice, status 0 (a `say` answers with no text); ``rslbot: `call nosuch`: there is no sub `nosuch`…``, status 1 |
+| 1099 | `ctl if` with `$globals.mode == loud` and `say loud` as one argument; then with `$ev.text == x` | `no branch was taken`; the second refused naming `$ev` | Pass: `no branch was taken`, status 0; ``rslbot: line 1 of the block: `$ev` stands outside every handler here: … has no event and no parent…``, status 1 |
+| 1100 | `ctl call slow`, timed | It waits past 90 seconds and ends once `done` is said | Pass: `control: said on channel 0: done` 100 s after the call, `rslbot ctl` returning then (`real 1m40,005s`) with no error |
+| 1101 | A sub `named av:Avatar` (`if $params.av.name == "Rig Owner"`, `say yes`, `else`, `say $params.av.name`) called with `Rig Owner`'s UUID | `yes`, after the name is looked up | Pass: `chat 1 Sit Bot: yes` at the helper. Called first with the bot's own UUID by mistake, the lookup ran out: `handler : lookup of $params.av.name failed: the grid did not answer within 5s`, a line that named no handler; it now says `control:` (bot test `a_lookup_of_the_operator_s_call_that_fails`) |
+| 1102 | `rslbot ctl` in the terminal: `sub wave who:Avatar`, `im $params.who wave`, `end sub`, `sub list`, `wave 7e57…aa`, `sya hi`, the line cleared and `if $globals.mode == quiet`, `say from the prompt`, `else`, `else`, the line cleared and `end if`, `if $globals.mode == loud`, `say x`, `cancel`, `quit` | The prompts `rslbot> ` and `> `; the sub defined and called without `call`; `sya` refused naming `call`; the second `else` refused and offered again; the block sent at `end if`; `cancel` giving the other up; status 0 | Pass: as listed, `sub wave: defined, 1 command`, `sent to 7e570000-…`, ``rslbot: unknown command `sya`: no command and no sub has that name; `call NAME ARG...` calls a sub…`` with `sya hi` offered again, ``rslbot: `else` comes after `else`…`` with `else` offered again, `control: said on channel 0: from the prompt`, `rslbot: nothing was set`, no `x` said; status 0 |
+| 1103 | `rslbot ctl sub wave2 who:Avatar` in the terminal: `im $params.who wave two`, `twice`, `end sub` | `write the sub body`, the prompt `> `; the bare `twice` taken as a call | Pass: `sub wave2: defined, 2 commands`, status 0; `ctl sub wave2 show` gives `call twice` |
+| 1104 | The Console tab: `sub hi who:Avatar`, `im $params.who hi from the page`, `end sub`, `hi 7e57…aa`; then `if $globals.mode == quiet`, `say should not be said` and the strip's cancel control, then `status` | The strip with the opening line and the prompt `>`; the sub defined; the bare call answered; the `if` block given up with nothing said, and the box taking commands again | Pass: `sub hi: defined, 1 command`, `sent to 7e570000-…`, `im [im_out] Rig Owner (Rig Owner): hi from the page`; the strip `if $globals.mode == quiet`, then `the body was given up; nothing was set` and the status under `status`; nothing in the log said `should not be said` |
+
+Not covered on this rig: XMPP, as the rig had no XMPP server running;
+`bot_tests.rs` of `russel-xmpp` drives "Over XMPP" and a sub written over
+XMPP and then called, the whole body with `-` and the 10-minute give-up
+(with a shortened wait), through the gateway and a stand-in server. RLV
+refusals and the override of an operator call are driven by
+`bot_tests/subs.rs` only, as the rig's avatar wears no RLV relay. Nothing
+of this has been tried on Second Life. The bot and the simulator were
+stopped at the end of the run.

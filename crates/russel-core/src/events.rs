@@ -1121,6 +1121,10 @@ static EVENTS: [EventDef; 73] = [
 ];
 
 /// The event or family of this name.
+/// What a body that is no handler's is checked against: a sub's, or an
+/// `if` block's outside a body. It has no field, and covers no event.
+pub static NO_EVENT: EventDef = plain("", &[]);
+
 pub fn event(name: &str) -> Option<&'static EventDef> {
     EVENTS.iter().find(|event| event.name == name)
 }
@@ -1411,6 +1415,15 @@ pub struct Record {
 }
 
 impl Record {
+    /// A record of no event: what a run of the operator's reads as `$ev`,
+    /// which it never names.
+    pub fn none() -> Record {
+        Record {
+            ty: Type::Event,
+            fields: Vec::new(),
+        }
+    }
+
     /// The value at `path`; the record itself for an empty one.
     pub fn at<S: AsStep>(&self, path: &[S]) -> Value {
         Value::Record(self.clone()).at(path)
