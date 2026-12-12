@@ -22,7 +22,7 @@ Defines the two words that say when a command starts and whether its answer is w
 - **THEN** the bot rejects its config, naming the line and the form of a duration
 
 ### Requirement: Where sleep is taken
-`sleep` SHALL be a command of the startup script (see `startup-script`), of the action of a handler (see `event-handlers`, "Sleep in an action"), and of `rslbot ctl` at its prompt and in a script from standard input, where `rslbot ctl` carries it out itself (see `ctl-shell`), and of nothing else. Sent through the control socket, the web interface or the XMPP gateway, it SHALL be answered at once with an error that names the startup script and the action of a handler, and no time SHALL pass for it.
+`sleep` SHALL be a command of the startup script (see `startup-script`), of the action of a handler (see `event-handlers`, "Sleep in an action"), of the body of a sub (see `subroutines`) and of a branch of an if block (see `if-blocks`), and of `rslbot ctl` at its prompt and in a script from standard input, where `rslbot ctl` carries it out itself (see `ctl-shell`), and of nothing else. A sleep in a sub or in an if block SHALL be carried out by the bot as part of the call or the block, through whichever interface that came. Sent on its own through the control socket, the web interface or the XMPP gateway, it SHALL be answered at once with an error that names the startup script and the action of a handler, and no time SHALL pass for it.
 
 #### Scenario: From the control socket
 - **WHEN** `rslbot ctl sleep 5s` is run
@@ -39,6 +39,10 @@ Defines the two words that say when a command starts and whether its answer is w
 #### Scenario: From the console of the page
 - **WHEN** the console line is `sleep 5s`
 - **THEN** the answer is that error, and the next console line is carried out without delay
+
+#### Scenario: In a sub called from the page
+- **WHEN** the sub `slow` has the commands `sleep 5s` and `say done`, and the console line is `call slow`
+- **THEN** the avatar says `done` five seconds later, and the answer of the call comes then
 
 ### Requirement: A sleep needs no grid
 A `sleep` SHALL be carried out whether or not the avatar is in a region, and a session that is lost or begins meanwhile SHALL neither end nor lengthen it. No RLV restriction SHALL refuse it; it SHALL NOT be the command that `rlv mode override` exempts and SHALL leave the override in place. It SHALL NOT change the placement mode. A `sleep` SHALL end when the bot stops.

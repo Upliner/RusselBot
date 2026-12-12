@@ -26,7 +26,7 @@ The startup script SHALL be the text of the config key `startup`, or the content
 - **THEN** the bot carries out no command by itself
 
 ### Requirement: Script lines
-The script SHALL be read as commands, one per line. A line end inside double quotes SHALL belong to the argument it is in, and the command goes on in the next line. A carriage return in front of a line feed SHALL be ignored. A comment (see "Arguments of a command") SHALL end the command of its line. A blank line, and a line that holds nothing but a comment, SHALL be skipped, unless it is inside double quotes. A line that opens a body block (see `handler-bodies`) SHALL be one command with every line up to the `end` that closes it, and SHALL count for the line it opens on; the lines of the block SHALL NOT be read as commands of the script. The lines of a with block (see `with-blocks`) SHALL be the commands they stand for. Blocks still open at the end of the script SHALL close there. The line `handler NAME action -` SHALL be refused, naming the line. A script without commands is valid and carries out nothing.
+The script SHALL be read as commands, one per line. A line end inside double quotes SHALL belong to the argument it is in, and the command goes on in the next line. A carriage return in front of a line feed SHALL be ignored. A comment (see "Arguments of a command") SHALL end the command of its line. A blank line, and a line that holds nothing but a comment, SHALL be skipped, unless it is inside double quotes. A line that opens a body block (see `handler-bodies`), a sub block (see `subroutines`) or an if block (see `if-blocks`) SHALL be one command with every line up to the `end` that closes it, and SHALL count for the line it opens on; the lines of the block SHALL NOT be read as commands of the script. The lines of a with block (see `with-blocks`) SHALL be the commands they stand for. Blocks still open at the end of the script SHALL close there. The line `handler NAME action -` SHALL be refused, naming the line, and so SHALL a line `sub NAME PARAM... -`. A line whose first word is no command SHALL be a call of the sub of that name where an earlier line of the script defines that sub, and SHALL be refused as an unknown command otherwise. A script without commands is valid and carries out nothing.
 
 #### Scenario: Comments and blank lines
 - **WHEN** the script is a `# settings` line, the line `rlv mode on`, an empty line and the line `persist`
@@ -75,6 +75,18 @@ The script SHALL be read as commands, one per line. A line end inside double quo
 #### Scenario: A with block in the script
 - **WHEN** the script is `with handler test` on line 1, `. event im` on line 2, `. action say hi` on line 3 and `. enable` on line 4
 - **THEN** the script has three commands, `handler test event im` of line 2, `handler test action say hi` of line 3 and `handler test enable` of line 4, and all three are setting commands
+
+#### Scenario: A sub and its call
+- **WHEN** the script has the sub block `sub wave who:Avatar` on lines 1 to 3 and the line `wave "Jane Doe"` on line 4
+- **THEN** the script has two commands, the definition of `wave` of line 1 and its call of line 4
+
+#### Scenario: A call before the sub
+- **WHEN** the script has the line `wave "Jane Doe"` on line 1 and the sub block `sub wave who:Avatar` on line 2
+- **THEN** the bot rejects its config, naming line 1 and `wave` as an unknown command, and `call`
+
+#### Scenario: An if block in the script
+- **WHEN** the script has `if $globals.mode == quiet` on line 5, `say ready`, `else`, `shout ready` and `end if`
+- **THEN** the script has one command for the five lines, which counts for line 5
 
 #### Scenario: The body read from elsewhere
 - **WHEN** the script has the line `handler test action -`
@@ -140,7 +152,7 @@ Each command SHALL be split into its name and arguments at spaces and tabs. A `#
 - **THEN** the script is refused as one that ends inside double quotes is
 
 ### Requirement: Commands the script takes
-The script SHALL take every command the control socket takes, written without `rslbot ctl` in front, and `sleep` (see `command-timing`), and no other. A command longer than 8192 bytes, or one that ends inside double quotes, is not in its form; `bot-config` says what the bot does with a script that has a command it does not take or one that is not in its form.
+The script SHALL take every command the control socket takes, written without `rslbot ctl` in front, `call` and if blocks among them, the calls of its subs by their names (see "Script lines"), and `sleep` (see `command-timing`), and no other. A command longer than 8192 bytes, or one that ends inside double quotes, is not in its form; `bot-config` says what the bot does with a script that has a command it does not take or one that is not in its form.
 
 #### Scenario: Any command of the control socket
 - **WHEN** the script has the lines `anim play "Animations/Wave"` and `scan 20 -s`
@@ -189,7 +201,7 @@ The commands SHALL be carried out in the order the script has them, one at a tim
 - **THEN** no script command is carried out after that login
 
 ### Requirement: Setting commands run before the first login
-The setting commands are every `perms` command, every `autoreply` command, every `handler` command, every `global` command, every `xmpp` command, and every `rlv` command other than `rlv cmd`. The setting commands at the head of the script, those in front of its first command that is not a setting command, SHALL be carried out when the bot starts, before it contacts any server and so before the first login. One of them that is refused SHALL stop the bot as a config error (see `bot-config`).
+The setting commands are every `perms` command, every `autoreply` command, every `handler` command, every `global` command, every `sub` command, every `xmpp` command, and every `rlv` command other than `rlv cmd`. A call and an if block SHALL be no setting command, whatever they hold. The setting commands at the head of the script, those in front of its first command that is not a setting command, SHALL be carried out when the bot starts, before it contacts any server and so before the first login. One of them that is refused SHALL stop the bot as a config error (see `bot-config`).
 
 #### Scenario: RLV on from the start
 - **WHEN** the script starts with `rlv mode on`, and an attachment says `@sendim=n` to its owner in the second the avatar arrives
@@ -242,6 +254,14 @@ The setting commands are every `perms` command, every `autoreply` command, every
 #### Scenario: A script written for the lists
 - **WHEN** the script starts with `list trusted type Avatar`
 - **THEN** the bot prints an error naming the line and `global`, and exits with status 2 without contacting the login server
+
+#### Scenario: Subs from the start
+- **WHEN** the script starts with a sub block `sub hello who:Avatar`, then `handler greet event im:avatar`, `handler greet action call hello $ev.sender` and `handler greet enable`
+- **THEN** all four are carried out before the first login, and `greet` acts on the first message after it
+
+#### Scenario: An if block ends the head
+- **WHEN** the script starts with `rlv mode on`, then an if block, then `perms autoaccept tp "Jane Doe"`
+- **THEN** only `rlv mode on` is carried out before the first login, and the rest waits for the config placement
 
 ### Requirement: The rest waits for the config placement
 The rest of the script, from its first command that is not a setting command on, SHALL start the first time the config placement is reached (see `placement-persist`, "Config persist setting applied after startup"), right after the bot has applied the config's `persist` setting or switched to manual mode there. When the avatar has just been seated on an object for the config placement, the rest SHALL NOT start before the seated position is known or 10 seconds have passed.
