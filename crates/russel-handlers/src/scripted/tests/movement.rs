@@ -184,8 +184,8 @@ fn the_commands_that_move_are_listed() {
     rig.ok("greet event im:avatar");
     // Scenario "Not for an action": the list names the four, and `tplm`
     // among them.
-    let reason = rig.err("greet action quit");
-    assert!(reason.contains("`quit` is no command for an action"), "{reason}");
+    let reason = rig.err("greet action shutdown");
+    assert!(reason.contains("`shutdown` is no command for an action"), "{reason}");
     assert!(reason.contains("`tp`, `tplm`, `sit`, `stand` and `home`"), "{reason}");
     // `persist` stays the operator's: `scripted/tests/commands.rs` has
     // the scenario "Other commands that move".

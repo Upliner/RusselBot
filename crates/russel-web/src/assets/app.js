@@ -61,7 +61,7 @@
       requests: freshRequests(),  // what waits for an answer, on three tabs
       inventory: { root: null, attachedOnly: false, attached: null, started: false },
       history: [],            // console lines sent
-      body: null,             // the body written on the console: {handler, whole, lines, depth, out}
+      body: null,             // the blocks open on the console: {whole, lines, depth, inBody, out}, or a whole body {handler, whole, out}
       historyAt: -1,
       money: [],              // transactions, oldest first
       payees: null,           // the avatars of the answer of `payees`
@@ -199,8 +199,12 @@
   }
 
   // The answer line of a command: ok with a text or without, or an error.
-  // A console line that begins a body is answered `body`, and a line of a
-  // body `more` or `refused`; `head` says which.
+  // A console line `handler NAME action -` is answered `body`. A console
+  // line that opens a block, or is taken into one, is answered `more`, a
+  // command carried out while a block is open `ran` with its answer, and a
+  // wrong line in a block `refused`; `head` says which. `more` and `ran`
+  // give the blocks open after the line: how many, how many of the open
+  // lines go in the strip, whether a body is open, and the open lines.
   function decodeAnswer(line) {
     line = line.replace(/\r?\n$/, '');
     var tab = line.indexOf('\t');
@@ -209,7 +213,11 @@
     if (head === 'body') {
       return { ok: true, head: head, text: '', body: { handler: fields[1] || '', whole: fields[2] === 'whole' } };
     }
-    if (head === 'more') { return { ok: true, head: head, text: '', depth: Number(fields[1]) || 1 }; }
+    var blocks = function (rest) {
+      return { depth: Number(fields[1]) || 0, heads: Number(fields[2]) || 0, inBody: fields[3] === 'body', lines: rest };
+    };
+    if (head === 'more') { return { ok: true, head: head, text: '', blocks: blocks(fields.slice(4)) }; }
+    if (head === 'ran') { return { ok: fields[4] === 'ok', head: head, text: fields[5] || '', blocks: blocks(fields.slice(6)) }; }
     if (head === 'refused') { return { ok: false, head: head, text: fields[1] || '' }; }
     var text = tab < 0 ? '' : unescapeField(line.slice(tab + 1));
     return { ok: head === 'ok', head: head, text: text };
@@ -3634,21 +3642,35 @@
     return new Array(Math.max(1, depth) + 1).join('>');
   }
 
-  // A console line `handler NAME action`, or with `-`, found the handler:
-  // the strip goes above the box, and the box takes the body.
+  // A console line `handler NAME action -` found the handler: the strip
+  // goes above the box, and the box becomes a field for the whole body.
   function beginBody(body, out) {
-    state.body = { handler: body.handler, whole: body.whole, lines: [], depth: 1, out: out, busy: false, error: null };
-    $('console-strip-line').textContent = 'handler ' + body.handler + ' action' + (body.whole ? ' -' : '');
+    state.body = { handler: body.handler, whole: true, out: out, busy: false, error: null };
+    $('console-strip-line').textContent = 'handler ' + body.handler + ' action -';
+    $('console-cancel').title = 'Give up the body; nothing is set';
     show($('console-strip'), true);
-    if (body.whole) {
-      show($('console-line'), false);
-      show($('console-field'), true);
-      $('console-field').focus();
-    } else {
-      $('console-prompt').textContent = bodyPrompt(1);
-      show($('console-prompt'), true);
-      $('console-line').focus();
-    }
+    show($('console-line'), false);
+    show($('console-field'), true);
+    $('console-field').focus();
+  }
+
+  // A console line opened a block, or one was taken into the blocks that
+  // are open: the strip shows the lines that opened them, the prompt a
+  // `>` for each, and the box takes the next line. With no block left
+  // open, the box takes commands again.
+  function setBlocks(blocks, out) {
+    if (blocks.depth === 0) { endBody(); return; }
+    if (!state.body) { state.body = { whole: false, out: out, busy: false, error: null }; }
+    var body = state.body;
+    body.lines = blocks.lines;
+    body.depth = blocks.depth;
+    body.inBody = blocks.inBody;
+    $('console-strip-line').textContent = blocks.lines.slice(0, blocks.heads).join('\n');
+    $('console-cancel').title = blocks.inBody ? 'Give up the body; nothing is set' : 'Close the open blocks';
+    show($('console-strip'), true);
+    $('console-prompt').textContent = bodyPrompt(blocks.depth);
+    show($('console-prompt'), true);
+    $('console-line').focus();
   }
 
   // The box takes commands again.
@@ -3681,38 +3703,38 @@
     if (body.error) { body.error.parentNode.removeChild(body.error); body.error = null; }
   }
 
+  // The cancel control and the line `cancel`: every open block is closed,
+  // and a body being written is given up.
   function giveUpBody() {
     if (!state.body) { return; }
     clearBodyError();
-    state.body.out.appendChild(el('div', 'answer', 'the body was given up; nothing was set'));
+    var given = state.body.whole || state.body.inBody;
+    state.body.out.appendChild(el('div', 'answer', given ? 'the body was given up; nothing was set' : 'the with blocks were closed'));
     endBody();
   }
 
-  // A line of the body: checked by the bot against the lines taken.
+  // A line in the open blocks: read by the web interface again with the
+  // lines that opened them.
   function sendBodyLine(line) {
     var body = state.body;
     var out = $('console-out');
     if (line.trim() === 'cancel') { giveUpBody(); return; }
     body.busy = true;
-    var fields = [body.handler].concat(body.lines, [line]);
+    var fields = body.lines.concat([line]);
     post('/api/console/body', fields.map(escapeField).join('\t'), false).then(answerOf, unreachable).then(function (result) {
       body.busy = false;
       if (state.body !== body) { return; }
       var end = atEnd(out);
-      if (result.head === 'more' || result.head === 'ok' || result.head === 'error') {
+      if (result.blocks) {
         clearBodyError();
         body.out.appendChild(el('div', 'body-line', bodyPrompt(body.depth) + ' ' + line.trim()));
-        body.lines.push(line);
         $('console-line').value = '';
-      }
-      if (result.head === 'more') {
-        body.depth = result.depth;
-        $('console-prompt').textContent = bodyPrompt(body.depth);
-      } else if (result.head === 'ok' || result.head === 'error') {
-        // The body is closed: the answer of setting it.
-        body.out.appendChild(el('div', 'answer' + (result.ok ? '' : ' error'),
-          result.ok ? (result.text || 'ok') : 'error: ' + result.text));
-        endBody();
+        if (result.head === 'ran') {
+          // A command carried out, or the body closed: its answer.
+          body.out.appendChild(el('div', 'answer' + (result.ok ? '' : ' error'),
+            result.ok ? (result.text || 'ok') : 'error: ' + result.text));
+        }
+        setBlocks(result.blocks, body.out);
       } else {
         bodyError(result.text);
       }
@@ -3771,11 +3793,11 @@
       scrollToEnd(out);
       runLine(line).then(function (result) {
         var end = atEnd(out);
-        if (result.body) {
-          // The lines of the body go where the answer would.
+        if (result.body || result.blocks) {
+          // The lines of the blocks go where the answer would.
           answer.className = 'answer';
           answer.textContent = '';
-          beginBody(result.body, answer);
+          if (result.body) { beginBody(result.body, answer); } else { setBlocks(result.blocks, answer); }
         } else {
           answer.className = 'answer' + (result.ok ? '' : ' error');
           answer.textContent = result.ok ? (result.text || 'ok') : 'error: ' + result.text;

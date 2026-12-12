@@ -308,8 +308,9 @@ component server in the tests, and on the local OpenSim with a local
 Prosody 13 (`docs/test-rig.md`, items 165 to 178, 2026-11-20): starting
 before the server, IMs and local chat both ways, commands, a stranger
 refused, messages kept while Prosody was down and delivered with their
-times, a restart, a wrong secret and `quit`; and, with the addresses that
-carry a `$` (items 387 to 416, 2026-12-01): the channels switched on and
+times, a restart, a wrong secret and `quit` (now `shutdown`); and, with
+the addresses that carry a `$` (items 387 to 416, 2026-12-01): the channels
+switched on and
 off, an object's instant message in each of the three modes, script dialogs
 arriving and answered, and a group's chat both ways. The rig's client is a
 minimal script of the project's own; Gajim 2.6.0 and Dino 0.5.1 were tried
@@ -561,14 +562,28 @@ before the tables (`[xmpp]`) at the end of the file. `startup_file =
   `}` after it in the command, one in the middle of a word and one between
   double quotes are text as any other: `say the price is ${5 or so` says
   `the price is ${5 or so`.
-  Blank lines and lines that start with `#` are skipped.
+* **Comments**: a `#` that starts a word, outside double quotes, and is
+  followed by a blank or the end of the line begins a comment, which runs
+  to the end of the line: `say hello # to everyone` says `hello`, and a
+  line that holds nothing but a comment is skipped, as a blank line is. A
+  `#` that the next character touches is text, so `accept tp #7` still
+  names request 7, `attach #RLV/Collar` is a folder and `say #1 is here`
+  says `#1 is here`; so is a `#` in double quotes, in `${…}` or in the
+  middle of a word. Comments work the same in the body of a handler, at
+  the prompt of `rslbot ctl`, on the web console and over XMPP. (Before
+  this, only whole lines were comments: `say hi # there` said
+  `hi # there`, and now says `hi`. Put such a text in double quotes.)
 * **A block** writes the action of a handler on the lines after
   `handler NAME action`, up to a line `end` (or `end action`), with no
   quotes to escape: it is the one command `handler NAME action BODY`,
   and counts for the line it opens on. Inside it, `handler OTHER action`
   opens a block of its own, see [Actions](#actions). `handler NAME action
   -` is refused here: it is the form of `rslbot ctl`, the web console and
-  XMPP that takes the whole body at once.
+  XMPP that takes the whole body at once. A block still open at the end
+  of the script closes there, see [With blocks](#with-blocks).
+* **A `with` block** saves writing the same first words again and again:
+  after `with WORDS...`, a line that starts with a dot is those words
+  followed by the rest of the line, see [With blocks](#with-blocks).
 * The **setting commands** at the head of the script are carried out
   before the first login: `perms`, `autoreply`, `handler`, `global`,
   `xmpp`, and `rlv` other than `rlv cmd`. RLV is then on, the rules, the
@@ -593,7 +608,7 @@ before the tables (`[xmpp]`) at the end of the file. `startup_file =
   front of it. It needs no session: a kick in the middle neither ends nor
   lengthens it, and the command after it is carried out, or refused, as it
   is when it is due. RLV holds no sleep back, and an `rlv mode override`
-  stays for the command after it. `quit` ends a sleep at once.
+  stays for the command after it. `shutdown` ends a sleep at once.
 * **`spawn COMMAND...`** has a command carried out without its end being
   waited for (see [Not waiting: spawn](#not-waiting-spawn)): when it is
   answered `spawned`, the next command starts at once, and a refusal that
@@ -620,8 +635,8 @@ before the tables (`[xmpp]`) at the end of the file. `startup_file =
   started, your commands do not stop it.
 * The script's commands count as yours: [RLV restrictions](#restrictions)
   apply to them, and a `tp`, `sit` or `stand` in it puts the bot in manual
-  mode. `quit` at the end makes a bot that logs in, does its commands and
-  leaves.
+  mode. `shutdown` at the end makes a bot that logs in, does its commands
+  and leaves.
 
 The log shows each command with the line it starts on, and what came of it:
 
@@ -1262,13 +1277,78 @@ target/release/rslbot ctl rlv cmd @versionnum=5     # an RLV command, by hand
 | `pay AMOUNT avatar AVATAR... [-d DESCRIPTION...]`, `pay AMOUNT object UUID` | Pay an avatar, with a description if you like, or an object nearby. Only with a `[payments]` table; see [Payments](#payments) |
 | `prices UUID` | Print what an object offers to be paid |
 | `payees` | List the avatars the whitelist and the unlimited list name |
-| `quit` | Log out and stop the bot, like Ctrl-C |
+| `shutdown` | Log out and stop the bot, like Ctrl-C. It used to be `quit`, which is now refused with an error naming `shutdown` |
 | `spawn COMMAND...` | Carry out the command without waiting for its end: answered as the command is when that comes at once, otherwise `spawned`. See [Not waiting: spawn](#not-waiting-spawn) |
 
 `AVATAR` is one argument: `"First Last"` (quoted), `first.last`, a single
 word (last name `Resident`), or a UUID. A name is looked up on the grid and
 must match an avatar's full name exactly, in any letter case; the bot does
 not guess from partial matches. A UUID is used as it is.
+
+### The prompt, and scripts from standard input
+
+`rslbot ctl` with no command, in a terminal, asks for commands one at a
+time with the prompt `rslbot> `, sends each one and prints its answer, and
+asks again:
+
+```
+$ rslbot ctl
+rslbot> say hello # to everyone
+rslbot> sya hi
+rslbot: unknown command `sya`
+rslbot> sya hi
+```
+
+The wrong line stays at the prompt, here to be corrected to `say hi`.
+
+A line is read as a line of the [startup script](#startup-script) is,
+comments and [`with` blocks](#with-blocks) among them, and it is checked
+before anything is sent: a wrong one prints its error and is offered
+again for editing, the cursor at its end. A line is complete in itself, so
+one that ends inside double quotes is wrong. A command the bot refuses
+prints the bot's error, and the prompt comes again. The arrow keys bring
+back the lines entered before in the same run.
+
+* `help` lists the commands, without `rslbot ctl` in front of them.
+* `sleep DURATION` waits in `rslbot ctl` itself, and sends nothing; Ctrl-C
+  ends it early.
+* `exit`, `quit`, `end` while no block is open, and Ctrl-D leave, with
+  status 0. None of them reaches the bot, which keeps running: `shutdown`
+  stops it. Ctrl-C empties the line.
+* `with WORDS...` opens a block and adds a `>` to the prompt: `> `.
+  `handler NAME action` asks the bot whether it has the handler, and then
+  takes the body a line at a time, as [Writing a body](#writing-a-body)
+  says; the line that closes the body sends it. `cancel`, Ctrl-C and
+  Ctrl-D in a body give it up, close every block and print `rslbot:
+  nothing was set`; Ctrl-D in a `with` block closes the blocks.
+
+```
+rslbot> with handler greet
+> . event im:avatar
+handler greet: made, disabled, for im:avatar
+> . action
+>> im $ev.sender hello
+>> end action
+handler greet: action: im $ev.sender hello
+> . enable
+handler greet: enabled
+> end
+rslbot> quit
+```
+
+From anything else than a terminal, `rslbot ctl` reads standard input as
+a startup script, with no prompt: each command is sent as soon as it is
+complete, and the next line is read once it is answered. Blocks still
+open at the end of the input close there. The first line that does not
+read, and the first command the bot refuses, print their error with the
+line the command starts on and end `rslbot ctl` with status 1; nothing
+after it is sent. `exit` and `quit` end the script with status 0, and a
+line `end` with no block open is refused, as in the startup script.
+
+```sh
+rslbot ctl < setup.rsl
+printf 'say one\nsleep 5s\nsay two\n' | rslbot ctl
+```
 
 ### Not waiting: spawn
 
@@ -2568,7 +2648,7 @@ target/release/rslbot ctl stand              # carried out, whatever is held
 is on again the moment that command arrives, whatever becomes of it: a
 command that fails for a reason of its own, or that no restriction
 concerns, uses the override up as well. Only `status`, `perms`,
-`friends`, `profile`, `quit` and the `rlv` commands never do. (`scan`
+`friends`, `profile`, `shutdown` and the `rlv` commands never do. (`scan`
 used to be among them; now that restrictions apply to it, it uses the
 override up like any other command.) For `requesttp` the exemption includes
 accepting the one offer that answers it; for `persist` and `home` it
@@ -5735,6 +5815,90 @@ as an action, against its own event, when its handler is enabled; any
 other is found, or refused, when the command is carried out. A handler
 that deletes itself ends its firing there.
 
+#### With blocks
+
+A line `with WORDS...` opens a `with` block and carries out nothing. In
+it, a line whose first word is dots and nothing else stands for a
+command: `.` for the words of the outer `with` block open, `..` for those
+of the two outer ones, and so on, and then the rest of the line. `try` and
+`spawn` may stand in front of the dots: `try . BTN_Free`. Any other line
+is read as it is. The words of `with` are read as any command's, so `with
+"Eyes buttons" --face` gives two words, the first with its blank.
+
+```
+with handler greet
+. event im
+. action im $ev.sender hello # handler greet action im $ev.sender hello
+. enable
+end with
+```
+
+A body is a scope of its own: in the body of a handler the dots count
+only the `with` blocks opened in that body, and those of the lines
+around the body are back once it closes. `with` is read wherever
+commands are: in the startup script, in a body, at the prompt of
+`rslbot ctl`, on the web console and over XMPP.
+
+Three lines close blocks:
+
+* `end` closes the innermost block, a body or a `with` block;
+* `end action` closes the innermost body, with every `with` block opened
+  in it;
+* `end with` closes the innermost `with` block, with every body opened
+  in it.
+
+Any other words after `end` are refused, and so is a line that closes a
+kind of block none of which is open. Blocks still open at the end of the
+startup script, of a body, or of what a pipe gives `rslbot ctl` close
+there. A body, and `show`, hold the commands the dots stood for, written
+out in full; the `with` lines, the dots and the comments are not kept.
+
+A startup script that makes a handler which rings on an instant message
+and one which presses the buttons of a HUD once the outfit is complete:
+
+```
+with handler
+    with imding
+    .. event im
+    .. action ding bell.ogg local web
+    .. enable
+    end with
+    with sttc
+    .. event attachments_restored
+    .. action
+        sleep 3s
+        with touch 1b85a31d-7074-3b45-93c4-791145313286 --prim
+        with "Eyes buttons" --face
+        .. 7
+        sleep 1s
+        .. 7
+        sleep 1s
+        .. 4
+        sleep 1s
+        .. 4
+        sleep 1s
+        . staticposeF --face 4
+        sleep 1s
+        . staticposeG --face 2
+        sleep 1s
+        . BTN_Free
+        sleep 1s
+        . BTN_Free
+      end action # all statement blocks close automatically at the end of the handler or script
+      # so "end action" is possible without "end with"
+    .. enable
+    end with
+end with
+```
+
+Inside the body of `sttc`, `.. 7` is `touch
+1b85a31d-7074-3b45-93c4-791145313286 --prim "Eyes buttons" --face 7`,
+and `. BTN_Free` is `touch 1b85a31d-7074-3b45-93c4-791145313286 --prim
+BTN_Free`. `end action` closes the two `with` blocks of the body with it,
+and the `.. enable` after it is `handler sttc enable` again. `handler
+sttc show` gives the action as `sleep 3s` and then eight touches, with a
+`sleep 1s` between each two.
+
 #### Writing a body
 
 A body can be written a line at a time wherever you give commands:
@@ -5746,8 +5910,10 @@ A body can be written a line at a time wherever you give commands:
   again for editing, the cursor at its end. `end` (or `end action`)
   sends the body, and the answer is printed as for any command. `cancel`,
   Ctrl-C and Ctrl-D give the body up, and nothing is set. From a pipe the
-  lines are read with no prompt, and the first wrong one, or an input
-  that ends with a block open, ends it with an error.
+  lines are read with no prompt, the first wrong one ends it with an
+  error, and the blocks still open at the end of the input close there.
+  At [the prompt of `rslbot ctl`](#the-prompt-and-scripts-from-standard-input)
+  a body is written the same way.
 * **`rslbot ctl handler NAME action -`** reads standard input to its end
   as the body, with no `end`: `rslbot ctl handler test action - <
   handler.rsl`.
@@ -7839,7 +8005,6 @@ the bot runs.
 |---|---|
 | 0 | Done: the message was handed to the simulator, the avatar arrived, sat, and so on. For `im`, `requesttp` and `sendtp` this does not mean the other avatar is online, has read it or agreed |
 | 1 | The bot refused or the action failed, and the reason is printed: not in a region right now, unknown avatar or region, no answer to a name lookup within 10 s, a sit not confirmed within 15 s, a teleport without outcome after 60 s, an unknown object, a seat known to be in another region than the location to persist, an inventory item or folder that was not found or is of the wrong type, an inventory that did not answer within 50 s, an attach or detach the simulator did not show within 15 s, clothing on a grid without the outfit service, a bad argument, an unknown command. Or no bot is listening on the socket |
-| 2 | No command given |
 
 A command is carried out at once or not at all: one sent while the bot is
 logged out or teleporting fails and is not kept for later. `rslbot ctl`
@@ -7999,7 +8164,8 @@ come back as the simulator delivers them.
 `im "Jane Doe" see you later`. An argument with spaces goes in double
 quotes; inside them `\"` is a double quote and `\\` a backslash. An
 argument that starts with `${` goes on to its closing `}` and is kept as
-it is written, as in the [startup script](#startup-script). Every
+it is written, and `# ` starts a comment, as in the
+[startup script](#startup-script). Every
 command is answered with one message: its text, `ok`, or `error: ` and the
 reason. `help` lists the commands. A command that takes time, such as a
 teleport, is answered when it ends and does not hold up the other
@@ -8393,14 +8559,14 @@ the limit; the bot warns about that when it starts.
 `rslbot ctl` in front and with double quotes around an argument that holds
 spaces, as the XMPP control contact does: `status`, `scan 20 -n bench`,
 `im "Jane Doe" see you later`, `help`. An argument that starts with `${`
-goes on to its closing `}` and is kept as it is written, as in the
-[startup script](#startup-script). The page and its console are the
+goes on to its closing `}` and is kept as it is written, and `# ` starts
+a comment, as in the [startup script](#startup-script). The page and its console are the
 interface `web`: their `status` has the `balance` and `limit` lines, and
 `pay`, `prices` and `payees` are carried out, only when `perms` in
 `[payments]` lists `web`. The arrow keys bring back earlier
 lines. Everything the tabs have no button for is here: `persist` and
 `home`, `accept` and `perms`, `rlv`, `autoreply`, `anim` and `sound`,
-`profile`, `quit`.
+`profile`, `shutdown`.
 
 **Settings.** The theme of the page: as the browser asks for (the
 default), light, or dark. The choice is kept in that browser, as is which

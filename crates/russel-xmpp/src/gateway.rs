@@ -14,7 +14,7 @@ use super::queue::{Outgoing, WaitQueue};
 use super::stanza::{self, Condition, Shown, Stanza, NS_DISCO_INFO, NS_PING};
 use super::stream::Element;
 use super::XmppConfig;
-use russel_core::body::{LineChecker, StepCheck};
+use russel_core::body::{Read as Did, Reader, StepCheck};
 use russel_core::config::Secret;
 use russel_core::control::{request_line, GroupRequest, HandlerForm, HandlerRequest, ImType, Request, Response, XmppRequest};
 use russel_core::dialogs::{Closing, Dialog};
@@ -84,18 +84,27 @@ pub struct Answer {
 enum After {
     Nothing,
     /// The `show` that tells whether the handler of `handler NAME action`
-    /// exists: its success opens the body, its answer is not shown.
+    /// exists: its success opens the body, its answer is not shown. For a
+    /// body written a line at a time, `opened` holds the blocks with the
+    /// body open, and `before` the prompt of the blocks open before, if
+    /// any, which an error is followed by.
     Open {
         handler: String,
         whole: bool,
+        opened: Option<Reader>,
+        before: String,
     },
+    /// A command carried out while blocks are open: its answer is
+    /// followed by the prompt for the next line.
+    Prompt(String),
 }
 
-/// The body of a handler an owner writes over XMPP.
+/// The blocks an owner has open over XMPP.
 enum Writing {
-    /// A line at a time, each checked as it comes.
-    Lines(LineChecker),
-    /// In the next message, whole.
+    /// `with` blocks and bodies, a line at a time, each checked as it
+    /// comes.
+    Lines(Reader),
+    /// The body of a handler, in the next message, whole.
     Whole(String),
 }
 
@@ -537,12 +546,14 @@ impl Gateway {
             XmppEvent::Idle { owner, serial } => {
                 if self.bodies.get(&owner).is_some_and(|body| body.serial == serial) {
                     let body = self.bodies.remove(&owner).expect("the body is there");
-                    let minutes = self.idle_limit.as_secs() / 60;
-                    let text = format!(
-                        "the body of `{}` was given up after {minutes} minutes with no message; nothing was set",
-                        body.handler()
-                    );
-                    self.answer(&body.pending, Response::Ok(Some(text)));
+                    // With blocks alone close with no word.
+                    if let Some(handler) = body.handler() {
+                        let minutes = self.idle_limit.as_secs() / 60;
+                        let text = format!(
+                            "the body of `{handler}` was given up after {minutes} minutes with no message; nothing was set"
+                        );
+                        self.answer(&body.pending, Response::Ok(Some(text)));
+                    }
                 }
                 None
             }
@@ -679,38 +690,11 @@ impl Gateway {
         let mut after = After::Nothing;
         let mut own = false;
         let request = match contact {
-            Contact::Control if self.bodies.contains_key(&bare(&pending.owner)) => self.body_message(&body, &pending)?,
             Contact::Control => {
-                let args = match russel_core::control::split(&body) {
-                    Ok(args) => args,
-                    Err(reason) => return self.refuse(&pending, reason),
-                };
-                match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-                    [] => return self.refuse(&pending, "there is no command; send `help` for the list".to_string()),
-                    ["help"] => {
-                        self.answer(&pending, Response::Ok(Some(russel_core::control::help())));
-                        return None;
-                    }
-                    // The body is asked for once the bot has the handler.
-                    ["handler", name, "action", ref dash @ ..] if dash.is_empty() || dash == ["-"] => {
-                        after = After::Open {
-                            handler: name.to_string(),
-                            whole: !dash.is_empty(),
-                        };
-                        own = true;
-                        Request::Handler(HandlerRequest::On {
-                            name: name.to_string(),
-                            form: HandlerForm::Show,
-                        })
-                    }
-                    _ => match Request::decode(request_line(&args).as_bytes()) {
-                        Ok(request) => request,
-                        Err(reason) => {
-                            russel_core::info!("xmpp: bad command from {}: {reason}", pending.owner);
-                            return self.refuse(&pending, reason);
-                        }
-                    },
-                }
+                let (request, then, own_one) = self.control_message(&body, &pending)?;
+                after = then;
+                own = own_one;
+                request
             }
             Contact::Local => Request::Say(body),
             Contact::Dialogs => match answer::dialog_request(&body) {
@@ -750,39 +734,163 @@ impl Gateway {
         })
     }
 
-    /// A message of an owner who writes a body: the command that sets it,
-    /// when the message ends it, or else `None`, the message answered.
-    fn body_message(&mut self, text: &str, pending: &Pending) -> Option<Request> {
+    /// A message of an owner to the control contact: the request to hand
+    /// to the bot, what to do with its answer and whether it is the
+    /// gateway's own; or `None`, the message answered. With no block open
+    /// the message is one command, whatever lines it has; with blocks
+    /// open, each of its lines is a line of them.
+    fn control_message(&mut self, text: &str, pending: &Pending) -> Option<(Request, After, bool)> {
         let owner = bare(&pending.owner);
-        let mut body = self.bodies.remove(&owner).expect("the owner writes a body");
-        let handler = body.handler().to_string();
-        let set = |body: String| {
-            Request::Handler(HandlerRequest::On {
-                name: handler.clone(),
-                form: HandlerForm::Action(vec![body]),
-            })
+        let writing = self.bodies.remove(&owner).map(|body| body.writing);
+        let reader = match writing {
+            Some(Writing::Whole(handler)) => {
+                if text.trim() == "cancel" {
+                    self.answer(pending, Response::Ok(Some(given_up(&handler))));
+                    return None;
+                }
+                return Some((set_body(&handler, text.to_string()), After::Nothing, false));
+            }
+            Some(Writing::Lines(reader)) => reader,
+            None => return self.command_message(text, pending),
         };
         if text.trim() == "cancel" {
-            let given_up = format!("the body of `{handler}` was given up; nothing was set");
-            self.answer(pending, Response::Ok(Some(given_up)));
+            let text = match reader.outer_body() {
+                Some(handler) => given_up(handler),
+                None => "the with blocks were closed".to_string(),
+            };
+            self.answer(pending, Response::Ok(Some(text)));
             return None;
         }
-        let checker = match &mut body.writing {
-            Writing::Whole(_) => return Some(set(text.to_string())),
-            Writing::Lines(checker) => checker,
+        let lines: Vec<&str> = text.split('\n').collect();
+        let last = lines.iter().rposition(|line| !line.trim().is_empty()).unwrap_or(0);
+        self.lines(reader, &lines[..=last.min(lines.len() - 1)], pending)
+    }
+
+    /// A message of an owner with no block open: one command.
+    fn command_message(&mut self, text: &str, pending: &Pending) -> Option<(Request, After, bool)> {
+        let args = match russel_core::control::split(text) {
+            Ok(args) => args,
+            Err(reason) => return self.refused(pending, reason),
         };
-        let fed = checker.feed_all(text);
-        if checker.done() {
-            return Some(set(checker.body()));
+        match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            [] if text.trim().is_empty() => {
+                return self.refused(pending, "there is no command; send `help` for the list".to_string())
+            }
+            // A message that is only a comment.
+            [] => {
+                self.answer(pending, Response::Ok(None));
+                return None;
+            }
+            ["help"] => {
+                self.answer(pending, Response::Ok(Some(russel_core::control::help())));
+                return None;
+            }
+            // The body is asked for once the bot has the handler.
+            ["handler", name, "action", "-"] => {
+                let after = After::Open {
+                    handler: name.to_string(),
+                    whole: true,
+                    opened: None,
+                    before: String::new(),
+                };
+                return Some((show(name), after, true));
+            }
+            _ => {}
         }
-        let prompt = checker.prompt();
-        let answer = match fed {
-            Ok(_) => Response::Ok(Some(prompt)),
-            Err((_, reason)) => Response::Error(format!("{reason}\n{prompt}")),
+        self.lines(Reader::new(), &[text], pending)
+    }
+
+    /// Lines for the blocks `reader` has open, one after another, up to
+    /// the first that is refused, which is answered with its error; the
+    /// lines after it are dropped. A line that carries out a command, or
+    /// opens a body, which asks the bot for its handler first, has to be
+    /// the last of its message.
+    fn lines(&mut self, mut reader: Reader, lines: &[&str], pending: &Pending) -> Option<(Request, After, bool)> {
+        let owner = bare(&pending.owner);
+        let fresh = reader.depth() == 0;
+        for (index, line) in lines.iter().enumerate() {
+            let mut next = reader.clone();
+            let read = next.feed(line).and_then(|read| {
+                match &read {
+                    Did::Line { words, handler } => (self.check)(handler, words)?,
+                    Did::Opened {
+                        words,
+                        around: Some(around),
+                    } => (self.check)(around, words)?,
+                    _ => {}
+                }
+                Ok(read)
+            });
+            let read = match read {
+                Ok(read) => read,
+                Err(reason) => {
+                    if fresh {
+                        russel_core::info!("xmpp: bad command from {}: {reason}", pending.owner);
+                    }
+                    let prompt = reader.prompt();
+                    self.keep_blocks(owner, reader, pending.clone());
+                    return self.refused(pending, after_prompt(reason, &prompt));
+                }
+            };
+            let carries = matches!(read, Did::Command(_) | Did::Closed(Some(_)) | Did::Opened { around: None, .. });
+            if carries && index + 1 < lines.len() {
+                let prompt = reader.prompt();
+                self.keep_blocks(owner, reader, pending.clone());
+                let reason = format!(
+                    "`{}` carries out a command, and is the last line of its message: send the lines after it in the next one",
+                    line.trim()
+                );
+                return self.refused(pending, after_prompt(reason, &prompt));
+            }
+            match read {
+                Did::Command(words) | Did::Closed(Some(words)) => {
+                    let decoded = Request::decode(request_line(&words).as_bytes());
+                    let request = match decoded {
+                        Ok(request) => request,
+                        Err(reason) => {
+                            russel_core::info!("xmpp: bad command from {}: {reason}", pending.owner);
+                            let prompt = reader.prompt();
+                            self.keep_blocks(owner, reader, pending.clone());
+                            return self.refused(pending, after_prompt(reason, &prompt));
+                        }
+                    };
+                    let prompt = next.prompt();
+                    self.keep_blocks(owner, next, pending.clone());
+                    let after = match prompt.is_empty() {
+                        true => After::Nothing,
+                        false => After::Prompt(prompt),
+                    };
+                    return Some((request, after, false));
+                }
+                Did::Opened { words, around: None } => {
+                    let before = reader.prompt();
+                    self.keep_blocks(owner, reader, pending.clone());
+                    let after = After::Open {
+                        handler: words[1].clone(),
+                        whole: false,
+                        opened: Some(next),
+                        before,
+                    };
+                    return Some((show(&words[1]), after, true));
+                }
+                _ => reader = next,
+            }
+        }
+        let answer = match reader.depth() {
+            0 => Response::Ok(None),
+            _ => Response::Ok(Some(reader.prompt())),
         };
-        self.keep_body(owner, body.writing, pending.clone());
+        self.keep_blocks(owner, reader, pending.clone());
         self.answer(pending, answer);
         None
+    }
+
+    /// Keeps the blocks an owner has open, if any, and arms the wait for
+    /// their next message.
+    fn keep_blocks(&mut self, owner: String, reader: Reader, pending: Pending) {
+        if reader.depth() > 0 {
+            self.keep_body(owner, Writing::Lines(reader), pending);
+        }
     }
 
     /// Keeps an owner's body, and arms the wait for their next message.
@@ -800,25 +908,48 @@ impl Gateway {
     /// The answer to a request, and what it does besides.
     fn answer_after(&mut self, pending: &Pending, response: Response, after: After) {
         match (after, response) {
-            (After::Open { handler, whole }, Response::Ok(_)) => {
-                let (writing, text) = match whole {
-                    true => (
+            (
+                After::Open {
+                    handler,
+                    whole,
+                    opened,
+                    ..
+                },
+                Response::Ok(_),
+            ) => {
+                let (writing, text) = match (whole, opened) {
+                    (false, Some(opened)) => {
+                        let text = format!("write the handler body\n{}", opened.prompt());
+                        (Writing::Lines(opened), text)
+                    }
+                    _ => (
                         Writing::Whole(handler.clone()),
                         format!("send the body of `{handler}` as the next message; `cancel` gives it up"),
-                    ),
-                    false => (
-                        Writing::Lines(LineChecker::new(&handler, self.check.clone())),
-                        "write the handler body\n>".to_string(),
                     ),
                 };
                 self.keep_body(bare(&pending.owner), writing, pending.clone());
                 self.answer(pending, Response::Ok(Some(text)));
+            }
+            (After::Open { before, .. }, Response::Error(reason)) => {
+                self.answer(pending, Response::Error(after_prompt(reason, &before)))
+            }
+            (After::Prompt(prompt), Response::Ok(text)) => {
+                let text = format!("{}\n{prompt}", text.unwrap_or_else(|| "ok".to_string()));
+                self.answer(pending, Response::Ok(Some(text)))
+            }
+            (After::Prompt(prompt), Response::Error(reason)) => {
+                self.answer(pending, Response::Error(after_prompt(reason, &prompt)))
             }
             (_, response) => self.answer(pending, response),
         }
     }
 
     fn refuse(&mut self, pending: &Pending, reason: String) -> Option<Command> {
+        self.refused(pending, reason)
+    }
+
+    /// Answers with an error, and gives nothing to carry out.
+    fn refused<T>(&mut self, pending: &Pending, reason: String) -> Option<T> {
         self.answer(pending, Response::Error(reason));
         None
     }
@@ -920,12 +1051,43 @@ impl Gateway {
 }
 
 impl Body {
-    fn handler(&self) -> &str {
+    /// The handler of the body being written, if one is.
+    fn handler(&self) -> Option<&str> {
         match &self.writing {
-            Writing::Lines(checker) => checker.handler(),
-            Writing::Whole(handler) => handler,
+            Writing::Lines(reader) => reader.outer_body(),
+            Writing::Whole(handler) => Some(handler),
         }
     }
+}
+
+/// The words that a body was given up.
+fn given_up(handler: &str) -> String {
+    format!("the body of `{handler}` was given up; nothing was set")
+}
+
+/// An error followed by the prompt for the next line, when blocks are
+/// open.
+fn after_prompt(reason: String, prompt: &str) -> String {
+    match prompt.is_empty() {
+        true => reason,
+        false => format!("{reason}\n{prompt}"),
+    }
+}
+
+/// The gateway's own `handler NAME show`.
+fn show(name: &str) -> Request {
+    Request::Handler(HandlerRequest::On {
+        name: name.to_string(),
+        form: HandlerForm::Show,
+    })
+}
+
+/// `handler NAME action BODY`.
+fn set_body(handler: &str, body: String) -> Request {
+    Request::Handler(HandlerRequest::On {
+        name: handler.to_string(),
+        form: HandlerForm::Action(vec![body]),
+    })
 }
 
 /// The bare address of a full one, in lower case.

@@ -1180,7 +1180,7 @@ impl Bot {
                 | Request::Xmpp(_)
                 | Request::Friends
                 | Request::Profile(_)
-                | Request::Quit
+                | Request::Shutdown
                 | Request::Sleep(_)
                 | Request::Pay { .. }
                 | Request::Prices(_)
@@ -1322,8 +1322,8 @@ impl Bot {
                     Err(reason) => Response::Error(reason),
                 });
             }
-            Request::Quit => {
-                info!("control: quit");
+            Request::Shutdown => {
+                info!("control: shutdown");
                 let _ = reply.send(Response::Ok(None));
                 return self.stop();
             }
@@ -5918,7 +5918,7 @@ mod tests {
 
     #[test]
     fn quit_in_the_script_stops_the_bot() {
-        let (mut bot, _got) = in_place(full(), "say done\nquit\nsay never\n");
+        let (mut bot, _got) = in_place(full(), "say done\nshutdown\nsay never\n");
         assert_eq!(bot.startup_rest(), Err(EXIT_OK));
         assert_eq!(asked(&mut bot), [said("done")]);
         assert!(bot.stopping);
@@ -6164,7 +6164,7 @@ mod tests {
         assert_eq!(bot.next_deadline(), Some(start + Duration::from_secs(600)));
         let (reply, _answer) = mpsc::channel();
         // Not logged in: the bot exits at once.
-        assert!(matches!(bot.control(Request::Quit, reply, start), Flow::Exit(EXIT_OK)));
+        assert!(matches!(bot.control(Request::Shutdown, reply, start), Flow::Exit(EXIT_OK)));
         assert_eq!(bot.next_deadline(), None);
         assert!(bot.script_task.is_none());
         assert_eq!(bot.startup_rest_at(start + Duration::from_secs(600)), Ok(false));
@@ -9294,12 +9294,12 @@ mod tests {
             let answer = answers.borrow_mut().take().unwrap().try_recv().unwrap();
             assert!(matches!(answer, Response::Ok(Some(text)) if text.starts_with("connected: no\navatar: ")));
             // A request to stop is the bot's to follow.
-            let quit = Event::Module {
+            let shutdown = Event::Module {
                 from: Interface::Xmpp,
-                event: Box::new("quit"),
+                event: Box::new("shutdown"),
             };
-            assert!(matches!(bot.handle(quit), Flow::Exit(EXIT_OK)));
-            assert_eq!(taken(&calls), ["xmpp: event quit, 0 waiting", "xmpp: answered"]);
+            assert!(matches!(bot.handle(shutdown), Flow::Exit(EXIT_OK)));
+            assert_eq!(taken(&calls), ["xmpp: event shutdown, 0 waiting", "xmpp: answered"]);
             // An event of a module the bot does not have is dropped.
             let (mut alone, calls, _) = spied(full(), &[Interface::Xmpp]);
             let stray = Event::Module {

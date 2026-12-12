@@ -640,7 +640,7 @@ ul { list-style: none; margin: 0; padding: 0; }
   background: var(--field);
 }
 .body-strip[hidden] { display: none; }
-.body-strip span { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.body-strip span { flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
 .body-strip .strip-cancel { padding: 0 .4rem; font-size: 11px; line-height: 1.4; }
 #console-form .prompt {
   align-self: center;

@@ -3195,11 +3195,7 @@ enum PayWord {
 /// A word of a command as it was written, put back in double quotes
 /// where it has to be to be read again as one word.
 fn written(word: &str) -> String {
-    let plain = !word.is_empty() && !word.contains([' ', '\t', '\n', '\r', '"', '\\']) && !word.starts_with('#');
-    if plain || word.starts_with("${") || word.starts_with("$\"") {
-        return word.to_string();
-    }
-    format!("\"{}\"", word.replace('\\', "\\\\").replace('"', "\\\""))
+    russel_core::control::quoted(word)
 }
 
 /// One command of an action, with whether its refusal ends the action

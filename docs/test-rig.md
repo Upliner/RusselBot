@@ -10,6 +10,10 @@ RusselBot is verified against a local OpenSimulator standalone with two regions:
  +------------------+   +------------------+
 ```
 
+The tables below record checks as they were run. Rows from before
+2026-12-12 say `quit` for the command that is now `shutdown`; `quit` is
+refused since then, so run them with `shutdown`.
+
 ## Build and start
 
 Requirements: the .NET 8 SDK (`dotnet --list-sdks` must list an 8.x entry) and
@@ -4873,3 +4877,37 @@ a phone width too. A handler that deletes itself, and one an action
 deletes while it sleeps, are driven by `scripted/tests/blocks.rs` only.
 Nothing of this has been tried on Second Life. The bot and the simulator
 were stopped at the end of the run.
+
+## With blocks, comments and the interactive `rslbot ctl`
+
+Run on 2026-12-12 after `add-interactive-ctl-and-with-blocks`: `with`
+blocks and their dots, `end with` and `end action`, blocks that close at
+the end of what is read, `#` comments, `rslbot ctl` with no command at a
+prompt and from a pipe, and `quit` renamed `shutdown`. The debug build was
+used on a simulator started fresh on a pipe. The config is `login_url`,
+`user`, `password`, `region = "Target"`, `position = [128.0, 128.0,
+25.0]`, `socket = true`, `sounds_dir` with a `bell.ogg`, `[web]` with
+`listen = "127.0.0.1:8089"` and `startup_file` naming the example of the
+README's "With blocks" (the handlers `imding` and `sttc`). The interactive
+`rslbot ctl` was driven through a pseudo-terminal (Python's `pty`).
+
+| # | Inject | Expected | Result (2026-12-12, OpenSim feccd9cc53) |
+|---|---|---|---|
+| 1081 | `cargo test --workspace`, `cargo clippy --workspace --all-targets`, `openspec validate add-interactive-ctl-and-with-blocks --strict` | All pass, more tests than the 3951 of before | Pass: 3997 tests; no warning of `clippy`; the change is valid. Two timing tests of `russel-xmpp` (`a_forgotten_body_is_given_up`, `the_xmpp_command_needs_the_gateway_and_no_grid`) failed once each in some full runs under load, and pass alone and in the runs after |
+| 1082 | The bot started with the example as its startup script | Each dotted line logged as the command it stands for, the body as one command on the line it opens on; both handlers enabled before the login | Pass: `startup: line 3: handler imding event im`, `line 4: handler imding action ding bell.ogg local web`, `line 5: handler imding enable`, `line 8: handler sttc event attachments_restored`, `line 9: handler sttc action\nsleep 3s\nwith touch … --prim\nwith "Eyes buttons" --face\n.. 7…end action`, answered with eight touches written out in full, and `line 30: handler sttc enable` |
+| 1083 | `ctl handler sttc show` | The action written out in full, with no `with` lines, dots or comments | Pass: `sleep 3s`, then `touch 1b85a31d-7074-3b45-93c4-791145313286 --prim "Eyes buttons" --face 7` twice, `--face 4` twice, `--prim staticposeF --face 4`, `--prim staticposeG --face 2` and `--prim BTN_Free` twice, a `sleep 1s` between each two |
+| 1084 | The login | `attachments_restored`, and `sttc` acting on it | Pass: `handler sttc: acting on attachments_restored` 20 s after the login, its first `touch` 3 s later (`looking for 1b85a31d-… first`); the rig has no such HUD, so the presses themselves are driven by the bot test `the_with_example_presses_the_buttons_of_the_hud_one_second_apart` |
+| 1085 | `rslbot ctl < setup.rsl`: `with handler greet` with a forgotten `end with`, then `with say`, `. one` | The first wrong line stops it, naming the line | Pass: the three `handler greet` commands answered, then `rslbot: line 6: ``handler`` takes …`, status 1: `. one` stood for `handler greet one`, the `with say` nested in the open block |
+| 1086 | The same with `end with` after `. enable`, and `sleep 2s` between `. one` and `. two` | Everything sent in order, the sleep in `rslbot ctl`; status 0 | Pass: `said on channel 0: one` at 15:56:16 and `two` at 15:56:18; the comment after `. action im $ev.sender hello` left out; status 0 |
+| 1087 | Piped `say three`, `end`, `say four`; `say five`, `quit`, `say six`; `handler greet disable`, `handler greet action`, `  say hi` with no `end` | A stray `end` refused; `quit` ends the script; the body sent at the end of the input | Pass: `three` said, ``line 2: `end` closes a block, and no block is open…``, status 1, no `four`; `five` said, status 0, no `six`; `handler greet: action: say hi`, status 0 |
+| 1088 | `rslbot ctl` in the terminal: `help`, `with handler greet`, `. show # all of it`, `end`, `handler greet action`, `say via the prompt`, `end`, `sya hi`, the line cleared and `say hi`, the up arrow, `sleep 2s`, `status`, `quit` | The prompts `rslbot> `, `> `; the list of commands with no `rslbot ctl`; the wrong line offered again and not sent; status 0 at `quit` | Pass: as listed, the show of `greet` under `. show`, `handler greet: action: say via the prompt`, ``rslbot: unknown command `sya` `` with `sya hi` offered again, `hi` said and no `sya` in the bot's log; the status of the bot under `status`; exit status 0 |
+| 1089 | The Console tab: `with handler greet`, `. enable`, `. disable`, `. action`, `with say`, `. from the page`, `end action`, `end with` | The strip with the open lines and the prompt with a `>` for each open block; the answers under their lines; the strip gone after `end with` | Pass: the strip `with handler greet`, then `with handler greet` and `. action`; the prompts `>`, `>>`, `>>>`; `handler greet: enabled`, `disabled`, `handler greet: action: say from the page` under their lines; the box a command line again |
+| 1090 | At a phone width: `with handler`, `with greet`, `.. action`, `say hello`, the strip's ✕, `handler greet show` | Three lines in the strip, the prompt `>>>`; the body given up, the action as it was | Pass: `the body was given up; nothing was set`; the action still `say from the page` |
+| 1091 | `ctl quit`; `ctl shutdown` | `quit` refused naming `shutdown`; `shutdown` logs out and stops the bot | Pass: ``rslbot: `quit` is now `shutdown`…``, status 1, the bot running; `control: shutdown`, `logged out`, the bot's exit status 0 and its socket removed |
+
+Not covered on this rig: XMPP, as the rig had no XMPP server running;
+`bot_tests.rs` of `russel-xmpp` drives "Over XMPP", "Closed over XMPP",
+"Another owner" and "A comment" through the gateway and a stand-in
+server. Ctrl-C during a `sleep` at the prompt was not tried. Nothing of
+this has been tried on Second Life. The bot and the simulator were
+stopped at the end of the run.

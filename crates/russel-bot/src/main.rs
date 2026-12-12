@@ -32,12 +32,13 @@ const EXIT_CONFIG: i32 = 2;
 const USAGE: &str = "\
 Usage: rslbot [--verbose] [CONFIG]
        rslbot hash
-       rslbot ctl COMMAND [ARGUMENT...]
+       rslbot ctl [COMMAND [ARGUMENT...]]
 
 Runs the bot from CONFIG (default: russelbot.toml).
 `rslbot hash` reads a password from standard input and prints the value to
 put in the config as `password_hash`.
-`rslbot ctl` sends a command to a running bot; see `rslbot ctl --help`.
+`rslbot ctl` sends a command to a running bot, and without one takes
+commands at a prompt or from standard input; see `rslbot ctl --help`.
 
 Options:
   -v, --verbose   also log individual simulator packets
@@ -58,6 +59,9 @@ fn ctl_arguments(args: &[String]) -> Option<&[String]> {
 
 fn run_cli(args: Vec<String>) -> i32 {
     if let Some(command) = ctl_arguments(&args) {
+        if command.is_empty() {
+            return shell_command();
+        }
         if let Some((name, whole)) = ctl::body_form(command) {
             return body_command(name, whole);
         }
@@ -112,6 +116,30 @@ fn body_command(name: &str, whole: bool) -> i32 {
     };
     let input = ctl::Input::Terminal(&mut terminal);
     ctl::write_body(name, input, ctl::step_check(), &mut ask, &mut out, &mut err)
+}
+
+/// `rslbot ctl` with no command: the prompt in a terminal, a script
+/// from anything else.
+fn shell_command() -> i32 {
+    let address = control::address();
+    let mut ask = |args: &[String]| control::ask(args, address.clone());
+    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() {
+        let mut clock = ctl::Clock::new(false);
+        let input = ctl::Input::Pipe(&mut stdin.lock());
+        return ctl::shell(input, ctl::step_check(), &mut ask, &mut clock, &mut out, &mut err);
+    }
+    let mut terminal = match ctl::Terminal::new() {
+        Ok(terminal) => terminal,
+        Err(reason) => {
+            eprintln!("rslbot: {reason}");
+            return 1;
+        }
+    };
+    let mut clock = ctl::Clock::new(true);
+    let input = ctl::Input::Terminal(&mut terminal);
+    ctl::shell(input, ctl::step_check(), &mut ask, &mut clock, &mut out, &mut err)
 }
 
 /// Reads a password from standard input and prints its hash.
@@ -365,8 +393,23 @@ mod tests {
     }
 
     #[test]
-    fn ctl_without_a_command_is_a_usage_error() {
-        assert_eq!(run_cli(strings(&["ctl"])), EXIT_CONFIG);
+    fn a_number_sign_from_the_shell_is_an_argument() {
+        // Scenario "Number sign as an argument": the words after `ctl`
+        // are sent as they are, with no comment read in them.
+        let args = strings(&["say", "#1", "is", "here", "#", "too"]);
+        let request = control::Request::decode(control::request_line(&args).as_bytes());
+        assert_eq!(request, Ok(control::Request::Say("#1 is here # too".to_string())));
+    }
+
+    #[test]
+    fn the_usage_names_the_shell() {
+        // Scenario "Usage" of `control-socket`: the help of `ctl`.
+        assert!(USAGE.contains("rslbot ctl [COMMAND [ARGUMENT...]]"));
+        let usage = control::CTL_USAGE;
+        assert!(usage.starts_with("Usage: rslbot ctl\n"), "{usage}");
+        for word in ["rslbot ctl shutdown", "`with WORDS...`", "comment", "`exit`", "`help`", "`sleep"] {
+            assert!(usage.contains(word), "{word}");
+        }
     }
 
     // ------------------------------------------- config errors at start

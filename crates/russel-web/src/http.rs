@@ -714,7 +714,7 @@ mod tests {
         assert!(!may_be_own(&scan(&["20", "avatars"])));
         assert!(!may_be_own(&Command::Say("hello".into())));
         assert!(!may_be_own(&Command::Status));
-        assert!(!may_be_own(&Command::Quit));
+        assert!(!may_be_own(&Command::Shutdown));
         assert!(may_be_own(&Command::Group(GroupRequest::List)));
         assert!(may_be_own(&Command::Group(GroupRequest::Invitations)));
         assert!(may_be_own(&Command::Dialog(DialogRequest::List { all: false })));

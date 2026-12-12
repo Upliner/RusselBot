@@ -1248,7 +1248,7 @@ impl Commands {
                 | Request::Handler(_)
                 | Request::Global(_)
                 | Request::Xmpp(_)
-                | Request::Quit
+                | Request::Shutdown
                 | Request::Pay { .. }
                 | Request::Prices(_)
                 | Request::Payees

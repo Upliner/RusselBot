@@ -131,7 +131,7 @@ fn the_globals_listed_by_an_action_are_refused() {
         "{reason}"
     );
     // A command that is no action's names the writes among the others.
-    let reason = rig.err("greet action quit");
+    let reason = rig.err("greet action shutdown");
     assert!(reason.contains("`global NAME` with `set`, `add`, `remove` or `clear`"), "{reason}");
 }
 

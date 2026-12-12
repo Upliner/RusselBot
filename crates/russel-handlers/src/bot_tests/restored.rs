@@ -131,3 +131,155 @@ fn a_handler_for_attachments_restored_presses_a_button_of_a_restored_hud() {
     );
     assert!(!lines.iter().any(|line| line.starts_with("handler hud: acting")), "{lines:?}");
 }
+
+/// The example of the change that brought `with` blocks: a startup
+/// script that writes two handlers with them, the second of which
+/// presses the buttons of a HUD once the outfit is complete.
+const WITH_EXAMPLE: &str = "with handler
+    with imding
+    .. event im
+    .. action ding bell.ogg local web
+    .. enable
+    end with
+    with sttc
+    .. event attachments_restored
+    .. action
+        sleep 3s
+        with touch 1b85a31d-7074-3b45-93c4-791145313286 --prim
+        with \"Eyes buttons\" --face
+        .. 7
+        sleep 1s
+        .. 7
+        sleep 1s
+        .. 4
+        sleep 1s
+        .. 4
+        sleep 1s
+        . staticposeF --face 4
+        sleep 1s
+        . staticposeG --face 2
+        sleep 1s
+        . BTN_Free
+        sleep 1s
+        . BTN_Free
+      end action # all statement blocks close automatically at the end of the handler or script
+      # so \"end action\" is possible without \"end with\"
+    .. enable
+    end with
+end with
+";
+
+#[test]
+fn the_readme_gives_the_with_example() {
+    let readme: &'static str = include_str!("../../../../README.md");
+    assert!(readme.contains(&format!("```\n{WITH_EXAMPLE}```\n")), "README, \"With blocks\"");
+}
+
+#[test]
+fn the_with_example_presses_the_buttons_of_the_hud_one_second_apart() {
+    let item = Item {
+        id: Uuid::parse_str("1b85a31d-7074-3b45-93c4-791145313286").unwrap(),
+        name: "Eyes HUD".to_string(),
+        asset_type: inventory::ASSET_OBJECT,
+        inv_type: inventory::ASSET_OBJECT,
+        ..Item::default()
+    };
+    let prims: Vec<(Uuid, u32, &str)> = [
+        (50u8, "Eyes HUD"),
+        (51, "Eyes buttons"),
+        (52, "staticposeF"),
+        (53, "staticposeG"),
+        (54, "BTN_Free"),
+    ]
+    .iter()
+    .map(|(byte, name)| (Uuid::from_bytes([*byte; 16]), u32::from(*byte), *name))
+    .collect();
+    let mut bot = handling(quiet(), WITH_EXAMPLE);
+    bot.grid_mut().outfit = true;
+    arrive(&mut bot, "Target");
+    let entered = Instant::now();
+    asked(&mut bot);
+    attachments_due(&mut bot, entered);
+    let jobs = std::mem::take(&mut bot.grid_mut().jobs);
+    let [(job, _, inventory::What::OutfitObjects)] = &jobs[..] else {
+        panic!("expected the Current Outfit folder asked for, got {jobs:?}")
+    };
+    inventory_answered(&mut bot, *job, Ok(Outcome::Items(vec![item.clone()])));
+    pass(&mut bot, entered);
+    let compared = entered + RESTORE_DELAY;
+    attachments_due(&mut bot, compared);
+    pass(&mut bot, compared);
+    assert_eq!(asked(&mut bot), [Call::Attach(item.clone(), 0)]);
+    let grid = bot.grid_mut();
+    let ids: Vec<Uuid> = prims.iter().map(|(id, _, _)| *id).collect();
+    for (id, _, _) in &prims {
+        let mut order = vec![*id];
+        order.extend(ids.iter().filter(|other| *other != id));
+        let thing = Thing {
+            placement: Placement::Hud,
+            prims: order,
+            distance: Some(0.0),
+        };
+        grid.things.push((*id, thing));
+    }
+    let own = grid.own;
+    let root = ids[0];
+    grid.sightings = prims
+        .iter()
+        .map(|(object, local_id, name)| Sighting {
+            object: *object,
+            local_id: *local_id,
+            distance: 0.0,
+            position: [0.0; 3],
+            flags: 0,
+            attachment: true,
+            child: *object != root,
+            parent: Some(if *object == root { own } else { root }),
+            properties: Some(Properties {
+                object: *object,
+                owner: own,
+                group: Uuid::nil(),
+                name: name.to_string(),
+                description: String::new(),
+            }),
+        })
+        .collect();
+    grid.worn = vec![(root, item.id)];
+    grid.attached.push((item.id, 35));
+    grid.clicks.clear();
+    let shown = compared + Duration::from_secs(1);
+    hear_at(&mut bot, SessionEvent::Attached { item: item.id, point: 35 }, shown);
+    // Each touch comes a second after the one before, the first three
+    // seconds after the event.
+    let mut touched = Vec::new();
+    for tenth in 0..=150 {
+        let now = shown + Duration::from_millis(100 * tenth);
+        pass(&mut bot, now);
+        for call in asked(&mut bot) {
+            if let Call::Touch(prim) = call {
+                touched.push((tenth, prim));
+            }
+        }
+    }
+    let name = |prim: Uuid| prims.iter().find(|(id, _, _)| *id == prim).map(|(_, _, name)| *name).unwrap();
+    let faces: Vec<i32> = bot.grid_mut().clicks.iter().map(|click| click.face).collect();
+    let pressed: Vec<(&str, i32)> = touched.iter().map(|(_, prim)| name(*prim)).zip(faces).collect();
+    assert_eq!(
+        pressed,
+        [
+            ("Eyes buttons", 7),
+            ("Eyes buttons", 7),
+            ("Eyes buttons", 4),
+            ("Eyes buttons", 4),
+            ("staticposeF", 4),
+            ("staticposeG", 2),
+            ("BTN_Free", 0),
+            ("BTN_Free", 0)
+        ]
+    );
+    let times: Vec<u64> = touched.iter().map(|(tenth, _)| *tenth).collect();
+    assert_eq!(times[0], 30, "{times:?}");
+    assert!(times.windows(2).all(|pair| pair[1] - pair[0] == 10), "{times:?}");
+    let lines = bot.take_handler_lines();
+    assert!(lines.contains(&"handler sttc: acting on attachments_restored".to_string()), "{lines:?}");
+}

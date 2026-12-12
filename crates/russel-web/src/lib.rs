@@ -13,7 +13,7 @@ mod hub;
 
 use auth::{Auth, Login};
 use http::{Bad, Method, Route};
-use russel_core::body::{LineChecker, StepCheck};
+use russel_core::body::{Read as Did, Reader, StepCheck};
 use russel_core::config::Secret;
 use russel_core::control::{self, HandlerForm, HandlerRequest, Request, Response};
 use russel_core::grouplog::GroupMessage;
@@ -517,78 +517,148 @@ fn login(request: &http::Request, peer: &str, shared: &Arc<Shared>, now: Instant
     }
 }
 
-/// A console line: the command it is, or its answer when there is
-/// nothing to carry out. Read as the XMPP control contact reads a line.
-fn console(line: &str, shared: &Shared) -> Result<Request, Response> {
-    let args = control::split(line).map_err(Response::Error)?;
-    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        [] => return Err(Response::Error("there is no command; send `help` for the list".to_string())),
-        ["help"] => return Err(Response::Ok(Some(control::help()))),
-        _ => {}
+/// A console line with no block open: the command it is, or its answer
+/// when there is nothing to carry out. Read as the XMPP control contact
+/// reads a line.
+fn console(words: &[String], shared: &Shared) -> Result<Request, Response> {
+    if words == ["help"] {
+        return Err(Response::Ok(Some(control::help())));
     }
-    Request::decode(control::request_line(&args).as_bytes()).map_err(|reason| {
+    Request::decode(control::request_line(words).as_bytes()).map_err(|reason| {
         shared.log(format!("web: bad command: {reason}"));
         Response::Error(reason)
     })
 }
 
-/// The forms of a console line that begin a body: the handler, and
-/// whether the body comes whole in a field.
-fn body_form(line: &str) -> Option<(String, bool)> {
+/// The console line `handler NAME action -`, which turns the box into a
+/// field for the whole body: the handler.
+fn whole_form(line: &str) -> Option<String> {
     let args = control::split(line).ok()?;
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["handler", name, "action"] => Some((name.to_string(), false)),
-        ["handler", name, "action", "-"] => Some((name.to_string(), true)),
+        ["handler", name, "action", "-"] => Some(name.to_string()),
         _ => None,
     }
 }
 
-/// A console line that begins a body: when the bot has the handler, the
-/// answer `body`, the handler and `lines` or `whole`, which the page
-/// takes as the word to ask for the body. The bot is asked with the
-/// page's own `show`, which is not logged.
-fn begin_body(name: &str, whole: bool, shared: &Shared) -> String {
+/// Whether the bot has the handler `name`: asked with the page's own
+/// `show`, which is not logged.
+fn has_handler(name: &str, shared: &Shared) -> Result<(), Response> {
     let show = Request::Handler(HandlerRequest::On {
         name: name.to_string(),
         form: HandlerForm::Show,
     });
     match carry(show, true, shared) {
-        Response::Ok(_) => control::line_of(&["body", name, if whole { "whole" } else { "lines" }]),
-        refused => refused.encode(),
+        Response::Ok(_) => Ok(()),
+        refused => Err(refused),
     }
 }
 
-/// A line of a body written on the console. The page sends the handler,
-/// the lines taken so far and the new line, and they are checked again
-/// from the first, so that nothing is kept here between lines. A line
-/// that is refused is answered `refused` and the reason; one that is
-/// taken, `more` and how many blocks are open; the line that closes the
-/// body sets the action, and is answered with that command's answer.
-fn body_line(text: &str, shared: &Shared) -> String {
-    let fields = control::fields_of(text);
-    let [name, taken @ .., line] = &fields[..] else {
-        return Response::Error("a line of a body comes with its handler".to_string()).encode();
+/// The answer that a line was taken into the blocks, and carried out
+/// nothing: `more`, how many blocks are open, how many of the open lines
+/// open blocks outside every body, for the strip, `body` when a body is
+/// open and `with` when not, and the open lines the page sends with the
+/// next line.
+fn taken(reader: &Reader) -> String {
+    let (depth, heads) = (reader.depth().to_string(), reader.heads().to_string());
+    let lines = reader.open_lines();
+    let mut fields = vec!["more", &depth, &heads, kind_of(reader)];
+    fields.extend(lines.iter().map(String::as_str));
+    control::line_of(&fields)
+}
+
+/// Whether a body is open, as the page is told it.
+fn kind_of(reader: &Reader) -> &'static str {
+    match reader.inner_body() {
+        Some(_) => "body",
+        None => "with",
+    }
+}
+
+/// The answer to a line that carried out a command while blocks were
+/// open: `ran`, as `taken` says, with the command's answer in front of
+/// the open lines.
+fn ran(reader: &Reader, response: Response) -> String {
+    let (depth, heads) = (reader.depth().to_string(), reader.heads().to_string());
+    let (status, text) = match response {
+        Response::Ok(text) => ("ok", text.unwrap_or_default()),
+        Response::Error(text) => ("error", text),
     };
-    let mut checker = LineChecker::new(name, shared.check.clone());
-    for (number, taken) in taken.iter().enumerate() {
-        if let Err(reason) = checker.feed(taken) {
-            return control::line_of(&["refused", &format!("line {} of the body: {reason}", number + 1)]);
+    let lines = reader.open_lines();
+    let mut fields = vec!["ran", &depth, &heads, kind_of(reader), status, &text];
+    fields.extend(lines.iter().map(String::as_str));
+    control::line_of(&fields)
+}
+
+/// A console line. The page sends with it the lines of the blocks it has
+/// open, as the answer to the line before gave them, and they are read
+/// again from the first, so that nothing is kept here between lines.
+/// With no block open, a command is answered as the control socket
+/// answers it. A line that opens a block, or is taken into one, is
+/// answered as `taken` says; a command carried out while a block is open,
+/// the line that closes a body among them, as `ran` says; and a line that
+/// is wrong while a block is open, `refused` and the reason. The lines of
+/// a body are checked here, and reach the bot only with the line that
+/// closes it.
+fn console_line(open: &[String], line: &str, shared: &Shared) -> String {
+    let mut reader = Reader::new();
+    for (number, open) in open.iter().enumerate() {
+        if let Err(reason) = reader.feed(open) {
+            return control::line_of(&["refused", &format!("line {} of the open blocks: {reason}", number + 1)]);
         }
     }
-    if checker.done() {
-        return control::line_of(&["refused", "the body is complete"]);
+    let blocks = reader.depth() > 0;
+    // Wrong while no block is open: an error, as a command's.
+    let wrong = |reason: String| match blocks {
+        true => control::line_of(&["refused", &reason]),
+        false => Response::Error(reason).encode(),
+    };
+    if !blocks {
+        if line.trim().is_empty() {
+            return Response::Error("there is no command; send `help` for the list".to_string()).encode();
+        }
+        if let Some(name) = whole_form(line) {
+            return match has_handler(&name, shared) {
+                Ok(()) => control::line_of(&["body", &name, "whole"]),
+                Err(refused) => refused.encode(),
+            };
+        }
     }
-    if let Err(reason) = checker.feed(line) {
-        return control::line_of(&["refused", &reason]);
+    let read = match reader.feed(line) {
+        Ok(read) => read,
+        Err(reason) => return wrong(reason),
+    };
+    let checked = match &read {
+        Did::Line { words, handler } => (shared.check)(handler, words),
+        Did::Opened {
+            words,
+            around: Some(around),
+        } => (shared.check)(around, words),
+        _ => Ok(()),
+    };
+    if let Err(reason) = checked {
+        return wrong(reason);
     }
-    if !checker.done() {
-        return control::line_of(&["more", &checker.depth().to_string()]);
+    let response = match read {
+        Did::Command(words) => match console(&words, shared) {
+            Ok(command) => carry(command, false, shared),
+            Err(response) => response,
+        },
+        Did::Opened { words, around: None } => match has_handler(&words[1], shared) {
+            Ok(()) => return taken(&reader),
+            Err(Response::Error(reason) | Response::Ok(Some(reason))) if blocks => return wrong(reason),
+            Err(refused) => return refused.encode(),
+        },
+        Did::Closed(Some(command)) => match Request::decode(control::request_line(&command).as_bytes()) {
+            Ok(set) => carry(set, false, shared),
+            Err(reason) => Response::Error(reason),
+        },
+        Did::Nothing if !blocks => Response::Ok(None),
+        _ => return taken(&reader),
+    };
+    match blocks || reader.depth() > 0 {
+        true => ran(&reader, response),
+        false => response.encode(),
     }
-    let set = Request::Handler(HandlerRequest::On {
-        name: name.to_string(),
-        form: HandlerForm::Action(vec![checker.body()]),
-    });
-    carry(set, false, shared).encode()
 }
 
 /// Hands a command to the main loop and waits for its answer.
@@ -619,17 +689,16 @@ fn command(route: Route, request: &http::Request, shared: &Arc<Shared>) -> http:
     let answer = |response: Response| http::Response::text(200, response.encode());
     let text = std::str::from_utf8(&request.body);
     match (route, text) {
-        (Route::ConsoleBody, Ok(text)) => return http::Response::text(200, body_line(text, shared)),
-        (Route::Console, Ok(line)) => {
-            if let Some((name, whole)) = body_form(line) {
-                return http::Response::text(200, begin_body(&name, whole, shared));
-            }
+        (Route::ConsoleBody, Ok(text)) => {
+            let mut fields = control::fields_of(text);
+            let line = fields.pop().unwrap_or_default();
+            return http::Response::text(200, console_line(&fields, &line, shared));
         }
+        (Route::Console, Ok(line)) => return http::Response::text(200, console_line(&[], line, shared)),
         _ => {}
     }
     let decoded = match (route, text) {
         (_, Err(_)) => Err(Response::Error("the command is not valid UTF-8".to_string())),
-        (Route::Console, Ok(line)) => console(line, shared),
         (_, Ok(line)) => Request::decode(line.as_bytes()).map_err(|reason| {
             shared.log(format!("web: bad command: {reason}"));
             Response::Error(reason)

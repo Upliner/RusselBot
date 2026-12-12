@@ -115,9 +115,9 @@ fn a_line_that_is_no_command_of_an_action_is_refused_with_its_line() {
     // Scenario "A command that is not for an action".
     let mut rig = Rig::new();
     rig.ok("test event im");
-    let reason = rig.body("test", "say hi\nhandler t1 action\nsay one\nquit\nend").unwrap_err();
+    let reason = rig.body("test", "say hi\nhandler t1 action\nsay one\nshutdown\nend").unwrap_err();
     assert!(
-        reason.starts_with("line 2 of the action: the block `handler t1 action`, its line 2: `quit` is no command"),
+        reason.starts_with("line 2 of the action: the block `handler t1 action`, its line 2: `shutdown` is no command"),
         "{reason}"
     );
     assert_eq!(rig.named("test").action, []);
@@ -170,9 +170,9 @@ fn check_step_takes_and_refuses_what_an_action_does() {
     assert_eq!(check_step("test", &words("handler this pause reset")), Ok(()));
     assert_eq!(check_step("test", &words("handler timer1 action")), Ok(()));
     assert_eq!(check_step("test", &words("try handler timer1 action")), Ok(()));
-    assert!(check_step("test", &words("quit"))
+    assert!(check_step("test", &words("shutdown"))
         .unwrap_err()
-        .contains("`quit` is no command for an action"));
+        .contains("`shutdown` is no command for an action"));
     assert!(check_step("test", &words("sya hi")).unwrap_err().contains("`sya`"));
     assert!(check_step("test", &words("handler parent action"))
         .unwrap_err()
@@ -400,4 +400,67 @@ fn the_block_of_the_readme_reads_as_the_quoted_lines() {
     };
     assert_eq!(rig.body_ok("greet", &args[3]), quoted);
     assert_eq!(rig.named("greet").action, action);
+}
+
+// ------------------------------------------------------- with blocks
+
+#[test]
+fn a_body_holds_the_commands_its_dots_stand_for_and_shows_them_in_full() {
+    // Scenarios "Shown in full" and "A sleep between touches" of
+    // `with-blocks`, and "A comment after a line" of `handler-bodies`.
+    let uuid = "1b85a31d-7074-3b45-93c4-791145313286";
+    let mut rig = Rig::new();
+    rig.ok("sttc event im");
+    let body = format!(
+        "with touch {uuid} --prim\n. BTN_Free # the free button\nsleep 1s\n. BTN_Free\nsay one # first"
+    );
+    let answer = rig.body_ok("sttc", &body);
+    assert_eq!(
+        answer,
+        format!("handler sttc: action: touch {uuid} --prim BTN_Free; sleep 1s; touch {uuid} --prim BTN_Free; say one")
+    );
+    assert!(
+        rig.ok("sttc show").ends_with(&format!(
+            "action:\n  touch {uuid} --prim BTN_Free\n  sleep 1s\n  touch {uuid} --prim BTN_Free\n  say one"
+        )),
+        "{}",
+        rig.ok("sttc show")
+    );
+}
+
+#[test]
+fn dots_in_a_body_count_its_own_with_blocks() {
+    // Scenarios "Dots inside a body", "Outer dots in a body" and "Try in
+    // front" of `with-blocks`.
+    let mut rig = Rig::new();
+    rig.set(&["test event im"]);
+    rig.body_ok("test", "with say\ntry . one\nwith two\n.. three\nend with\n. four");
+    rig.ok("test enable");
+    rig.fire(&johns("go"));
+    assert_eq!(rig.said_texts(), ["one", "two three", "four"]);
+    assert!(rig.ok("test show").contains("\n  try say one\n"));
+    rig.ok("test disable");
+    let reason = rig.body("test", "say hi\n. enable").unwrap_err();
+    assert!(
+        reason.starts_with("line 2 of the action: ") && reason.contains("no `with` block is open in the body"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_nested_body_opened_with_dots_shows_in_full() {
+    // Scenario "The outer blocks after the body", inside an action.
+    let mut rig = Rig::new();
+    rig.ok("test event im");
+    rig.body_ok(
+        "test",
+        "with handler\nwith timer1\n.. event timer\n.. action\n  with say\n  . tick\nend action\n.. enable",
+    );
+    assert!(
+        rig.ok("test show").ends_with(
+            "action:\n  handler timer1 event timer\n  handler timer1 action\n    say tick\n  end action\n  handler timer1 enable"
+        ),
+        "{}",
+        rig.ok("test show")
+    );
 }

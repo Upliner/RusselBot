@@ -35,7 +35,9 @@ const MAX_CONNECTIONS: usize = 16;
 const BUSY_READ_LIMIT: Duration = Duration::from_secs(1);
 
 pub const CTL_USAGE: &str = "\
-Usage: rslbot ctl say MESSAGE...
+Usage: rslbot ctl
+       rslbot ctl < FILE
+       rslbot ctl say MESSAGE...
        rslbot ctl shout MESSAGE...
        rslbot ctl whisper MESSAGE...
        rslbot ctl im AVATAR MESSAGE...
@@ -126,10 +128,24 @@ Usage: rslbot ctl say MESSAGE...
        rslbot ctl xmpp enable | disable CHANNEL...
        rslbot ctl xmpp objects local | channel | separate
        rslbot ctl xmpp status
-       rslbot ctl quit
+       rslbot ctl shutdown
        rslbot ctl spawn COMMAND...
 
 Sends a command to a running bot that has `socket = true` in its config.
+Without a command, `rslbot ctl` asks for commands at the prompt `rslbot> `
+in a terminal, and reads them from standard input otherwise, one per line
+as the config's `startup` is: each command is sent when it is complete and its
+answer printed. A word `#` followed by a blank starts a comment, to the end
+of the line. `with WORDS...` opens a block in which a line that starts
+with `.` stands for WORDS and the rest of the line, `..` for the words of
+the two outer `with` blocks, and so on; `end` closes the innermost block,
+`end with` and `end action` the innermost of their kind, and blocks still
+open at the end of the input close there. `sleep DURATION` waits in
+`rslbot ctl` itself. At the prompt each line is checked before it is sent
+and a wrong one is offered again; `help` lists the commands, and `exit`,
+`quit`, `end` with no block open and Ctrl-D leave. From standard input the
+first line that is wrong or refused stops `rslbot ctl` with status 1.
+
 `say` speaks in local chat; MESSAGE is read as a viewer's chat bar reads it,
 so `/1 hello` goes to channel 1. `im` sends an instant message. AVATAR is
 one argument: \"First Last\", first.last, a single word or a UUID. `--type`
@@ -148,7 +164,7 @@ a teleport to the bot. `touch` clicks an object; the UUID of an inventory
 item that is attached to the avatar clicks that attachment. The click lands
 in the middle of face 0 of the prim, or on the face N (0 to 8) and at the
 point U,V on it, across and up, each from 0 to 1. `status` shows
-where the avatar is and what it sits on; `quit` logs out and stops the bot.
+where the avatar is and what it sits on; `shutdown` logs out and stops the bot.
 
 `scan` (or `scan objects`) lists the objects within DISTANCE metres of the
 avatar, nearest first: one line each with the UUID, the distance, flags,
@@ -538,7 +554,7 @@ pub enum Request {
     Handler(HandlerRequest),
     Global(GlobalRequest),
     Xmpp(XmppRequest),
-    Quit,
+    Shutdown,
     /// `sleep DURATION`: a wait of the startup script or of an action,
     /// which is no command of an interface.
     Sleep(Duration),
@@ -586,7 +602,7 @@ impl Request {
             Request::Prices(_) => "prices",
             Request::Payees => "payees",
             Request::Rlv(_) => "rlv",
-            Request::Quit => "quit",
+            Request::Shutdown => "shutdown",
             Request::Sleep(_) => "sleep",
             Request::Spawn(_) => "spawn",
             Request::Inventory(_) => "inventory",
@@ -1951,7 +1967,8 @@ impl Request {
             "payees" => arguments(0).map(|()| Request::Payees),
             "home" => arguments(0).map(|()| Request::Home),
             "status" => arguments(0).map(|()| Request::Status),
-            "quit" => arguments(0).map(|()| Request::Quit),
+            "shutdown" => arguments(0).map(|()| Request::Shutdown),
+            "quit" => Err("`quit` is now `shutdown`: `shutdown` logs out and stops the bot".to_string()),
             "sleep" => {
                 let form = || format!("`sleep` takes one duration: {DURATION_FORM}, such as `5s` or `1h30m`");
                 let [duration] = <[String; 1]>::try_from(fields).map_err(|_| form())?;
@@ -2033,17 +2050,20 @@ pub fn help() -> String {
     let usage = paragraphs.next().unwrap_or_default();
     for line in usage.lines() {
         let line = line.trim_start_matches("Usage:").trim_start();
-        out.push_str(line.strip_prefix("rslbot ctl ").unwrap_or(line));
-        out.push('\n');
+        // The forms of `rslbot ctl` that take commands from standard
+        // input are not commands.
+        let Some(command) = line.strip_prefix("rslbot ctl ") else {
+            continue;
+        };
+        if command.starts_with(|first: char| first.is_ascii_lowercase()) {
+            out.push_str(command);
+            out.push('\n');
+        }
     }
     let rest: Vec<&str> = paragraphs.collect();
     // The last paragraph is about the socket's address, of no use here;
-    // the first starts with a sentence about the socket.
-    for (index, paragraph) in rest.iter().enumerate().take(rest.len().saturating_sub(1)) {
-        let paragraph = match index {
-            0 => paragraph.split_once(".\n").map_or(*paragraph, |(_, after)| after),
-            _ => paragraph,
-        };
+    // the first is about the socket and the prompt of `rslbot ctl`.
+    for paragraph in rest.iter().take(rest.len().saturating_sub(1)).skip(1) {
         out.push('\n');
         out.push_str(&paragraph.replace("rslbot ctl ", ""));
         out.push('\n');
@@ -2067,7 +2087,10 @@ pub const MAX_COMMAND: usize = 8192;
 /// and backslashes included, up to the double quote that closes it, with
 /// `\"` and `\\` inside as between any double quotes, and goes on after it
 /// as any other. One that is not closed is a command that ends inside
-/// double quotes.
+/// double quotes. A `#` that starts an argument outside double quotes
+/// and is followed by a blank or the end of the line starts a comment,
+/// which runs to the end of its line and is no part of the command; see
+/// `scan_line`.
 pub fn split(body: &str) -> Result<Vec<String>, String> {
     if body.len() > MAX_COMMAND {
         return Err(format!("the command is {} bytes long; the limit is {MAX_COMMAND}", body.len()));
@@ -2093,6 +2116,9 @@ pub fn split(body: &str) -> Result<Vec<String>, String> {
                 }
                 None => return Err(OPEN_QUOTE.to_string()),
             },
+            '#' if !quoted && current.is_none() && comment_follows(&body[at + 1..]) => {
+                while chars.next_if(|(_, next)| *next != '\n').is_some() {}
+            }
             '"' => {
                 quoted = !quoted;
                 current.get_or_insert_with(String::new);
@@ -2113,6 +2139,63 @@ pub fn split(body: &str) -> Result<Vec<String>, String> {
     }
     args.extend(current);
     Ok(args)
+}
+
+/// One line of a command read as `split` reads it, starting inside
+/// double quotes when `quoted` says so: where its comment starts, if it
+/// has one, and whether it ends inside double quotes. A comment starts at
+/// a `#` that starts an argument outside double quotes and is followed by
+/// a blank or the end of the line, as `# note` is; `#7` and `#RLV` are
+/// text, and so is a `#` between double quotes, in a value in braces or a
+/// template, or after other characters of an argument.
+pub fn scan_line(line: &str, mut quoted: bool) -> (Option<usize>, bool) {
+    // Whether an argument may start here: at the start of a line that is
+    // not inside double quotes, and after a blank outside them.
+    let mut starts = !quoted;
+    let mut chars = line.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        let at_start = starts && !quoted;
+        starts = false;
+        let skip = |close: usize, chars: &mut std::iter::Peekable<std::str::CharIndices>| {
+            while chars.next_if(|(next, _)| *next <= close).is_some() {}
+        };
+        match ch {
+            '#' if at_start && comment_follows(&line[at + 1..]) => return (Some(at), false),
+            '$' if at_start && line[at..].starts_with("${") => {
+                if let Some(close) = braced_end(&line[at..]) {
+                    skip(at + close, &mut chars);
+                }
+            }
+            '$' if at_start && line[at..].starts_with("$\"") => {
+                if let Some(close) = quoted_end(&line[at + 1..]) {
+                    skip(at + 1 + close, &mut chars);
+                }
+            }
+            '"' => quoted = !quoted,
+            '\\' if quoted && matches!(chars.peek(), Some((_, '"' | '\\'))) => {
+                chars.next();
+            }
+            ' ' | '\t' | '\r' | '\n' if !quoted => starts = true,
+            _ => {}
+        }
+    }
+    (None, quoted)
+}
+
+/// A word of a command as it was written, put back in double quotes
+/// where it has to be to be read again as one word, as `split` reads it.
+pub fn quoted(word: &str) -> String {
+    let plain = !word.is_empty() && !word.contains([' ', '\t', '\n', '\r', '"', '\\']) && !word.starts_with('#');
+    if plain || word.starts_with("${") || word.starts_with("$\"") {
+        return word.to_string();
+    }
+    format!("\"{}\"", word.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Whether what follows a `#` that starts an argument makes it a
+/// comment: a blank or the end of the line.
+fn comment_follows(rest: &str) -> bool {
+    matches!(rest.chars().next(), None | Some(' ' | '\t' | '\r' | '\n'))
 }
 
 /// The error for a command that ends inside double quotes.
@@ -2522,7 +2605,8 @@ mod tests {
             })
         );
         assert_eq!(Request::decode(b"status"), Ok(Request::Status));
-        assert_eq!(Request::decode(b"quit"), Ok(Request::Quit));
+        assert_eq!(Request::decode(b"shutdown"), Ok(Request::Shutdown));
+        assert!(Request::decode(b"quit").unwrap_err().contains("`shutdown`"));
         assert_eq!(Request::decode(b"shout\tover\there"), Ok(Request::Shout(text("over here"))));
         assert_eq!(Request::decode(b"whisper\tpsst"), Ok(Request::Whisper(text("psst"))));
     }
@@ -2652,7 +2736,7 @@ mod tests {
     #[test]
     fn movement_requests_with_the_wrong_arguments_are_refused() {
         assert!(Request::decode(b"stand\tup").unwrap_err().contains("`stand` takes no arguments"));
-        assert!(Request::decode(b"quit\tnow").unwrap_err().contains("`quit`"));
+        assert!(Request::decode(b"shutdown\tnow").unwrap_err().contains("`shutdown`"));
         assert!(Request::decode(b"sit").unwrap_err().contains("`sit` takes 1 argument, not 0"));
         assert!(Request::decode(b"sit\ta\tb").unwrap_err().contains("`sit`"));
         assert!(Request::decode(b"tp\t128").unwrap_err().contains("at least 2 arguments, not 1"));
@@ -3628,7 +3712,7 @@ mod tests {
     fn help_lists_the_commands_without_the_ctl_prefix() {
         let text = help();
         assert!(text.contains("\nsay MESSAGE...\n"), "{text}");
-        assert!(text.contains("\nquit"), "{text}");
+        assert!(text.contains("\nshutdown"), "{text}");
         assert!(text.contains("\nrlv cmd COMMAND...\n"), "{text}");
         assert!(text.contains("\nding FILE SINK [SINK...]\n"), "{text}");
         assert!(text.contains("`ding` plays FILE"), "{text}");
@@ -4486,6 +4570,36 @@ mod tests {
             assert!(error.contains("ends inside double quotes"), "{error}");
             let error = split(r#"say $"Hello \""#).unwrap_err();
             assert!(error.contains("ends inside double quotes"), "{error}");
+        }
+
+        #[test]
+        fn a_number_sign_that_starts_an_argument_starts_a_comment() {
+            assert_eq!(split("say hello # x \"y").unwrap(), words(&["say", "hello"]));
+            assert_eq!(split("# only").unwrap(), Vec::<String>::new());
+            assert_eq!(split("say hi #").unwrap(), words(&["say", "hi"]));
+            // A number sign the next character touches is text: a request
+            // `#7`, the `#RLV` folder.
+            assert_eq!(split("accept tp #7").unwrap(), words(&["accept", "tp", "#7"]));
+            assert_eq!(split("say #1 is here").unwrap(), words(&["say", "#1", "is", "here"]));
+            assert_eq!(split("attach #RLV/Collar").unwrap(), words(&["attach", "#RLV/Collar"]));
+            assert_eq!(split("say issue#1").unwrap(), words(&["say", "issue#1"]));
+            assert_eq!(split("say \"#1\"").unwrap(), words(&["say", "#1"]));
+            assert_eq!(split("say ${a # b} c # d").unwrap(), words(&["say", "${a # b}", "c"]));
+            assert_eq!(split("say $\"# a\" # b").unwrap(), words(&["say", "$\"# a\""]));
+            // A comment runs to the end of its line only.
+            assert_eq!(split("say one # x\ntwo").unwrap(), words(&["say", "one", "two"]));
+        }
+
+        #[test]
+        fn scan_line_finds_the_comment_and_the_open_quote() {
+            assert_eq!(scan_line("say hi # it's \"odd", false), (Some(7), false));
+            assert_eq!(scan_line("say \"hi # there", false), (None, true));
+            assert_eq!(scan_line("still quoted # no\" # yes", true), (Some(19), false));
+            assert_eq!(scan_line("# all", false), (Some(0), false));
+            assert_eq!(scan_line("#", false), (Some(0), false));
+            assert_eq!(scan_line("accept tp #7 # the second", false), (Some(13), false));
+            assert_eq!(scan_line("a${b # c} # d", false), (Some(5), false));
+            assert_eq!(scan_line("${b # c} # d", false), (Some(9), false));
         }
 
         #[test]

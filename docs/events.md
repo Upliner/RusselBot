@@ -2538,7 +2538,7 @@ none is left open. What waits for a later change is under "The changes".
    action, carried out for that interface whichever interface set the
    handler up, under the same lists, limit and balance as every other
    payment; a handler's `pay` that arrives while a payment is under way
-   waits its turn, where the operator's is refused. `quit`
+   waits its turn, where the operator's is refused. `shutdown`
    and `rlv cmd` are refused in an action, and `handler` commands in an
    action are held to the rule of "Dependent handlers".
 4. **Loops and floods.** Rule 5 keeps handlers from triggering each other.

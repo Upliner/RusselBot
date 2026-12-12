@@ -80,7 +80,7 @@ fn main_loop(incoming: &Receiver<Event>) {
                         Response::Ok(None)
                     }
                     Request::Scan(args) => Response::Ok(Some(format!("scan {} own: {own}", args.join(" ")))),
-                    Request::Quit => {
+                    Request::Shutdown => {
                         hub.close();
                         Response::Ok(None)
                     }
@@ -402,11 +402,11 @@ fn stopping_does_not_wait_long_for_an_answer_still_owed() {
 }
 
 #[test]
-fn the_answer_to_quit_reaches_the_page_before_the_bot_is_gone() {
+fn the_answer_to_shutdown_reaches_the_page_before_the_bot_is_gone() {
     let server = serving(None);
     let mut page = server.stream("/api/events", &[]);
     page.opening();
-    let answer = server.post("/api/command", &[], "quit");
+    let answer = server.post("/api/command", &[], "shutdown");
     assert_eq!(body(&answer), "ok\n");
     // The hub was closed: the stream ends, and stopping has nothing to
     // wait for.
@@ -667,7 +667,7 @@ fn commands_are_answered_as_the_control_socket_answers() {
         "ok\tscan 20 -n Joe's \"Blue\" Lagoon own: false\n"
     );
     // What the control socket cannot read is answered and goes nowhere.
-    for (line, part) in [("dance", "dance"), ("im\tjane", "im"), ("", "")] {
+    for (line, part) in [("dance", "dance"), ("im\tjane", "im"), ("quit", "`shutdown`"), ("", "")] {
         let answer = command(line);
         assert!(answer.starts_with("error\t") && answer.contains(part), "{line}: {answer}");
     }
@@ -736,7 +736,7 @@ fn only_the_two_listings_are_taken_as_the_pages_own() {
         "say\thello",
         "scan\t20",
         "status",
-        "quit",
+        "shutdown",
         "group\tchat\tBuilders\thello",
         "group\tinfo\tBuilders",
         "dialog\tanswer\tlast\tYes",

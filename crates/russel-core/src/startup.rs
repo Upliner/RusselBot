@@ -3,8 +3,8 @@
 //! how far it has got; the bot carries the commands out, the rest of the
 //! script as a task of its own.
 
-use crate::body;
-use crate::control::{request_line, split, Request, RlvRequest, MAX_COMMAND};
+use crate::body::{self, Read, Reader};
+use crate::control::{request_line, scan_line, split, Request, RlvRequest, MAX_COMMAND};
 use std::collections::VecDeque;
 
 /// One command of the script.
@@ -25,20 +25,12 @@ pub struct ScriptError {
     pub reason: String,
 }
 
-/// Whether `text` ends inside double quotes, when it started inside them
-/// or not as `quoted` says. Quotes are read as `control::split` reads them.
-fn ends_quoted(text: &str, mut quoted: bool) -> bool {
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => quoted = !quoted,
-            '\\' if quoted && matches!(chars.peek(), Some('"' | '\\')) => {
-                chars.next();
-            }
-            _ => {}
-        }
-    }
-    quoted
+/// A line without its comment, and whether it ends inside double quotes,
+/// when it started inside them or not as `quoted` says. Quotes and
+/// comments are read as `control::split` reads them.
+fn code_of(line: &str, quoted: bool) -> (&str, bool) {
+    let (comment, quoted) = scan_line(line, quoted);
+    (&line[..comment.unwrap_or(line.len())], quoted)
 }
 
 /// One command of a script as it is written: the line it starts on,
@@ -47,122 +39,163 @@ pub type Written = (usize, String, Vec<String>);
 
 /// The commands of a text as they are written, one per line, each with
 /// the line it starts on. A line end inside double quotes belongs to the
-/// argument, and the command goes on in the next line. Blank lines and
-/// lines that start with `#` are skipped, unless they are inside double
-/// quotes.
+/// argument, and the command goes on in the next line. A comment ends
+/// the command of its line, and is left out of it. Lines that are blank
+/// once their comment is left out are skipped, unless they are inside
+/// double quotes.
 fn commands_of(text: &str) -> Result<Vec<(usize, String)>, ScriptError> {
-    let mut commands = Vec::new();
-    let mut lines = text.split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line)).enumerate();
-    while let Some((index, line)) = lines.next() {
-        let start = line.trim_start_matches([' ', '\t']);
-        if start.is_empty() || start.starts_with('#') {
-            continue;
-        }
-        let number = index + 1;
-        let mut command = line.to_string();
-        let mut quoted = ends_quoted(line, false);
-        while quoted {
-            let Some((_, more)) = lines.next() else {
-                return Err(ScriptError {
-                    line: number,
-                    reason: "the command ends inside double quotes; close the quote with \"".to_string(),
-                });
-            };
-            command.push('\n');
-            command.push_str(more);
-            quoted = ends_quoted(more, true);
-        }
-        commands.push((number, command.trim_matches([' ', '\t']).to_string()));
-    }
-    Ok(commands)
+    Commands::new(text.split('\n').map(|line| Ok(line.to_string()))).collect()
 }
 
-/// A block being read: the line it opens on, its first words up to
-/// `action`, the lines of its body and the blocks open in it.
+/// The commands of lines that come one at a time, as from a pipe, read
+/// as `commands_of` reads a text: each with the line it starts on, as
+/// soon as it is complete. A line that cannot be read is an error of its
+/// own, and so is an end of the lines inside double quotes; nothing comes
+/// after an error.
+pub struct Commands<I> {
+    lines: I,
+    /// The number of the last line read.
+    index: usize,
+    failed: bool,
+}
+
+impl<I: Iterator<Item = Result<String, String>>> Commands<I> {
+    pub fn new(lines: I) -> Commands<I> {
+        Commands {
+            lines,
+            index: 0,
+            failed: false,
+        }
+    }
+
+    /// The next line, without its line end.
+    fn line(&mut self) -> Option<Result<String, ScriptError>> {
+        let line = self.lines.next()?;
+        self.index += 1;
+        let line = line.map_err(|reason| ScriptError {
+            line: self.index,
+            reason,
+        });
+        Some(line.map(|line| line.strip_suffix('\r').map(str::to_string).unwrap_or(line)))
+    }
+
+    fn command(&mut self) -> Option<Result<(usize, String), ScriptError>> {
+        loop {
+            let line = match self.line()? {
+                Ok(line) => line,
+                Err(error) => return Some(Err(error)),
+            };
+            let (code, mut quoted) = code_of(&line, false);
+            if code.trim_matches([' ', '\t']).is_empty() {
+                continue;
+            }
+            let number = self.index;
+            let mut command = code.to_string();
+            while quoted {
+                let more = match self.line() {
+                    None => {
+                        return Some(Err(ScriptError {
+                            line: number,
+                            reason: "the command ends inside double quotes; close the quote with \"".to_string(),
+                        }))
+                    }
+                    Some(Err(error)) => return Some(Err(error)),
+                    Some(Ok(more)) => more,
+                };
+                let (more, still) = code_of(&more, true);
+                command.push('\n');
+                command.push_str(more);
+                quoted = still;
+            }
+            return Some(Ok((number, command.trim_matches([' ', '\t']).to_string())));
+        }
+    }
+}
+
+impl<I: Iterator<Item = Result<String, String>>> Iterator for Commands<I> {
+    type Item = Result<(usize, String), ScriptError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        let command = self.command();
+        self.failed = matches!(command, Some(Err(_)));
+        command
+    }
+}
+
+/// The body being read: the line it opens on, and the text of its lines.
 struct Open {
     number: usize,
-    head: Vec<String>,
     text: Vec<String>,
-    lines: Vec<String>,
-    blocks: body::Blocks,
 }
 
 /// Splits a script into its commands: one per line, as `commands_of`
-/// reads them. A block (see `body`) is one command, `handler NAME action
-/// BODY`, with the lines of its body as BODY, and counts for the line it
-/// opens on.
+/// reads them. A body block (see `body`) is one command, `handler NAME
+/// action BODY`, with the lines of its body as BODY, and counts for the
+/// line it opens on. A line in a `with` block that starts with dots is
+/// the command the dots stand for, written out in full. Blocks still
+/// open at the end of the text close there.
 pub fn read(text: &str) -> Result<Vec<Written>, ScriptError> {
-    read_as(text, false)
+    read_as(text, Reader::new())
 }
 
 /// Splits the body of an action into its commands as `read` splits a
 /// script; in a body, `try` may stand in front of a line that opens a
 /// block, and is kept in front of the command the block is.
 pub fn read_body(text: &str) -> Result<Vec<Written>, ScriptError> {
-    read_as(text, true)
+    read_as(text, Reader::in_body())
 }
 
-fn read_as(text: &str, in_body: bool) -> Result<Vec<Written>, ScriptError> {
+/// The text of a command: as it is written, or written out in full when
+/// it had dots in it.
+fn text_of(command: &str, words: &[String]) -> String {
+    match split(command) {
+        Ok(written) if written == words => command.to_string(),
+        _ => body::written(words),
+    }
+}
+
+fn read_as(text: &str, mut reader: Reader) -> Result<Vec<Written>, ScriptError> {
     let mut script = Vec::new();
     let mut open: Option<Open> = None;
+    let close = |open: Open, words: Vec<String>, script: &mut Vec<Written>| {
+        let text = open.text.join("\n");
+        if text.len() > MAX_COMMAND {
+            return Err(ScriptError {
+                line: open.number,
+                reason: format!("the block is {} bytes long; the limit of a command is {MAX_COMMAND}", text.len()),
+            });
+        }
+        script.push((open.number, text, words));
+        Ok(())
+    };
     for (number, command) in commands_of(text)? {
         let fail = |reason: String| ScriptError { line: number, reason };
-        let args = split(&command).map_err(fail)?;
-        match open.as_mut() {
-            None => match body::kind(&args, in_body).map_err(fail)? {
-                body::Kind::Command => script.push((number, command, args)),
-                body::Kind::Opens(name) => {
-                    let head = args[..args.len() - 1].to_vec();
-                    open = Some(Open {
-                        number,
-                        head,
-                        text: vec![command],
-                        lines: Vec::new(),
-                        blocks: body::Blocks::new(&name),
-                    })
-                }
-                body::Kind::Closes => {
-                    return Err(fail(
-                        "`end` closes a block, and no block is open: a block opens with `handler NAME action`".to_string(),
-                    ))
-                }
-            },
-            Some(block) => {
-                let fed = block.blocks.feed(&args).map_err(fail)?;
-                block.text.push(command.clone());
-                match fed {
-                    body::Fed::Done => {
-                        let Open {
-                            number,
-                            mut head,
-                            text,
-                            lines,
-                            ..
-                        } = open.take().expect("a block is open");
-                        let body = lines.join("\n");
-                        let text = text.join("\n");
-                        if text.len() > MAX_COMMAND {
-                            return Err(ScriptError {
-                                line: number,
-                                reason: format!("the block is {} bytes long; the limit of a command is {MAX_COMMAND}", text.len()),
-                            });
-                        }
-                        head.extend(["action".to_string(), body]);
-                        script.push((number, text, head));
-                    }
-                    _ => block.lines.push(command),
+        match reader.feed(&command).map_err(fail)? {
+            Read::Nothing => {}
+            Read::Command(words) => script.push((number, text_of(&command, &words), words)),
+            Read::Opened { words, around: None } => {
+                open = Some(Open {
+                    number,
+                    text: vec![text_of(&command, &words)],
+                })
+            }
+            Read::Closed(Some(words)) => {
+                let mut block = open.take().expect("a body is open");
+                block.text.push(command);
+                close(block, words, &mut script)?;
+            }
+            Read::Line { .. } | Read::With | Read::Opened { .. } | Read::Closed(None) => {
+                if let Some(block) = open.as_mut() {
+                    block.text.push(command);
                 }
             }
         }
     }
-    if let Some(block) = open {
-        return Err(ScriptError {
-            line: block.number,
-            reason: format!(
-                "the block that opens with `{}` has no `end`",
-                block.text.first().map(String::as_str).unwrap_or_default()
-            ),
-        });
+    if let Some(words) = reader.finish() {
+        close(open.take().expect("a body is open"), words, &mut script)?;
     }
     Ok(script)
 }
@@ -332,9 +365,47 @@ mod tests {
     }
 
     #[test]
-    fn a_number_sign_inside_a_command_is_text() {
+    fn a_comment_after_a_command_is_left_out() {
+        // Scenario "A comment after a command".
+        let script = parse("  say hello # to everyone\n").unwrap();
+        assert_eq!(script[0].request, Request::Say("hello".into()));
+        assert_eq!(script[0].text, "say hello");
+        // Scenarios "Number sign inside a word" and "Number sign in quotes".
+        assert_eq!(requests("say issue#1 is here"), [Request::Say("issue#1 is here".into())]);
+        assert_eq!(requests("say \"#1 is here\""), [Request::Say("#1 is here".into())]);
+        assert_eq!(requests("say ${a # b} c # d"), [Request::Say("${a # b} c".into())]);
+    }
+
+    #[test]
+    fn a_number_sign_that_touches_a_word_is_text() {
+        // Scenario "Number sign inside a command".
         assert_eq!(requests("say #1 is here"), [Request::Say("#1 is here".into())]);
-        assert_eq!(requests("  say hi # there"), [Request::Say("hi # there".into())]);
+        assert_eq!(requests("say #note: not a comment"), [Request::Say("#note: not a comment".into())]);
+    }
+
+    #[test]
+    fn a_request_by_its_number_is_no_comment() {
+        // Scenario "A request by its number".
+        let script = parse("accept tp #7 # the second offer").unwrap();
+        assert_eq!(
+            script[0].request,
+            Request::Accept {
+                kind: "tp".into(),
+                who: Some("#7".into()),
+                pay: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_comment_after_a_quote_of_two_lines_ends_the_command() {
+        // Scenario "A comment after a quoted part of two lines".
+        let script = parse("say \"one\ntwo\" # three \"\nsay four").unwrap();
+        assert_eq!(script.len(), 2);
+        assert_eq!(script[0].request, Request::Say("one\ntwo".into()));
+        assert_eq!(script[1].number, 3);
+        // A quote in a comment opens nothing.
+        assert_eq!(requests("say hi # it's \"odd\nsay there").len(), 2);
     }
 
     #[test]
@@ -383,7 +454,7 @@ mod tests {
         // Scenarios "A block in the script" and "A comment inside a block"
         // of `startup-script`, and "A block in the startup script" of
         // `handler-bodies`.
-        let script = parse("handler test event im\nhandler test action\n  # tell them\n  say hi\nend\nhandler test enable\n").unwrap();
+        let script = parse("handler test event im\nhandler test action\n  # tell them\n  say hi # now\nend\nhandler test enable\n").unwrap();
         assert_eq!(script.len(), 3);
         assert_eq!((script[1].number, &script[1].request), (2, &action("test", "say hi")));
         assert_eq!(script[1].text, "handler test action\nsay hi\nend");
@@ -422,12 +493,109 @@ mod tests {
     }
 
     #[test]
-    fn a_block_that_does_not_close_is_refused_with_its_line() {
-        let refused = refused("say hi\n\n\nhandler test action\nsay hi\n");
-        assert_eq!(refused.line, 4);
-        assert!(refused.reason.contains("has no `end`"), "{}", refused.reason);
-        let nested = self::refused("handler test action\nhandler t1 action\nsay hi\nend\n");
-        assert_eq!(nested.line, 1);
+    fn a_block_that_does_not_close_closes_at_the_end() {
+        // Scenarios "A block that does not close" of `handler-bodies` and
+        // "A block left open" of `startup-script`.
+        let script = parse("say hi\n\n\nhandler test action\nsay hi\n").unwrap();
+        assert_eq!((script[1].number, &script[1].request), (4, &action("test", "say hi")));
+        let nested = parse("handler test action\nhandler t1 action\nsay hi\nend\n").unwrap();
+        assert_eq!(nested[0].request, action("test", "handler t1 action\nsay hi\nend"));
+    }
+
+    #[test]
+    fn a_with_block_gives_the_commands_its_dots_stand_for() {
+        // Scenario "A with block in the script".
+        let script = parse("with handler test\n. event im\n. action say hi # greet\n. enable\n").unwrap();
+        let numbered: Vec<(usize, &str)> = script.iter().map(|line| (line.number, line.text.as_str())).collect();
+        assert_eq!(
+            numbered,
+            [
+                (2, "handler test event im"),
+                (3, "handler test action say hi"),
+                (4, "handler test enable")
+            ]
+        );
+        assert!(script.iter().all(|line| is_setting(&line.request)));
+        // Scenarios "A wrong command" and "Too many dots" of `with-blocks`.
+        let wrong = refused("with sya\n. hello");
+        assert_eq!(wrong.line, 2);
+        assert!(wrong.reason.contains("`sya`"), "{}", wrong.reason);
+        let dots = refused("with handler\n\n.. enable");
+        assert_eq!(dots.line, 3);
+        assert!(dots.reason.contains("1 `with` block is open"), "{}", dots.reason);
+        // Scenario "Left open at the end".
+        assert_eq!(parse("with handler greet\n. event im").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_example_of_the_proposal_reads() {
+        let script = parse(
+            "with handler
+    with imding
+    .. event im
+    .. action ding bell.ogg local web
+    .. enable
+    end with
+    with sttc
+    .. event attachments_restored
+    .. action
+        sleep 3s
+        with touch 1b85a31d-7074-3b45-93c4-791145313286 --prim
+        with \"Eyes buttons\" --face
+        .. 7          # touch 1b85... --prim \"Eyes buttons\" --face 7
+        sleep 1s
+        . staticposeF --face 4
+        sleep 1s
+        . BTN_Free
+      end action      # closes the two `with` blocks of the body too
+    .. enable
+    end with
+end with
+",
+        )
+        .unwrap();
+        let texts: Vec<&str> = script.iter().map(|line| line.text.lines().next().unwrap()).collect();
+        assert_eq!(
+            texts,
+            [
+                "handler imding event im",
+                "handler imding action ding bell.ogg local web",
+                "handler imding enable",
+                "handler sttc event attachments_restored",
+                "handler sttc action",
+                "handler sttc enable"
+            ]
+        );
+        assert_eq!(script[4].number, 9);
+        let Request::Handler(HandlerRequest::On {
+            form: HandlerForm::Action(body),
+            ..
+        }) = &script[4].request
+        else {
+            panic!("{:?}", script[4].request);
+        };
+        assert_eq!(body.len(), 1);
+        let steps: Vec<String> = read_body(&body[0]).unwrap().into_iter().map(|(_, text, _)| text).collect();
+        assert_eq!(
+            steps,
+            [
+                "sleep 3s",
+                "touch 1b85a31d-7074-3b45-93c4-791145313286 --prim \"Eyes buttons\" --face 7",
+                "sleep 1s",
+                "touch 1b85a31d-7074-3b45-93c4-791145313286 --prim staticposeF --face 4",
+                "sleep 1s",
+                "touch 1b85a31d-7074-3b45-93c4-791145313286 --prim BTN_Free"
+            ]
+        );
+    }
+
+    #[test]
+    fn quit_is_refused_in_a_script_naming_shutdown() {
+        for text in ["quit", "say done\nquit"] {
+            let refused = parse(text).unwrap_err();
+            assert_eq!(refused.line, text.lines().count());
+            assert!(refused.reason.contains("`shutdown`"), "{}", refused.reason);
+        }
     }
 
     #[test]
@@ -498,13 +666,13 @@ mod tests {
 
     #[test]
     fn a_line_that_ends_inside_braces_is_one_command() {
-        // `ends_quoted` and `split` agree: the braces are not closed, so
+        // `code_of` and `split` agree: the braces are not closed, so
         // `${` is text and the line is a command of its own.
         let script = read("say ${a b\nsay c}\n").unwrap();
         assert_eq!(script.len(), 2);
         assert_eq!(script[0].2[..], ["say", "${a", "b"]);
         assert_eq!(script[1].2[..], ["say", "c}"]);
-        assert!(!ends_quoted("say ${a b", false));
+        assert_eq!(code_of("say ${a b", false), ("say ${a b", false));
     }
 
     #[test]
@@ -545,14 +713,14 @@ mod tests {
     #[test]
     fn every_command_of_the_control_socket_is_taken() {
         assert_eq!(
-            requests("anim play \"Animations/Wave\"\nscan 20 -s\nquit"),
+            requests("anim play \"Animations/Wave\"\nscan 20 -s\nshutdown"),
             [
                 Request::Anim {
                     stop: false,
                     item: "Animations/Wave".into(),
                 },
                 Request::Scan(vec!["20".into(), "-s".into()]),
-                Request::Quit,
+                Request::Shutdown,
             ]
         );
     }
@@ -637,7 +805,7 @@ mod tests {
         ] {
             assert!(is_setting(&requests(line)[0]), "{line}");
         }
-        for line in ["rlv cmd @versionnum=5", "persist cfg cfg", "home", "say hi", "status", "quit"] {
+        for line in ["rlv cmd @versionnum=5", "persist cfg cfg", "home", "say hi", "status", "shutdown"] {
             assert!(!is_setting(&requests(line)[0]), "{line}");
         }
     }

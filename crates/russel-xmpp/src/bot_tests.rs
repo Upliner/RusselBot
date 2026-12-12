@@ -241,7 +241,7 @@ fn strangers_are_refused_and_discovery_and_ping_answer_anyone() {
         error.contains("type='error'") && error.contains("<forbidden ") && error.contains(&format!("to='{stranger}'")),
         "{error}"
     );
-    assert!(matches!(rig.from(stranger, CONTROL, "quit"), Flow::Continue));
+    assert!(matches!(rig.from(stranger, CONTROL, "shutdown"), Flow::Continue));
     assert!(rig.fake.expect("</message>").contains("<forbidden "));
     assert!(!rig.bot.is_stopping());
     // Stranger answers a dialog.
@@ -997,9 +997,17 @@ fn bot_stopped() {
 }
 
 #[test]
-fn quit_is_answered_before_the_addresses_go_offline() {
+fn quit_is_refused_naming_shutdown() {
     let mut rig = Rig::connected(false);
-    assert!(matches!(rig.owner_sends(CONTROL, "quit"), Flow::Exit(EXIT_OK)));
+    assert!(matches!(rig.owner_sends(CONTROL, "quit"), Flow::Continue));
+    let answer = answer(&mut rig);
+    assert!(answer.starts_with("error: ") && answer.contains("`shutdown`"), "{answer}");
+}
+
+#[test]
+fn shutdown_is_answered_before_the_addresses_go_offline() {
+    let mut rig = Rig::connected(false);
+    assert!(matches!(rig.owner_sends(CONTROL, "shutdown"), Flow::Exit(EXIT_OK)));
     // As the main loop would before it ends.
     rig.bot.turn_modules();
     rig.bot.flush_messages();
@@ -1511,9 +1519,9 @@ fn a_pasted_body_is_read_line_by_line() {
     assert_eq!(told(&mut rig, "say one\nsay two\nend"), "handler test: action: say one; say two");
     // The first wrong line is answered, and the lines after it dropped.
     told(&mut rig, "handler test action");
-    let wrong = told(&mut rig, "say three\nquit\nsay four");
+    let wrong = told(&mut rig, "say three\nshutdown\nsay four");
     assert!(
-        wrong.starts_with("error: `quit` is no command for an action") && wrong.ends_with("\n>"),
+        wrong.starts_with("error: `shutdown` is no command for an action") && wrong.ends_with("\n>"),
         "{wrong}"
     );
     assert_eq!(told(&mut rig, "end"), "handler test: action: say three");
@@ -1529,8 +1537,8 @@ fn a_whole_body_is_the_next_message() {
     assert_eq!(told(&mut rig, "status"), rig.bot.status(Interface::Xmpp));
     // The bot's error, and the next message is a command again.
     told(&mut rig, "handler test action -");
-    let refused = told(&mut rig, "say hi\nquit");
-    assert!(refused.starts_with("error: line 2 of the action: `quit`"), "{refused}");
+    let refused = told(&mut rig, "say hi\nshutdown");
+    assert!(refused.starts_with("error: line 2 of the action: `shutdown`"), "{refused}");
     assert_eq!(told(&mut rig, "status"), rig.bot.status(Interface::Xmpp));
 }
 
@@ -1579,4 +1587,71 @@ fn a_forgotten_body_is_given_up() {
     assert!(given_up.ends_with("nothing was set"), "{given_up}");
     // The next message is a command.
     assert_eq!(told(&mut rig, "status"), rig.bot.status(Interface::Xmpp));
+}
+
+// -------------------------------------------------------- with blocks
+
+#[test]
+fn a_with_block_over_xmpp() {
+    // Scenarios "Over XMPP" and "Closed over XMPP" of `with-blocks`.
+    let mut rig = with_test();
+    told(&mut rig, "handler test action say hi");
+    assert_eq!(told(&mut rig, "with handler test"), ">");
+    assert_eq!(told(&mut rig, ". enable"), "handler test: enabled\n>");
+    assert_eq!(told(&mut rig, ". disable # for a while"), "handler test: disabled\n>");
+    let refused = told(&mut rig, ".. enable");
+    assert!(refused.starts_with("error: ") && refused.ends_with("1 `with` block is open\n>"), "{refused}");
+    assert_eq!(told(&mut rig, "end with"), "ok");
+    assert_eq!(told(&mut rig, "status"), rig.bot.status(Interface::Xmpp));
+}
+
+#[test]
+fn a_body_opened_under_a_with_block_over_xmpp() {
+    let mut rig = with_test();
+    assert_eq!(told(&mut rig, "with handler test"), ">");
+    assert_eq!(told(&mut rig, ". action"), "write the handler body\n>>");
+    assert_eq!(told(&mut rig, "with say\n. hi"), ">>>");
+    assert_eq!(told(&mut rig, "end action"), "handler test: action: say hi\n>");
+    // A line that carries out a command ends its message.
+    let refused = told(&mut rig, ". enable\n. show");
+    assert!(refused.contains("is the last line of its message") && refused.ends_with("\n>"), "{refused}");
+    // A body for no handler: the bot's error, and the with block stays.
+    let missing = told(&mut rig, "with other\n");
+    assert_eq!(missing, ">>");
+    assert_eq!(told(&mut rig, "end"), ">");
+    assert_eq!(told(&mut rig, "cancel"), "the with blocks were closed");
+    assert_eq!(told(&mut rig, "status"), rig.bot.status(Interface::Xmpp));
+}
+
+#[test]
+fn with_blocks_are_each_owners_own() {
+    // Scenario "Another owner" of `with-blocks`.
+    const OTHER: &str = "other@rig.test";
+    let mut rig = Rig::owned_by(full(), false, &[OWNER, OTHER]);
+    rig.connect();
+    rig.fake.expect(&format!("from='$objects@{DOMAIN}' to='{OTHER}'/>"));
+    assert_eq!(told(&mut rig, "with handler greet"), ">");
+    rig.from(&format!("{OTHER}/laptop"), CONTROL, ". enable");
+    let refused = rig.body(CONTROL, &format!("{OTHER}/laptop"));
+    assert!(refused.starts_with("error: ") && refused.contains("no `with` block is open"), "{refused}");
+}
+
+#[test]
+fn a_comment_over_xmpp() {
+    // Scenario "A comment" of `xmpp-gateway`, and a message that is only
+    // a comment.
+    let mut rig = with_test();
+    assert_eq!(told(&mut rig, "# a note to self"), "ok");
+    assert_eq!(told(&mut rig, "handler test filter add $ev.text == hi # greetings"), "handler test: test 1: $ev.text == hi");
+}
+
+#[test]
+fn forgotten_with_blocks_close_with_no_word() {
+    let mut rig = with_test();
+    rig.bot.module::<Gateway>().set_idle_limit(Duration::from_millis(200));
+    told(&mut rig, "with handler test");
+    rig.next();
+    assert_eq!(rig.quiet(), "");
+    let refused = told(&mut rig, ". show");
+    assert!(refused.contains("no `with` block is open"), "{refused}");
 }

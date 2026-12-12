@@ -1329,11 +1329,11 @@ fn an_action_uses_im_and_two_forms_of_handler() {
     let mut rig = Rig::new();
     rig.set(&["greet event im:avatar", "greet:seen event sent:im", "other event im"]);
     // Scenario "Not for an action" of "Commands an action may use".
-    let reason = rig.err("greet action quit");
-    assert!(reason.contains("`quit`") && reason.contains("`im`"), "{reason}");
+    let reason = rig.err("greet action shutdown");
+    assert!(reason.contains("`shutdown`") && reason.contains("`im`"), "{reason}");
     assert!(reason.contains("`say`, `shout` and `whisper`"), "{reason}");
     assert!(reason.contains("every form of `handler NAME` that changes a handler"), "{reason}");
-    for command in ["quit", "rlv cmd @clear", "autoreply off", "dance"] {
+    for command in ["shutdown", "rlv cmd @clear", "autoreply off", "dance"] {
         assert!(rig.err(&format!("greet action {command}")).contains("is no command for an action"));
     }
     // Scenario "Another family": any handler, as its own family is.

@@ -243,10 +243,10 @@ fn a_teleport_does_not_hold_back_other_commands_or_pages() {
 }
 
 #[test]
-fn quit_is_answered_and_stops_the_bot() {
+fn shutdown_is_answered_and_stops_the_bot() {
     let mut rig = Rig::new(false);
     let (mut page, _) = rig.open("/api/events");
-    assert_eq!(rig.page("quit"), "ok\n");
+    assert_eq!(rig.page("shutdown"), "ok\n");
     assert!(rig.exited && rig.bot.is_stopping());
     // As the main loop does on its way out: the page's stream ends,
     // and nothing is left for the server to wait for.
@@ -1051,8 +1051,8 @@ fn a_handlers_ding_reaches_the_open_pages() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// The fields of a line of a body, as the page sends them: the handler,
-/// the lines taken and the new line.
+/// The fields of a console line with blocks open, as the page sends
+/// them: the open lines and the new line.
 fn body_fields(fields: &[&str]) -> String {
     control::line_of(fields).trim_end_matches('\n').to_string()
 }
@@ -1062,9 +1062,10 @@ fn a_body_is_written_on_the_console_one_line_at_a_time() {
     let mut rig = Rig::new(true);
     rig.console("handler test event im");
     logged(&mut rig.bot);
-    // Scenario "The strip": the page is told to ask for the body, and
-    // the bot's `show` that found the handler is not logged.
-    assert_eq!(rig.console("handler test action"), "body\ttest\tlines\n");
+    // Scenario "The strip": the page is told that a block is open, with
+    // the line that opened it, and the bot's `show` that found the
+    // handler is not logged.
+    assert_eq!(rig.console("handler test action"), "more\t1\t1\tbody\thandler test action\n");
     assert_eq!(rig.console("handler test action -"), "body\ttest\twhole\n");
     assert_eq!(logged(&mut rig.bot), [] as [&str; 0]);
     // A NAME that is no handler: the error of `show`, and no strip.
@@ -1073,26 +1074,31 @@ fn a_body_is_written_on_the_console_one_line_at_a_time() {
     // Each line is checked by the web interface itself: nothing reaches
     // the bot. Scenario "A nested block on the page".
     let line = |rig: &Rig, fields: &[&str]| rig.unread("/api/console/body", &body_fields(fields));
-    assert_eq!(line(&rig, &["test", "say hello"]), "more\t1\n");
-    assert_eq!(line(&rig, &["test", "say hello", "handler timer1 action"]), "more\t2\n");
-    assert_eq!(line(&rig, &["test", "say hello", "handler timer1 action", "say tick"]), "more\t2\n");
-    let taken = ["test", "say hello", "handler timer1 action", "say tick", "end"];
-    assert_eq!(line(&rig, &taken), "more\t1\n");
+    let opened = "handler test action";
+    assert_eq!(line(&rig, &[opened, "say hello"]), "more\t1\t1\tbody\thandler test action\tsay hello\n");
+    assert_eq!(
+        line(&rig, &[opened, "say hello", "handler timer1 action"]),
+        "more\t2\t1\tbody\thandler test action\tsay hello\thandler timer1 action\n"
+    );
+    let taken = [opened, "say hello", "handler timer1 action", "say tick", "end"];
+    assert!(line(&rig, &taken).starts_with("more\t1\t1\tbody\t"));
+    // A comment is taken, and kept out of the body.
+    assert!(line(&rig, &[opened, "# a comment"]).starts_with("more\t1\t1\tbody\t"));
     // Scenario "A wrong line".
-    let wrong = line(&rig, &["test", "say hello", "sya hello"]);
+    let wrong = line(&rig, &[opened, "say hello", "sya hello"]);
     assert!(wrong.starts_with("refused\t") && wrong.contains("`sya`"), "{wrong}");
-    let quote = line(&rig, &["test", "say \"hello"]);
+    let quote = line(&rig, &[opened, "say \"hello"]);
     assert!(quote.starts_with("refused\t") && quote.contains("double quotes"), "{quote}");
-    let dash = line(&rig, &["test", "handler t2 action -"]);
+    let dash = line(&rig, &[opened, "handler t2 action -"]);
     assert!(dash.starts_with("refused\t") && dash.contains("whole body at once"), "{dash}");
     // Scenario "Set from the page": the closing line sets the action, and
-    // the answer is the bot's.
+    // the answer is the bot's, with no block left open.
     let mut closing: Vec<&str> = taken.to_vec();
     closing.push("end");
     let set = rig.send("/api/console/body", &body_fields(&closing), false);
-    assert!(
-        set.starts_with("ok\thandler test: action: say hello; handler timer1 action; say tick; end action"),
-        "{set}"
+    assert_eq!(
+        set,
+        "ran\t0\t0\twith\tok\thandler test: action: say hello; handler timer1 action; say tick; end action\n"
     );
     let shown = rig.console("handler test show");
     assert!(
@@ -1101,11 +1107,53 @@ fn a_body_is_written_on_the_console_one_line_at_a_time() {
     );
     // An enabled handler: the bot refuses the body.
     rig.console("handler test enable");
-    let refused = rig.send("/api/console/body", &body_fields(&["test", "say hi", "end"]), false);
+    let refused = rig.send("/api/console/body", &body_fields(&[opened, "say hi", "end"]), false);
     assert!(
-        refused.starts_with("error\t") && refused.contains("handler test disable"),
+        refused.starts_with("ran\t0\t0\twith\terror\t") && refused.contains("handler test disable"),
         "{refused}"
     );
+}
+
+#[test]
+fn a_with_block_on_the_console() {
+    // Scenarios "A with block on the page" and "Closing on the page" of
+    // `with-blocks`.
+    let mut rig = Rig::new(true);
+    rig.console("handler greet event im");
+    rig.console("handler greet action say hi");
+    assert_eq!(
+        rig.unread("/api/console", "with handler greet"),
+        "more\t1\t1\twith\twith handler greet\n"
+    );
+    let line = |rig: &mut Rig, fields: &[&str]| rig.send("/api/console/body", &body_fields(fields), false);
+    assert_eq!(
+        line(&mut rig, &["with handler greet", ". enable"]),
+        "ran\t1\t1\twith\tok\thandler greet: enabled\twith handler greet\n"
+    );
+    assert_eq!(rig.unread("/api/console/body", &body_fields(&["with handler greet", "end with"])), "more\t0\t0\twith\n");
+    // A dotted line that opens a body under the with block, and the
+    // line that closes it: the with block stays open.
+    rig.console("handler greet disable");
+    let opened = line(&mut rig, &["with handler greet", ". action"]);
+    assert_eq!(opened, "more\t2\t2\tbody\twith handler greet\t. action\n");
+    let set = line(&mut rig, &["with handler greet", ". action", "say hi", "end action"]);
+    assert_eq!(set, "ran\t1\t1\twith\tok\thandler greet: action: say hi\twith handler greet\n");
+    // Dots with no with block open, and a bare `with`.
+    let dots = rig.unread("/api/console", ". enable");
+    assert!(dots.starts_with("error\t") && dots.contains("no `with` block is open"), "{dots}");
+    assert!(rig.unread("/api/console", "with").starts_with("error\t"));
+}
+
+#[test]
+fn a_comment_on_the_console() {
+    // Scenario "A comment" of `web-server`, and a line that is only a
+    // comment, which is carried out as nothing.
+    let mut rig = Rig::new(true);
+    assert_eq!(rig.unread("/api/console", "# just a note"), "ok\n");
+    rig.console("handler greet event im");
+    let shown = rig.console("handler greet filter add $ev.text == hi # greetings");
+    assert!(shown.starts_with("ok\t"), "{shown}");
+    assert!(rig.console("handler greet show").contains("$ev.text == hi\\n"), "{}", rig.console("handler greet show"));
 }
 
 #[test]
@@ -1116,9 +1164,9 @@ fn a_whole_body_from_the_field_is_sent_as_a_command() {
     rig.console("handler test event im");
     let set = rig.page("handler\ttest\taction\tsay hello\\nsay again");
     assert_eq!(set, "ok\thandler test: action: say hello; say again\n");
-    let refused = rig.page("handler\ttest\taction\tquit");
+    let refused = rig.page("handler\ttest\taction\tshutdown");
     assert!(
-        refused.starts_with("error\t") && refused.contains("`quit` is no command for an action"),
+        refused.starts_with("error\t") && refused.contains("`shutdown` is no command for an action"),
         "{refused}"
     );
 }
