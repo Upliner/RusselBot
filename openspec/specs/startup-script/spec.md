@@ -201,7 +201,7 @@ The commands SHALL be carried out in the order the script has them, one at a tim
 - **THEN** no script command is carried out after that login
 
 ### Requirement: Setting commands run before the first login
-The setting commands are every `perms` command, every `autoreply` command, every `handler` command, every `global` command, every `sub` command, every `xmpp` command, and every `rlv` command other than `rlv cmd`. A call and an if block SHALL be no setting command, whatever they hold. The setting commands at the head of the script, those in front of its first command that is not a setting command, SHALL be carried out when the bot starts, before it contacts any server and so before the first login. One of them that is refused SHALL stop the bot as a config error (see `bot-config`).
+The setting commands are every `perms` command, every `autoreply` command, every `handler` command, every `global` command, every `sub` command, every `local` command, every `xmpp` command, and every `rlv` command other than `rlv cmd`. A call and an if block SHALL be no setting command, whatever they hold. The setting commands at the head of the script, those in front of its first command that is not a setting command, SHALL be carried out when the bot starts, before it contacts any server and so before the first login. One of them that is refused SHALL stop the bot as a config error (see `bot-config`).
 
 #### Scenario: RLV on from the start
 - **WHEN** the script starts with `rlv mode on`, and an attachment says `@sendim=n` to its owner in the second the avatar arrives
@@ -262,6 +262,10 @@ The setting commands are every `perms` command, every `autoreply` command, every
 #### Scenario: An if block ends the head
 - **WHEN** the script starts with `rlv mode on`, then an if block, then `perms autoaccept tp "Jane Doe"`
 - **THEN** only `rlv mode on` is carried out before the first login, and the rest waits for the config placement
+
+#### Scenario: A local of the script before the first login
+- **WHEN** the script starts with `local vips type set<Avatar>`, `local vips add "Jane Doe"` and `handler greet event im:avatar`
+- **THEN** the three lines are carried out before the first login
 
 ### Requirement: The rest waits for the config placement
 The rest of the script, from its first command that is not a setting command on, SHALL start the first time the config placement is reached (see `placement-persist`, "Config persist setting applied after startup"), right after the bot has applied the config's `persist` setting or switched to manual mode there. When the avatar has just been seated on an object for the config placement, the rest SHALL NOT start before the seated position is known or 10 seconds have passed.

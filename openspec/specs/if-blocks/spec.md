@@ -115,7 +115,7 @@ A lookup in a condition that fails SHALL be logged and read as absent, as in a f
 - **THEN** the avatar says neither, the action has failed, and the handler stays enabled
 
 ### Requirement: The commands of a branch
-A branch SHALL hold the commands an action may use (see `event-handlers`, "Commands an action may use"), calls of subs (see `subroutines`) and nested if blocks, wherever the if block stands. Each SHALL be carried out as a command at the place of the block: `try` and `spawn` count as they do there, and a refusal SHALL end what the block stands in.
+A branch SHALL hold the commands an action may use (see `event-handlers`, "Commands an action may use"), calls of subs (see `subroutines`), nested if blocks, for blocks (see `for-blocks`), `local` (see `local-variables`) and `return` (see `return-command`), wherever the if block stands. Each SHALL be carried out as a command at the place of the block: `try` and `spawn` count as they do there, and a refusal SHALL end what the block stands in.
 
 #### Scenario: A refusal in a branch
 - **WHEN** a branch holds `im $ev.sender hello`, which is refused, and the action has `say done` after the block
@@ -128,6 +128,10 @@ A branch SHALL hold the commands an action may use (see `event-handlers`, "Comma
 #### Scenario: A command for no branch
 - **WHEN** a branch holds the line `shutdown`
 - **THEN** the line is refused with a text naming `shutdown` and the commands an action may use
+
+#### Scenario: A loop in a branch
+- **WHEN** a branch holds the block `for av in $friends`, `im $locals.av hi` and `end for`
+- **THEN** the friends receive `hi` when the branch is carried out
 
 ### Requirement: An if block in a handler body
 An if block in the action of a handler SHALL be one command of the action. `enable` SHALL check each of its conditions as it checks the tests of the filter, against the handler's event, and the commands of every branch as the other commands of the action. A firing SHALL read the conditions with the values of its event.
@@ -159,7 +163,7 @@ An if block outside every body, in the startup script, at the prompt or in a scr
 - **THEN** that line is refused as it is entered, and nothing is sent
 
 ### Requirement: What a top-level condition reads
-A condition of an if block at top level SHALL read only values that need no event and no handler: `$globals`, `$me`, the lists the bot keeps, and the avatars, groups and objects the bot looks up (see `event-handlers`, "Values in a command"). `$ev`, `$params` and `$parent.params` SHALL be refused when the block is sent, with a text saying that an if block outside a body has no event and no parameters.
+A condition of an if block at top level SHALL read only values that need no event and no handler: `$globals`, `$me`, the lists the bot keeps, the avatars, groups and objects the bot looks up (see `event-handlers`, "Values in a command"), and the locals in scope at the condition (see `local-variables`). `$ev`, `$params` and `$parent.params` SHALL be refused when the block is sent, with a text saying that an if block outside a body has no event and no parameters.
 
 #### Scenario: The bot's own avatar
 - **WHEN** the operator sends the block `if $me.state.sitting != none`, `stand` and `end if`
@@ -168,6 +172,10 @@ A condition of an if block at top level SHALL read only values that need no even
 #### Scenario: An event at top level
 - **WHEN** the operator sends the block `if $ev.text == hello`, `say hi` and `end if`
 - **THEN** the command is refused with a text naming `$ev` and saying that an if block outside a body has no event
+
+#### Scenario: A local of the block around it
+- **WHEN** the operator sends `for av in $friends`, `if $locals.av in $nearby.avatars`, `im $locals.av hi`, `end if` and `end for`
+- **THEN** each friend in the region receives `hi`
 
 ### Requirement: The answer of a top-level if block
 A top-level if block SHALL be answered when its branch has ended: with success and the texts of the answers of the branch's commands, one per line, or, where none was carried out, with a text saying that no branch was taken. A refused command SHALL make the block's answer its error, naming the line of the block it stands on.

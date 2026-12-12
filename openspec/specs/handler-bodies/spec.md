@@ -18,7 +18,7 @@ A line whose words are exactly `handler NAME action` SHALL open a block for the 
 - **THEN** the action has the two commands as written, and no quote had to be put around the body
 
 ### Requirement: Closing a block
-A line whose words are `end` SHALL close the innermost open block, a body block, a with block (see `with-blocks`), an if block (see `if-blocks`) or a sub block (see `subroutines`). A line whose words are `end action` SHALL close the innermost open body block, `end with` the innermost open with block, `end if` the innermost open if block and `end sub` the innermost open sub block, each together with every block opened inside it. A line that starts with `end` followed by other words SHALL be refused, with a text naming `end`, `end action`, `end with`, `end if` and `end sub`. A line that closes a kind of block none of which is open SHALL be refused, with a text saying so, but at the prompt of `rslbot ctl`, where `end` with no block open leaves the prompt (see `ctl-shell`, "Leaving the prompt"). Blocks still open at the end of a script, of a body, or of standard input that is no terminal SHALL close there.
+A line whose words are `end` SHALL close the innermost open block, a body block, a with block (see `with-blocks`), an if block (see `if-blocks`), a for block (see `for-blocks`) or a sub block (see `subroutines`). A line whose words are `end action` SHALL close the innermost open body block, `end with` the innermost open with block, `end if` the innermost open if block, `end for` the innermost open for block and `end sub` the innermost open sub block, each together with every block opened inside it. A line that starts with `end` followed by other words SHALL be refused, with a text naming `end`, `end action`, `end with`, `end if`, `end for` and `end sub`. A line that closes a kind of block none of which is open SHALL be refused, with a text saying so, but at the prompt of `rslbot ctl`, where `end` with no block open leaves the prompt (see `ctl-shell`, "Leaving the prompt"). Blocks still open at the end of a script, of a body, or of standard input that is no terminal SHALL close there.
 
 #### Scenario: Both ways of closing
 - **WHEN** one block closes with `end` and another with `end action`
@@ -26,15 +26,23 @@ A line whose words are `end` SHALL close the innermost open block, a body block,
 
 #### Scenario: Something else after end
 - **WHEN** a block has the line `end handler`
-- **THEN** the line is refused with a text naming `end`, `end action`, `end with`, `end if` and `end sub`
+- **THEN** the line is refused with a text naming `end`, `end action`, `end with`, `end if`, `end for` and `end sub`
 
 #### Scenario: End action closes an if block inside it
 - **WHEN** a body block holds `if $ev.text == one` and `say 1`, and the next line is `end action`
 - **THEN** the if block and the body block close
 
+#### Scenario: End action closes a for block inside it
+- **WHEN** a body block holds `for av in $friends` and `im $locals.av hi`, and the next line is `end action`
+- **THEN** the for block and the body block close
+
 #### Scenario: End if with no if block open
 - **WHEN** only a body block is open and the line `end if` follows
 - **THEN** the line is refused with a text saying that no if block is open
+
+#### Scenario: End for with no for block open
+- **WHEN** only a body block is open and the line `end for` follows
+- **THEN** the line is refused with a text saying that no for block is open
 
 #### Scenario: A comment after end
 - **WHEN** a block closes with the line `end action # done`
@@ -128,7 +136,7 @@ A control socket line of `handler NAME action` with no further argument, or with
 - **THEN** it prints the error `handler test show` would give and exits with status 1 without asking for a body
 
 ### Requirement: Each line is checked as it is entered
-`rslbot ctl` SHALL check each line of the body when it is entered: its quotes and braces, its dots (see `with-blocks`), its command and the form of its arguments, whether an action may use it (see "The lines of a body"), and where `elif` and `else` stand (see `if-blocks`). For a line whose first word is no command, `rslbot ctl` SHALL ask the bot whether it has a sub of that name, and take the line as a call when it has (see `subroutines`, "Calling a sub"). A wrong line SHALL print an error and offer the same line again for editing, with the cursor where it was. A line that was taken SHALL NOT be offered again.
+`rslbot ctl` SHALL check each line of the body when it is entered: its quotes and braces, its dots (see `with-blocks`), its command and the form of its arguments, whether an action may use it (see "The lines of a body"), where `elif` and `else` stand (see `if-blocks`), and the form of a `for` line (see `for-blocks`), a `local` line (see `local-variables`) and `return` (see `return-command`). For a line whose first word is no command, `rslbot ctl` SHALL ask the bot whether it has a sub of that name, and take the line as a call when it has (see `subroutines`, "Calling a sub"). A wrong line SHALL print an error and offer the same line again for editing, with the cursor where it was. A line that was taken SHALL NOT be offered again.
 
 #### Scenario: An unknown command
 - **WHEN** the bot has no sub `sya` and the line `sya hello` is entered
@@ -153,6 +161,10 @@ A control socket line of `handler NAME action` with no further argument, or with
 #### Scenario: A line that ends inside quotes
 - **WHEN** the line `say "hello` is entered
 - **THEN** an error about the quote is printed and the line is offered again, since a line of a body written this way is complete in itself
+
+#### Scenario: A for line without in
+- **WHEN** the line `for av $friends` is entered
+- **THEN** an error naming `for NAME in VALUE` is printed, and the line is offered again
 
 ### Requirement: The end of a body written with rslbot ctl
 The line that closes the outer block SHALL send `handler NAME action BODY` to the bot, BODY being the lines taken, as they were written. `rslbot ctl` SHALL then print the answer and exit as it does for any command (see `control-socket`, "Control client subcommand").
@@ -285,7 +297,7 @@ Each owner SHALL write a body of their own. A body that one owner writes SHALL N
 - **THEN** the owner receives a message saying that the body was given up and nothing was set, and the owner's next message is a command
 
 ### Requirement: A body with blocks shown
-`handler NAME show` SHALL give a nested block as its opening line, its lines indented two blanks further, and `end action`, and an if block as `if-blocks` says ("An if block shown"). Blocks inside blocks SHALL be indented two blanks further for each. The answer to `handler NAME action` SHALL give the same lines, unindented and joined with `; `.
+`handler NAME show` SHALL give a nested block as its opening line, its lines indented two blanks further, and `end action`, an if block as `if-blocks` says ("An if block shown"), and a for block as `for-blocks` says ("A for block shown"). Blocks inside blocks SHALL be indented two blanks further for each. The answer to `handler NAME action` SHALL give the same lines, unindented and joined with `; `.
 
 #### Scenario: Shown
 - **WHEN** `test` has the action of the example in "Nested blocks" and `handler test show` is run
@@ -298,3 +310,7 @@ Each owner SHALL write a body of their own. A body that one owner writes SHALL N
 #### Scenario: On one line
 - **WHEN** `handler greet action` is run with one argument of the lines `if $ev.text == hello`, `say hi`, `else` and `say what`
 - **THEN** the answer gives the action as `if $ev.text == hello; say hi; else; say what; end if`
+
+#### Scenario: A for block in an if block
+- **WHEN** the action of `greet` holds `if $ev.text == all`, `for av in $friends`, `im $locals.av hi`, `end for` and `end if`, and `handler greet show` is run
+- **THEN** the action is shown as `if $ev.text == all`, `  for av in $friends`, `    im $locals.av hi`, `  end for` and `end if`
