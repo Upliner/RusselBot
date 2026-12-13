@@ -13,8 +13,8 @@ Every restriction has a holder: the object that sent it, known by its UUID, or t
 
 The bot SHALL keep every restriction whose behaviour is in one of these two lists, whatever its option:
 
-- With an effect, as the requirements below say: `sendchat`, `emote`, `chatshout`, `chatnormal`, `chatwhisper`, `redirchat`, `rediremote`, `sendchannel`, `sendchannel_sec`, `sendchannel_except`, `sendim`, `sendim_sec`, `sendimto`, `startim`, `startimto`, `recvim`, `recvim_sec`, `recvimfrom`, `recvchat`, `recvchat_sec`, `recvchatfrom`, `recvemote`, `recvemote_sec`, `recvemotefrom`, `setgroup`, `unsit`, `sit`, `sittp`, `interact`, `tploc`, `tplocal`, `tplm`, `tplure`, `tplure_sec`, `tprequest`, `tprequest_sec`, `accepttp`, `accepttprequest`, `touchall`, `touchworld`, `touchthis`, `touchme`, `touchattach`, `touchattachself`, `touchattachother`, `touchhud`, `fartouch`, `touchfar`, `detach`, `addattach`, `remattach`, `addoutfit`, `remoutfit`, `acceptpermission`, `denypermission`, `showinv`, `shownames`, `shownames_sec`, `shownametags`, `shownearby`, `showminimap`, `camdrawmax`, `camdrawalphamax`, `permissive`.
-- Without an effect: `fly`, `temprun`, `alwaysrun`, `camzoommax`, `camzoommin`, `setcam_fovmin`, `setcam_fovmax`, `camdistmax`, `setcam_avdistmax`, `camdistmin`, `setcam_avdistmin`, `camdrawmin`, `camdrawalphamin`, `camdrawcolor`, `camunlock`, `setcam_unlock`, `camavdist`, `camtextures`, `setcam_textures`, `sendgesture`, `standtp`, `viewnote`, `viewscript`, `viewtexture`, `edit`, `editobj`, `editworld`, `editattach`, `rez`, `share`, `share_sec`, `defaultwear`, `unsharedwear`, `unsharedunwear`, `sharedwear`, `sharedunwear`, `detachthis`, `detachallthis`, `attachthis`, `attachallthis`, `detachthis_except`, `detachallthis_except`, `attachthis_except`, `attachallthis_except`, `showworldmap`, `showloc`, `showhovertextall`, `showhovertext`, `showhovertexthud`, `showhovertextworld`, `setdebug`, `setenv`, `allowidle`.
+- With an effect, as the requirements below say: `sendchat`, `emote`, `chatshout`, `chatnormal`, `chatwhisper`, `redirchat`, `rediremote`, `sendchannel`, `sendchannel_sec`, `sendchannel_except`, `sendim`, `sendim_sec`, `sendimto`, `startim`, `startimto`, `recvim`, `recvim_sec`, `recvimfrom`, `recvchat`, `recvchat_sec`, `recvchatfrom`, `recvemote`, `recvemote_sec`, `recvemotefrom`, `setgroup`, `unsit`, `sit`, `sittp`, `interact`, `tploc`, `tplocal`, `tplm`, `tplure`, `tplure_sec`, `tprequest`, `tprequest_sec`, `accepttp`, `accepttprequest`, `touchall`, `touchworld`, `touchthis`, `touchme`, `touchattach`, `touchattachself`, `touchattachother`, `touchhud`, `fartouch`, `touchfar`, `detach`, `addattach`, `remattach`, `addoutfit`, `remoutfit`, `acceptpermission`, `denypermission`, `showinv`, `share`, `share_sec`, `shownames`, `shownames_sec`, `shownametags`, `shownearby`, `showminimap`, `camdrawmax`, `camdrawalphamax`, `permissive`.
+- Without an effect: `fly`, `temprun`, `alwaysrun`, `camzoommax`, `camzoommin`, `setcam_fovmin`, `setcam_fovmax`, `camdistmax`, `setcam_avdistmax`, `camdistmin`, `setcam_avdistmin`, `camdrawmin`, `camdrawalphamin`, `camdrawcolor`, `camunlock`, `setcam_unlock`, `camavdist`, `camtextures`, `setcam_textures`, `sendgesture`, `standtp`, `viewnote`, `viewscript`, `viewtexture`, `edit`, `editobj`, `editworld`, `editattach`, `rez`, `defaultwear`, `unsharedwear`, `unsharedunwear`, `sharedwear`, `sharedunwear`, `detachthis`, `detachallthis`, `attachthis`, `attachallthis`, `detachthis_except`, `detachallthis_except`, `attachthis_except`, `attachallthis_except`, `showworldmap`, `showloc`, `showhovertextall`, `showhovertext`, `showhovertexthud`, `showhovertextworld`, `setdebug`, `setenv`, `allowidle`.
 
 A restriction of the second list SHALL be kept, lifted, cleared and reported like any other and SHALL change nothing else about the bot: in particular the message log and the `status` command SHALL show what they show without it. A restriction whose behaviour is in neither list, `notify` among them, is not supported (see `rlv-commands`, "Commands that are not supported") and SHALL NOT be kept. The bot SHALL keep at most 1024 restrictions in all; one that would be the 1025th SHALL NOT be kept, and the command SHALL count as refused.
 
@@ -1050,3 +1050,30 @@ A line of chat that starts with `/me ` or `/me'` is an emote. `recvchat` and `re
 #### Scenario: The hidden owner of an object looked up
 - **WHEN** a collar holds `shownames`, and a handler reads `${nearby.objects.by_name(Bench).owner}` of John Roe's bench
 - **THEN** the value is null, and the bench's `uuid`, `name`, `placement` and `distance` are read as without the restriction
+
+### Requirement: Giving inventory
+While `share` is in force against an avatar, with `share:<uuid>` as its exceptions, a `give` to that avatar (see `inventory-give`) SHALL be refused, and nothing SHALL be sent to the avatar in its place. `share` SHALL refuse nothing else: the bot SHALL accept and decline what others give its avatar as it does without it, and `attach`, `wear` and `detach` SHALL NOT be refused for it.
+
+#### Scenario: No giving
+- **WHEN** a collar holds `share` and `rslbot ctl give "Jane Doe" "Notecards/Rules"` is run
+- **THEN** Jane Doe is offered nothing, and the command exits with status 1 naming `share` and the collar
+
+#### Scenario: Exception
+- **WHEN** a collar holds `share` and `share:<jane>`, and `rslbot ctl give "Jane Doe" "Notecards/Rules"` and `rslbot ctl give "John Roe" "Notecards/Rules"` are run
+- **THEN** the first is carried out and the second is refused naming `share`
+
+#### Scenario: Secure restriction
+- **WHEN** a collar holds `share_sec`, a relay holds `share:<jane>`, and `rslbot ctl give "Jane Doe" "Notecards/Rules"` is run
+- **THEN** the command is refused; once the collar itself holds `share:<jane>`, the same command is carried out
+
+#### Scenario: Other reasons come first
+- **WHEN** a collar holds `share` and `rslbot ctl give "Jane Doe" Notecards/Nowhere` names an item that does not exist
+- **THEN** the command exits with status 1 saying that the item was not found
+
+#### Scenario: Receiving is not giving
+- **WHEN** a collar holds `share` and Jane Doe gives the avatar a notecard
+- **THEN** the offer is decided and answered as it is without `share`
+
+#### Scenario: Override
+- **WHEN** a collar holds `share`, `rslbot ctl rlv mode override` is run, and `rslbot ctl give "Jane Doe" "Notecards/Rules"` is run
+- **THEN** Jane Doe is offered `Rules`
