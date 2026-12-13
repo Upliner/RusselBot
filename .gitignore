@@ -8,5 +8,6 @@
 /sl.toml
 /sla.toml
 /old
-*.tsv
-*.log
+/*.tsv
+/*.log
+__pycache__
