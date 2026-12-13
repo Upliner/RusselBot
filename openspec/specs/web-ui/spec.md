@@ -2,12 +2,12 @@
 
 ## Purpose
 
-The page of the web interface: what the operator sees and can do in a browser. It has a tab each for the world around the avatar, local chat, instant messages, the inventory, a command console and the page's own settings, and does everything through the commands and the event stream of `web-server`.
+The page of the web interface: what the operator sees and can do in a browser. It has a tab each for the world around the avatar, local chat, instant messages, the inventory, the bot's scripts, a command console and the page's own settings, and does everything through the commands and the event stream of `web-server`.
 
 ## Requirements
 
 ### Requirement: Tabs
-The page SHALL have eight tabs, in this order: World, Local chat, IM, Groups, Dialogs, Inventory, Console and Settings, and a ninth, Money, between Inventory and Console, while the web interface may pay (see "Money tab"). One tab SHALL be shown at a time, World when the page is opened without naming one. The tab shown SHALL be part of the page's address, so that loading the page again, a bookmark, and the browser's back and forward buttons lead to the same tab. Switching tabs SHALL NOT lose what the other tabs hold: text typed and not sent, the results of scans, the folders opened, the console's output, and whether the Dialogs tab shows its history.
+The page SHALL have nine tabs, in this order: World, Local chat, IM, Groups, Dialogs, Inventory, Scripts, Console and Settings, and a tenth, Money, between Inventory and Scripts, while the web interface may pay (see "Money tab"). The Scripts tab is that of `web-scripts`. One tab SHALL be shown at a time, World when the page is opened without naming one. The tab shown SHALL be part of the page's address, so that loading the page again, a bookmark, and the browser's back and forward buttons lead to the same tab. Switching tabs SHALL NOT lose what the other tabs hold: text typed and not sent, the results of scans, the folders opened, the console's output, and whether the Dialogs tab shows its history, and the rows opened on the Scripts tab.
 
 #### Scenario: First visit
 - **WHEN** the page is opened at `/`
@@ -19,7 +19,11 @@ The page SHALL have eight tabs, in this order: World, Local chat, IM, Groups, Di
 
 #### Scenario: Order of the tabs
 - **WHEN** the page is opened and the web interface may not pay
-- **THEN** the tabs are World, Local chat, IM, Groups, Dialogs, Inventory, Console and Settings
+- **THEN** the tabs are World, Local chat, IM, Groups, Dialogs, Inventory, Scripts, Console and Settings
+
+#### Scenario: Order with Money
+- **WHEN** the page is opened and the web interface may pay
+- **THEN** the tabs are World, Local chat, IM, Groups, Dialogs, Inventory, Money, Scripts, Console and Settings
 
 #### Scenario: Half-typed message
 - **WHEN** the operator types a message on the Local chat tab, looks at the World tab and comes back
