@@ -1224,6 +1224,29 @@ fn another_site_is_not_served_a_sound_file() {
 }
 
 #[test]
+fn the_page_has_what_giving_an_item_needs() {
+    let server = serving(None);
+    let page = body(&server.get("/", &[])).to_string();
+    let at = |id: &str| page.find(&format!("id=\"{id}\"")).unwrap_or_else(|| panic!("no {id}"));
+    // The Give button of a conversation, beside Pay.
+    assert!(at("im-pay") > at("im-give") && at("im-give") > at("im-title"));
+    // The bar, above everything else of the Inventory tab, and its cross.
+    let inventory = at("tab-inventory");
+    assert!(inventory < at("inventory-giving") && at("inventory-giving") < at("inventory-offers-box"));
+    assert!(at("inventory-giving-cancel") < at("inventory-tree"));
+    assert!(page[at("inventory-giving")..].starts_with("id=\"inventory-giving\" class=\"giving\" role=\"status\" hidden>"));
+    // The recipient dialog: a box, the friends, and its two buttons.
+    for id in ["give-dialog-who", "give-dialog-friends", "give-dialog-cancel", "give-dialog-yes"] {
+        assert!(at(id) > at("give-dialog"), "{id}");
+    }
+    assert!(page.contains("<dialog id=\"give-dialog\" class=\"dialog\""));
+    let script = body(&server.get("/app.js", &[])).to_string();
+    for word in ["'give'", "state.giving", "You are giving an item to "] {
+        assert!(script.contains(word), "{word}");
+    }
+}
+
+#[test]
 fn the_page_has_the_tabs_in_their_order_and_offers_every_event_and_type() {
     let server = serving(None);
     let page = body(&server.get("/", &[])).to_string();

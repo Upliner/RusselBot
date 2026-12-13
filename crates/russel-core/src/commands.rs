@@ -428,6 +428,10 @@ pub trait Grid {
     /// Offers the avatar `to` friendship, naming `folder`, the folder for
     /// calling cards.
     fn offer_friendship(&mut self, to: Uuid, folder: Uuid, text: &str, now: Instant) -> Result<(), String>;
+    /// Offers the avatar `to` the inventory item `item`, as a viewer does
+    /// when an item is dropped on an avatar. The simulator answers
+    /// nothing; the recipient's answer comes much later, if at all.
+    fn give_item(&mut self, to: Uuid, item: &Item, now: Instant) -> Result<(), String>;
     /// Asks the grid for the name of `experience`, to be answered through
     /// `Commands::experience_named`. Refuses where the simulator has no
     /// service for that.
@@ -1268,6 +1272,7 @@ impl Commands {
                 Request::Inventory(args) => Ok(self.begin_task(inventory(self.mailbox.cx(), origin, args, reply.clone()))),
                 Request::Attach { item, part } => Ok(self.begin_task(attach(self.mailbox.cx(), origin, item, part, reply.clone()))),
                 Request::Wear(item) => Ok(self.begin_task(wear(self.mailbox.cx(), origin, item, reply.clone()))),
+                Request::Give { to, item } => Ok(self.begin_task(give(self.mailbox.cx(), origin, to, item, reply.clone()))),
                 Request::Detach(what) => Ok(self.begin_task(detach(self.mailbox.cx(), origin, what, reply.clone()))),
                 Request::Anim { stop, item } => Ok(self.begin_task(anim(self.mailbox.cx(), origin, item, !stop, reply.clone()))),
                 Request::Sound(item) => Ok(self.begin_task(sound(self.mailbox.cx(), origin, item, reply.clone()))),
@@ -4979,6 +4984,65 @@ async fn attach(cx: rt::Cx<ForCommands>, origin: Origin, given: String, part: Op
     }
 }
 
+/// `give <avatar> <item>`: the avatar first, so that a name the grid does
+/// not know asks the inventory nothing; then the item; then every check
+/// and the offer in one closure, so that the restrictions are those in
+/// force as the command acts and two gives do not interleave.
+async fn give(cx: rt::Cx<ForCommands>, origin: Origin, to: String, given: String, reply: Sender<Response>) {
+    let (id, name) = match avatar(&cx, to).await {
+        Ok(found) => found,
+        Err(reason) => return refuse_from(origin, "give", &reply, reason),
+    };
+    let deadline = cx.now() + inventory::LIMIT;
+    let Some(item) = named_item(&cx, (origin, "give"), given, deadline, &reply).await else {
+        return;
+    };
+    cx.with(move |lent| {
+        let done = give_to(origin, lent.grid.as_deref_mut(), (id, &name), &item, lent.now);
+        finish(origin, "give", done, &reply);
+    })
+    .await;
+}
+
+/// `give` once its avatar and its item are known.
+fn give_to(
+    origin: Origin,
+    grid: Option<&mut (dyn Grid + '_)>,
+    (id, name): (Uuid, &str),
+    item: &Item,
+    now: Instant,
+) -> Result<Done, String> {
+    let grid = grid.ok_or(NOT_CONNECTED)?;
+    if id == grid.own_id() {
+        return Err("the avatar cannot give to itself".to_string());
+    }
+    // Where the grid gave no mask, the grid decides.
+    if item.transferable() == Some(false) {
+        return Err(format!("{} cannot be transferred: the avatar may not give it away", item.show()));
+    }
+    if let Some((_, on)) = grid.attached().iter().find(|(attached, _)| *attached == item.id) {
+        return Err(format!(
+            "{} is attached to {}; detach it before giving it",
+            item.show(),
+            inventory::point_name(*on)
+        ));
+    }
+    origin
+        .limits(grid.restrictions())
+        .give(id)
+        .map_err(|refusal| origin.refused(refusal))?;
+    grid.give_item(id, item, now)?;
+    let mut text = format!("gave {} to {}", item.show(), whom(id, name));
+    if item.copyable() == Some(false) {
+        text.push_str(&format!("; \"{}\" cannot be copied and has left the avatar's inventory", item.name));
+    }
+    let line = format!("control: {text}");
+    crate::info!("{line}");
+    #[cfg(any(test, feature = "testing"))]
+    logged(&line);
+    Ok(Done::Answer(Some(text)))
+}
+
 /// `wear <item>`: the item; then, for an object, what `attach` does
 /// without a body part, and for clothing or a body part the checks and a
 /// second job with the command's deadline.
@@ -5182,6 +5246,7 @@ mod tests {
     use super::*;
     use std::sync::mpsc::{self, Receiver};
 
+    mod give;
     mod requests;
 
     fn chat(channel: i32, chat_type: u8, text: &str) -> Result<Chat, String> {
@@ -7471,6 +7536,7 @@ mod tests {
             flags,
             asset_id: Uuid::from_u128(seed + 1),
             owner: Uuid::from_u128(0xA1),
+            owner_mask: Some(0x7FFF_FFFF),
             group_mask: 0,
             everyone_mask: 0x8000,
             next_owner_mask: 0x0008_2000,
@@ -7515,6 +7581,7 @@ mod tests {
             asset_type: item.asset_type,
             flags: item.flags,
             path: path.to_string(),
+            owner_mask: item.owner_mask,
         }
     }
 
@@ -7599,7 +7666,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "{}\tobject\tSkull\t-\tObjects/Hat\n{}\tobject\tRight Hand\tattached\tObjects/Radio",
+                "{}\tobject\tSkull\t-\tObjects/Hat\t-\n{}\tobject\tRight Hand\tattached\tObjects/Radio\t-",
                 hat().id,
                 radio().id
             )
@@ -7627,7 +7694,7 @@ mod tests {
         // Only what is attached now.
         let text = ok(&answer).unwrap();
         assert_eq!(text.lines().count(), 1);
-        assert!(text.ends_with("\tattached\tObjects/Bot gear/Radio"), "{text}");
+        assert!(text.ends_with("\tattached\tObjects/Bot gear/Radio\t-"), "{text}");
         // Nothing to list is success without text.
         let answer = rig.inventory(&["-a", "Clothing"]);
         let (id, _) = rig.job();
@@ -12912,7 +12979,7 @@ mod tests {
         let [inventory, attach, wear, detach, anim, sound, tplm] = &answers[..] else {
             panic!("seven answers");
         };
-        let listed = format!("{}\tobject\tLeft Hand\t-\tObjects/Radio", radio().id);
+        let listed = format!("{}\tobject\tLeft Hand\t-\tObjects/Radio\t-", radio().id);
         assert_eq!(answered_once(inventory), Response::Ok(Some(listed)));
         let on = |item: Item, point: &str| Response::Ok(Some(format!("{} is attached to {point}", item.show())));
         assert_eq!(answered_once(attach), on(radio(), "Left Hand"));

@@ -731,6 +731,18 @@ The deprecated `persist` takes these forms:
 
 Configs written for earlier versions still load, but these things changed:
 
+* **A sub cannot be named `give`**, the word of the new command (see
+  [Giving items](#giving-items)); a startup script that defines one stops
+  at that line with an error that names the word.
+* **With `rlv = true`, `share` and `share_sec` take effect**: a collar
+  that holds `share` now refuses [`give`](#giving-items), where before
+  it was kept with no effect. Its exceptions, `share:UUID`, name the
+  avatars the bot may still give to.
+* **The listing of `inventory` has a sixth field**, after the path: what
+  the avatar may not do with the item (see [Inventory](#inventory)). The
+  first five fields are as they were, so `cut -f5` and a split on tabs
+  keep working; a script that takes everything after the fourth tab as
+  the path has to stop at the next tab.
 * **`accept-script` grants a script's request the permissions its rules
   cover.** A request for `anim`, whose rule is `all`, and `controls`,
   which has none, waited whole; now the script is granted animations
@@ -1279,6 +1291,7 @@ target/release/rslbot ctl rlv cmd @versionnum=5     # an RLV command, by hand
 | `inventory [-a] [-n] [FOLDER]` | List the avatar's inventory: everything, or what is under `FOLDER`. See [Inventory](#inventory) |
 | `attach ITEM [BODY PART...]` | Attach an object from the inventory, to the named attachment point or else to the one it was last on. See [Attachments](#attachments) |
 | `wear ITEM` | For an object, the same as `attach ITEM`. For clothing or a body part, put it on; only where the grid makes the avatar's appearance. See [Clothing](#clothing) |
+| `give AVATAR ITEM` | Give an item of the inventory to another avatar, as a viewer does when an item is dropped on an avatar. Answers once the offer is sent, not once it is accepted. See [Giving items](#giving-items) |
 | `detach WHAT...`, `unwear WHAT...` | Take off an item, everything on a body part, or all clothing of one kind (two names for the same command) |
 | `anim play ITEM`, `anim stop ITEM` | Start or stop an animation from the inventory. See [Animations and sounds](#animations-and-sounds) |
 | `sound ITEM` | Play a sound from the inventory once, where the avatar is |
@@ -2195,11 +2208,12 @@ target/release/rslbot ctl inventory -a                 # what is attached now
 ```
 
 `inventory [-a] [-n] [FOLDER]` prints one line for each entry under
-`FOLDER`, or under My Inventory when none is given, with five fields
+`FOLDER`, or under My Inventory when none is given, with six fields
 separated by tabs and no header:
 
 ```
-b14608d3-f78e-4bf5-adde-d27c3c286c04	object	Left Hand	attached	Bot gear/Radio
+b14608d3-f78e-4bf5-adde-d27c3c286c04	object	Left Hand	attached	Bot gear/Radio	-
+5d0c1f2e-4b7a-4c39-9e21-0a6f3b8d2c71	object	Skull	-	Bot gear/Hat	nocopy
 ```
 
 | Field | Is |
@@ -2209,6 +2223,7 @@ b14608d3-f78e-4bf5-adde-d27c3c286c04	object	Left Hand	attached	Bot gear/Radio
 | 3 | For an object, the attachment point it is on now, or else the one it was last on, or `-` when the inventory records none (OpenSimulator's does not: there the point shows only while the object is attached). For clothing and body parts, the kind (`shirt`, `skin`, ...). `-` for everything else |
 | 4 | `attached` when the item is attached to the avatar now, else `-` |
 | 5 | Its path from the top of My Inventory, with a `/` at the end for a folder |
+| 6 | What the avatar may not do with the item: those of `nocopy`, `nomod` and `notransfer` that apply, in that order and separated by commas. `-` when it may copy, modify and transfer it, and always for a folder and a link; `?` when the grid described the item without its owner's permissions |
 
 The lines are in the order of their paths. `-n` (or `--no-recurse`) lists
 only what is directly in the folder; without it, everything below is listed
@@ -2252,6 +2267,57 @@ inventory of many thousands of items may not be listed in that time, and
 the error then says to name a folder; `inventory -a` looks through the same
 folders and has the same limit. The simulator's inventory service is
 needed: on a grid without it the commands say so.
+
+#### Giving items
+
+```sh
+target/release/rslbot ctl give "Jane Doe" "Bot gear/Rules"
+target/release/rslbot ctl give jane.doe 5d0c1f2e-4b7a-4c39-9e21-0a6f3b8d2c71
+target/release/rslbot ctl give 01010101-0101-0101-0101-010101010101 "Outfits/Work/Radio"
+```
+
+`give AVATAR ITEM` offers the avatar one item of the inventory, as a
+viewer does when an item is dropped on an avatar. `AVATAR` is one
+argument, a name or a UUID as `im` takes one; `ITEM` is one argument, a
+path or a UUID as the other commands take an item. A link stands for the
+item it points to. Only items are given: a path that ends at a folder is
+not found, and a folder cannot be given by its UUID either.
+
+The command is refused, and nothing is offered, when:
+
+* it has other than two arguments (the error gives the form);
+* the grid knows no such avatar, or the inventory no such item; an
+  unknown name asks the inventory nothing;
+* the avatar is the bot's own;
+* the avatar may not transfer the item (the sixth field of `inventory`
+  says `notransfer`);
+* the item is an object attached to the avatar now: detach it first;
+* `share` is in force against that avatar (see [RLV](#rlv)).
+
+An item the avatar may not copy (`nocopy`) is given like any other,
+without a question: the grid moves it, the avatar's inventory no longer
+has it, and the answer says so, as in
+`gave "Hat" <...> to Jane Doe <...>; "Hat" cannot be copied and has left
+the avatar's inventory`. Where the grid described the item without its
+owner's permissions (`?`), the bot refuses nothing for them and leaves it
+to the grid.
+
+Success means that the offer was sent to the simulator: not that the grid
+carried the transfer out, nor that the avatar kept the item. An avatar who
+is offline gets the offer when they next log in. The grid confirms nothing
+to the giver; when it refuses a give, it says so in an alert, which the
+operator log has as `simulator alert: ...` (OpenSimulator says `Can't find
+item to give. Nothing given.`). When the recipient accepts or declines,
+the operator log has a line such as `Jane Doe <...> declined an inventory
+offer of the avatar's`; nothing ties that line to a give, and the bot does
+nothing else on it. Every give, and every refused one with its reason,
+has a `control:` line in the operator log.
+
+Two things a viewer checks are left to the grid: the bot knows which
+objects are attached and not which clothing and body parts are worn, so
+it does not refuse to give worn clothing; and Second Life throttles a
+burst of inventory offers, which then end in alerts. `give` needs the
+avatar in a region and changes nothing of where it is or what it wears.
 
 ### Attachments
 
@@ -2644,6 +2710,7 @@ These restrictions have an effect:
 | `addoutfit`, `addoutfit:KIND`, `remoutfit`, `remoutfit:KIND` | No clothing, or none of that kind, can be put on, or taken off |
 | `acceptpermission`, `denypermission` | A script's request to attach or to take controls is granted by itself, or dropped, whatever the `perms` rules say |
 | `showinv` | `inventory` is refused; items can still be named in other commands |
+| `share`, `share_sec` | [`give`](#giving-items) is refused, to everyone but those `share:UUID` names. What others give the avatar is accepted and declined as without it, and `attach`, `wear` and `detach` are not refused for it |
 | `shownames`, `shownames_sec`, `shownametags` | [`scan avatars`](#scanning-for-avatars) writes `?` for the UUID and names of the avatars they hide, and [`scan`](#scanning-for-objects) for such an owner; `scan -o` is refused, and so is `scan --of` naming an avatar they hide. While they hide an avatar in the region, a handler's [`$nearby.avatars`](#lists-the-bot-keeps) is unknown, and an element of `$nearby.objects` that avatar owns has no `owner`. `shownames:UUID` and `shownametags:UUID` are exceptions, each to its own restriction |
 | `shownearby` | `scan avatars` is refused, and a handler's `$nearby.avatars` is unknown |
 | `showminimap` | `scan avatars` writes `?` for every position |
@@ -2682,7 +2749,7 @@ All other restrictions of the API are kept and reported, and have no
 effect: `rlv status` marks them `(no effect)`. They are about what a viewer
 shows its user, or about things the bot does not do: `showloc`, the
 world map, hovertext
-and the other camera restrictions, `fly`, `edit`, `rez`, `share`, `sendgesture`,
+and the other camera restrictions, `fly`, `edit`, `rez`, `sendgesture`,
 `standtp`, `defaultwear`, `setdebug`, `setenv`, and
 everything about the shared `#RLV` folder. Apart from what `recvim` hides,
 the message log, `status`, `friends` and `profile` are yours and are never
@@ -8926,8 +8993,11 @@ object cannot be answered. (Until 2026-12-01 each object had a
 conversation of its own on this tab.) A conversation with an avatar has
 "Pay", which shows the Money tab with that avatar as the payee, "Request
 teleport", which is `requesttp` (the bot goes when that avatar answers
-with an offer), and, for an avatar that is not a friend, "Add friend",
-which is `addfriend`.
+with an offer), "Give", which shows the Inventory tab in its giving mode
+with that avatar as the one to give to (see below), and, for an avatar
+that is not a friend, "Add friend", which is `addfriend`. A conversation
+opened by a name has no "Give" until its first message has found the
+avatar.
 
 What an avatar asks or offers and the bot did not accept by itself is in
 its conversation too, each with "Accept" and "Decline" (see [Permission
@@ -8986,6 +9056,28 @@ accept by itself, each with the object, its owner, "Accept" and
 "Decline"; the tab's label is marked while one waits. (What avatars offer
 is in their conversations on the IM tab.) The tree is not listed again
 after an answer: open the folder anew to see what came.
+
+An item that the listing gives as `nocopy`, `nomod` or `notransfer` says
+so beside its type: "no copy", "no modify", "no transfer". Every item that
+is neither a folder nor a link, is not attached now and may be
+transferred has "Give", which is [`give`](#giving-items) with the item's
+UUID. Pressed in the tree as it is, "Give" asks whom to give the item to:
+type a name or a UUID, as `give` takes one, or choose one of your friends,
+whom it then gives to by the UUID; "Give" there gives, "Cancel", Escape or
+a click beside the box gives nothing. "Give" in a conversation of the IM
+tab puts the tab in its giving mode instead: a bar above the tab says
+"You are giving an item to" and the avatar's name, "Attached only" goes
+off and the tree is shown, and "Give" at an item gives it to that avatar
+at once. The mode ends with the bar's ×, or when a give of the mode
+succeeds; a refused give leaves it on. It lasts while the page is open,
+on whichever tab, and is gone when the page is loaded again. An item the
+avatar may not copy, or whose permissions the grid did not say (`?`), is
+given only after a second question that names the item and the avatar
+and says the avatar keeps no copy; "Cancel" is the button that has the
+focus. A `give` typed into the Console is sent as it is, without that
+question. The answer of a give comes in a notice at the top of the page,
+and after a success the item's folder is listed again, so an item that
+has left the inventory is no longer shown.
 
 **Money.** There only while the web interface may pay: with a
 `[payments]` table whose `perms` lists `web` (see [Payments](#payments));

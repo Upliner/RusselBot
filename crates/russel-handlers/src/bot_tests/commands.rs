@@ -54,6 +54,7 @@ fn item(byte: u8, name: &str, asset_type: i32, flags: u32) -> Item {
         flags,
         asset_id: Uuid::from_bytes([byte ^ 0xff; 16]),
         owner: Uuid::from_bytes([0xa1; 16]),
+        owner_mask: Some(0x7FFF_FFFF),
         group_mask: 0,
         everyone_mask: 0x8000,
         next_owner_mask: 0x0008_2000,

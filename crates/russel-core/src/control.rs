@@ -71,6 +71,7 @@ Usage: rslbot ctl
        rslbot ctl dialog ignore WHICH
        rslbot ctl inventory [-a] [-n] [FOLDER]
        rslbot ctl attach ITEM [BODY PART...]
+       rslbot ctl give AVATAR ITEM
        rslbot ctl wear ITEM
        rslbot ctl detach | unwear ITEM | BODY PART... | KIND
        rslbot ctl anim play | stop ITEM
@@ -559,6 +560,12 @@ pub enum Request {
     },
     /// An inventory item, still to be read.
     Wear(String),
+    /// `give AVATAR ITEM`: an avatar and an inventory item, both still to
+    /// be read.
+    Give {
+        to: String,
+        item: String,
+    },
     /// An inventory item, a body part or a kind of clothing, still to be
     /// read. `unwear` is the same request.
     Detach(String),
@@ -678,6 +685,7 @@ pub const COMMANDS: &[&str] = &[
     "ding",
     "for",
     "friends",
+    "give",
     "global",
     "group",
     "handler",
@@ -811,6 +819,7 @@ impl Request {
             Request::Inventory(_) => "inventory",
             Request::Attach { .. } => "attach",
             Request::Wear(_) => "wear",
+            Request::Give { .. } => "give",
             Request::Detach(_) => "detach",
             Request::Anim { stop: false, .. } => "anim play",
             Request::Anim { stop: true, .. } => "anim stop",
@@ -2015,6 +2024,12 @@ impl Request {
                 arguments(1)?;
                 Ok(Request::Wear(fields.remove(0)))
             }
+            "give" => {
+                let [to, item] = <[String; 2]>::try_from(fields).map_err(|_| {
+                    format!("`give` takes 2 arguments, not {given}: give AVATAR ITEM; a name or a path with spaces has to be quoted")
+                })?;
+                Ok(Request::Give { to, item })
+            }
             // An item is one argument; the words of a body part are joined.
             "detach" | "unwear" => {
                 at_least(1)?;
@@ -3047,6 +3062,25 @@ mod tests {
 
     #[test]
     fn decodes_prices_and_payees() {
+        // `give AVATAR ITEM`: two arguments, each one field.
+        let line = request_line(&["give".into(), "Jane Doe".into(), "Notecards/Rules".into()]);
+        assert_eq!(line, "give\tJane Doe\tNotecards/Rules\n");
+        let give = Request::Give {
+            to: text("Jane Doe"),
+            item: text("Notecards/Rules"),
+        };
+        assert_eq!(Request::decode(line.trim_end().as_bytes()), Ok(give.clone()));
+        assert_eq!(give.name(), "give");
+        for wrong in [&b"give\tJane Doe"[..], b"give\tJane\tDoe\tNotecards/Rules", b"give"] {
+            let reason = Request::decode(wrong).unwrap_err();
+            assert!(
+                reason.contains("give AVATAR ITEM") && reason.starts_with("`give` takes 2 arguments"),
+                "{reason}"
+            );
+        }
+        assert!(CTL_USAGE.contains("rslbot ctl give AVATAR ITEM\n"));
+        assert!(help().contains("\ngive AVATAR ITEM\n"));
+        assert!(COMMANDS.contains(&"give") && check_sub_name("give").is_err());
         assert_eq!(Request::decode(b"prices\tabc"), Ok(Request::Prices(text("abc"))));
         assert!(Request::decode(b"prices").unwrap_err().contains("`prices` takes 1 argument"));
         assert_eq!(Request::decode(b"payees"), Ok(Request::Payees));

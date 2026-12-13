@@ -120,6 +120,7 @@
           <h2><span id="im-title">No conversation chosen</span>
             <button id="im-tp" type="button" class="small" hidden>Request teleport</button>
             <button id="im-friend" type="button" class="small" hidden>Add friend</button>
+            <button id="im-give" type="button" class="small" hidden>Give</button>
             <button id="im-pay" type="button" class="small" hidden>Pay</button>
           </h2>
           <p id="im-requests-error" class="result error" role="alert" hidden></p>
@@ -205,6 +206,10 @@
     <!-- Inventory -->
     <section id="tab-inventory" class="tab" hidden>
       <div class="panel">
+        <div id="inventory-giving" class="giving" role="status" hidden>
+          <span id="inventory-giving-text" class="text"></span>
+          <button id="inventory-giving-cancel" type="button" class="small" title="Stop giving" aria-label="Stop giving">×</button>
+        </div>
         <h2>Inventory
           <label class="switch"><input id="inventory-attached" type="checkbox"> Attached only</label>
           <button id="inventory-refresh" type="button" class="small">Refresh</button>
@@ -503,6 +508,24 @@
     <button id="confirm-dialog-cancel" type="button" class="secondary" autofocus>Cancel</button>
     <button id="confirm-dialog-yes" type="button">Pay</button>
   </div>
+</dialog>
+
+<dialog id="give-dialog" class="dialog" aria-labelledby="give-dialog-title" aria-describedby="give-dialog-text">
+  <form id="give-dialog-form" method="dialog" novalidate autocomplete="off">
+    <h2 id="give-dialog-title">Give an item</h2>
+    <p id="give-dialog-text"></p>
+    <div class="send">
+      <input id="give-dialog-who" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Avatar to give to, name or UUID" placeholder="Name or UUID">
+    </div>
+    <p id="give-dialog-chosen" class="made" hidden></p>
+    <p class="made">Or choose a friend:</p>
+    <p id="give-dialog-friends-note" class="made" hidden></p>
+    <ul id="give-dialog-friends" class="picks"></ul>
+    <div class="buttons">
+      <button id="give-dialog-cancel" type="button" class="secondary">Cancel</button>
+      <button id="give-dialog-yes" type="submit">Give</button>
+    </div>
+  </form>
 </dialog>
 
 <noscript><p class="login">This page needs JavaScript.</p></noscript>

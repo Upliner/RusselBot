@@ -47,6 +47,8 @@ pub enum Call {
     AnswerFriendship(Uuid, Uuid, Uuid, bool),
     /// An offer of friendship: to whom, the folder and the text.
     OfferFriendship(Uuid, Uuid, String),
+    /// An inventory offer: to whom, and the item.
+    Give(Uuid, Item),
     /// A question about what this experience is called.
     Experience(Uuid),
     /// A look for an object the simulator has not described.
@@ -415,6 +417,11 @@ impl Grid for FakeGrid {
     fn offer_friendship(&mut self, to: Uuid, folder: Uuid, text: &str, _: Instant) -> Result<(), String> {
         self.check()?;
         self.calls.push(Call::OfferFriendship(to, folder, text.to_string()));
+        Ok(())
+    }
+    fn give_item(&mut self, to: Uuid, item: &Item, _: Instant) -> Result<(), String> {
+        self.check()?;
+        self.calls.push(Call::Give(to, item.clone()));
         Ok(())
     }
     fn ask_experience(&mut self, experience: Uuid) -> Result<(), String> {

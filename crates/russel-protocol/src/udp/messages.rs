@@ -523,6 +523,9 @@ pub const IM_TELEPORT_REQUEST: u8 = 26;
 /// Instant-message dialog: an avatar offers an inventory item or folder.
 /// The answer that accepts an offer is the dialog one higher.
 pub const IM_INVENTORY_OFFERED: u8 = 4;
+/// Instant-message dialog: the answer that accepts an avatar's inventory
+/// offer.
+pub const IM_INVENTORY_ACCEPTED: u8 = 5;
 /// Instant-message dialog: the answer that declines an avatar's inventory
 /// offer.
 pub const IM_INVENTORY_DECLINED: u8 = 6;
@@ -579,6 +582,27 @@ pub fn inventory_accepted(
     folder: Uuid,
 ) -> Outgoing {
     instant_message_with(agent, from_name, to, position, offered + 1, transaction, "", folder.as_bytes())
+}
+
+/// The offer of the inventory item `item` to the avatar `to`, as a viewer
+/// sends it when an item is dropped on an avatar
+/// (llgiveinventory.cpp, `commitGiveInventoryItem`): a fresh `transaction`
+/// as the id, the item's name as the text, and the asset type and the
+/// item as the binary bucket. The simulator moves or copies the item.
+#[allow(clippy::too_many_arguments)]
+pub fn inventory_offered(
+    agent: &Agent,
+    from_name: &str,
+    to: Uuid,
+    position: Vector3,
+    transaction: Uuid,
+    asset_type: i32,
+    item: Uuid,
+    name: &str,
+) -> Outgoing {
+    let mut bucket = vec![asset_type as i8 as u8];
+    bucket.extend(item.as_bytes());
+    instant_message_with(agent, from_name, to, position, IM_INVENTORY_OFFERED, transaction, name, &bucket)
 }
 
 /// The answer that declines the teleport offer `lure` of the avatar `to`,
@@ -4348,6 +4372,44 @@ mod tests {
             .concat();
             assert_eq!(msg.body, expected);
         }
+    }
+
+    #[test]
+    fn an_inventory_offer_carries_the_type_and_the_item_in_its_bucket() {
+        let (to, transaction, item) = (
+            Uuid::from_bytes([0x0F; 16]),
+            Uuid::from_bytes([0x0D; 16]),
+            Uuid::from_bytes([0x0C; 16]),
+        );
+        let msg = inventory_offered(&agent(), "Sit Bot", to, [1.0, 2.0, 3.0], transaction, 7, item, "Rules");
+        assert_eq!((msg.id, msg.zerocoded), (low(254), true));
+        let Ok(Incoming::InstantMessage {
+            from_agent,
+            to: read_to,
+            from_name,
+            dialog,
+            id,
+            offline,
+            text,
+            bucket,
+            ..
+        }) = decode(low(254), &msg.body)
+        else {
+            panic!("not an instant message")
+        };
+        assert_eq!((from_agent, read_to, from_name.as_str()), (agent().agent_id, to, "Sit Bot"));
+        assert_eq!(
+            (dialog, id, offline, text.as_str()),
+            (IM_INVENTORY_OFFERED, transaction, false, "Rules")
+        );
+        assert_eq!(bucket, [vec![7], vec![0x0C; 16]].concat());
+        assert_eq!(bucket.len(), 17);
+        // A type past 127 is its byte, as the viewer's S8 is.
+        let msg = inventory_offered(&agent(), "Sit Bot", to, [0.0; 3], transaction, -1, item, "Odd");
+        let Ok(Incoming::InstantMessage { bucket, .. }) = decode(low(254), &msg.body) else {
+            panic!("not an instant message")
+        };
+        assert_eq!(bucket[0], 0xFF);
     }
 
     #[test]

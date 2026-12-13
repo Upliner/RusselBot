@@ -8,10 +8,11 @@ avatar is and what it is attached to whenever that changes, answers the
 bot's request for a teleport with an offer, prints the offers the bot
 sends, and says when the bot's avatar starts or stops sitting on the ground,
 what is attached to it, which animations it plays and which sounds it
-triggers. Stands in for watching with a viewer. Start it while the bot is
+triggers. It prints the inventory offers that reach it, which it leaves
+unanswered unless told otherwise. Stands in for watching with a viewer. Start it while the bot is
 seated in Target, then use `rslbot ctl`.
 
-Usage: listen.py [SECONDS] [prim] [wear] [bare] [offer=N] [im=T1,T2,...] [say=T1,T2,...] [text=TEXT] [as=owner|alt] [at=X,Y,Z]   (default: 30 seconds)
+Usage: listen.py [SECONDS] [prim] [wear] [bare] [offer=N] [im=T1,T2,...] [say=T1,T2,...] [text=TEXT] [as=owner|alt] [at=X,Y,Z] [take=accept|decline]   (default: 30 seconds)
 
   prim      rez a box near the bot with the library script DefaultWithTouch,
             which says "Touched." when clicked, and print its UUID; the box
@@ -35,6 +36,9 @@ Usage: listen.py [SECONDS] [prim] [wear] [bare] [offer=N] [im=T1,T2,...] [say=T1
   text=TEXT send, or say, TEXT as each of those instead
   as=alt    log in as `Rig Alt`, the rig's third account, instead of as
             `Rig Owner`
+  take=accept   accept every inventory offer that reaches it, as a viewer
+            does into the folder of the item's type; take=decline declines
+            each
 
 Output lines:
   chat <type> <name>: <text>          im <name> <id>: <text>
@@ -43,6 +47,8 @@ Output lines:
   bot at <x> <y> <z> parent <local id>   (parent 0: not sitting on an object)
   teleport request from <name>: <text>   teleport offer from <name>: <text>
   group invitation from <name>: <text>
+  inventory offer from <name> <id>: type <asset type> item <uuid> name <text>
+  accepted|declined inventory offer <id>
   touch prim <uuid>
   bot ground sit: yes|no                 (from the animations it plays)
   bot attachment <item uuid> on point <N>     bot attachment <item uuid> gone
@@ -66,6 +72,9 @@ BARE = "bare" in ARGS
 OFFER_AFTER = next((float(a[6:]) for a in ARGS if a.startswith("offer=")), None)
 AT = next((a[3:].split(",") for a in ARGS if a.startswith("at=")), ["124", "128", "25"])
 IM_AT = sorted(float(t) for a in ARGS if a.startswith("im=") for t in a[3:].split(",") if t)
+TAKE = next((a[5:] for a in ARGS if a.startswith("take=")), None)
+if TAKE not in (None, "accept", "decline"):
+    sys.exit(__doc__)
 SAY_AT = sorted(float(t) for a in ARGS if a.startswith("say=") for t in a[4:].split(",") if t)
 BOT = uuid.UUID("7e570000-0000-4000-8000-0000000000b0")
 # SIT_GROUND and SIT_GROUND_CONSTRAINED, from OpenSim's avataranimations.xml.
@@ -198,13 +207,14 @@ def text2_at(payload, at):
     return payload[at + 2:at + 2 + size].split(b"\0")[0].decode(errors="replace"), at + 2 + size
 
 
-def reply(to, text):
-    """ImprovedInstantMessage: a plain IM (dialog 0) in the conversation both ids make."""
+def reply(to, text, dialog=0, im_id=None, bucket=b"\0"):
+    """ImprovedInstantMessage: a plain IM (dialog 0) in the conversation both
+    ids make, or another dialog with its own id and binary bucket."""
     name = (FIRST + " " + LAST).encode() + b"\0"
-    conversation = bytes(a ^ b for a, b in zip(agent, to))
+    conversation = bytes(a ^ b for a, b in zip(agent, to)) if im_id is None else im_id
     im = agent + session + bytes([0]) + to + struct.pack("<I", 0) + bytes(16) + struct.pack("<3f", *position)
-    im += bytes([0, 0]) + conversation + struct.pack("<I", 0) + bytes([len(name)]) + name
-    im += text2(text) + struct.pack("<H", 1) + b"\0" + struct.pack("<I", 0) + bytes([0])
+    im += bytes([0, dialog]) + conversation + struct.pack("<I", 0) + bytes([len(name)]) + name
+    im += text2(text) + struct.pack("<H", len(bucket)) + bucket + struct.pack("<I", 0) + bytes([0])
     send(low(254), im)
 
 
@@ -401,7 +411,7 @@ while time.time() < deadline:
     elif mid == ("L", 254):  # ImprovedInstantMessage
         sender, dialog, im_id = payload[:16], payload[82], uuid.UUID(bytes=payload[83:99])
         name, at = text1(payload, 103)
-        text, _ = text2_at(payload, at)
+        text, at = text2_at(payload, at)
         if dialog == 0:
             print("im %s %s: %s" % (name, im_id, text), flush=True)
             if sender != agent:
@@ -415,6 +425,19 @@ while time.time() < deadline:
             print("teleport offer from %s: %s" % (name, text), flush=True)
         elif dialog == 3:  # an invitation into a group: printed, never answered
             print("group invitation from %s: %s" % (name, text), flush=True)
+        elif dialog == 4:  # an inventory offer: the type and the item in the bucket
+            size = struct.unpack("<H", payload[at:at + 2])[0]
+            bucket = payload[at + 2:at + 2 + size]
+            kind, item = (struct.unpack("<b", bucket[:1])[0], uuid.UUID(bytes=bucket[1:17])) if size >= 17 else ("?", "?")
+            print("inventory offer from %s %s: type %s item %s name %s" % (name, im_id, kind, item, text), flush=True)
+            if TAKE == "accept":
+                # A viewer names the folder it puts the item in; a nil one
+                # leaves it where the simulator put it.
+                reply(sender, "", 5, im_id.bytes, bytes(16))
+            elif TAKE == "decline":
+                reply(sender, "", 6, im_id.bytes, b"")
+            if TAKE:
+                print("%sed inventory offer %s" % (TAKE.rstrip("e"), im_id), flush=True)
 
 if prim:
     # DeRezObject (Low 291) to the trash.

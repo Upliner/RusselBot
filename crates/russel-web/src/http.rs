@@ -717,6 +717,10 @@ mod tests {
         assert!(!may_be_own(&scan(&["objects"])));
         assert!(!may_be_own(&scan(&["20", "avatars"])));
         assert!(!may_be_own(&Command::Say("hello".into())));
+        assert!(!may_be_own(&Command::Give {
+            to: "Jane Doe".into(),
+            item: "Notecards/Rules".into()
+        }));
         assert!(!may_be_own(&Command::Status));
         assert!(!may_be_own(&Command::Shutdown));
         assert!(may_be_own(&Command::Group(GroupRequest::List)));

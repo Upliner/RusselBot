@@ -61,6 +61,7 @@
       requests: freshRequests(),  // what waits for an answer, on three tabs
       scripts: freshScripts(),  // the Scripts tab
       inventory: { root: null, attachedOnly: false, attached: null, started: false },
+      giving: null,           // the giving mode of the Inventory tab: {id, label} of the recipient
       history: [],            // console lines sent
       body: null,             // the blocks open on the console: {whole, lines, depth, inBody, out}, or a whole body {handler, whole, out}
       historyAt: -1,
@@ -447,6 +448,7 @@
     retryIn = 1000;
     dismissAll();
     closeDialog();
+    closeGiveDialog();
     state = freshState();
     renderEverything();
     show($('lost'), false);
@@ -1516,6 +1518,7 @@
     moneyNote.classList.toggle('error', !!note);
     show(moneyNote, moneyText !== '');
     renderInviteFriends();
+    if (recipient) { renderGiveFriends(); }
     renderImButtons();
   }
 
@@ -1592,6 +1595,13 @@
       var conv = state.conv ? state.convs[state.conv] : null;
       if (!conv || conv.kind !== 'avatar') { return; }
       act($('im-friend'), 'im-friend', 'Friendship offer to ' + conversationTitle(conv), ['addfriend', conv.id], false);
+    });
+    // Give in an avatar's conversation: the Inventory tab in its giving
+    // mode, with that avatar as the recipient by its UUID and nothing sent.
+    $('im-give').addEventListener('click', function () {
+      var conv = state.conv ? state.convs[state.conv] : null;
+      if (!conv || conv.kind !== 'avatar') { return; }
+      startGiving(conv.id, conversationTitle(conv));
     });
     // Pay in an avatar's conversation: the Money tab, with that avatar as
     // the payee by its UUID and nothing sent.
@@ -2946,7 +2956,18 @@
 
   // ------------------------------------------------------------- inventory
 
-  // UUID, type, attach or wear point, `attached` or `-`, path.
+  // What the sixth field of a listing line says the avatar may not do:
+  // `nocopy`, `nomod` and `notransfer` as they apply, none for `-`, and
+  // `?` alone where the grid did not say.
+  function permsOf(field) {
+    if (field === undefined || field === '?') { return ['?']; }
+    return field.split(',').filter(function (word) { return word !== '' && word !== '-'; });
+  }
+
+  var PERM_LABELS = { nocopy: 'no copy', nomod: 'no modify', notransfer: 'no transfer' };
+
+  // UUID, type, attach or wear point, `attached` or `-`, path, and what
+  // the avatar may not do with it.
   function inventoryEntries(text, parent) {
     var entries = listing(text).map(function (f) {
       var names = pathNames(f[4] || '');
@@ -2955,6 +2976,7 @@
         type: f[1] || 'other',
         point: f[2] && f[2] !== '-' ? f[2] : '',
         attached: f[3] === 'attached',
+        perms: permsOf(f[5]),
         path: names.join('/'),
         name: names.length ? names[names.length - 1] : '(unnamed)',
         parent: parent,
@@ -3053,6 +3075,159 @@
     return [];
   }
 
+  // Whether an entry has a Give button: an item, not a link, not attached
+  // now, and one the avatar may transfer as far as the listing says.
+  function givable(entry) {
+    return entry.type !== 'folder' && entry.type !== 'link' && !entry.attached && entry.perms.indexOf('notransfer') < 0;
+  }
+
+  // The giving mode begins: the Inventory tab with its bar and the tree.
+  function startGiving(id, label) {
+    var inventory = state.inventory;
+    state.giving = { id: id, label: label };
+    var wasAttached = inventory.attachedOnly;
+    inventory.attachedOnly = false;
+    renderInventory();
+    // A tree the attached view kept from being read is read now; one that
+    // was never shown is read as the tab is shown.
+    if (wasAttached && inventory.started && !inventory.root) { loadFolder(null); }
+    if (window.location.hash === '#inventory') { route(); } else { window.location.hash = '#inventory'; }
+  }
+
+  function stopGiving() {
+    state.giving = null;
+    renderInventory();
+  }
+
+  function renderGiving() {
+    var giving = state.giving;
+    show($('inventory-giving'), !!giving);
+    $('inventory-giving-text').textContent = giving ? 'You are giving an item to ' + giving.label : '';
+  }
+
+  // Give on an entry: the recipient, from the bar or asked for; the
+  // confirmation for an item that may not be copied; then `give`, and on
+  // success the end of the mode and the entry's folder listed again.
+  function giveEntry(button, entry) {
+    if (button.disabled) { return; }
+    var giving = state.giving;
+    var asked = giving ? Promise.resolve({ arg: giving.id, label: giving.label }) : askRecipient(entry);
+    asked.then(function (to) {
+      if (!to) { return null; }
+      var unknown = entry.perms.indexOf('?') >= 0;
+      if (!unknown && entry.perms.indexOf('nocopy') < 0) { return to; }
+      var question = unknown
+        ? 'Give ' + entry.name + ' to ' + to.label + '? The bot does not know whether the avatar may copy it: it may keep no copy, and the item may leave its inventory.'
+        : 'Give ' + entry.name + ' to ' + to.label + '? The avatar may not copy it: it keeps no copy, and the item leaves its inventory.';
+      return confirmAction('Give an item that cannot be copied', question, [entry.path], 'Give').then(function (yes) {
+        return yes ? to : null;
+      });
+    }).then(function (to) {
+      if (!to) { return; }
+      act(button, 'inv:' + entry.id, 'Give ' + entry.name, ['give', to.arg, entry.id], false).then(function (result) {
+        if (!result || !result.ok) { return; }
+        if (giving && state.giving === giving) { state.giving = null; }
+        loadFolder(entry.parent);
+      });
+    });
+  }
+
+  // ---------------------------------------------- the recipient of a give
+
+  var recipient = null;  // {resolve, chosen, entry} of the recipient dialog that is open
+
+  // Asks for the avatar to give `entry` to: a name or a UUID typed, or a
+  // friend chosen. Resolves with {arg, label}, or null when cancelled.
+  function askRecipient(entry) {
+    var dialog = $('give-dialog');
+    if (typeof dialog.showModal !== 'function') {
+      var typed = (window.prompt('Give ' + entry.name + ' to (a name or a UUID):') || '').trim();
+      return Promise.resolve(typed ? { arg: typed, label: typed } : null);
+    }
+    var box = $('give-dialog-who');
+    box.value = '';
+    box.classList.remove('bad');
+    $('give-dialog-text').textContent = 'Give ' + entry.name + ' to:';
+    if (state.friends === null) { refreshFriends(true); }
+    return new Promise(function (resolve) {
+      recipient = { resolve: resolve, chosen: null, entry: entry, to: null };
+      renderGiveFriends();
+      dialog.returnValue = '';
+      dialog.showModal();
+      box.focus();
+    });
+  }
+
+  function renderGiveFriends() {
+    var list = $('give-dialog-friends');
+    clear(list);
+    (state.friends || []).forEach(function (friend) {
+      list.appendChild(friendNode(friend, function () {
+        if (!recipient) { return; }
+        var box = $('give-dialog-who');
+        box.value = friend.label;
+        box.classList.remove('bad');
+        recipient.chosen = { shown: friend.label, id: friend.id };
+        renderGiveChosen();
+        $('give-dialog-yes').focus();
+      }));
+    });
+    var note = $('give-dialog-friends-note');
+    var text = state.friends && state.friends.length === 0 ? 'No friends.' : !state.friends ? 'Reading the friend list…' : '';
+    note.textContent = text;
+    show(note, text !== '');
+    renderGiveChosen();
+  }
+
+  // The friend chosen, while the box still shows it.
+  function chosenRecipient() {
+    var chosen = recipient && recipient.chosen;
+    return chosen && chosen.shown === $('give-dialog-who').value ? chosen : null;
+  }
+
+  function renderGiveChosen() {
+    var chosen = chosenRecipient();
+    var note = $('give-dialog-chosen');
+    note.textContent = chosen ? 'Given by the UUID ' + chosen.id : '';
+    show(note, !!chosen);
+  }
+
+  function closeGiveDialog() {
+    var dialog = $('give-dialog');
+    if (dialog.open) { dialog.close('cancel'); }
+  }
+
+  function wireGiveDialog() {
+    var dialog = $('give-dialog');
+    var box = $('give-dialog-who');
+    dialog.addEventListener('close', function () {
+      var open = recipient;
+      recipient = null;
+      if (open) { open.resolve(dialog.returnValue === 'give' ? open.to : null); }
+    });
+    $('give-dialog-form').addEventListener('submit', function (event) {
+      event.preventDefault();
+      if (!recipient) { return; }
+      var typed = box.value.trim();
+      box.classList.toggle('bad', typed === '');
+      if (typed === '') { box.focus(); return; }
+      var chosen = chosenRecipient();
+      recipient.to = chosen ? { arg: chosen.id, label: chosen.shown } : { arg: typed, label: typed };
+      dialog.close('give');
+    });
+    box.addEventListener('input', function () {
+      box.classList.remove('bad');
+      renderGiveChosen();
+    });
+    $('give-dialog-cancel').addEventListener('click', function () { dialog.close('cancel'); });
+    dialog.addEventListener('click', function (event) {
+      if (event.target !== dialog) { return; }
+      var rect = dialog.getBoundingClientRect();
+      var inside = event.clientX >= rect.left && event.clientX <= rect.right && event.clientY >= rect.top && event.clientY <= rect.bottom;
+      if (!inside) { dialog.close('cancel'); }
+    });
+  }
+
   function entryNode(entry, withPath) {
     var item = el('li');
     var inside = null;
@@ -3083,6 +3258,9 @@
       row.appendChild(el('span', 'name', withPath ? entry.path : entry.name));
       row.appendChild(el('span', 'more', entry.type + (entry.point ? ' · ' + entry.point : '')));
       if (entry.attached) { row.appendChild(el('span', 'attached', 'attached')); }
+      entry.perms.forEach(function (word) {
+        if (PERM_LABELS[word]) { row.appendChild(el('span', 'perm', PERM_LABELS[word])); }
+      });
       var buttons = el('span', 'acts');
       // An attached object opens to the child prims of the attachment.
       if (opensToParts(entry)) {
@@ -3101,6 +3279,11 @@
           });
         }));
       });
+      if (givable(entry)) {
+        var give = rowButton('Give', function (button) { giveEntry(button, entry); });
+        give.classList.add('give');
+        buttons.appendChild(give);
+      }
       row.appendChild(buttons);
     }
     item.appendChild(row);
@@ -3118,6 +3301,7 @@
 
   function renderInventory() {
     var inventory = state.inventory;
+    renderGiving();
     var tree = $('inventory-tree');
     var note = $('inventory-note');
     clear(tree);
@@ -3143,6 +3327,8 @@
       renderInventory();
       reloadInventory();
     });
+    $('inventory-giving-cancel').addEventListener('click', stopGiving);
+    wireGiveDialog();
     $('inventory-refresh').addEventListener('click', function () {
       var button = $('inventory-refresh');
       if (button.disabled) { return; }
@@ -3194,6 +3380,7 @@
     var friend = avatar && (state.friends || []).some(function (known) { return known.id.toLowerCase() === conv.id; });
     show($('im-tp'), avatar);
     show($('im-friend'), avatar && !friend);
+    show($('im-give'), avatar);
   }
 
   function renderPayControls() {

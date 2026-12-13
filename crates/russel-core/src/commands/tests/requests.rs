@@ -1194,7 +1194,7 @@ fn five_that_wait_for_the_inventory_answered_last_first_get_each_its_own_answer(
         answered_once(addfriend),
         Response::Ok(Some(format!("offered {} friendship", john())))
     );
-    let listing = format!("{}\tobject\tLeft Hand\t-\tObjects/Radio", radio().id);
+    let listing = format!("{}\tobject\tLeft Hand\t-\tObjects/Radio\t-", radio().id);
     assert_eq!(answered_once(listed), Response::Ok(Some(listing)));
     assert_eq!(rig.waiting(), [] as [&str; 0]);
     assert!(rig.nothing_waits());

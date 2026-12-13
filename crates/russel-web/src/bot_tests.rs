@@ -1424,3 +1424,39 @@ fn the_lines_the_scripts_tab_parses() {
     assert!(tab_change(&mut rig, &["global", "trusted", "remove", "jane doe"]).starts_with("ok\t"));
     assert_eq!(tab_read(&mut rig, &["global", "trusted", "show"]), "trusted\tset<Avatar>\t0");
 }
+
+#[test]
+fn a_give_from_the_page_and_the_console_reaches_the_bot_as_typed() {
+    use russel_protocol::inventory;
+    let rules = inventory::Item {
+        id: Uuid::from_bytes([0x5A; 16]),
+        name: "Rules".to_string(),
+        asset_type: inventory::ASSET_NOTECARD,
+        owner_mask: Some(0x7FFF_FFFF),
+        ..inventory::Item::default()
+    };
+    let mut rig = Rig::new(true);
+    logged(&mut rig.bot);
+    for (path, line) in [
+        ("/api/command", format!("give\t{}\t{}", jane(), rules.id)),
+        ("/api/console", format!("give {} \"Notecards/Rules\"", jane())),
+    ] {
+        let answer = rig.begin(path, &line, false);
+        let jobs = std::mem::take(&mut rig.bot.grid_mut().jobs);
+        let [(id, _, _)] = jobs[..] else {
+            panic!("one inventory job, got {jobs:?}")
+        };
+        inventory_answered(&mut rig.bot, id, Ok(inventory::Outcome::Found(rules.clone())));
+        rig.status();
+        assert_eq!(
+            answer.recv_timeout(Duration::from_secs(5)).unwrap(),
+            format!("ok\tgave \"Rules\" <{}> to {}\n", rules.id, jane())
+        );
+        assert_eq!(rig.calls(), [Call::Give(jane(), rules.clone())]);
+    }
+    // Not the page's own: refused before it reaches the bot.
+    let line = format!("give\t{}\t{}", jane(), rules.id);
+    let refused = body(&post_to(rig.address(), "/api/command", &["X-Rslbot-Own: 1"], &line)).to_string();
+    assert!(refused.contains("cannot be sent as the page's own"), "{refused}");
+    assert!(rig.incoming.try_recv().is_err(), "give reached the bot");
+}

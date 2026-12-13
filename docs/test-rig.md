@@ -5115,3 +5115,66 @@ in the log during the run, and the bot test checks that none does. Other
 browsers and a real phone were not tried. Nothing of this has been tried
 on Second Life. The bot and the simulator were stopped at the end of the
 run.
+
+## Giving items
+
+Run on 2026-12-13 after `add-give-items`, with the debug build against a
+simulator started fresh on a pipe, the bot logged in to `Target`. The
+config is that of item 1 with `socket = true`, `rlv = true` and a `[web]`
+table, `listen = "127.0.0.1:8092"`. The inventory was stocked with
+`test-rig/stock.py --give`: `Bot gear/` as for the other runs plus the
+notecard `Bot gear/Rules`, and two objects `Rig Owner` gives the bot,
+which land in `Objects/`: `Hat`, whose next owner may not copy it, and
+`Collar`, whose next owner may neither modify nor transfer it. The listing
+gave them as `nocopy` and `nomod,notransfer`. OpenSimulator gives an
+owner's mask back its bits right after the owner takes one away
+(`AdjustChildPrimPermissions`), so an item of the bot's own making cannot
+lose copy or transfer: the limits have to come from a next owner's
+permissions, as on a grid. `stock.py Target --gifts` runs the gift part
+alone, with the bot online. `test-rig/listen.py SECONDS take=accept` (or
+`take=decline`) prints each inventory offer that reaches `Rig Owner` and
+answers it.
+
+| # | Inject | Expected | Result (2026-12-13, OpenSim feccd9c) |
+|---|---|---|---|
+| 1130 | `listen.py 150 take=accept`; `ctl give "Rig Owner" "Bot gear/Rules"`; then `ctl give <owner> <uuid of Rules>` | Status 0 each, naming the item and the avatar; one offer each at the helper, of type 7 and named `Rules`; the answer in the operator log | Pass: `gave "Rules" <…> to Rig Owner <…00aa>`, then `… to 7e570000-…-0000000000aa` with no name looked up; the helper printed `inventory offer from Sit Bot …: type 7 … name Rules` twice and accepted each; the log has `Rig Owner <…00aa> accepted an inventory offer of the avatar's` after each. The offer's id at the helper is the recipient's new copy, not the bot's transaction: OpenSimulator puts the copy's id there (`InventoryTransferModule`) |
+| 1131 | `ctl give "Rig Owner" Objects/Hat`; `ctl inventory Objects` | Status 0, the answer saying that `Hat` cannot be copied and has left the inventory; the listing without `Hat` | Pass: `…; "Hat" cannot be copied and has left the avatar's inventory`; the offer at the helper was of type 6; only `Objects/Collar` listed |
+| 1132 | `ctl give "Rig Owner" Objects/Collar`; `give "Nobody Here" "Bot gear/Rules"`; `give "Rig Owner" "Bot gear/Nothing"`; `give "Rig Owner" "Bot gear"`; `give "Sit Bot" "Bot gear/Rules"` | Status 1 each, nothing offered: no transfer naming `Collar`; the unknown avatar named; the part of the path not found; the folder not found; not to itself | Pass: `"Collar" <…> cannot be transferred: the avatar may not give it away`, `the grid knows no avatar named "Nobody Here"`, `no item named "Nothing" was found in "Bot gear"`, `no item named "Bot gear" was found in My Inventory`, `the avatar cannot give to itself`; each logged as `control: give refused: …`; no offer at the helper |
+| 1133 | `ctl attach "Bot gear/Watch" "left hand"`; `ctl give "Rig Owner" "Bot gear/Watch"`; `ctl detach "Bot gear/Watch"` | Refused naming `Watch` and the point; the watch stays on until the detach | Pass: `"Watch" <…> is attached to Left Hand; detach it before giving it`, status 1 |
+| 1134 | `rlv cmd @share=n`; give `Rules`; `rlv cmd @share:<owner>=add`; give; `@share:<owner>=rem`; `rlv mode override`; give; `rlv status`; `im "Rig Owner" still allowed`; `rlv cmd @clear` | Refused naming `share` and the operator; given under the exception; given once under the override, `share` still held after it; the IM sent | Pass: `refused by RLV: share, held by the operator; …`; `gave "Rules" …` twice, the second with `rlv: on again; \`give\` was exempt`; the status listed `operator: share` after it; `sent to Rig Owner`, and the helper's `pong` came back |
+| 1135 | The helper gone; `ctl give "Rig Owner" "Bot gear/Rules"` | Status 0: the bot waits for nothing; what the simulator says goes to the log | Pass: `gave "Rules" …`, then `simulator alert: User not online. Inventory has been saved` in the same second |
+| 1136 | `listen.py 25 take=decline`; give `Rules` | The decline in the operator log | Pass: `declined inventory offer …` at the helper; `Rig Owner <…00aa> declined an inventory offer of the avatar's` |
+| 1137 | `ctl give "Rig Owner" Objects/Hat` twice at once, on a new `Hat` | One given, one refused by the bot | Pass: one `gave "Hat" …`, the other `no item named "Hat" was found in "Objects"`: the bot drops the item from its listing at the give, so the second never reached the simulator |
+
+Then the page, in the built-in browser of the Claude desktop app
+(Chromium), with `listen.py 600 take=accept` running as `Rig Owner`, a
+friend of the bot's:
+
+| # | Inject | Expected | Result (2026-12-13, OpenSim feccd9c) |
+|---|---|---|---|
+| 1138 | Open `Bot gear` and `Objects` in the Inventory tab | `no copy` at `Hat`, `no modify` and `no transfer` at `Collar` and no Give button there; a Give button at every other item, none at a folder | Pass: `Collar` has Attach only; `Hat`, `Rules`, `Bell`, `Radio`, `Watch` and the landmark each have Give |
+| 1139 | Outside the giving mode: Give at `Rules`; Give with the box empty; type `Rig Owner`, Give | The dialog naming `Rules`, the box focused, `Rig Owner` listed online; the empty box marked and nothing sent; the give by the typed name, its answer in a notice, the folder listed again | Pass: `Give Rules to:`; the box marked `bad`, the dialog open, no line in the log; `gave "Rules" … to Rig Owner <…00aa>`, accepted at the helper, then `inventory: listed 6 entries under <Bot gear>` |
+| 1140 | "Attached only" on; in the IM tab the conversation with `Rig Owner`, Give; then the cross | The Inventory tab with the bar `You are giving an item to Rig Owner` above the tree and "Attached only" off; the cross hides the bar, the tab stays | Pass, both |
+| 1141 | Give again; Give at `Hat`; Cancel; Give at `Hat`, Give in the confirmation | The confirmation names `Objects/Hat` and says it leaves the inventory, Cancel focused; nothing sent and the mode on after Cancel; after Give the answer, the mode over and `Objects` listed without `Hat` | Pass: `Give Hat to Rig Owner? The avatar may not copy it: …`; the notice `gave "Hat" <…> to 7e570000-…; "Hat" cannot be copied and has left the avatar's inventory`, the bar hidden, `Hat` gone |
+| 1142 | Give from the conversation, then Give at `Bell` | Given with no confirmation, the mode over | Pass: `gave "Bell" <…> to 7e570000-…`, the bar hidden |
+| 1143 | Give at `Rules`, choose `Rig Owner` among the friends; type a letter and delete it; Give | The box showing the name and `Given by the UUID …`; that line gone while the box holds something else; the give by the UUID | Pass: the line hidden at `Rig Ownerx`, back at `Rig Owner`; `gave "Rules" <…> to 7e570000-…-0000000000aa` |
+| 1144 | `rlv cmd @share=n`; Give from the conversation, Give at `Rules`; `rlv cmd @clear` | The refusal in an error notice that stays; the mode on | Pass: `Give Rules refused by RLV: share, held by the operator; …`, the bar still shown |
+| 1145 | Give at `Rules`, then Escape; again, then a click beside the dialog; again, then Cancel | The dialog closed each time, nothing sent | Pass: no `give` line in the log for any of the three |
+| 1146 | In the Console tab: `give "Rig Owner" Objects/Hat`, on a new `Hat` | No confirmation; the answer in the console | Pass: `gave "Hat" <…> to Rig Owner <…00aa>; "Hat" cannot be copied …`, the confirmation never opened |
+| 1147 | The page's own answer to `inventory -n` rewritten in the browser so that `Rules` ends in `?`; Give at `Rules` to `Rig Owner` | No label at `Rules`; the confirmation saying that the bot does not know whether the avatar may copy it; Cancel sends nothing | Pass: `Give Rules to Rig Owner? The bot does not know whether the avatar may copy it: …` |
+| 1148 | 360 × 740 pixels, dark and light: the bar with a recipient of 80 characters, the recipient dialog with a 52-character name typed, the confirmation with a long name and a long path | No sideways scroll; the bar's and the dialogs' text wraps | Pass: `scrollWidth` 360 in each; both dialogs 14 to 346 pixels. The long names were put into the page by script: the rig has no avatar with such a name |
+
+Not covered on this rig: OpenSimulator's alert for an item that is gone,
+`Item not found: <uuid>.` (`Scene.GiveInventoryItem`), since the bot
+drops a no-copy item from its listing as soon as it gives it and never
+names a gone item (item 1137); the alert path itself was seen in item
+1135. A `?` from a grid (OpenSimulator always gives the owner's
+permissions; item 1147 put one in by hand). Second Life's throttle on
+inventory offers, which a burst of gives runs into. A give of worn
+clothing, which the bot does not check for, was not tried. Other
+browsers and a real phone were not tried. Nothing of this has been tried
+on Second Life.
+`cargo test --workspace` passed with 4218 tests (1 ignored), up from 4190;
+`cargo clippy --workspace --all-targets` gave no warning, and `openspec
+validate add-give-items --strict` found the change valid. The bot and the
+simulator were stopped at the end of the run.

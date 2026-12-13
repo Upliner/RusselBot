@@ -16,15 +16,40 @@ and prints what it made. Stands in for doing the same with a viewer. A
 `Bot gear` folder from an earlier run is deleted first, so the items get new
 UUIDs each time.
 
-Usage: stock.py [REGION]   (default: Target)"""
-import hashlib, os, re, socket, struct, sys, time, urllib.request, uuid
+With `--give`, for the runs of `give`, a notecard `Rules` in the folder, and
+two objects that `Rig Owner` gives the bot, which land in its `Objects`
+folder:
 
-FIRST, LAST, PASSWORD = "Sit", "Bot", "secret"
+  Rules          an empty notecard
+  Objects/Hat    an object the avatar may modify and transfer, not copy
+  Objects/Collar an object the avatar may copy, not modify or transfer
+
+OpenSimulator puts the owner's mask of an object back together from the
+base masks right after the owner changes it (AdjustChildPrimPermissions),
+so an avatar cannot take a bit away from what it owns. The two objects get
+their limits the way they do on a grid: `Rig Owner` sets the next owner's
+permissions, takes each into a folder `Gifts` of its own and offers it to
+the bot, and the simulator gives the bot a copy with those permissions at
+once (InventoryTransferModule), whether or not the bot is online or answers.
+A Hat or a Collar an earlier run left in the bot's `Objects` goes to the
+Trash first. The run as `Rig Owner` is this script with `--gifts`, started
+by the one with `--give` once `Sit Bot` has logged out.
+
+Usage: stock.py [REGION] [--give]   (default: Target)"""
+import hashlib, os, re, socket, struct, subprocess, sys, time, urllib.request, uuid
+import xml.etree.ElementTree as ET
+
+GIFTS = "--gifts" in sys.argv[1:]
+FIRST, LAST, PASSWORD = ("Rig", "Owner", "rigowner") if GIFTS else ("Sit", "Bot", "secret")
+BOT = uuid.UUID("7e570000-0000-4000-8000-0000000000b0")
+GIFT_NAMES = ("Hat", "Collar")
 LOGIN = "http://127.0.0.1:9000/"
-REGION = sys.argv[1] if len(sys.argv) > 1 else "Target"
+WORDS = [word for word in sys.argv[1:] if not word.startswith("--")]
+GIVE = "--give" in sys.argv[1:]
+REGION = WORDS[0] if WORDS else "Target"
 LIBRARY_OWNER = uuid.UUID("11111111-1111-0000-0000-000100bba000")
 LIBRARY_ANIMATION = uuid.UUID("43534bdd-d00c-a9d1-874f-b83543352d54")  # library item tpose2
-FOLDER = "Bot gear"
+FOLDER = "Gifts" if GIFTS else "Bot gear"
 SCRIPT = """default
 {
     touch_start(integer count)
@@ -152,6 +177,27 @@ top = post(fetch, "<map><key>folders</key><array><map><key>folder_id</key><uuid>
                   "<key>owner_id</key><uuid>%s</uuid><key>sort_order</key><integer>0</integer>"
                   "<key>fetch_folders</key><boolean>1</boolean><key>fetch_items</key><boolean>0</boolean>"
                   "</map></array></map>" % (root, uuid.UUID(bytes=agent)))
+def llsd(text):
+    """An LLSD XML document as Python values: maps, arrays and strings."""
+    def value(node):
+        if node.tag == "map":
+            children = list(node)
+            return {children[n].text: value(children[n + 1]) for n in range(0, len(children), 2)}
+        if node.tag == "array":
+            return [value(child) for child in node]
+        return node.text or ""
+    return value(ET.fromstring(text)[0])
+
+
+def items_of(folder_id):
+    """The items of a folder of this avatar's, as LLSD maps."""
+    reply = post(fetch, "<map><key>folders</key><array><map><key>folder_id</key><uuid>%s</uuid>"
+                        "<key>owner_id</key><uuid>%s</uuid><key>sort_order</key><integer>0</integer>"
+                        "<key>fetch_folders</key><boolean>0</boolean><key>fetch_items</key><boolean>1</boolean>"
+                        "</map></array></map>" % (folder_id, uuid.UUID(bytes=agent)))
+    return [item for listed in llsd(reply)["folders"] for item in listed.get("items", [])]
+
+
 categories = re.findall(r"<map><key>category_id</key>.*?</map>", top, re.S)
 category_id = lambda category: uuid.UUID(re.search(r"<key>category_id</key><uuid>([^<]*)<", category).group(1))
 trash = [category_id(c) for c in categories if "<key>type_default</key><integer>14</integer>" in c]
@@ -164,6 +210,15 @@ for category in categories:
         idle(0.5)
         send(low(276), agent + session + bytes([1]) + old.bytes)
         print("removed the old %s/ (%s)" % (FOLDER, old))
+if GIVE and trash:
+    # MoveInventoryItem (Low 268) into the Trash: the gifts of an earlier run.
+    for category in categories:
+        if "<key>type_default</key><integer>6</integer>" in category:
+            for item in items_of(category_id(category)):
+                if item["name"] in GIFT_NAMES:
+                    move = bytes([0]) + bytes([1]) + uuid.UUID(item["item_id"]).bytes + trash[0].bytes + text1("")
+                    send(low(268), agent + session + move)
+                    print("moved the old Objects/%s (%s) to the Trash" % (item["name"], item["item_id"]))
 idle(1)
 
 # CreateInventoryFolder (Low 273): an ordinary folder (type -1) at the top.
@@ -250,11 +305,21 @@ def put_script(prim, item):
     idle(5)  # compiling takes a moment
 
 
-def make_object(name, parts=(), scripted=None):
+def make_object(name, parts=(), scripted=None, denied=0):
     """Rezzes a box named `name`, with a child prim for each of `parts`,
-    the one named `scripted` holding the touch script, and takes it into
-    the folder."""
+    the one named `scripted` holding the touch script, takes the bits of
+    `denied` out of the next owner's mask, and takes it into the folder."""
     prim = rez(name, 0.0)
+    if denied:
+        # ObjectPermissions (Low 105): Override, then blocks of ObjectLocalID,
+        # Field (16, the next owner's), Set (1 on, 0 off) and Mask. A new
+        # prim's next owner may only move and transfer it: copy, modify and
+        # transfer go on first, then the bits of `denied` off.
+        change = bytes([0]) + bytes([2])
+        change += struct.pack("<I", prim[0]) + bytes([16, 1]) + struct.pack("<I", 0x8000 | 0x4000 | 0x2000)
+        change += struct.pack("<I", prim[0]) + bytes([16, 0]) + struct.pack("<I", denied)
+        send(low(105), agent + session + change)
+        idle(1)
     children = [rez(part, 0.3 * (n + 1)) for n, part in enumerate(parts)]
     if children:
         # ObjectLink (Low 115): the first prim named becomes the root.
@@ -269,6 +334,30 @@ def make_object(name, parts=(), scripted=None):
     send(low(291), derez + bytes([1]) + struct.pack("<I", prim[0]))
     idle(2)
 
+
+if GIFTS:
+    # The simulator turns transfer back on for a next owner without copy.
+    make_object("Hat", denied=0x8000)
+    make_object("Collar", denied=0x4000 | 0x2000)
+    gifts = {item["name"]: item for item in items_of(folder)}
+    for name in GIFT_NAMES:
+        if name not in gifts:
+            leave("%s did not reach %s/" % (name, FOLDER))
+        # ImprovedInstantMessage (Low 254), dialog 4: an inventory offer, the
+        # asset type (6, an object) and the item in the binary bucket.
+        bucket = bytes([6]) + uuid.UUID(gifts[name]["item_id"]).bytes
+        sender = (FIRST + " " + LAST).encode() + b"\0"
+        im = agent + session + bytes([0]) + BOT.bytes + struct.pack("<I", 0) + bytes(16) + struct.pack("<3f", *position)
+        im += bytes([0, 4]) + uuid.uuid4().bytes + struct.pack("<I", 0) + bytes([len(sender)]) + sender
+        im += struct.pack("<H", len(name) + 1) + name.encode() + b"\0" + struct.pack("<H", len(bucket)) + bucket
+        im += struct.pack("<I", 0) + bytes([0])
+        send(low(254), im)
+        idle(2)
+    send(low(252), agent + session)
+    time.sleep(1)
+    print("gave Sit Bot Hat (next owner: no copy) and Collar (next owner: no modify, no transfer) from %s/ (%s)"
+          % (FOLDER, folder))
+    sys.exit(0)
 
 make_object("Radio", ("Volume up", "Case"), "Volume up")
 make_object("Watch")
@@ -324,7 +413,21 @@ create += struct.pack("<bb", 3, 3) + bytes([0]) + text1("Rig landmark") + text1(
 send(low(305), agent + session + create)
 idle(2)
 
+if GIVE:
+    # CreateInventoryItem without a transaction, asset and inventory type
+    # 7: OpenSimulator gives a new notecard the empty notecard's asset
+    # (InventoryAccessModule.cs, CreateNewInventoryItem).
+    create = struct.pack("<I", 4) + folder.bytes + bytes(16) + struct.pack("<I", perms)
+    create += struct.pack("<bb", 7, 7) + bytes([0]) + text1("Rules") + text1("the house rules")
+    send(low(305), agent + session + create)
+    idle(2)
+
 send(low(252), agent + session)
 time.sleep(1)
-print("stocked %s/ (%s) with Radio, Watch, Dance, Bell and Rig landmark, a landmark of %.0f, %.0f, %.0f in %s"
-      % (FOLDER, folder, position[0], position[1], position[2], REGION))
+more = " and Rules" if GIVE else ""
+print("stocked %s/ (%s) with Radio, Watch, Dance, Bell, Rig landmark%s, a landmark of %.0f, %.0f, %.0f in %s"
+      % (FOLDER, folder, more, position[0], position[1], position[2], REGION), flush=True)
+if GIVE:
+    # A login as the owner right after the bot's logout may be refused for a
+    # moment as "already logged in"; the second login is the other account.
+    sys.exit(subprocess.call([sys.executable, os.path.abspath(__file__), REGION, "--gifts"]))

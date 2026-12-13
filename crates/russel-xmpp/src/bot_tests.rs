@@ -1748,3 +1748,37 @@ fn a_sub_written_over_xmpp_and_then_called() {
     let given_up = answer(&mut rig);
     assert!(given_up.starts_with("`sub later` was given up after "), "{given_up}");
 }
+
+#[test]
+fn a_give_at_the_control_contact_is_the_command_as_typed() {
+    use russel_protocol::inventory;
+    let hat = inventory::Item {
+        id: Uuid::from_bytes([0x4A; 16]),
+        name: "Hat".to_string(),
+        asset_type: inventory::ASSET_OBJECT,
+        owner_mask: Some(inventory::PERM_MODIFY | inventory::PERM_TRANSFER),
+        ..inventory::Item::default()
+    };
+    let mut rig = Rig::connected(true);
+    rig.owner_sends(CONTROL, &format!("give {} \"Objects/Hat\"", jane()));
+    let jobs = std::mem::take(&mut rig.bot.grid_mut().jobs);
+    let [(id, _, inventory::What::Find(ref asked))] = jobs[..] else {
+        panic!("one lookup of the item, got {jobs:?}")
+    };
+    assert_eq!(*asked, inventory::parse_ref("Objects/Hat").unwrap());
+    inventory_answered(&mut rig.bot, id, Ok(inventory::Outcome::Found(hat.clone())));
+    rig.next();
+    assert_eq!(
+        answer(&mut rig),
+        format!(
+            "gave \"Hat\" <{}> to {}; \"Hat\" cannot be copied and has left the avatar's inventory",
+            hat.id,
+            jane()
+        )
+    );
+    assert_eq!(rig.calls(), [Call::Give(jane(), hat)]);
+    // The wrong number of arguments: the form.
+    rig.owner_sends(CONTROL, "give Jane Doe Objects/Hat");
+    assert!(answer(&mut rig).contains("give AVATAR ITEM"));
+    assert_eq!(rig.calls(), []);
+}

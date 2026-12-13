@@ -264,6 +264,8 @@ const ENFORCED: &[&str] = &[
     "acceptpermission",
     "denypermission",
     "showinv",
+    "share",
+    "share_sec",
     "shownames",
     "shownames_sec",
     "shownametags",
@@ -306,8 +308,6 @@ const KEPT: &[&str] = &[
     "editworld",
     "editattach",
     "rez",
-    "share",
-    "share_sec",
     "defaultwear",
     "unsharedwear",
     "unsharedunwear",
@@ -1013,6 +1013,13 @@ impl<'a> Limits<'a> {
         }
         Limits::ok(self.against("startim", to))?;
         Limits::ok(self.names("startimto", to))
+    }
+
+    /// A give of an inventory item to the avatar `to`: refused by `share`
+    /// unless an exception names `to`, as `sendim` refuses a message
+    /// (RlvActions::canGiveInventory). Receiving is not asked about.
+    pub fn give(&self, to: Uuid) -> Result<(), Refusal> {
+        Limits::ok(self.against("share", Target::Id(to)))
     }
 
     /// An instant message from the avatar `from`: whether the avatar may
@@ -2531,7 +2538,7 @@ mod tests {
         all.sort_unstable();
         all.dedup();
         assert_eq!(all.len(), count, "a behaviour is listed twice");
-        assert_eq!((ENFORCED.len(), KEPT.len()), (64, 53));
+        assert_eq!((ENFORCED.len(), KEPT.len()), (66, 51));
         for behaviour in [
             "sendchat",
             "unsit",
@@ -2548,6 +2555,9 @@ mod tests {
             "recvemote",
             "recvemote_sec",
             "recvemotefrom",
+            // What `give` asks about.
+            "share",
+            "share_sec",
         ] {
             assert_eq!(effect(behaviour), Some(Effect::Enforced), "{behaviour}");
         }
@@ -3234,6 +3244,59 @@ mod tests {
         // The operator's own restriction holds it as an object's does.
         let store = holding(&[(Who::Operator, "tplm")]);
         assert_eq!(limits(&store).landmark(Sitting::No).unwrap_err().holder, "the operator");
+    }
+
+    #[test]
+    fn gives_follow_share_and_its_exceptions() {
+        let (jane, john) = (id(1), id(2));
+        let excepted = format!("share:{jane}");
+        assert!(limits(&collared(&[])).give(jane).is_ok());
+        // No giving.
+        let store = collared(&["share"]);
+        let refused = limits(&store).give(jane).unwrap_err();
+        assert_eq!(
+            (refused.rule.as_str(), refused.holder),
+            ("share", format!("Collar <{}>", id(COLLAR)))
+        );
+        // An exception lets the avatar it names through, and no other.
+        let store = collared(&["share", &excepted]);
+        assert!(limits(&store).give(jane).is_ok());
+        assert_eq!(rule(limits(&store).give(john)), "share");
+        // Anyone's exception counts against `share`; only the holder's own
+        // against `share_sec`.
+        let store = holding(&[(holder(COLLAR), "share"), (holder(CUFF), &excepted)]);
+        assert!(limits(&store).give(jane).is_ok());
+        let mut store = holding(&[(holder(COLLAR), "share_sec"), (holder(CUFF), &excepted)]);
+        assert_eq!(rule(limits(&store).give(jane)), "share_sec");
+        hold(&mut store, holder(COLLAR), &excepted);
+        assert!(limits(&store).give(jane).is_ok());
+        assert_eq!(rule(limits(&store).give(john)), "share_sec");
+        // Under `permissive`, as under the secure form.
+        let mut store = holding(&[(holder(COLLAR), "share"), (holder(COLLAR), "permissive"), (holder(CUFF), &excepted)]);
+        assert_eq!(rule(limits(&store).give(jane)), "share");
+        hold(&mut store, holder(COLLAR), &excepted);
+        assert!(limits(&store).give(jane).is_ok());
+        // The operator's restriction, named as the operator.
+        let store = holding(&[(Who::Operator, "share")]);
+        assert_eq!(limits(&store).give(jane).unwrap_err().holder, "the operator");
+        // An exception alone restricts nothing, and `share` nothing else.
+        assert!(limits(&collared(&[&excepted])).give(john).is_ok());
+        let store = collared(&["share"]);
+        assert!(limits(&store).im(jane, false).is_ok());
+        assert!(limits(&store).lure(jane).is_ok());
+        // Without RLV, or exempt, nothing is in force.
+        assert!(Limits::none().give(jane).is_ok());
+        assert!(Limits::new(Some(&store), Some(holder(COLLAR))).give(jane).is_ok());
+        // And `rlv status` lists both as having an effect.
+        let lines = holding(&[(holder(COLLAR), "share"), (holder(COLLAR), "share_sec")]).lines();
+        assert_eq!(
+            lines,
+            [
+                "restrictions: 2".to_string(),
+                format!("Collar <{}>: share", id(COLLAR)),
+                format!("Collar <{}>: share_sec", id(COLLAR)),
+            ]
+        );
     }
 
     #[test]

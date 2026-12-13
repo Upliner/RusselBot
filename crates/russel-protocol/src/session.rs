@@ -177,6 +177,13 @@ pub enum SessionEvent {
     DetachFailed(Uuid),
     /// An avatar or an object offers the avatar an inventory item or folder.
     InventoryOffer(InventoryOffer),
+    /// An avatar accepted or declined an inventory offer of the avatar's.
+    /// Nothing in it says which offer.
+    InventoryAnswer {
+        from: Uuid,
+        name: String,
+        accepted: bool,
+    },
     /// A script shows the avatar a dialog.
     Dialog(Received),
     /// A script asks the avatar for permissions.
@@ -1181,6 +1188,19 @@ impl<N: Net> Session<N> {
         let message = messages::inventory_declined(&self.agent, &self.agent_name, to, position, offered, transaction, trash);
         self.send(message, true, now);
         Ok(())
+    }
+
+    /// Offers the avatar `to` the inventory item `item`, of `asset_type`
+    /// and named `name`, as a viewer does when an item is dropped on an
+    /// avatar. The simulator answers nothing; the recipient's answer comes
+    /// later as an `InventoryAnswer`. Returns the offer's transaction.
+    pub fn give_item(&mut self, to: Uuid, asset_type: i32, item: Uuid, name: &str, now: Instant) -> Result<Uuid, String> {
+        self.present()?;
+        let position = self.sim.position.unwrap_or_default();
+        let transaction = crate::inventory::transaction_id();
+        let message = messages::inventory_offered(&self.agent, &self.agent_name, to, position, transaction, asset_type, item, name);
+        self.send(message, true, now);
+        Ok(transaction)
     }
 
     /// Moves the inventory item `id`, or the folder `id`, into `folder`,
@@ -2626,6 +2646,16 @@ impl<N: Net> Session<N> {
                     sent_at: (offline && timestamp != 0).then_some(timestamp),
                 };
                 return self.events.push(notice);
+            }
+            // The answers to the bot's own offers. The id is the offer's
+            // transaction on some grids and not on others.
+            messages::IM_INVENTORY_ACCEPTED | messages::IM_INVENTORY_DECLINED => {
+                let answer = SessionEvent::InventoryAnswer {
+                    from: from_agent,
+                    name: from_name,
+                    accepted: dialog == messages::IM_INVENTORY_ACCEPTED,
+                };
+                return self.events.push(answer);
             }
             IM_FRIENDSHIP_ACCEPTED => {
                 if self.friends.accepted(from_agent) {
@@ -4369,9 +4399,10 @@ mod tests {
     #[test]
     fn other_instant_message_traffic_is_dropped() {
         let mut rig = Rig::entered();
-        // Auto response, typing, and the answers to offers the bot does
-        // not make. (Group notices and session lines are read now.)
-        for dialog in [5, 6, 20, 41, 42] {
+        // Auto response, typing, and the answers to offers objects make.
+        // (Group notices, session lines and the answers to the bot's
+        // inventory offers are read now.)
+        for dialog in [10, 11, 20, 41, 42] {
             rig.im(Uuid::from_bytes([0x77; 16]), dialog, Uuid::nil(), None, "x");
         }
         assert_eq!(rig.events(), []);
@@ -4411,6 +4442,55 @@ mod tests {
         assert_eq!(offer(&mut rig, false, 4, "Rules", &[7]), []);
         assert_eq!(offer(&mut rig, false, 9, "'Rules'", b"x|y"), []);
         assert_eq!(offer(&mut rig, false, 9, "'Rules'", &[]), []);
+    }
+
+    #[test]
+    fn an_item_is_given_with_one_reliable_offer() {
+        let mut rig = Rig::entered();
+        let (jane, item) = (Uuid::from_bytes([0x77; 16]), Uuid::from_bytes([0x55; 16]));
+        let transaction = rig.session.give_item(jane, 7, item, "Rules", rig.now).unwrap();
+        let sent = rig.sent();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].id, messages::IMPROVED_INSTANT_MESSAGE);
+        assert!(sent[0].is_reliable());
+        let expected = messages::inventory_offered(&rig.agent(), "Sit Bot", jane, [10.0, 20.0, 30.0], transaction, 7, item, "Rules");
+        assert_eq!(sent[0].body, expected.body);
+        // A fresh transaction for every offer.
+        let again = rig.session.give_item(jane, 7, item, "Rules", rig.now).unwrap();
+        assert_ne!(again, transaction);
+        assert_eq!(rig.sent().len(), 1);
+        // Nothing outside a region: before the handshake, and while a
+        // teleport is under way.
+        let mut rig = Rig::new();
+        rig.sent();
+        let now = rig.now;
+        assert_eq!(rig.session.give_item(jane, 7, item, "Rules", now), Err(NOT_CONNECTED.to_string()));
+        assert_eq!(rig.sent_ids(), []);
+        let mut rig = Rig::entered();
+        start_teleport(&mut rig);
+        rig.sent();
+        let now = rig.now;
+        assert_eq!(rig.session.give_item(jane, 7, item, "Rules", now), Err(NOT_CONNECTED.to_string()));
+        assert!(!rig.sent_ids().contains(&messages::IMPROVED_INSTANT_MESSAGE));
+    }
+
+    #[test]
+    fn answers_to_the_bots_inventory_offers_are_reported_and_not_recorded() {
+        let mut rig = Rig::entered();
+        let (jane, transaction) = (Uuid::from_bytes([0x77; 16]), Uuid::from_bytes([0x66; 16]));
+        for (dialog, accepted) in [(messages::IM_INVENTORY_ACCEPTED, true), (messages::IM_INVENTORY_DECLINED, false)] {
+            rig.im(jane, dialog, transaction, None, "");
+            assert_eq!(
+                rig.events(),
+                [SessionEvent::InventoryAnswer {
+                    from: jane,
+                    name: "Sender".into(),
+                    accepted
+                }]
+            );
+        }
+        // Not a message: nothing is answered and nothing recorded.
+        assert!(!rig.sent_ids().contains(&messages::IMPROVED_INSTANT_MESSAGE));
     }
 
     #[test]

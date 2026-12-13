@@ -496,6 +496,11 @@ impl Grid for Live<'_> {
     fn offer_friendship(&mut self, to: Uuid, folder: Uuid, text: &str, now: Instant) -> Result<(), String> {
         self.session.offer_friendship(to, folder, text, now)
     }
+    fn give_item(&mut self, to: Uuid, item: &inventory::Item, now: Instant) -> Result<(), String> {
+        let transaction = self.session.give_item(to, item.asset_type, item.id, &item.name, now)?;
+        debug!("inventory offer {transaction} of {} sent to {to}", item.id);
+        Ok(())
+    }
     fn ask_experience(&mut self, experience: Uuid) -> Result<(), String> {
         let Some(url) = &self.lookups.experience_url else {
             return Err("the simulator has no service that names experiences".to_string());
@@ -3238,6 +3243,12 @@ impl Bot {
             }
             SessionEvent::InventoryOffer(offer) => {
                 on_simulator!(self, |commands, grid| commands.inventory_offer(offer, grid, now));
+            }
+            // The bot keeps no list of what it gave: the answer is logged
+            // and nothing else is done.
+            SessionEvent::InventoryAnswer { from, name, accepted } => {
+                let answer = if accepted { "accepted" } else { "declined" };
+                operator_line(&format!("{name} <{from}> {answer} an inventory offer of the avatar's"));
             }
             SessionEvent::PermissionRequest {
                 object,
@@ -8529,6 +8540,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_answer_to_an_inventory_offer_of_the_avatars_is_logged_and_nothing_sent() {
+        // Scenarios "Accepted" and "Declined" of "The recipient's answer".
+        let (mut bot, got) = recorded_by(full(), &REQUESTS);
+        commands::take_log();
+        for accepted in [true, false] {
+            let answer = SessionEvent::InventoryAnswer {
+                from: jane2(),
+                name: "Jane Doe".to_string(),
+                accepted,
+            };
+            assert!(matches!(bot.apply(answer, Instant::now()), Flow::Continue));
+        }
+        assert_eq!(
+            commands::take_log(),
+            [
+                format!("Jane Doe <{}> accepted an inventory offer of the avatar's", jane2()),
+                format!("Jane Doe <{}> declined an inventory offer of the avatar's", jane2()),
+            ]
+        );
+        assert!(bot.grid_mut().calls.is_empty());
+        assert!(bot.grid_mut().jobs.is_empty());
+        // No request, and nothing else for the handlers.
+        assert_eq!(requests(&got), []);
+        assert_eq!(command(&mut bot, "perms\twaiting"), Response::Ok(None));
+    }
+
+    #[test]
+    fn share_leaves_what_others_give_the_avatar_alone() {
+        // Scenario "Receiving is not giving": with and without `share`,
+        // the offer a handler accepts is filed in the same way.
+        for held in [false, true] {
+            let (mut bot, got) = recorded_by(full(), &REQUESTS);
+            if held {
+                collar_holds(&mut bot, "share");
+                collar_holds(&mut bot, "share_sec");
+            }
+            got.give("accept\tinventory\t#1");
+            hear(&mut bot, notecard_from_jane(4));
+            assert_eq!(requests(&got).len(), 1, "{held}");
+            let jobs = std::mem::take(&mut bot.grid_mut().jobs);
+            let [(id, _, inventory::What::SystemFolder(inventory::ASSET_NOTECARD))] = jobs[..] else {
+                panic!("the look for the notecards folder, got {jobs:?}")
+            };
+            let notecards = Uuid::from_bytes([0x70; 16]);
+            testing::inventory_answered(&mut bot, id, Ok(inventory::Outcome::Folder(notecards)));
+            assert_eq!(
+                std::mem::take(&mut bot.grid_mut().calls),
+                [commands::testing::Call::AcceptInventory(
+                    jane2(),
+                    false,
+                    Uuid::from_bytes([4; 16]),
+                    notecards
+                )],
+                "{held}"
+            );
+        }
+    }
+
     // -------------------------------------- what a handler can ask the bot
 
     #[test]
@@ -11034,6 +11104,7 @@ mod tests {
                 flags: 5,
                 asset_id: id(0x7b),
                 owner: id(0xa1),
+                owner_mask: Some(0x7FFF_FFFF),
                 group_mask: 0,
                 everyone_mask: 0x8000,
                 next_owner_mask: 0x0008_2000,

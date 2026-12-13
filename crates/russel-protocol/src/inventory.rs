@@ -367,10 +367,18 @@ pub struct Item {
     /// The asset; for a link, the item or folder it points to.
     pub asset_id: Uuid,
     pub owner: Uuid,
+    /// What its owner may do with it (`PERM_COPY` and the others); `None`
+    /// when the grid's description gave no owner's mask.
+    pub owner_mask: Option<u32>,
     pub group_mask: u32,
     pub everyone_mask: u32,
     pub next_owner_mask: u32,
 }
+
+/// The bits of a permission mask (llpermissionsflags.h).
+pub const PERM_TRANSFER: u32 = 0x2000;
+pub const PERM_MODIFY: u32 = 0x4000;
+pub const PERM_COPY: u32 = 0x8000;
 
 impl Item {
     /// The low byte of the flags: the attachment point an object was last
@@ -383,6 +391,16 @@ impl Item {
     /// For messages: the name in quotes and the id.
     pub fn show(&self) -> String {
         format!("\"{}\" <{}>", self.name, self.id)
+    }
+
+    /// Whether the owner may copy it; `None` when the mask is not known.
+    pub fn copyable(&self) -> Option<bool> {
+        self.owner_mask.map(|mask| mask & PERM_COPY != 0)
+    }
+
+    /// Whether the owner may give it away; `None` when the mask is not known.
+    pub fn transferable(&self) -> Option<bool> {
+        self.owner_mask.map(|mask| mask & PERM_TRANSFER != 0)
     }
 }
 
@@ -529,6 +547,9 @@ fn item_from(map: &Value) -> Option<Item> {
         owner: permissions
             .map(|permissions| uuid_field(permissions, "owner_id"))
             .unwrap_or_default(),
+        owner_mask: permissions
+            .and_then(|permissions| permissions.get("owner_mask"))
+            .map(|mask| bits(Some(mask))),
         group_mask: mask("group_mask"),
         everyone_mask: mask("everyone_mask"),
         next_owner_mask: mask("next_owner_mask"),
@@ -771,6 +792,9 @@ pub struct Entry {
     /// The path from the top of My Inventory as it is printed, with a
     /// `/` at the end for a folder.
     pub path: String,
+    /// The owner's mask of an item, as `Item::owner_mask`; `None` for a
+    /// folder.
+    pub owner_mask: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -808,8 +832,9 @@ fn failed(error: ureq::Error) -> Failed {
     }
 }
 
-/// A fresh id for one `InventoryAPIv3` transaction.
-fn transaction_id() -> Uuid {
+/// A fresh id for one `InventoryAPIv3` transaction, or for an inventory
+/// offer.
+pub fn transaction_id() -> Uuid {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
     // Each `RandomState` is keyed at random by the standard library.
@@ -996,6 +1021,7 @@ impl Service<'_> {
                         asset_type: ASSET_FOLDER,
                         flags: 0,
                         path,
+                        owner_mask: None,
                     });
                 }
                 for item in contents.items {
@@ -1004,6 +1030,7 @@ impl Service<'_> {
                         asset_type: item.asset_type,
                         flags: item.flags,
                         path: format!("{prefix}{}", escape_name(&item.name)),
+                        owner_mask: item.owner_mask,
                     });
                 }
             }
@@ -1363,8 +1390,8 @@ pub fn spawn(events: Sink) -> Sender<Job> {
 // -------------------------------------------------------------- the listing
 
 /// The text of a listing: a line per entry with its UUID, type, attach or
-/// wear point, `attached` or `-`, and path, separated by tabs and in the
-/// order of the paths. `attached` says which items are on the avatar now
+/// wear point, `attached` or `-`, path, and what the avatar may not do with
+/// it, separated by tabs and in the order of the paths. `attached` says which items are on the avatar now
 /// and where; with `attached_only`, nothing else is listed. Returns the
 /// text and the number of lines.
 pub fn listing(entries: &[Entry], attached: &HashMap<Uuid, u8>, attached_only: bool) -> (String, usize) {
@@ -1385,11 +1412,39 @@ pub fn listing(entries: &[Entry], attached: &HashMap<Uuid, u8>, attached_only: b
             _ => "-".to_string(),
         };
         let mark = if on.is_some() { "attached" } else { "-" };
-        let line = format!("{}\t{}\t{point}\t{mark}\t{}", entry.id, type_name(entry.asset_type), entry.path);
+        let denied = denied(entry);
+        let line = format!(
+            "{}\t{}\t{point}\t{mark}\t{}\t{denied}",
+            entry.id,
+            type_name(entry.asset_type),
+            entry.path
+        );
         lines.insert((entry.path.as_bytes(), index), line);
     }
     let count = lines.len();
     (lines.into_values().collect::<Vec<_>>().join("\n"), count)
+}
+
+/// The sixth field of a listing line: `nocopy`, `nomod` and `notransfer`
+/// as they apply, `-` for none and for folders and links, `?` when the
+/// owner's mask is not known.
+fn denied(entry: &Entry) -> String {
+    if matches!(entry.asset_type, ASSET_FOLDER | ASSET_LINK | ASSET_LINK_FOLDER) {
+        return "-".to_string();
+    }
+    let Some(mask) = entry.owner_mask else {
+        return "?".to_string();
+    };
+    let words: Vec<&str> = [(PERM_COPY, "nocopy"), (PERM_MODIFY, "nomod"), (PERM_TRANSFER, "notransfer")]
+        .into_iter()
+        .filter(|(bit, _)| mask & bit == 0)
+        .map(|(_, word)| word)
+        .collect();
+    if words.is_empty() {
+        "-".to_string()
+    } else {
+        words.join(",")
+    }
 }
 
 #[cfg(test)]
@@ -1688,12 +1743,15 @@ mod wire_tests {
                 flags: 0x105,
                 asset_id: uuid("a55e7000-0000-0000-0000-000000000004"),
                 owner: uuid(AGENT),
+                owner_mask: Some(0x7FFF_FFFF),
                 group_mask: 0,
                 everyone_mask: 0x8000,
                 next_owner_mask: 0xFFFF_FFFF,
             }
         );
         assert_eq!(contents.items[0].subtype(), 5);
+        // The link is described without permissions.
+        assert_eq!(contents.items[1].owner_mask, None);
         // The link points at the radio.
         assert_eq!(
             (contents.items[1].asset_type, contents.items[1].asset_id),
@@ -1753,6 +1811,9 @@ mod wire_tests {
             (ASSET_LINK, uuid(RADIO), 6, 2)
         );
         assert_eq!((link.owner, link.next_owner_mask), (uuid(AGENT), 581_632));
+        // The link's own mask, which OpenSim gives as its target's.
+        assert_eq!(link.owner_mask, Some(647_168));
+        assert_eq!((link.copyable(), link.transferable()), (Some(true), Some(true)));
     }
 
     /// A reply recorded from the local OpenSim rig: the estate owner's
@@ -1846,6 +1907,9 @@ mod wire_tests {
             (ASSET_CLOTHING, 18, 4)
         );
         assert_eq!(items[0].owner, uuid(AGENT));
+        // The owner is named and the masks are not: nothing is known.
+        assert_eq!(items[0].owner_mask, None);
+        assert_eq!((items[0].copyable(), items[0].transferable()), (None, None));
     }
 
     #[test]
@@ -1982,12 +2046,23 @@ mod wire_tests {
 
     // ------------------------------------------------------------ listing
 
+    /// The owner may do everything with every item but `0x8000_0000`.
+    const ALL: u32 = 0x7FFF_FFFF;
+
     fn entry(id: u128, asset_type: i32, flags: u32, path: &str) -> Entry {
         Entry {
             id: Uuid::from_u128(id),
             asset_type,
             flags,
             path: path.to_string(),
+            owner_mask: (asset_type != ASSET_FOLDER).then_some(ALL),
+        }
+    }
+
+    fn masked(id: u128, asset_type: i32, path: &str, owner_mask: Option<u32>) -> Entry {
+        Entry {
+            owner_mask,
+            ..entry(id, asset_type, 0, path)
         }
     }
 
@@ -2004,7 +2079,7 @@ mod wire_tests {
     }
 
     #[test]
-    fn a_listing_line_has_five_fields() {
+    fn a_listing_line_has_six_fields() {
         let entries = [
             entry(1, ASSET_OBJECT, 2, "Objects/Radio"),
             entry(2, ASSET_OBJECT, 2, "Objects/Hat"),
@@ -2019,19 +2094,62 @@ mod wire_tests {
         let listed = lines(&entries, &[(1, 5)], false);
         let has = |expected: String| assert!(listed.contains(&expected), "{expected:?} not in {listed:#?}");
         // Attached: where it is now, whatever the inventory recorded.
-        has(line(1, "object\tLeft Hand\tattached\tObjects/Radio"));
+        has(line(1, "object\tLeft Hand\tattached\tObjects/Radio\t-"));
         // Not attached: where it was last, or nothing recorded.
-        has(line(2, "object\tSkull\t-\tObjects/Hat"));
-        has(line(3, "object\t-\t-\tObjects/Crate"));
-        has(line(4, "clothing\tshirt\t-\tClothing/Blue shirt"));
-        has(line(5, "bodypart\tskin\t-\tBody Parts/Tanned skin"));
-        has(line(6, "folder\t-\t-\tObjects/"));
-        has(line(7, "animation\t-\t-\tAnimations/Dance"));
+        has(line(2, "object\tSkull\t-\tObjects/Hat\t-"));
+        has(line(3, "object\t-\t-\tObjects/Crate\t-"));
+        has(line(4, "clothing\tshirt\t-\tClothing/Blue shirt\t-"));
+        has(line(5, "bodypart\tskin\t-\tBody Parts/Tanned skin\t-"));
+        has(line(6, "folder\t-\t-\tObjects/\t-"));
+        has(line(7, "animation\t-\t-\tAnimations/Dance\t-"));
         // A point or a kind without a name is its number.
-        has(line(8, "object\t200\t-\tObjects/Odd"));
-        has(line(9, "clothing\t99\t-\tClothing/Odd"));
+        has(line(8, "object\t200\t-\tObjects/Odd\t-"));
+        has(line(9, "clothing\t99\t-\tClothing/Odd\t-"));
         assert_eq!(listed.len(), 9);
-        assert!(listed.iter().all(|line| line.split('\t').count() == 5));
+        assert!(listed.iter().all(|line| line.split('\t').count() == 6));
+    }
+
+    #[test]
+    fn the_sixth_field_says_what_the_avatar_may_not_do() {
+        let entries = [
+            // Modify and transfer, no copy.
+            masked(1, ASSET_OBJECT, "Objects/Hat", Some(0x0008_6000)),
+            // Neither copy, modify nor transfer.
+            masked(2, ASSET_OBJECT, "Objects/Collar", Some(0x0008_0000)),
+            // Copy and modify, no transfer.
+            masked(3, ASSET_NOTECARD, "Notecards/Secret", Some(0x0008_C000)),
+            // Whatever a folder's or a link's mask says.
+            masked(4, ASSET_LINK, "Outfits/Work/Hat", Some(0x0008_0000)),
+            masked(5, ASSET_FOLDER, "Objects/", None),
+            masked(6, ASSET_LINK_FOLDER, "Outfits/Work/Gear", None),
+            // The grid gave no mask.
+            masked(7, ASSET_OBJECT, "Objects/Odd", None),
+            masked(8, ASSET_NOTECARD, "Notecards/Rules", Some(647_168)),
+        ];
+        let listed = lines(&entries, &[], false);
+        let sixth = |id: u128| {
+            let line = listed
+                .iter()
+                .find(|line| line.starts_with(&Uuid::from_u128(id).to_string()))
+                .unwrap();
+            line.rsplit('\t').next().unwrap().to_string()
+        };
+        assert_eq!(sixth(1), "nocopy");
+        assert_eq!(sixth(2), "nocopy,nomod,notransfer");
+        assert_eq!(sixth(3), "notransfer");
+        assert_eq!(sixth(4), "-");
+        assert_eq!(sixth(5), "-");
+        assert_eq!(sixth(6), "-");
+        assert_eq!(sixth(7), "?");
+        assert_eq!(sixth(8), "-");
+        // The scenarios' whole lines.
+        assert!(listed.contains(&line(1, "object\t-\t-\tObjects/Hat\tnocopy")), "{listed:#?}");
+        assert!(listed.contains(&line(5, "folder\t-\t-\tObjects/\t-")), "{listed:#?}");
+        assert!(listed.contains(&line(4, "link\t-\t-\tOutfits/Work/Hat\t-")), "{listed:#?}");
+        // The path is the fifth field still.
+        assert!(listed
+            .iter()
+            .all(|line| line.split('\t').nth(4).is_some_and(|path| path.contains('/'))));
     }
 
     #[test]
@@ -2044,7 +2162,7 @@ mod wire_tests {
         ];
         let paths: Vec<String> = lines(&entries, &[], false)
             .iter()
-            .map(|line| line.rsplit('\t').next().unwrap().to_string())
+            .map(|line| line.split('\t').nth(4).unwrap().to_string())
             .collect();
         assert_eq!(
             paths,
@@ -2070,12 +2188,12 @@ mod wire_tests {
         ];
         assert_eq!(
             lines(&entries, &[(1, 5), (4, 6), (5, 1)], true),
-            [line(1, "object\tLeft Hand\tattached\tObjects/Radio")]
+            [line(1, "object\tLeft Hand\tattached\tObjects/Radio\t-")]
         );
         assert_eq!(lines(&entries, &[], true), Vec::<String>::new());
         assert_eq!(listing(&entries, &HashMap::new(), true), (String::new(), 0));
         let all = lines(&entries, &[(1, 5), (4, 6)], false);
-        assert!(all.contains(&line(4, "link\t-\t-\tOutfits/Work/Radio")), "{all:#?}");
+        assert!(all.contains(&line(4, "link\t-\t-\tOutfits/Work/Radio\t-")), "{all:#?}");
     }
 
     #[test]
@@ -2085,7 +2203,7 @@ mod wire_tests {
         let path = format!("{}/{}", escape_name("Objects"), escape_name("Radio/TV\tloud\\quiet\n"));
         assert_eq!(path, "Objects/Radio\\/TV\\tloud\\\\quiet\\n");
         let listed = lines(&[entry(1, ASSET_OBJECT, 0, &path)], &[], false);
-        assert_eq!(listed, [line(1, &format!("object\t-\t-\t{path}"))]);
+        assert_eq!(listed, [line(1, &format!("object\t-\t-\t{path}\t-"))]);
         // And the printed path names the same entry again.
         assert_eq!(
             parse_path(&path),
@@ -2163,6 +2281,7 @@ mod grid_tests {
                 flags,
                 asset_id: Uuid::from_u128(0xA55E7000 + self.next_id),
                 owner: OWNER,
+                owner_mask: Some(0x7FFF_FFFF),
                 group_mask: 0,
                 everyone_mask: 0x8000,
                 next_owner_mask: 0x0008_2000,
@@ -2262,12 +2381,18 @@ mod grid_tests {
                 ("flags", int(item.flags)),
                 (
                     "permissions",
-                    request_map(&[
-                        ("owner_id", Value::Uuid(item.owner)),
-                        ("group_mask", int(item.group_mask)),
-                        ("everyone_mask", int(item.everyone_mask)),
-                        ("next_owner_mask", int(item.next_owner_mask)),
-                    ]),
+                    Value::Map(
+                        [
+                            ("owner_id", Some(Value::Uuid(item.owner))),
+                            ("owner_mask", item.owner_mask.map(int)),
+                            ("group_mask", Some(int(item.group_mask))),
+                            ("everyone_mask", Some(int(item.everyone_mask))),
+                            ("next_owner_mask", Some(int(item.next_owner_mask))),
+                        ]
+                        .into_iter()
+                        .filter_map(|(key, value)| Some((key.to_string(), value?)))
+                        .collect(),
+                    ),
                 ),
             ])
         }
@@ -2748,6 +2873,21 @@ mod grid_tests {
         let shirt = entries.iter().find(|entry| entry.path == "Clothing/Blue shirt").unwrap();
         let blue = rig.named("Blue shirt").id;
         assert_eq!((shirt.id, shirt.asset_type, shirt.flags), (blue, ASSET_CLOTHING, 4));
+        assert_eq!(shirt.owner_mask, Some(0x7FFF_FFFF));
+        // A folder has no mask; an item without one in the grid's reply has none.
+        rig.grid().items.iter_mut().find(|item| item.id == blue).unwrap().owner_mask = None;
+        let Ok(Outcome::Listed(entries)) = rig.run(What::List {
+            folder: parse_ref("Clothing").unwrap(),
+            recursive: true,
+        }) else {
+            panic!("not listed")
+        };
+        let shirt = entries.iter().find(|entry| entry.path == "Clothing/Blue shirt").unwrap();
+        assert_eq!(shirt.owner_mask, None);
+        assert!(entries
+            .iter()
+            .filter(|entry| entry.asset_type == ASSET_FOLDER)
+            .all(|entry| entry.owner_mask.is_none()));
     }
 
     #[test]
