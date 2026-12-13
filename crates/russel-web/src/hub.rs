@@ -10,6 +10,7 @@ use russel_protocol::escape::escape;
 use std::collections::VecDeque;
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// How many messages of each channel are kept.
 pub const KEPT: usize = 500;
@@ -57,6 +58,10 @@ pub struct Hub {
     subscribers: Vec<SyncSender<Arc<str>>>,
     /// The status as it was last sent to everyone.
     status: Option<String>,
+    /// When the event of the scripts was last sent, and whether a change
+    /// since waits for the end of that second.
+    scripts_sent: Option<Instant>,
+    scripts_owed: bool,
 }
 
 /// The fields of a line of an event, escaped and separated by tabs: a
@@ -119,6 +124,13 @@ const DIALOGS_CHANGED: &str = "event: dialogs\ndata: -\n\n";
 /// stopped waiting: it carries nothing, and is not kept.
 const REQUESTS_CHANGED: &str = "event: requests\ndata: -\n\n";
 
+/// The event that says a global, a sub or a handler changed: it carries
+/// nothing, and is not kept.
+const SCRIPTS_CHANGED: &str = "event: scripts\ndata: -\n\n";
+
+/// The least time between two events of the scripts.
+pub const SCRIPTS_EVERY: Duration = Duration::from_secs(1);
+
 /// A recorded transaction as an event: the twelve fields of its row.
 fn money_event(id: &str, transaction: &Transaction) -> String {
     let fields = transaction.fields();
@@ -142,6 +154,8 @@ impl Hub {
             money: None,
             subscribers: Vec::new(),
             status: None,
+            scripts_sent: None,
+            scripts_owed: false,
         }
     }
 
@@ -214,6 +228,40 @@ impl Hub {
     /// asks for the waiting requests again.
     pub fn requests_changed(&mut self) {
         let event: Arc<str> = REQUESTS_CHANGED.into();
+        self.publish(&event);
+    }
+
+    /// A global, a sub or a handler changed at `now`: every page is told
+    /// at once, unless it was told less than a second ago. Then the word
+    /// waits, and the wait is returned once, for `scripts_due` to be
+    /// called after it; changes in the meantime give no more.
+    pub fn scripts_changed(&mut self, now: Instant) -> Option<Duration> {
+        if self.scripts_owed {
+            return None;
+        }
+        match self.scripts_sent {
+            Some(sent) if now.saturating_duration_since(sent) < SCRIPTS_EVERY => {
+                self.scripts_owed = true;
+                Some(sent + SCRIPTS_EVERY - now)
+            }
+            _ => {
+                self.send_scripts(now);
+                None
+            }
+        }
+    }
+
+    /// The wait `scripts_changed` returned is over: the word that waited
+    /// is sent.
+    pub fn scripts_due(&mut self, now: Instant) {
+        if std::mem::take(&mut self.scripts_owed) {
+            self.send_scripts(now);
+        }
+    }
+
+    fn send_scripts(&mut self, now: Instant) {
+        self.scripts_sent = Some(now);
+        let event: Arc<str> = SCRIPTS_CHANGED.into();
         self.publish(&event);
     }
 
@@ -523,6 +571,42 @@ mod tests {
         let (sender, later) = self::page();
         hub.subscribe(None, sender, "s");
         assert!(!got(&later).contains("event: requests"));
+    }
+
+    #[test]
+    fn a_change_of_the_scripts_is_sent_once_a_second_at_most_and_not_kept() {
+        let mut hub = Hub::new(START);
+        let (sender, page) = page();
+        hub.subscribe(None, sender, "s");
+        got(&page);
+        let now = Instant::now();
+        // The first word goes at once.
+        assert_eq!(hub.scripts_changed(now), None);
+        assert_eq!(got(&page), "event: scripts\ndata: -\n\n");
+        // Scenario "Many changes at once": ten within half a second give
+        // one more word, at the end of the second.
+        let mut waits = Vec::new();
+        for tenth in 1..=10 {
+            waits.extend(hub.scripts_changed(now + Duration::from_millis(50 * tenth)));
+        }
+        assert_eq!(waits, [Duration::from_millis(950)], "one wait, from the first held back");
+        assert_eq!(got(&page), "");
+        hub.scripts_due(now + SCRIPTS_EVERY);
+        assert_eq!(got(&page), "event: scripts\ndata: -\n\n");
+        // Nothing owed: a due wait sends nothing.
+        hub.scripts_due(now + SCRIPTS_EVERY);
+        assert_eq!(got(&page), "");
+        // A second after the last word, the next one goes at once again.
+        assert_eq!(hub.scripts_changed(now + SCRIPTS_EVERY * 2), None);
+        assert_eq!(got(&page), "event: scripts\ndata: -\n\n");
+        // No other word stands in for it, and it stands in for none.
+        hub.groups_changed();
+        hub.requests_changed();
+        assert!(!got(&page).contains("event: scripts"));
+        // Scenario "Page opened later".
+        let (sender, later) = self::page();
+        hub.subscribe(None, sender, "s");
+        assert!(!got(&later).contains("event: scripts"));
     }
 
     #[test]

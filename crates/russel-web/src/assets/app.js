@@ -22,7 +22,7 @@
 })();
 
 (function () {
-  var TABS = ['world', 'chat', 'im', 'groups', 'dialogs', 'inventory', 'money', 'console', 'settings'];
+  var TABS = ['world', 'chat', 'im', 'groups', 'dialogs', 'inventory', 'money', 'scripts', 'console', 'settings'];
   var NEARBY_EVERY = 15000;
   var FRIENDS_EVERY = 60000;
   var MAX_CHAT_LINES = 1000;
@@ -59,6 +59,7 @@
       groups: freshGroups(),  // the Groups tab
       dialogs: freshDialogs(),  // the Dialogs tab
       requests: freshRequests(),  // what waits for an answer, on three tabs
+      scripts: freshScripts(),  // the Scripts tab
       inventory: { root: null, attachedOnly: false, attached: null, started: false },
       history: [],            // console lines sent
       body: null,             // the blocks open on the console: {whole, lines, depth, inBody, out}, or a whole body {handler, whole, out}
@@ -360,6 +361,10 @@
       // A request began or stopped waiting: not kept, not replayed.
       refreshRequests();
     });
+    source.addEventListener('scripts', function () {
+      // A global, a sub or a handler changed: not kept, not replayed.
+      scriptsChanged();
+    });
     source.addEventListener('ding', function (event) {
       // Not kept, not replayed: a ding is for the pages open now.
       ding(unescapeField(event.data));
@@ -419,6 +424,7 @@
     refreshGroups(true);
     refreshDialogs(true);
     refreshRequests();
+    if (state.scripts.asked) { scriptsChanged(); }
   }
 
   // ----------------------------------------------------------------- login
@@ -541,6 +547,8 @@
       if (state.groups.follow) { scrollToEnd($('group-log')); }
     } else if (tab === 'inventory') {
       if (!state.inventory.started) { state.inventory.started = true; reloadInventory(); }
+    } else if (tab === 'scripts') {
+      showScripts();
     } else if (tab === 'money') {
       refreshFriends(true);
       if (!state.payeesAsked) { state.payeesAsked = true; refreshPayees(true); }
@@ -3900,6 +3908,954 @@
     }
   }
 
+  // --------------------------------------------------------------- scripts
+  //
+  // The Scripts tab: the globals, the subs and the handlers, read with the
+  // commands the operator would type and parsed here. The lists are read
+  // whenever the tab is shown after a change; an opened row reads what it
+  // shows as well. Every change is a command of the operator's, logged as
+  // one. A box the bot fills keeps what the operator typed over a re-read.
+
+  var SECTIONS = ['globals', 'subs', 'handlers'];
+  var NONE = {
+    globals: 'No global variables.',
+    subs: 'No subroutines.',
+    handlers: 'No handlers.'
+  };
+
+  function freshScripts() {
+    var section = function () { return { items: null, error: '', busy: false, rows: {} }; };
+    return {
+      asked: false,   // the tab was shown once: its lists were read
+      stale: false,   // the scripts changed while the tab was not shown
+      sections: { globals: section(), subs: section(), handlers: section() }
+    };
+  }
+
+  function scriptsState() { return state.scripts; }
+
+  // The lines of an answer, and the fields of a line: the bot writes the
+  // values of variables as they are, with no escapes of their own.
+  function answerLines(text) {
+    return (text || '').split('\n');
+  }
+
+  function isMany(type) { return /^(list|set)</.test(type || ''); }
+
+  function noValue(value) { return value === '(no value)'; }
+
+  // A body as `show` gives it, indented by two blanks: the lines with the
+  // two blanks taken away once.
+  function unindent(lines) {
+    return lines.map(function (line) { return line.slice(0, 2) === '  ' ? line.slice(2) : line; }).join('\n');
+  }
+
+  // --- boxes the bot fills
+
+  // A box or a field filled with what the bot holds. A re-read fills it
+  // only while it holds what it was last filled with; otherwise the
+  // operator's text stays and the row says that the value changed
+  // elsewhere, with a control that loads the new one.
+  function keptBox(input) {
+    var note = el('p', 'made elsewhere');
+    note.hidden = true;
+    note.appendChild(el('span', null, 'Changed elsewhere. '));
+    var load = el('button', 'small', 'Load it');
+    load.type = 'button';
+    note.appendChild(load);
+    var box = { input: input, note: note, filled: null, waiting: null };
+    load.addEventListener('click', function () {
+      if (box.waiting === null) { return; }
+      box.input.value = box.waiting;
+      box.filled = box.waiting;
+      box.waiting = null;
+      show(note, false);
+    });
+    return box;
+  }
+
+  function fill(box, value) {
+    var typed = box.filled !== null && box.input.value !== box.filled;
+    if (!typed) {
+      box.input.value = value;
+      box.filled = value;
+      box.waiting = null;
+      show(box.note, false);
+    } else if (value === box.filled) {
+      box.waiting = null;
+      show(box.note, false);
+    } else {
+      box.waiting = value;
+      show(box.note, true);
+    }
+  }
+
+  // The box's text was sent and taken: it is what the bot holds now.
+  function taken(box) {
+    box.filled = box.input.value;
+    box.waiting = null;
+    show(box.note, false);
+  }
+
+  function input(cls, label, placeholder) {
+    var node = el('input', cls);
+    node.setAttribute('autocomplete', 'off');
+    node.setAttribute('autocapitalize', 'off');
+    node.spellcheck = false;
+    node.setAttribute('aria-label', label);
+    if (placeholder) { node.placeholder = placeholder; }
+    return node;
+  }
+
+  function field(label, rows) {
+    var node = el('textarea', 'body');
+    node.rows = rows;
+    node.setAttribute('autocomplete', 'off');
+    node.setAttribute('autocapitalize', 'off');
+    node.spellcheck = false;
+    node.setAttribute('aria-label', label);
+    return node;
+  }
+
+  function button(label, cls) {
+    var node = el('button', cls || 'small', label);
+    node.type = 'button';
+    return node;
+  }
+
+  // --- commands
+
+  // Sends a command of the operator's from a control of a row or a form:
+  // the control is busy meanwhile, and the answer or the error is shown in
+  // `result`. `then` runs on success, before the re-read.
+  // Shows the answer of a command in `result`: an error stays until the
+  // next command, an answer goes away by itself.
+  function scriptResult(result, answer) {
+    setResult(result, answer.text || (answer.ok ? 'done' : ''), answer.ok ? 'ok' : 'error');
+    if (!answer.ok) { return; }
+    var shown = result.textContent;
+    window.setTimeout(function () {
+      if (result.textContent === shown && result.className === 'result ok') { setResult(result, '', ''); }
+    }, 6000);
+  }
+
+  function scriptCommand(control, result, args, then, reread) {
+    if (control.disabled) { return Promise.resolve(null); }
+    control.disabled = true;
+    control.classList.add('busy');
+    setResult(result, '', '');
+    return run(args, false).then(function (answer) {
+      control.disabled = false;
+      control.classList.remove('busy');
+      scriptResult(result, answer);
+      if (answer.ok && then) { then(answer); }
+      if (reread) { reread(); }
+      return answer;
+    });
+  }
+
+  // A line split as the console splits it: for the filter, whose
+  // expression is many words.
+  function scriptLine(control, result, line, reread) {
+    if (control.disabled) { return; }
+    control.disabled = true;
+    control.classList.add('busy');
+    setResult(result, '', '');
+    runLine(line).then(function (answer) {
+      control.disabled = false;
+      control.classList.remove('busy');
+      scriptResult(result, answer);
+      reread(answer);
+    });
+  }
+
+  // --- reading
+
+  // Reads every section, and the rows open in them.
+  function refreshScripts(own) {
+    SECTIONS.forEach(function (key) { refreshSection(key, own); });
+  }
+
+  var LIST_COMMANDS = {
+    globals: ['global'],
+    subs: ['sub', 'list'],
+    handlers: ['handler', 'list']
+  };
+
+  function refreshSection(key, own) {
+    var section = scriptsState().sections[key];
+    if (section.busy) { section.again = section.again || own; section.waits = true; return; }
+    section.busy = true;
+    var asked = state.scripts;
+    run(LIST_COMMANDS[key], own).then(function (answer) {
+      if (state.scripts !== asked) { return; }
+      section.busy = false;
+      if (answer.ok) {
+        section.error = '';
+        section.items = parseSection(key, answer.text);
+      } else {
+        section.error = answer.text;
+      }
+      renderSection(key);
+      Object.keys(section.rows).forEach(function (name) {
+        var row = section.rows[name];
+        if (row.open && !row.gone) { row.read(own); }
+      });
+      if (section.waits) {
+        var again = section.again;
+        section.waits = false;
+        section.again = false;
+        refreshSection(key, again);
+      }
+    });
+  }
+
+  function parseSection(key, text) {
+    if (/^there are no /.test(text) || text === '') { return []; }
+    return answerLines(text).filter(function (line) { return line !== ''; }).map(function (line) {
+      if (key === 'subs') {
+        var space = line.indexOf(' ');
+        return { name: space < 0 ? line : line.slice(0, space), line: line };
+      }
+      var f = line.split('\t');
+      if (key === 'globals') { return { name: f[0], type: f[1] || '', value: f.slice(2).join('\t') }; }
+      return { name: f[0], event: f[1] || '', state: f.slice(2).join('\t') };
+    });
+  }
+
+  // The variables of a listing, `global` or `handler NAME param`.
+  function parseVars(text) {
+    if (/^there are no /.test(text) || / has no parameters$/.test(text) || text === '') { return []; }
+    return parseSection('globals', text);
+  }
+
+  // --- the sections
+
+  function renderSection(key) {
+    var section = scriptsState().sections[key];
+    var list = $(key + '-list');
+    setResult($(key + '-error'), section.error, 'error');
+    var note = $(key + '-note');
+    var none = section.items !== null && section.items.length === 0;
+    note.textContent = section.items === null ? '' : NONE[key];
+    show(note, none);
+    var items = section.items || [];
+    var listed = {};
+    var at = 0;
+    var place = function (row) {
+      if (list.children[at] !== row.node) { list.insertBefore(row.node, list.children[at] || null); }
+      at++;
+    };
+    items.forEach(function (item) {
+      var row = section.rows[item.name];
+      if (!row) { row = section.rows[item.name] = makeRow(key, item.name); }
+      listed[item.name] = true;
+      row.item = item;
+      row.gone = false;
+      row.head();
+      place(row);
+    });
+    Object.keys(section.rows).forEach(function (name) {
+      if (listed[name]) { return; }
+      var row = section.rows[name];
+      if (row.open && section.items !== null) {
+        row.gone = true;
+        row.head();
+        place(row);
+      } else if (section.items !== null) {
+        if (row.node.parentNode) { row.node.parentNode.removeChild(row.node); }
+        delete section.rows[name];
+      }
+    });
+  }
+
+  function makeRow(key, name) {
+    if (key === 'globals') { return varRow(globalPlace(), name); }
+    if (key === 'subs') { return subRow(name); }
+    return handlerRow(name);
+  }
+
+  // The frame of a row: a head that opens and closes it, the part shown
+  // while it is open, and the line that says that the entry has gone.
+  function rowFrame(row, onOpen) {
+    var node = el('li', 'script-row');
+    var head = el('div', 'head');
+    var twist = button('▸', 'twist');
+    twist.setAttribute('aria-expanded', 'false');
+    var title = el('span', 'title');
+    var more = el('span', 'more');
+    head.appendChild(twist);
+    head.appendChild(title);
+    head.appendChild(more);
+    var detail = el('div', 'detail');
+    detail.hidden = true;
+    var gone = el('p', 'result error');
+    gone.hidden = true;
+    node.appendChild(head);
+    node.appendChild(gone);
+    node.appendChild(detail);
+    row.node = node;
+    row.title = title;
+    row.more = more;
+    row.detail = detail;
+    row.goneNote = gone;
+    row.open = false;
+    row.gone = false;
+    twist.setAttribute('aria-label', 'Open ' + row.name);
+    var toggle = function () {
+      row.open = !row.open;
+      twist.textContent = row.open ? '▾' : '▸';
+      twist.setAttribute('aria-expanded', row.open ? 'true' : 'false');
+      show(detail, row.open);
+      if (row.open) { onOpen(); }
+      else if (row.gone) { row.close(); }
+    };
+    twist.addEventListener('click', toggle);
+    title.addEventListener('click', toggle);
+    // A row that is gone and closed, or whose entry the tab deleted.
+    row.close = function () {
+      row.open = false;
+      if (node.parentNode) { node.parentNode.removeChild(node); }
+      if (row.forget) { row.forget(); }
+    };
+    row.showGone = function (what) {
+      gone.textContent = what + ' no longer exists.';
+      show(gone, row.gone);
+    };
+  }
+
+  // --- variables: the globals, and the parameters of a handler
+
+  function globalPlace() {
+    return {
+      what: function (name) { return 'The global ' + name; },
+      words: function (name) { return ['global', name]; },
+      // A global's value is read by `show`, as are its elements.
+      showsScalars: true,
+      rows: function () { return scriptsState().sections.globals.rows; },
+      reread: function () { refreshSection('globals', true); },
+      ownerOpen: function () { return true; }
+    };
+  }
+
+  function varRow(place, name) {
+    var row = { name: name, place: place, item: null, built: false };
+    rowFrame(row, function () { buildVar(row); row.read(true); });
+    row.forget = function () { delete place.rows()[name]; };
+    row.head = function () {
+      var item = row.item;
+      row.title.textContent = name;
+      if (!item) { row.more.textContent = ''; }
+      else if (isMany(item.type)) {
+        var count = Number(item.value) || 0;
+        row.more.textContent = item.type + ' · ' + count + (count === 1 ? ' element' : ' elements');
+      } else {
+        row.more.textContent = item.type + ' · ' + (noValue(item.value) ? 'no value' : item.value);
+      }
+      row.showGone(place.what(name));
+      if (row.built) { renderVar(row); }
+    };
+    row.read = function (own) {
+      if (!row.open || row.gone || !row.item) { return; }
+      if (!isMany(row.item.type) && !place.showsScalars) { row.shown = { value: row.item.value, elements: [] }; renderVar(row); return; }
+      run(place.words(name).concat(['show']), own).then(function (answer) {
+        if (!answer.ok) { setResult(row.result, answer.text, 'error'); return; }
+        var lines = answerLines(answer.text);
+        var head = (lines[0] || '').split('\t');
+        row.shown = { value: head.slice(2).join('\t'), elements: lines.slice(1) };
+        if (row.item) { row.item.type = head[1] || row.item.type; }
+        renderVar(row);
+      });
+    };
+    return row;
+  }
+
+  function buildVar(row) {
+    if (row.built) { return; }
+    row.built = true;
+    var d = row.detail;
+    var name = row.name;
+    var place = row.place;
+    var words = function () { return place.words(name); };
+    var reread = function () { place.reread(); };
+    row.result = el('p', 'result');
+    row.result.hidden = true;
+    row.result.setAttribute('role', 'status');
+
+    // A scalar: its value in a box, and Set.
+    row.scalar = el('div', 'send');
+    row.valueBox = keptBox(input('value', 'Value of ' + name, 'no value'));
+    var set = button('Set', null);
+    row.scalar.appendChild(row.valueBox.input);
+    row.scalar.appendChild(set);
+    set.addEventListener('click', function () {
+      var text = row.valueBox.input.value;
+      scriptCommand(set, row.result, words().concat(['set', text]), function () { taken(row.valueBox); }, reread);
+    });
+    row.valueBox.input.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter') { event.preventDefault(); set.click(); }
+    });
+
+    // A list or a set: its elements, each with Remove, and a box to add.
+    row.many = el('div', 'many');
+    row.elements = el('ul', 'elements');
+    row.empty = el('p', 'made', 'Empty.');
+    var adding = el('div', 'send');
+    var addBox = input('value', 'Element to add to ' + name, 'element');
+    var add = button('Add', null);
+    adding.appendChild(addBox);
+    adding.appendChild(add);
+    add.addEventListener('click', function () {
+      if (addBox.value === '') { return; }
+      scriptCommand(add, row.result, words().concat(['add', addBox.value]), function () { addBox.value = ''; }, reread);
+    });
+    addBox.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter') { event.preventDefault(); add.click(); }
+    });
+    row.many.appendChild(row.elements);
+    row.many.appendChild(row.empty);
+    row.many.appendChild(adding);
+
+    var acts = el('div', 'acts');
+    row.clearButton = button('Clear', 'small');
+    var del = button('Delete', 'small');
+    acts.appendChild(row.clearButton);
+    acts.appendChild(del);
+    row.clearButton.addEventListener('click', function () {
+      var count = row.shown ? row.shown.elements.length : 0;
+      confirmAction('Clear ' + name, 'Clear ' + place.what(name).replace(/^The /, 'the ') + '?',
+        ['It holds ' + count + (count === 1 ? ' element.' : ' elements.')], 'Clear').then(function (yes) {
+        if (yes) { scriptCommand(row.clearButton, row.result, words().concat(['clear']), null, reread); }
+      });
+    });
+    del.addEventListener('click', function () {
+      confirmAction('Delete ' + name, 'Delete ' + place.what(name).replace(/^The /, 'the ') + '?', [], 'Delete').then(function (yes) {
+        if (yes) { scriptCommand(del, row.result, words().concat(['delete']), function () { row.close(); }, reread); }
+      });
+    });
+
+    d.appendChild(row.scalar);
+    d.appendChild(row.valueBox.note);
+    d.appendChild(row.many);
+    d.appendChild(acts);
+    d.appendChild(row.result);
+    renderVar(row);
+  }
+
+  function renderVar(row) {
+    if (!row.built) { return; }
+    var many = row.item ? isMany(row.item.type) : false;
+    show(row.scalar, !many);
+    show(row.many, many);
+    var shown = row.shown;
+    if (!shown || row.gone) {
+      show(row.clearButton, false);
+      return;
+    }
+    if (!many) {
+      fill(row.valueBox, noValue(shown.value) ? '' : shown.value);
+      show(row.clearButton, false);
+      return;
+    }
+    var list = row.elements;
+    clear(list);
+    var words = row.place.words(row.name);
+    shown.elements.forEach(function (element) {
+      var li = el('li', null);
+      li.appendChild(el('span', 'element', element));
+      var remove = button('Remove', 'small');
+      remove.addEventListener('click', function () {
+        scriptCommand(remove, row.result, words.concat(['remove', element]), null, function () { row.place.reread(); });
+      });
+      li.appendChild(remove);
+      list.appendChild(li);
+    });
+    show(row.empty, shown.elements.length === 0);
+    show(row.clearButton, shown.elements.length > 0);
+  }
+
+  // The form that makes a variable: a name, a type, and Make.
+  function wireVarForm(nameBox, typeBox, make, result, words, reread) {
+    var send = function () {
+      var name = nameBox.value.trim();
+      var type = typeBox.value.trim();
+      if (name === '' || type === '') {
+        nameBox.classList.toggle('bad', name === '');
+        typeBox.classList.toggle('bad', type === '');
+        return;
+      }
+      nameBox.classList.remove('bad');
+      typeBox.classList.remove('bad');
+      scriptCommand(make, result, words(name).concat(['type', type]), function () {
+        nameBox.value = '';
+        typeBox.value = '';
+      }, reread);
+    };
+    return send;
+  }
+
+  // --- subs
+
+  function subRow(name) {
+    var section = scriptsState().sections.subs;
+    var row = { name: name, item: null, built: false };
+    rowFrame(row, function () { buildSub(row); row.read(true); });
+    row.forget = function () { delete section.rows[name]; };
+    row.head = function () {
+      row.title.textContent = row.item ? row.item.line : name;
+      row.more.textContent = '';
+      row.showGone('The sub ' + name);
+    };
+    row.read = function (own) {
+      if (!row.open || row.gone) { return; }
+      run(['sub', name, 'show'], own).then(function (answer) {
+        if (!answer.ok) { setResult(row.result, answer.text, 'error'); return; }
+        var lines = answerLines(answer.text);
+        var opening = (lines[0] || '').replace(/^sub /, '');
+        var end = lines.lastIndexOf('end sub');
+        var body = lines.slice(1, end < 0 ? lines.length : end);
+        fill(row.headBox, opening);
+        fill(row.bodyBox, unindent(body));
+      });
+    };
+    return row;
+  }
+
+  function buildSub(row) {
+    if (row.built) { return; }
+    row.built = true;
+    var name = row.name;
+    var d = row.detail;
+    row.result = el('p', 'result');
+    row.result.hidden = true;
+    row.result.setAttribute('role', 'status');
+    row.headBox = keptBox(input('sub-head', 'Name and parameters of ' + name));
+    row.bodyBox = keptBox(field('Body of ' + name, 5));
+    var acts = el('div', 'acts');
+    var save = button('Save', null);
+    var del = button('Delete', 'small');
+    acts.appendChild(save);
+    acts.appendChild(del);
+    var reread = function () { refreshSection('subs', true); };
+    save.addEventListener('click', function () {
+      var words = row.headBox.input.value.trim().split(/\s+/).filter(Boolean);
+      var body = row.bodyBox.input.value;
+      if (!words.length || body.trim() === '') { return; }
+      scriptCommand(save, row.result, ['sub'].concat(words, [body]), function () {
+        taken(row.headBox);
+        taken(row.bodyBox);
+      }, reread);
+    });
+    del.addEventListener('click', function () {
+      confirmAction('Delete ' + name, 'Delete the sub ' + name + '?', [], 'Delete').then(function (yes) {
+        if (yes) { scriptCommand(del, row.result, ['sub', name, 'delete'], function () { row.close(); }, reread); }
+      });
+    });
+    d.appendChild(row.headBox.input);
+    d.appendChild(row.headBox.note);
+    d.appendChild(row.bodyBox.input);
+    d.appendChild(row.bodyBox.note);
+    d.appendChild(acts);
+    d.appendChild(row.result);
+  }
+
+  // --- handlers
+
+  function stateKind(text) {
+    if (/^enabled/.test(text)) { return 'enabled'; }
+    if (/^disabled by its rate limit/.test(text)) { return 'limited'; }
+    return 'disabled';
+  }
+
+  function handlerRow(name) {
+    var section = scriptsState().sections.handlers;
+    var row = { name: name, item: null, built: false, enabled: false, params: {} };
+    rowFrame(row, function () { buildHandler(row); row.read(true); });
+    row.forget = function () { delete section.rows[name]; };
+    row.head = function () {
+      var item = row.item;
+      row.title.textContent = name;
+      clear(row.more);
+      if (item) {
+        row.more.appendChild(el('span', 'event', item.event));
+        row.more.appendChild(el('span', 'state ' + stateKind(item.state), item.state));
+        row.enabled = stateKind(item.state) === 'enabled';
+      }
+      row.showGone('The handler ' + name);
+      if (row.built) { renderHandlerLock(row); }
+    };
+    row.read = function (own) {
+      if (!row.open || row.gone) { return; }
+      run(['handler', name, 'show'], own).then(function (answer) {
+        if (!answer.ok) { setResult(row.result, answer.text, 'error'); return; }
+        renderShown(row, parseShown(answer.text, name));
+      });
+      readParams(row, own);
+    };
+    return row;
+  }
+
+  // What `handler NAME show` gives, in the parts the tab shows.
+  function parseShown(text, name) {
+    var shown = { state: '', filter: [], pause: '', key: '', running: '', rate: '', action: [], other: [] };
+    var lines = answerLines(text);
+    var part = '';
+    var first = 'handler ' + name + ': ';
+    lines.forEach(function (line, i) {
+      var m;
+      if (i === 0 && line.indexOf(first) === 0) {
+        shown.state = line.slice(first.length);
+        return;
+      }
+      if (/^  /.test(line) && part) {
+        if (part === 'filter') {
+          var entry = /^  (\d+)\. (.*)$/.exec(line);
+          if (entry) { shown.filter.push({ n: entry[1], text: entry[2] }); }
+        } else if (part === 'action') {
+          shown.action.push(line);
+        }
+        return;
+      }
+      part = '';
+      if (line === 'filter:') { part = 'filter'; return; }
+      if (line === 'action:') { part = 'action'; return; }
+      if (line === 'parameters:') { part = 'parameters'; return; }
+      if (line === 'filter: none' || line === 'action: none' || line === 'parameters: none') { return; }
+      if ((m = /^pause: (.*?), key: (.*?), running: (.*)$/.exec(line))) {
+        shown.pause = m[1];
+        shown.key = m[2];
+        shown.running = m[3];
+        return;
+      }
+      if ((m = /^rate limit: (.*)$/.exec(line))) { shown.rate = m[1]; return; }
+      // The event is in the row's head already.
+      if (line !== '' && !/^event: /.test(line)) { shown.other.push(line); }
+    });
+    return shown;
+  }
+
+  function handlerPlace(row) {
+    return {
+      what: function (param) { return 'The parameter ' + param + ' of ' + row.name; },
+      words: function (param) { return ['handler', row.name, 'param', param]; },
+      // A parameter's value comes in the listing; `show` is for elements.
+      showsScalars: false,
+      rows: function () { return row.params; },
+      // The handler's row reads its parameters again with the rest.
+      reread: function () { refreshSection('handlers', true); }
+    };
+  }
+
+  function readParams(row, own) {
+    if (!row.open || row.gone) { return; }
+    run(['handler', row.name, 'param'], own).then(function (answer) {
+      if (!answer.ok) { setResult(row.paramsError, answer.text, 'error'); return; }
+      setResult(row.paramsError, '', '');
+      var items = parseVars(answer.text);
+      var list = row.paramsList;
+      var listed = {};
+      var at = 0;
+      items.forEach(function (item) {
+        var param = row.params[item.name];
+        if (!param) { param = row.params[item.name] = varRow(row.place, item.name); }
+        listed[item.name] = true;
+        param.item = item;
+        param.gone = false;
+        param.head();
+        if (list.children[at] !== param.node) { list.insertBefore(param.node, list.children[at] || null); }
+        at++;
+        if (param.open) { param.read(own); }
+      });
+      Object.keys(row.params).forEach(function (name) {
+        if (listed[name]) { return; }
+        var param = row.params[name];
+        if (param.open) { param.gone = true; param.head(); }
+        else {
+          if (param.node.parentNode) { param.node.parentNode.removeChild(param.node); }
+          delete row.params[name];
+        }
+      });
+      show(row.paramsNone, items.length === 0);
+    });
+  }
+
+  function buildHandler(row) {
+    if (row.built) { return; }
+    row.built = true;
+    var name = row.name;
+    var d = row.detail;
+    var reread = function () { refreshSection('handlers', true); };
+    row.place = handlerPlace(row);
+    row.result = el('p', 'result');
+    row.result.hidden = true;
+    row.result.setAttribute('role', 'status');
+
+    // Enable and Disable.
+    var acts = el('div', 'acts');
+    row.enable = button('Enable', 'small');
+    row.disable = button('Disable', 'small');
+    var del = button('Delete', 'small');
+    acts.appendChild(row.enable);
+    acts.appendChild(row.disable);
+    acts.appendChild(del);
+    row.enable.addEventListener('click', function () {
+      scriptCommand(row.enable, row.result, ['handler', name, 'enable'], null, reread);
+    });
+    row.disable.addEventListener('click', function () {
+      scriptCommand(row.disable, row.result, ['handler', name, 'disable'], null, reread);
+    });
+    del.addEventListener('click', function () {
+      var family = Object.keys(scriptsState().sections.handlers.rows).filter(function (other) {
+        return other.indexOf(name + ':') === 0;
+      });
+      var details = family.length ? ['Deleted with it: ' + family.join(', ') + '.'] : [];
+      confirmAction('Delete ' + name, 'Delete the handler ' + name + '?', details, 'Delete').then(function (yes) {
+        if (yes) {
+          scriptCommand(del, row.result, ['handler', name, 'delete'], function () {
+            var rows = scriptsState().sections.handlers.rows;
+            Object.keys(rows).forEach(function (other) {
+              if (other === name || other.indexOf(name + ':') === 0) { rows[other].close(); }
+            });
+          }, reread);
+        }
+      });
+    });
+
+    // Its parameters, as the globals are shown, and the form that makes one.
+    var params = el('div', 'part');
+    params.appendChild(el('h3', null, 'Parameters'));
+    row.paramsError = el('p', 'result error');
+    row.paramsError.hidden = true;
+    row.paramsNone = el('p', 'made', 'No parameters.');
+    row.paramsNone.hidden = true;
+    row.paramsList = el('ul', 'rows script-rows');
+    var paramForm = el('div', 'fields');
+    var paramName = input('', 'Name of a new parameter of ' + name, 'name');
+    paramName.size = 10;
+    var paramType = input('', 'Type of the new parameter', 'type');
+    paramType.size = 12;
+    paramType.setAttribute('list', 'script-types');
+    var paramMake = button('Make', 'small');
+    paramForm.appendChild(paramName);
+    paramForm.appendChild(paramType);
+    paramForm.appendChild(paramMake);
+    var paramResult = el('p', 'result');
+    paramResult.hidden = true;
+    var makeParam = wireVarForm(paramName, paramType, paramMake, paramResult, row.place.words, row.place.reread);
+    paramMake.addEventListener('click', makeParam);
+    [paramName, paramType].forEach(function (box) {
+      box.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter') { event.preventDefault(); makeParam(); }
+      });
+    });
+    params.appendChild(row.paramsError);
+    params.appendChild(row.paramsNone);
+    params.appendChild(row.paramsList);
+    params.appendChild(paramForm);
+    params.appendChild(paramResult);
+
+    // Its filter.
+    var filter = el('div', 'part');
+    filter.appendChild(el('h3', null, 'Filter'));
+    row.filterList = el('ol', 'filter');
+    row.filterNone = el('p', 'made', 'No filter: every event is acted on.');
+    row.filterNone.hidden = true;
+    var filterAdd = el('div', 'send');
+    row.filterBox = input('value', 'Test to add to the filter of ' + name, '$ev.offline == false');
+    row.filterAddButton = button('Add', null);
+    row.filterClear = button('Clear', 'small');
+    filterAdd.appendChild(row.filterBox);
+    filterAdd.appendChild(row.filterAddButton);
+    filterAdd.appendChild(row.filterClear);
+    row.filterResult = el('p', 'result');
+    row.filterResult.hidden = true;
+    var addTest = function () {
+      var text = row.filterBox.value.trim();
+      if (text === '' || row.filterAddButton.disabled) { return; }
+      scriptLine(row.filterAddButton, row.filterResult, 'handler ' + name + ' filter expression ' + text, function (answer) {
+        if (answer.ok) { row.filterBox.value = ''; }
+        reread();
+      });
+    };
+    row.filterAddButton.addEventListener('click', addTest);
+    row.filterBox.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter') { event.preventDefault(); addTest(); }
+    });
+    row.filterClear.addEventListener('click', function () {
+      confirmAction('Clear the filter', 'Clear the filter of the handler ' + name + '?', [], 'Clear').then(function (yes) {
+        if (yes) { scriptCommand(row.filterClear, row.filterResult, ['handler', name, 'filter', 'clear'], null, reread); }
+      });
+    });
+    filter.appendChild(row.filterList);
+    filter.appendChild(row.filterNone);
+    filter.appendChild(filterAdd);
+    filter.appendChild(row.filterResult);
+
+    // Its pause, and the rate limit, shown.
+    var pause = el('div', 'part');
+    pause.appendChild(el('h3', null, 'Pause'));
+    var pausing = el('div', 'send');
+    row.pauseBox = keptBox(input('value', 'Pause period of ' + name, '10m'));
+    var pauseSet = button('Set', null);
+    pausing.appendChild(row.pauseBox.input);
+    pausing.appendChild(pauseSet);
+    var pauseResult = el('p', 'result');
+    pauseResult.hidden = true;
+    var setPause = function () {
+      var text = row.pauseBox.input.value.trim();
+      if (text === '') { return; }
+      scriptCommand(pauseSet, pauseResult, ['handler', name, 'pause', 'period', text], function () { taken(row.pauseBox); }, reread);
+    };
+    pauseSet.addEventListener('click', setPause);
+    row.pauseBox.input.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter') { event.preventDefault(); setPause(); }
+    });
+    row.pauseMore = el('p', 'made');
+    pause.appendChild(pausing);
+    pause.appendChild(row.pauseBox.note);
+    pause.appendChild(row.pauseMore);
+    pause.appendChild(pauseResult);
+
+    // Its action.
+    var action = el('div', 'part');
+    action.appendChild(el('h3', null, 'Action'));
+    row.actionBox = keptBox(field('Action of ' + name, 6));
+    row.actionSave = button('Save', null);
+    var actionResult = el('p', 'result');
+    actionResult.hidden = true;
+    row.actionSave.addEventListener('click', function () {
+      var body = row.actionBox.input.value;
+      if (body.trim() === '') { return; }
+      scriptCommand(row.actionSave, actionResult, ['handler', name, 'action', body], function () { taken(row.actionBox); }, reread);
+    });
+    action.appendChild(row.actionBox.input);
+    action.appendChild(row.actionBox.note);
+    var saving = el('div', 'buttons');
+    saving.appendChild(row.actionSave);
+    action.appendChild(saving);
+    action.appendChild(actionResult);
+
+    row.lock = el('p', 'made locked');
+    row.other = el('p', 'made other');
+    row.other.hidden = true;
+
+    d.appendChild(acts);
+    d.appendChild(row.result);
+    d.appendChild(row.lock);
+    d.appendChild(params);
+    d.appendChild(filter);
+    d.appendChild(pause);
+    d.appendChild(action);
+    d.appendChild(row.other);
+    renderHandlerLock(row);
+  }
+
+  // An enabled handler: its filter and its action are not changed, and
+  // the row says to disable it first.
+  function renderHandlerLock(row) {
+    var on = row.enabled;
+    row.enable.disabled = on || row.gone;
+    row.disable.disabled = !on || row.gone;
+    row.lock.textContent = on ? 'Disable ' + row.name + ' first to change its filter or its action.' : '';
+    show(row.lock, on);
+    row.filterBox.disabled = on;
+    row.filterAddButton.disabled = on;
+    row.filterClear.disabled = on || row.filterList.children.length === 0;
+    var removes = row.filterList.querySelectorAll('button');
+    for (var i = 0; i < removes.length; i++) { removes[i].disabled = on; }
+    row.actionBox.input.readOnly = on;
+    row.actionSave.disabled = on;
+  }
+
+  function renderShown(row, shown) {
+    if (!row.built) { return; }
+    var name = row.name;
+    if (row.item && shown.state) { row.item.state = shown.state; row.head(); }
+    clear(row.filterList);
+    shown.filter.forEach(function (entry) {
+      var li = el('li', null);
+      li.appendChild(el('span', 'n', entry.n + '.'));
+      li.appendChild(el('span', 'test', entry.text));
+      var remove = button('Remove', 'small');
+      remove.addEventListener('click', function () {
+        scriptCommand(remove, row.filterResult, ['handler', name, 'filter', 'remove', entry.n], null, function () { refreshSection('handlers', true); });
+      });
+      li.appendChild(remove);
+      row.filterList.appendChild(li);
+    });
+    show(row.filterNone, shown.filter.length === 0);
+    fill(row.pauseBox, shown.pause);
+    var more = [];
+    if (shown.key) { more.push('key: ' + shown.key); }
+    if (shown.running) { more.push('running: ' + shown.running); }
+    if (shown.rate) { more.push('rate limit: ' + shown.rate); }
+    row.pauseMore.textContent = more.join(' · ');
+    fill(row.actionBox, unindent(shown.action));
+    row.other.textContent = shown.other.join('\n');
+    show(row.other, shown.other.length > 0);
+    renderHandlerLock(row);
+  }
+
+  // --- the tab
+
+  function renderScripts() {
+    SECTIONS.forEach(function (key) {
+      clear($(key + '-list'));
+      renderSection(key);
+    });
+  }
+
+  // The scripts changed: read again now while the tab is shown, or when
+  // it is shown next.
+  function scriptsChanged() {
+    if (state.tab === 'scripts' && !$('app').hidden) { refreshScripts(true); }
+    else { scriptsState().stale = true; }
+  }
+
+  function showScripts() {
+    var s = scriptsState();
+    if (!s.asked || s.stale) {
+      s.asked = true;
+      s.stale = false;
+      refreshScripts(true);
+    }
+  }
+
+  function wireScripts() {
+    SECTIONS.forEach(function (key) {
+      $(key + '-refresh').addEventListener('click', function () { refreshSection(key, false); });
+    });
+    var makeGlobal = wireVarForm($('global-name'), $('global-type'), $('global-make'), $('global-result'),
+      function (name) { return ['global', name]; }, function () { refreshSection('globals', true); });
+    $('global-form').addEventListener('submit', function (event) { event.preventDefault(); makeGlobal(); });
+
+    $('sub-form').addEventListener('submit', function (event) {
+      event.preventDefault();
+      var words = $('sub-head').value.trim().split(/\s+/).filter(Boolean);
+      var body = $('sub-body').value;
+      $('sub-head').classList.toggle('bad', !words.length);
+      $('sub-body').classList.toggle('bad', body.trim() === '');
+      if (!words.length || body.trim() === '') { return; }
+      scriptCommand($('sub-make'), $('sub-result'), ['sub'].concat(words, [body]), function () {
+        $('sub-head').value = '';
+        $('sub-body').value = '';
+      }, function () { refreshSection('subs', true); });
+    });
+
+    $('handler-form').addEventListener('submit', function (event) {
+      event.preventDefault();
+      var name = $('handler-name').value.trim();
+      var what = $('handler-event').value.trim();
+      $('handler-name').classList.toggle('bad', name === '');
+      $('handler-event').classList.toggle('bad', what === '');
+      if (name === '' || what === '') { return; }
+      scriptCommand($('handler-make'), $('handler-result'), ['handler', name, 'event', what], function () {
+        $('handler-name').value = '';
+        $('handler-event').value = '';
+      }, function () { refreshSection('handlers', true); });
+    });
+  }
+
   // ----------------------------------------------------------------- start
 
   function renderEverything() {
@@ -3918,6 +4874,8 @@
     renderTransactions();
     renderPayees();
     renderDescription();
+    renderScripts();
+    $('sub-body').value = '';
     clear($('avatars-list'));
     clear($('objects-list'));
     show($('avatars-made'), false);
@@ -3942,6 +4900,7 @@
     wireDialogs();
     wireInventory();
     wireMoney();
+    wireScripts();
     wireConsole();
     wireSettings();
     wireDings();

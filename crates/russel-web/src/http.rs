@@ -302,7 +302,8 @@ Open it by its IP address, or set `password` in the `[web]` table of the bot's c
 /// Whether a command may be marked as the page's own: those that keep a
 /// list up to date, `scan avatars`, `friends`, `payees`, `group list`,
 /// `group invitations`, `dialog list`, `dialog list all` and `perms
-/// waiting`.
+/// waiting`, and the reads of the Scripts tab: a `global`, `sub` or
+/// `handler` command that changes nothing.
 pub fn may_be_own(command: &Command) -> bool {
     match command {
         Command::Friends | Command::Payees => true,
@@ -310,6 +311,9 @@ pub fn may_be_own(command: &Command) -> bool {
         Command::Group(GroupRequest::List | GroupRequest::Invitations) => true,
         Command::Dialog(DialogRequest::List { .. }) => true,
         Command::Scan(args) => args.first().is_some_and(|first| first == "avatars"),
+        Command::Global(request) => !request.changes(),
+        Command::Sub(request) => !request.changes(),
+        Command::Handler(request) => !request.changes(),
         _ => false,
     }
 }

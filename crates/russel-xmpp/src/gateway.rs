@@ -1169,7 +1169,7 @@ impl Module for Gateway {
             Change::DialogBegan(dialog) => self.dialog_began(dialog),
             Change::DialogClosed(dialog, closing) => self.dialog_closed(dialog, closing),
             Change::Groups(groups) => self.set_groups(groups),
-            Change::Dialogs | Change::Requests => {}
+            Change::Dialogs | Change::Requests | Change::Scripts => {}
         }
     }
 

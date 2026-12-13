@@ -4763,6 +4763,9 @@ pub struct Handlers {
     script_locals: Vars,
     /// The commands handed over now are the startup script's.
     in_script: bool,
+    /// A global, a sub or a handler was made, changed or deleted since the
+    /// bot last asked: by a command, an action's write or the rate limit.
+    changed: bool,
     /// The global variables.
     globals: Vars,
     /// Lines for the operator log, until the bot takes them. A value read
@@ -8583,6 +8586,7 @@ impl Handlers {
         if counted >= handler.rate_limit {
             handler.enabled = false;
             handler.limited = true;
+            self.changed = true;
             handler.waiting.clear();
             handler.filtering.clear();
             handler.sifter = None;
@@ -9630,7 +9634,9 @@ impl Handlers {
             WriteForm::Add(_) => Change::Add(Handlers::kept(ty, given)?),
             WriteForm::Remove(_) => Change::Remove(Handlers::kept(ty, given)?),
         };
-        vars.write(at, name, change).map(|_| ())
+        vars.write(at, name, change)?;
+        self.changed = true;
+        Ok(())
     }
 
     /// A write of a local in scope where the firing or the run at `index`
@@ -10186,7 +10192,7 @@ impl russel_core::handler::Handler for Handlers {
     }
 
     fn command(&mut self, request: &Request, _origin: Origin, _view: &dyn View, now: Instant) -> Option<Result<String, String>> {
-        match request {
+        let answer = match request {
             Request::Handler(request) => Some(Handlers::command(self, request.clone(), now)),
             Request::Autoreply(request) => Some(self.autoreply(request.clone(), now)),
             Request::Global(request) => Some(self.global_command(request.clone())),
@@ -10194,7 +10200,15 @@ impl russel_core::handler::Handler for Handlers {
             Request::Perms(request) => self.perms(request),
             Request::Local { name, form } => Some(self.script_local(name, form.clone())),
             _ => None,
+        };
+        if answer.as_ref().is_some_and(Result::is_ok) && changes_scripts(request) {
+            self.changed = true;
         }
+        answer
+    }
+
+    fn take_changed(&mut self) -> bool {
+        std::mem::take(&mut self.changed)
     }
 
     fn in_script(&mut self, on: bool) {
@@ -10236,6 +10250,26 @@ impl russel_core::handler::Handler for Handlers {
 
     fn take_log(&mut self) -> Vec<String> {
         Handlers::take_log(self)
+    }
+}
+
+/// Whether a command the handlers take changes what `global`, `sub` and
+/// `handler NAME show` give, running pauses aside.
+fn changes_scripts(request: &Request) -> bool {
+    match request {
+        Request::Handler(HandlerRequest::On {
+            form: HandlerForm::PauseStart(_) | HandlerForm::PauseReset,
+            ..
+        }) => false,
+        Request::Handler(request) => request.changes(),
+        Request::Autoreply(request) => !matches!(request, AutoreplyRequest::Status | AutoreplyRequest::Refresh),
+        Request::Global(request) => request.changes(),
+        Request::Sub(request) => request.changes(),
+        Request::Perms(request) => matches!(
+            request,
+            russel_core::control::PermsRequest::Autoaccept { .. } | russel_core::control::PermsRequest::Revoke { .. }
+        ),
+        _ => false,
     }
 }
 

@@ -272,6 +272,12 @@ pub trait Handler {
 
     /// Lines for the operator log since this was last asked.
     fn take_log(&mut self) -> Vec<String>;
+
+    /// Whether what the handler keeps for the operator (variables, subs,
+    /// handlers) changed since this was last asked.
+    fn take_changed(&mut self) -> bool {
+        false
+    }
 }
 
 /// The handlers of a bot, in the order the bot was made with. None is
@@ -346,6 +352,16 @@ impl Set {
     /// named one.
     pub fn deadline(&self) -> Option<Instant> {
         self.handlers.iter().filter_map(|handler| handler.deadline()).min()
+    }
+
+    /// Whether what any handler keeps for the operator changed since this
+    /// was last asked; every handler is asked.
+    pub fn take_changed(&mut self) -> bool {
+        let mut changed = false;
+        for handler in &mut self.handlers {
+            changed |= handler.take_changed();
+        }
+        changed
     }
 
     /// The lines the handlers wrote for the operator log since this was

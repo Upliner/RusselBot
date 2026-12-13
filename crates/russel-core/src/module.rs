@@ -43,6 +43,8 @@ pub enum Change<'a> {
     Dialogs,
     /// The requests that wait are not what they were.
     Requests,
+    /// A global, a sub or a handler was made, changed or deleted.
+    Scripts,
 }
 
 /// A request a module took, for the bot to carry out as it carries out

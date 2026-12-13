@@ -348,6 +348,7 @@ mod autoaccept;
 mod blocks;
 mod braces;
 mod casts;
+mod changed;
 mod chat;
 mod commands;
 mod comparisons;

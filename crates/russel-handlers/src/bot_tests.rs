@@ -1096,3 +1096,58 @@ fn a_handler_named_by_a_word_of_an_action_stops_the_bot_at_its_line() {
     assert_eq!(error.line, 2);
     assert!(error.reason.contains("`this` names no handler here"), "{}", error.reason);
 }
+
+/// A module that counts the times it is told the scripts changed.
+#[derive(Default)]
+struct ScriptsSeen(usize);
+
+impl russel_core::module::Module for ScriptsSeen {
+    fn interface(&self) -> russel_core::payments::Interface {
+        russel_core::payments::Interface::Web
+    }
+
+    fn changed(&mut self, change: &russel_core::module::Change) {
+        if matches!(change, russel_core::module::Change::Scripts) {
+            self.0 += 1;
+        }
+    }
+
+    fn event(
+        &mut self,
+        _event: Box<dyn std::any::Any + Send>,
+        _view: &dyn russel_core::module::View,
+    ) -> Option<russel_core::module::Asked> {
+        None
+    }
+
+    fn as_any(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+/// How many times the `ScriptsSeen` module was told the scripts changed
+/// since the last look, after the bot passed its changes on.
+fn scripts_seen(bot: &mut Bot) -> usize {
+    bot.pass_changes();
+    std::mem::take(&mut bot.module::<ScriptsSeen>().0)
+}
+
+#[test]
+fn a_module_is_told_when_a_command_or_an_action_changes_the_scripts() {
+    let mut bot = handling(full(), "handler note event im:avatar\nhandler note action global x set 1\n");
+    bot.add_module(Box::new(ScriptsSeen::default()));
+    scripts_seen(&mut bot);
+    assert_eq!(ok(&mut bot, "global\tx\ttype\tint"), "global x: made, of the type int");
+    assert_eq!(scripts_seen(&mut bot), 1);
+    // A read tells nothing.
+    ok(&mut bot, "global");
+    ok(&mut bot, "handler\tnote\tshow");
+    assert_eq!(scripts_seen(&mut bot), 0);
+    ok(&mut bot, "handler\tnote\tenable");
+    scripts_seen(&mut bot);
+    // The action's `global x set 1`.
+    hear(&mut bot, janes("hi"));
+    assert_eq!(acted(&mut bot), ["note on im:avatar"]);
+    assert_eq!(scripts_seen(&mut bot), 1);
+    assert_eq!(ok(&mut bot, "global\tx\tshow"), "x\tint\t1");
+}

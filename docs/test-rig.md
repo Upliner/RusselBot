@@ -5049,3 +5049,69 @@ in the action of `accept-script` by `the_operator_s_lines_in_accept_script`
 of `scripted/tests/autoaccept.rs`. Nothing of this has been
 tried on Second Life. The bot and the simulator were stopped at the end of
 the run.
+
+## The Scripts tab of the web interface
+
+Run on 2026-12-13 after `add-web-scripts-tab`, in the built-in browser of
+the Claude desktop app (Chromium) against the debug build. Rows 1114 to
+1123 ran against a bot with no simulator, between logins, where every
+`global`, `sub` and `handler` command works; rows 1124 to 1129 on a
+simulator started fresh on a pipe, the bot logged in to `Target`. The
+config is that of [Locals, for blocks and return](#locals-for-blocks-and-return)
+with a `[web]` table, `listen = "127.0.0.1:8091"`, and this startup script
+for the rig rows:
+
+```
+global greeting type string
+global greeting set Hello
+global trusted type set<Avatar>
+global last type string
+sub wave who:Avatar
+  if $params.who == $params.who
+    im $params.who hello
+  else
+    say no
+  end if
+end sub
+handler hello event im:avatar
+handler hello action
+  for av in $nearby.avatars
+    say $"Hello, ${locals.av.display_name}!"
+  end for
+  im $ev.sender hi
+end action
+handler hello enable
+handler note event im:avatar
+handler note action global last set $ev.text
+handler note enable
+```
+
+| # | Inject | Expected | Result (2026-12-13, OpenSim feccd9c) |
+|---|---|---|---|
+| 1114 | `cargo test --workspace`, `cargo clippy --workspace --all-targets`, `cargo fmt --check`, `openspec validate add-web-scripts-tab --strict` | All pass, more tests than the 4181 of before | Pass: 4190 tests (1 ignored); no warning of `clippy`; the change is valid |
+| 1115 | Open `#scripts` on a bot with three globals, a sub with an `if` block, an enabled handler with parameters, a filter, a pause key and a `for` block, and a disabled one | Three sections in order; each row with its type and value or count, the sub's opening line, each handler with its event and state | Pass: `trusted set<Avatar> · 2 elements`, `greeting string · Hello`, `count int · no value`; `wave who:Avatar`; `greet im:avatar enabled`, `other im disabled` |
+| 1116 | Open `greet` (enabled) | Parameters, the filter numbered, the pause line, the action without the two-blank indent; filter controls, the action field and Save not usable, with a line to disable it first | Pass: `message string · Away`, `known set<Avatar> · 0 elements`, `1. $ev.offline == false`, `key: $ev.sender · running: 0 · rate limit: 50 in 1m`, the `for` block with `say hi` two blanks in; Remove, Add, Clear and Save disabled, the field read-only, `Disable greet first to change its filter or its action.` |
+| 1117 | Make `my-list` `string`, then `mode` `string`; Set `many` on `count` (`int`) | The name's error at the form, which keeps its text; `mode` listed and the form emptied; the type's error in the row, the box keeping `many` | Pass: `` `my-list` cannot be a variable's name: … `` with both boxes kept; `global mode: made, of the type string`, empty boxes; `` `many` is not an `int`: a whole number `` |
+| 1118 | Clear on `trusted`, then Escape; Delete on `trusted` while the enabled `tp` reads it, confirmed | The dialog names `trusted` and its 2 elements, Cancel focused, nothing sent on Escape; the delete refused in the row | Pass: `Clear the global trusted?` / `It holds 2 elements.`, focus on Cancel, still 2 elements; `the enabled handler \`tp\` reads the global \`trusted\` … \`handler tp disable\` first`, the row kept |
+| 1119 | Type into the box of `greeting`; `ctl global greeting set '<b>hi</b>'`, `ctl global extra type string`, `ctl handler greet pause period 5m`; then Load it; then `ctl global greeting delete` | The typed text kept with "Changed elsewhere", Load putting the bot's value; `extra` and `5m` shown unasked; the markup shown as text; the deleted row saying so and keeping its text | Pass: box still `typed by me`, `Changed elsewhere. Load it`, Load gave `<b>hi</b>` as text; `extra` listed and the pause box `5m` within 2 s; `The global greeting no longer exists.` with `again typed` kept |
+| 1120 | Disable `greet`; add `$ev.text starts "hi there"`; Remove entry 1; Set pause `soon`; Save `sya hello`; Save two `im` lines; Enable | Each answer in the row; the test split as a console line; entries renumbered; both errors with the text kept; the action saved; Enable usable again only while disabled | Pass: `expression 2: $ev.text starts "hi there"`, then the second entry shown as `1.`; `` `soon` is not a duration … `` with `soon` kept; `` `sya` is no command for an action … `` with `sya hello` kept; `action: im $ev.sender hello; im $ev.sender again`; `enabled`, Enable disabled |
+| 1121 | Define `for` / `say one`, then `twice` / `say one` and `say two`; Save `wave` unchanged, then with `hello again`; make handlers `greet2` for `imm`, `greet:extra` for `im`; Delete `greet`, confirmed | The bot's error for `for`, the form kept; `twice` listed; the `if` block unchanged through Save; the event's error at the form; the dialog naming `greet:extra`; neither left in the list | Pass: `` `for` is a command, and no sub is named as a command is ``; `sub twice: defined, 2 commands`; the body identical after Save, then with `hello again`; `` `imm` is no event; the events are … ``; `Deleted with it: greet:extra.`; the list `other,tp` |
+| 1122 | Make the parameter `note` `string` and add `John Roe` to `known` of the enabled `greet`; type into the action of `other`, show World and come back; `ctl handler other action 'say hi'`; Refresh of Event Handlers | Both while `greet` stays enabled; the row open and the typed line kept; "Changed elsewhere" on the field; Refresh's reads sent without the page's own mark | Pass: `note string · no value`, `john roe`, `enabled`; `say typed line` kept; Load gave `say hi`; `handler list`, `handler other show`, `handler other param` without `X-Rslbot-Own`, and no log line for any read |
+| 1123 | 360 × 780 pixels, with an action and a filter test of long lines and a global holding a 92-character word; a `timer` handler with `rate pace 1s`, `rate limit 1` and `global ticks set 1`; `perms autoaccept anim all`, then on the tab disable `accept-script`, add `say "accepted by rule"` after `accept $ev $locals.grant`, Save, Enable, then `ctl perms autoaccept attach 'Jane Doe'` | No sideways scroll; the rate-limited handler set apart; the action's line kept by the next `perms` | Pass: `scrollWidth` 360, no element past the right edge; `tick timer disabled by its rate limit of 1 in 1m` in the error colour and `ticks int · 1` unasked; the action of `accept-script` (16 parameters, 20 lines) still ends with `say "accepted by rule"` |
+| 1124 | The bot started with the script above; open `#scripts` | The lists as the script made them | Pass: `greeting string · Hello`, `trusted set<Avatar> · 0 elements`, `last string · no value`; `wave who:Avatar`; `hello` and `note` for `im:avatar`, enabled |
+| 1125 | Typed and clicked: make `mode` `string`, Set `Back in an hour`, add `Rig Owner` and `Rig Alt` to `trusted`, Remove `rig alt`, Delete `mode` through the dialog | Each a command of the operator's, logged | Pass: `rig owner` left in `trusted`, `mode` gone; `control: global trusted: removed 1 value; it holds 1 value`, `control: global mode: deleted` |
+| 1126 | Open `wave`, add the line `say waved` at the end of the field, Save | `sub wave show` gives the `if` block and the new line | Pass: `sub wave: replaced, 2 commands`; the block as written, then `  say waved`, `end sub` |
+| 1127 | Open `hello`; Disable; add the test `$ev.text != stop`; Set pause `30s`; append ` from the tab` to the action's last line; Save; Enable | The handler as edited, each step logged | Pass: `ctl handler hello show` gives `1. $ev.text != stop`, `pause: 30s`, the `for` block and `im $ev.sender hi from the tab`; six `control: handler hello: …` lines |
+| 1128 | `listen.py 10 im=2 text="hello from the rig"` | `hello` acts with the new action; `note` writes `last`, which the open tab shows unasked | Pass: `chat 1 Sit Bot: Hello, Rig Owner!` and `autoresponse … hi from the tab` at the helper; the row `last string · hello from the rig` |
+| 1129 | `ctl global away type string` with the tab shown | `away` listed within two seconds | Pass: listed 9 ms after the command began |
+
+Not covered on this rig: the event held back to one a second under many
+changes, and a page opened later getting none, driven by the hub test
+`a_change_of_the_scripts_is_sent_once_a_second_at_most_and_not_kept` and
+the `russel-web` bot test `the_pages_are_told_when_the_scripts_change`;
+the exact lines the page parses, pinned by `the_lines_the_scripts_tab_parses`.
+The hour of a quiet log was not waited out: no read of the tab left a line
+in the log during the run, and the bot test checks that none does. Other
+browsers and a real phone were not tried. Nothing of this has been tried
+on Second Life. The bot and the simulator were stopped at the end of the
+run.

@@ -28,6 +28,7 @@
       <a href="#dialogs" data-tab="dialogs">Dialogs<span class="mark" id="mark-dialogs" hidden title="A dialog or a request waits"></span></a>
       <a href="#inventory" data-tab="inventory">Inventory<span class="mark" id="mark-inventory" hidden title="An offer waits"></span></a>
       <a href="#money" data-tab="money" id="tab-link-money" hidden>Money</a>
+      <a href="#scripts" data-tab="scripts">Scripts</a>
       <a href="#console" data-tab="console">Console</a>
       <a href="#settings" data-tab="settings">Settings</a>
     </nav>
@@ -261,6 +262,196 @@
       </div>
     </section>
 
+    <!-- Scripts -->
+    <section id="tab-scripts" class="tab scripts" hidden>
+      <div class="panel">
+        <h2>Global variables <button id="globals-refresh" type="button" class="small">Refresh</button></h2>
+        <p id="globals-note" class="made" hidden></p>
+        <p id="globals-error" class="result error" role="alert" hidden></p>
+        <ul id="globals-list" class="rows script-rows" aria-label="Global variables"></ul>
+        <form id="global-form" class="script-form" novalidate autocomplete="off">
+          <div class="fields">
+            <label>Name <input id="global-name" autocomplete="off" autocapitalize="off" spellcheck="false" size="12"></label>
+            <label>Type <input id="global-type" list="script-types" autocomplete="off" autocapitalize="off" spellcheck="false" size="12" placeholder="string"></label>
+            <button id="global-make" type="submit">Make</button>
+          </div>
+          <p id="global-result" class="result" role="status" hidden></p>
+        </form>
+      </div>
+
+      <div class="panel">
+        <h2>Subroutines <button id="subs-refresh" type="button" class="small">Refresh</button></h2>
+        <p id="subs-note" class="made" hidden></p>
+        <p id="subs-error" class="result error" role="alert" hidden></p>
+        <ul id="subs-list" class="rows script-rows" aria-label="Subroutines"></ul>
+        <form id="sub-form" class="script-form" novalidate autocomplete="off">
+          <div class="fields">
+            <label class="wide">Name and parameters <input id="sub-head" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="wave who:Avatar"></label>
+          </div>
+          <textarea id="sub-body" class="body" rows="4" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Body of the new sub" placeholder="the body, one command on each line"></textarea>
+          <div class="buttons"><button id="sub-make" type="submit">Define</button></div>
+          <p id="sub-result" class="result" role="status" hidden></p>
+        </form>
+      </div>
+
+      <div class="panel">
+        <h2>Event Handlers <button id="handlers-refresh" type="button" class="small">Refresh</button></h2>
+        <p id="handlers-note" class="made" hidden></p>
+        <p id="handlers-error" class="result error" role="alert" hidden></p>
+        <ul id="handlers-list" class="rows script-rows" aria-label="Event handlers"></ul>
+        <form id="handler-form" class="script-form" novalidate autocomplete="off">
+          <div class="fields">
+            <label>Name <input id="handler-name" autocomplete="off" autocapitalize="off" spellcheck="false" size="12"></label>
+            <label>Event <input id="handler-event" list="script-events" autocomplete="off" autocapitalize="off" spellcheck="false" size="14" placeholder="im:avatar"></label>
+            <button id="handler-make" type="submit">Make</button>
+          </div>
+          <p id="handler-result" class="result" role="status" hidden></p>
+        </form>
+      </div>
+
+      <datalist id="script-types">
+        <option value="string"></option>
+        <option value="int"></option>
+        <option value="float"></option>
+        <option value="bool"></option>
+        <option value="uuid"></option>
+        <option value="duration"></option>
+        <option value="amount"></option>
+        <option value="EntityKind"></option>
+        <option value="SentBy"></option>
+        <option value="RequestKind"></option>
+        <option value="ItemType"></option>
+        <option value="TransactionKind"></option>
+        <option value="DialogKind"></option>
+        <option value="Sitting"></option>
+        <option value="PlacementMode"></option>
+        <option value="HeldSit"></option>
+        <option value="Weekday"></option>
+        <option value="Avatar"></option>
+        <option value="Object"></option>
+        <option value="Group"></option>
+        <option value="Experience"></option>
+        <option value="Vector"></option>
+        <option value="list&lt;string&gt;"></option>
+        <option value="list&lt;int&gt;"></option>
+        <option value="list&lt;float&gt;"></option>
+        <option value="list&lt;bool&gt;"></option>
+        <option value="list&lt;uuid&gt;"></option>
+        <option value="list&lt;duration&gt;"></option>
+        <option value="list&lt;amount&gt;"></option>
+        <option value="list&lt;EntityKind&gt;"></option>
+        <option value="list&lt;SentBy&gt;"></option>
+        <option value="list&lt;RequestKind&gt;"></option>
+        <option value="list&lt;ItemType&gt;"></option>
+        <option value="list&lt;TransactionKind&gt;"></option>
+        <option value="list&lt;DialogKind&gt;"></option>
+        <option value="list&lt;Sitting&gt;"></option>
+        <option value="list&lt;PlacementMode&gt;"></option>
+        <option value="list&lt;HeldSit&gt;"></option>
+        <option value="list&lt;Weekday&gt;"></option>
+        <option value="list&lt;Avatar&gt;"></option>
+        <option value="list&lt;Object&gt;"></option>
+        <option value="list&lt;Group&gt;"></option>
+        <option value="list&lt;Experience&gt;"></option>
+        <option value="set&lt;string&gt;"></option>
+        <option value="set&lt;int&gt;"></option>
+        <option value="set&lt;float&gt;"></option>
+        <option value="set&lt;bool&gt;"></option>
+        <option value="set&lt;uuid&gt;"></option>
+        <option value="set&lt;duration&gt;"></option>
+        <option value="set&lt;amount&gt;"></option>
+        <option value="set&lt;EntityKind&gt;"></option>
+        <option value="set&lt;SentBy&gt;"></option>
+        <option value="set&lt;RequestKind&gt;"></option>
+        <option value="set&lt;ItemType&gt;"></option>
+        <option value="set&lt;TransactionKind&gt;"></option>
+        <option value="set&lt;DialogKind&gt;"></option>
+        <option value="set&lt;Sitting&gt;"></option>
+        <option value="set&lt;PlacementMode&gt;"></option>
+        <option value="set&lt;HeldSit&gt;"></option>
+        <option value="set&lt;Weekday&gt;"></option>
+        <option value="set&lt;Avatar&gt;"></option>
+        <option value="set&lt;Object&gt;"></option>
+        <option value="set&lt;Group&gt;"></option>
+        <option value="set&lt;Experience&gt;"></option>
+      </datalist>
+      <datalist id="script-events">
+        <option value="im"></option>
+        <option value="im:avatar"></option>
+        <option value="im:object"></option>
+        <option value="im:system"></option>
+        <option value="chat"></option>
+        <option value="chat:whisper"></option>
+        <option value="chat:say"></option>
+        <option value="chat:shout"></option>
+        <option value="chat:debug"></option>
+        <option value="chat:region"></option>
+        <option value="chat:owner"></option>
+        <option value="chat:direct"></option>
+        <option value="group"></option>
+        <option value="group:chat"></option>
+        <option value="group:notice"></option>
+        <option value="sent"></option>
+        <option value="sent:im"></option>
+        <option value="sent:chat"></option>
+        <option value="sent:group"></option>
+        <option value="state"></option>
+        <option value="moved"></option>
+        <option value="moved:tp"></option>
+        <option value="moved:sit"></option>
+        <option value="moved:stand"></option>
+        <option value="placement"></option>
+        <option value="placed"></option>
+        <option value="request"></option>
+        <option value="request:tp"></option>
+        <option value="request:tprequest"></option>
+        <option value="request:friend"></option>
+        <option value="request:inventory"></option>
+        <option value="request:group"></option>
+        <option value="request:script"></option>
+        <option value="request:experience"></option>
+        <option value="money"></option>
+        <option value="money:received"></option>
+        <option value="money:spent"></option>
+        <option value="money:paid"></option>
+        <option value="money:failed"></option>
+        <option value="money:unconfirmed"></option>
+        <option value="dialog"></option>
+        <option value="dialog:buttons"></option>
+        <option value="dialog:text"></option>
+        <option value="dialog_closed"></option>
+        <option value="dialog_closed:answered"></option>
+        <option value="dialog_closed:ignored"></option>
+        <option value="teleport"></option>
+        <option value="teleport:arrived"></option>
+        <option value="teleport:failed"></option>
+        <option value="session"></option>
+        <option value="session:login"></option>
+        <option value="session:lost"></option>
+        <option value="region"></option>
+        <option value="region:entered"></option>
+        <option value="region:left"></option>
+        <option value="sit"></option>
+        <option value="sit:seated"></option>
+        <option value="sit:stood"></option>
+        <option value="sit:failed"></option>
+        <option value="attachment"></option>
+        <option value="attachment:attached"></option>
+        <option value="attachment:detached"></option>
+        <option value="attachments_restored"></option>
+        <option value="friend"></option>
+        <option value="friend:begun"></option>
+        <option value="friend:ended"></option>
+        <option value="friend:online"></option>
+        <option value="friend:offline"></option>
+        <option value="avatar"></option>
+        <option value="avatar:arrived"></option>
+        <option value="avatar:left"></option>
+        <option value="alert"></option>
+        <option value="timer"></option>
+      </datalist>
+    </section>
+
     <!-- Console -->
     <section id="tab-console" class="tab" hidden>
       <div class="panel console">
@@ -305,7 +496,7 @@
 </div>
 
 <dialog id="confirm-dialog" class="dialog" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-text">
-  <h2 id="confirm-dialog-title">Confirm the payment</h2>
+  <h2 id="confirm-dialog-title">Confirm</h2>
   <p id="confirm-dialog-text"></p>
   <div id="confirm-dialog-more" class="made"></div>
   <div class="buttons">

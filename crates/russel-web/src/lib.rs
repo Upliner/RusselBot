@@ -54,6 +54,9 @@ pub enum WebEvent {
     /// A page opens its event stream, having got `last` as its last
     /// event.
     Subscribe { last: Option<String>, page: SyncSender<Arc<str>> },
+    /// The word that the scripts changed, held back to one a second, is
+    /// due.
+    ScriptsDue,
 }
 
 /// How many connections are served at once, event streams included.
@@ -254,6 +257,15 @@ impl Module for Web {
             Change::Groups(_) => self.hub.groups_changed(),
             Change::Dialogs => self.hub.dialogs_changed(),
             Change::Requests => self.hub.requests_changed(),
+            Change::Scripts => {
+                if let Some(wait) = self.hub.scripts_changed(Instant::now()) {
+                    let events = self.server.shared.events.clone();
+                    thread::spawn(move || {
+                        thread::sleep(wait);
+                        events.send(WebEvent::ScriptsDue);
+                    });
+                }
+            }
             Change::DialogBegan(_) | Change::DialogClosed(..) => {}
         }
     }
@@ -287,6 +299,10 @@ impl Module for Web {
             }),
             WebEvent::Subscribe { last, page } => {
                 self.hub.subscribe(last.as_deref(), page, &view.status(Interface::Web));
+                None
+            }
+            WebEvent::ScriptsDue => {
+                self.hub.scripts_due(Instant::now());
                 None
             }
         }
@@ -760,7 +776,7 @@ fn command(route: Route, request: &http::Request, shared: &Arc<Shared>) -> http:
     let own = request.marked(http::OWN_MARKER);
     if own && !http::may_be_own(&command) {
         let reason = format!(
-            "`{}` cannot be sent as the page's own; only `scan avatars`, `friends`, `payees`, `group list`, `group invitations`, `dialog list`, `dialog list all` and `perms waiting` can",
+            "`{}` cannot be sent as the page's own; only `scan avatars`, `friends`, `payees`, `group list`, `group invitations`, `dialog list`, `dialog list all`, `perms waiting`, `global`, `global NAME show`, `sub list`, `sub NAME show`, `handler list`, `handler NAME show`, `handler NAME param` and `handler NAME param PARAM show` can",
             command.name()
         );
         shared.log(format!("web: bad command: {reason}"));

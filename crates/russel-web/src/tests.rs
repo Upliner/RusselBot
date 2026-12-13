@@ -69,6 +69,10 @@ fn main_loop(incoming: &Receiver<Event>) {
                         Response::Ok(Some(format!("dialog list all: {all} own: {own}")))
                     }
                     Request::Perms(russel_core::control::PermsRequest::Waiting) => Response::Ok(Some(format!("perms waiting own: {own}"))),
+                    // The reads of the Scripts tab.
+                    request @ (Request::Global(_) | Request::Sub(_) | Request::Handler(_)) => {
+                        Response::Ok(Some(format!("{} own: {own}", request.name())))
+                    }
                     // A request was declined: the word that what waits changed.
                     Request::Decline { .. } => {
                         hub.requests_changed();
@@ -89,6 +93,7 @@ fn main_loop(incoming: &Receiver<Event>) {
                 let _ = reply.send(response);
             }
             WebEvent::Subscribe { last, page } => hub.subscribe(last.as_deref(), page, "connected: no"),
+            WebEvent::ScriptsDue => hub.scripts_due(std::time::Instant::now()),
         }
     }
 }
@@ -713,7 +718,7 @@ fn console_lines_are_read_as_the_control_contact_reads_them() {
 }
 
 #[test]
-fn only_the_two_listings_are_taken_as_the_pages_own() {
+fn only_the_listings_and_the_reads_of_the_scripts_are_taken_as_the_pages_own() {
     let server = serving(None);
     let own = |line: &str| body(&server.post("/api/command", &["X-Rslbot-Own: 1"], line)).to_string();
     assert_eq!(own("friends"), "ok\tfriends own: true\n");
@@ -727,6 +732,42 @@ fn only_the_two_listings_are_taken_as_the_pages_own() {
     assert_eq!(own("dialog\tlist"), "ok\tdialog list all: false own: true\n");
     assert_eq!(own("dialog\tlist\tall"), "ok\tdialog list all: true own: true\n");
     assert_eq!(own("perms\twaiting"), "ok\tperms waiting own: true\n");
+    // The reads of the Scripts tab.
+    for (line, name) in [
+        ("global", "global"),
+        ("global\ttrusted\tshow", "global"),
+        ("sub\tlist", "sub"),
+        ("sub\ttwice\tshow", "sub"),
+        ("handler\tlist", "handler"),
+        ("handler\tgreet\tshow", "handler"),
+        ("handler\tgreet\tparam", "handler"),
+        ("handler\tgreet\tparam\tknown\tshow", "handler"),
+    ] {
+        assert_eq!(own(line), format!("ok\t{name} own: true\n"), "{line}");
+    }
+    for line in [
+        "global\ttrusted\tadd\tJane Doe",
+        "global\ttrusted\ttype\tint",
+        "global\ttrusted\tdelete",
+        "sub\ttwice\tdelete",
+        "sub\ttwice\tsay one",
+        "handler\tgreet\tenable",
+        "handler\tgreet\tparam\tknown\tclear",
+        "handler\tgreet\tfilter\tclear",
+        "handler\tgreet\tpause\treset",
+    ] {
+        let answer = own(line);
+        assert!(
+            answer.starts_with("error\t") && answer.contains("the page's own"),
+            "{line}: {answer}"
+        );
+        assert!(
+            answer.contains(
+                "`perms waiting`, `global`, `global NAME show`, `sub list`, `sub NAME show`, `handler list`, `handler NAME show`, `handler NAME param` and `handler NAME param PARAM show` can"
+            ),
+            "{answer}"
+        );
+    }
     for line in [
         "perms\tstatus",
         "perms\tautoaccept\ttp\tall",
@@ -748,7 +789,7 @@ fn only_the_two_listings_are_taken_as_the_pages_own() {
             "{line}: {answer}"
         );
         assert!(
-            answer.contains("`group invitations`, `dialog list`, `dialog list all` and `perms waiting`"),
+            answer.contains("`group invitations`, `dialog list`, `dialog list all`, `perms waiting`"),
             "{answer}"
         );
     }
@@ -1180,4 +1221,59 @@ fn another_site_is_not_served_a_sound_file() {
             "{own}"
         );
     }
+}
+
+#[test]
+fn the_page_has_the_tabs_in_their_order_and_offers_every_event_and_type() {
+    let server = serving(None);
+    let page = body(&server.get("/", &[])).to_string();
+    // Scenario "Order with Money" of "Tabs".
+    let tabs: Vec<&str> = page
+        .split("data-tab=\"")
+        .skip(1)
+        .map(|rest| &rest[..rest.find('"').unwrap()])
+        .collect();
+    assert_eq!(
+        tabs,
+        [
+            "world",
+            "chat",
+            "im",
+            "groups",
+            "dialogs",
+            "inventory",
+            "money",
+            "scripts",
+            "console",
+            "settings"
+        ]
+    );
+    for tab in &tabs {
+        assert!(page.contains(&format!("<section id=\"tab-{tab}\"")), "{tab}");
+    }
+    // The boxes of the Scripts tab offer what the bot takes.
+    let offered = |list: &str| -> Vec<String> {
+        let start = page.find(&format!("<datalist id=\"{list}\">")).unwrap();
+        let end = start + page[start..].find("</datalist>").unwrap();
+        page[start..end]
+            .split("<option value=\"")
+            .skip(1)
+            .map(|rest| rest[..rest.find('"').unwrap()].replace("&lt;", "<").replace("&gt;", ">"))
+            .collect()
+    };
+    let events: Vec<String> = russel_core::events::event_names()
+        .split(", ")
+        .map(|name| name.trim_matches('`').to_string())
+        .collect();
+    assert_eq!(offered("script-events"), events);
+    let mut types: Vec<String> = russel_core::events::ELEMENTS.iter().map(|(ty, ..)| ty.to_string()).collect();
+    types.push("Vector".to_string());
+    for (_, list, set) in &russel_core::events::ELEMENTS {
+        types.push(list.to_string());
+        types.push(set.to_string());
+    }
+    let mut offered_types = offered("script-types");
+    offered_types.sort();
+    types.sort();
+    assert_eq!(offered_types, types);
 }

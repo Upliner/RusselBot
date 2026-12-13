@@ -3002,6 +3002,9 @@ impl Bot {
         if self.commands.take_requests_changed() {
             self.tell_modules(&Change::Requests);
         }
+        if self.handlers.take_changed() {
+            self.tell_modules(&Change::Scripts);
+        }
     }
 
     fn tell_modules(&mut self, change: &Change) {
@@ -9175,6 +9178,7 @@ mod tests {
                     Change::Groups(groups) => format!("groups {}", groups.len()),
                     Change::Dialogs => "dialogs".into(),
                     Change::Requests => "requests".into(),
+                    Change::Scripts => "scripts".into(),
                 });
             }
 

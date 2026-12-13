@@ -8776,7 +8776,7 @@ with, TLS on the component connection, and a server on another host.
 The bot can serve a web page to use it from: the status of the avatar,
 teleports, scans of the avatars and objects around it with buttons to go
 there, sit and touch, local chat and instant messages as they happen, the
-inventory as a tree, and a console for everything else. The page is part
+inventory as a tree, the bot's scripts, and a console for everything else. The page is part
 of the `rslbot` binary and loads nothing from anywhere else; there is
 nothing to install beside the bot, and it works on a phone.
 
@@ -9012,6 +9012,36 @@ pressed, and "Cancel", Escape or a click beside the dialog send nothing.
 Without a `password` in `[web]`, whoever reaches the page can pay, within
 the limit; the bot warns about that when it starts.
 
+**Scripts.** The [global variables](#variables), the
+[subs](#subs) and the [handlers](#event-handlers), in three
+sections, each with a list, "Refresh" and a form that makes a new entry. A
+row opens in place:
+
+- **A global:** a box with its value and "Set", or, for a list or a set,
+  its elements, each with "Remove", a box with "Add", and "Clear". Every
+  global has "Delete". A value you type goes to the bot as one argument,
+  blanks and quotes and all.
+- **A sub:** its name and parameters in a box, its body in a field without
+  the indent of `sub NAME show`, "Save" and "Delete".
+- **A handler:** "Enable", "Disable" and "Delete" (which names the
+  dependent handlers deleted with it). Below are its parameters, which open
+  as the globals do and get a form that makes one, and its filter, each
+  test with "Remove", plus a box for a new test written as on the console,
+  `$ev.offline == false`. Then come its pause period with "Set" (its pause
+  key, running pauses and rate limit are shown, not changed), and its
+  action in a field with "Save".
+
+The filter and the action change only while the handler is disabled, as
+on the console. While it is enabled the page says so and offers neither,
+and its parameters and pause period stay changeable. "Clear" and "Delete"
+ask first, in the dialog of the Money tab. Every change is a command of
+yours, with its line in the log, as on the console, and the bot's answer
+or error is shown in the row. The tab follows changes made elsewhere, by `rslbot ctl`, another
+page or an action that writes a variable, at most once a second, and only
+while it is shown. A box you have typed into keeps your text: the row then
+says that the value changed elsewhere, with "Load it" to take the bot's.
+Pause keys, rate limits and paces are left to the Console.
+
 **Console.** A command line that takes what `rslbot ctl` takes, without
 `rslbot ctl` in front and with double quotes around an argument that holds
 spaces, as the XMPP control contact does: `status`, `scan 20 -n bench`,
@@ -9047,11 +9077,15 @@ the bot. Nothing of this is written to disk for the page: after a restart
 of the bot the IM tab is empty. `log_chat` and `log_im` are the record
 that lasts (see [Chat and IM logs](#chat-and-im-logs)).
 
-The lists the page keeps up to date by itself, the avatars in chat range,
-the friends, the groups and invitations of the Groups tab and the dialogs
-of the Dialogs tab, are
-ordinary `scan avatars chat`, `friends`, `group list`, `group
-invitations` and `dialog list` commands, with two differences: they get no line in the bot's log, and they never
+The lists the page keeps up to date by itself are ordinary commands:
+- `scan avatars chat` for the avatars in chat range;
+- `friends` for the friends;
+- `group list` and `group invitations` for the Groups tab;
+- `dialog list` for the Dialogs tab;
+- `global`, `sub list`, `handler list` and the `show` and `param` reads of
+  the opened rows for the Scripts tab.
+
+They differ from yours in two ways: they get no line in the bot's log, and they never
 use up an RLV [override](#override), which stays for the next command you
 give yourself. Their "Refresh" buttons are commands of yours like any
 other.

@@ -2,7 +2,7 @@
 //! connections, driven as the main loop drives it.
 
 use super::tests::{body, post_to, Stream};
-use super::{Server, Web, WebConfig, WebEvent};
+use super::{hub, Server, Web, WebConfig, WebEvent};
 use russel_core::bot::testing::*;
 use russel_core::bot::{wall_clock, Bot, Flow, EXIT_OK};
 use russel_core::commands::testing::{Call, FakeGrid};
@@ -1261,4 +1261,166 @@ fn a_whole_body_from_the_field_is_sent_as_a_command() {
         refused.starts_with("error\t") && refused.contains("`shutdown` is no command for an action"),
         "{refused}"
     );
+}
+
+/// The next event of `page` that is neither the status nor a message.
+fn not_status(page: &mut Stream) -> String {
+    loop {
+        let event = page.event();
+        if !["event: status\n", "event: im\n"].iter().any(|kind| event.starts_with(kind)) {
+            return event;
+        }
+    }
+}
+
+#[test]
+fn the_pages_are_told_when_the_scripts_change() {
+    let mut rig = Rig::new(true);
+    for line in [
+        "global last type string",
+        "handler note event im:avatar",
+        "handler note action global last set $ev.text",
+        "handler note enable",
+    ] {
+        assert!(rig.console(line).starts_with("ok\t"), "{line}");
+    }
+    // The word the setting up held back comes at the end of its second.
+    let until = Instant::now() + Duration::from_millis(1500);
+    while rig.next(until.saturating_duration_since(Instant::now())) {}
+    let (mut page, _) = rig.open("/api/events");
+    // A second after that word the next one goes at once.
+    thread::sleep(hub::SCRIPTS_EVERY);
+    // Scenario "Changed from elsewhere": a change on the control socket.
+    assert_eq!(ok(&mut rig.bot, "sub\ttwice\tsay one"), "sub twice: defined, 1 command");
+    let changed = Instant::now();
+    rig.status();
+    assert_eq!(not_status(&mut page), "event: scripts\ndata: -\n");
+    // Scenario "Written by an action", within the same second: the word
+    // waits for the end of it, and comes then.
+    rig.bot.names_resolved(vec![janes_names()], vec![], Instant::now());
+    hear(&mut rig.bot, SessionEvent::InstantMessage(from_jane("im", "hi")));
+    assert_eq!(ok(&mut rig.bot, "global\tlast\tshow"), "last\tstring\thi");
+    rig.status();
+    let until = Instant::now() + Duration::from_millis(1500);
+    while rig.next(until.saturating_duration_since(Instant::now())) {}
+    assert_eq!(not_status(&mut page), "event: scripts\ndata: -\n");
+    let late = changed.elapsed();
+    assert!(late >= hub::SCRIPTS_EVERY && late < hub::SCRIPTS_EVERY * 2, "{late:?}");
+    // A read sends none: the next event is the chat.
+    ok(&mut rig.bot, "global");
+    rig.status();
+    rig.heard(Channel::Chat, from_jane("say", "after"));
+    let next = not_status(&mut page);
+    assert!(next.starts_with("event: chat\n") && next.trim_end().ends_with("\tafter"), "{next}");
+}
+
+/// Sends a command made of `fields` as the page sends the reads of the
+/// Scripts tab, marked as its own, and gives the text of the answer.
+fn tab_read(rig: &mut Rig, fields: &[&str]) -> String {
+    let answer = rig.send("/api/command", &body_fields(fields), true);
+    match Response::decode(answer.trim_end_matches('\n')) {
+        Ok(Response::Ok(text)) => text.unwrap_or_default(),
+        other => panic!("{fields:?}: {other:?}"),
+    }
+}
+
+/// The same as the operator's command, through the page, unmarked.
+fn tab_change(rig: &mut Rig, fields: &[&str]) -> String {
+    rig.send("/api/command", &body_fields(fields), false)
+}
+
+#[test]
+fn the_lines_the_scripts_tab_parses() {
+    let mut rig = Rig::new(true);
+    let mut change = |fields: &[&str]| {
+        let answer = tab_change(&mut rig, fields);
+        assert!(answer.starts_with("ok\t"), "{fields:?}: {answer}");
+    };
+    change(&["global", "trusted", "type", "set<Avatar>"]);
+    change(&["global", "trusted", "add", "Jane Doe"]);
+    change(&["global", "greeting", "type", "string"]);
+    change(&["handler", "greet", "event", "im:avatar"]);
+    change(&["handler", "greet", "param", "message", "type", "string"]);
+    change(&["handler", "greet", "param", "message", "set", "Away"]);
+    change(&["handler", "greet", "param", "known", "type", "set<Avatar>"]);
+    change(&["handler", "greet", "param", "known", "add", "Jane Doe", "John Roe"]);
+    change(&["handler", "greet", "filter", "add", "$ev.offline", "==", "false"]);
+    change(&["handler", "greet", "filter", "add", "$ev.text", "starts", "hi there"]);
+    change(&["handler", "greet", "pause", "period", "10m"]);
+    change(&["handler", "greet", "pause", "key", "$ev.sender"]);
+    change(&[
+        "handler",
+        "greet",
+        "action",
+        "for av in $nearby.avatars\n  say hi\nend for\nim $ev.sender $params.message",
+    ]);
+    change(&["handler", "other", "event", "im"]);
+    change(&[
+        "sub",
+        "wave",
+        "who:Avatar",
+        "if $params.who == $params.who\n  im $params.who hi\nelse\n  say no\nend if",
+    ]);
+    logged(&mut rig.bot);
+
+    // The tab-separated listings: name, type, value or count.
+    assert_eq!(
+        tab_read(&mut rig, &["global"]),
+        "trusted\tset<Avatar>\t1\ngreeting\tstring\t(no value)"
+    );
+    assert_eq!(
+        tab_read(&mut rig, &["global", "trusted", "show"]),
+        "trusted\tset<Avatar>\t1\njane doe"
+    );
+    assert_eq!(
+        tab_read(&mut rig, &["handler", "list"]),
+        "greet\tim:avatar\tdisabled\nother\tim\tdisabled"
+    );
+    assert_eq!(
+        tab_read(&mut rig, &["handler", "greet", "param"]),
+        "message\tstring\tAway\nknown\tset<Avatar>\t2"
+    );
+    assert_eq!(
+        tab_read(&mut rig, &["handler", "greet", "param", "known", "show"]),
+        "known\tset<Avatar>\t2\njane doe\njohn roe"
+    );
+    assert_eq!(tab_read(&mut rig, &["sub", "list"]), "wave who:Avatar");
+    // The blocks of `show`: the state line, the numbered entries, the
+    // pause line and the indented action.
+    let shown = tab_read(&mut rig, &["handler", "greet", "show"]);
+    let lines: Vec<&str> = shown.lines().collect();
+    assert_eq!(lines[0], "handler greet: disabled");
+    assert!(lines.contains(&"event: im:avatar"), "{shown}");
+    assert!(lines.contains(&"  message (string) = Away"), "{shown}");
+    assert!(lines.contains(&"  known (set<Avatar>) = jane doe, john roe"), "{shown}");
+    assert!(lines.contains(&"  1. $ev.offline == false"), "{shown}");
+    assert!(lines.contains(&"  2. $ev.text starts \"hi there\""), "{shown}");
+    assert!(lines.contains(&"pause: 10m, key: $ev.sender, running: 0"), "{shown}");
+    assert!(
+        shown.ends_with("action:\n  for av in $nearby.avatars\n    say hi\n  end for\n  im $ev.sender $params.message"),
+        "{shown}"
+    );
+    let empty = tab_read(&mut rig, &["handler", "other", "show"]);
+    for line in [
+        "parameters: none",
+        "filter: none",
+        "pause: 0, key: none, running: 0",
+        "action: none",
+    ] {
+        assert!(empty.lines().any(|shown| shown == line), "{line}: {empty}");
+    }
+    let sub = tab_read(&mut rig, &["sub", "wave", "show"]);
+    assert!(
+        sub.starts_with("sub wave who:Avatar\n  if ") && sub.ends_with("\n  end if\nend sub"),
+        "{sub}"
+    );
+    // Scenario "A read of the Scripts tab": none of it is logged.
+    assert_eq!(logged(&mut rig.bot), [] as [&str; 0]);
+
+    // Scenario "A change of a script marked as the page's own".
+    let refused = rig.send("/api/command", &body_fields(&["global", "trusted", "add", "John Roe"]), true);
+    assert!(refused.contains("cannot be sent as the page's own"), "{refused}");
+    // An element is removed as `show` gives it.
+    assert!(tab_change(&mut rig, &["global", "trusted", "remove", "jane doe"]).starts_with("ok\t"));
+    assert_eq!(tab_read(&mut rig, &["global", "trusted", "show"]), "trusted\tset<Avatar>\t0");
 }
